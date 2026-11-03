@@ -1,205 +1,24 @@
-name: Release
+name: CrewDesk release (disabled)
+
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Release tag matching Cargo.toml (run from main after CI succeeds)'
-        required: true
-        default: v0.5.0
-        type: string
       allow_hosted_minutes:
-        description: 'Explicitly authorize GitHub-hosted runner usage for this release'
+        description: 'Reserved; this disabled workflow cannot build or publish a release'
         required: true
         default: false
         type: boolean
 
 permissions:
   contents: read
-  actions: read
 
-concurrency:
-  group: crew-release-${{ inputs.tag || github.ref_name }}
-  cancel-in-progress: false
-
-env:
-  CARGO_TERM_COLOR: always
-  PYTHONUTF8: '1'
-  RUST_BACKTRACE: '1'
-
-defaults:
-  run:
-    shell: bash
-
+# Crew release scripts/installers still describe the original product. CrewDesk
+# local packaging is separate work; hosted minutes never authorize publication.
+# A job-level false condition avoids allocating any runner, even after dispatch.
 jobs:
-  verify:
-    if: ${{ inputs.allow_hosted_minutes == true }}
-    name: Verify source and CI
+  release-disabled:
+    if: ${{ false }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    outputs:
-      sha: ${{ steps.verify.outputs.sha }}
-      tag: ${{ steps.verify.outputs.tag }}
-      ci_run_id: ${{ steps.verify.outputs.ci_run_id }}
-      ci_attempt: ${{ steps.verify.outputs.ci_attempt }}
     steps:
-      - name: Repository guard
-        run: test "$GITHUB_REPOSITORY" = 'urtiger101-tw/Crew'
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Python
-        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
-        with:
-          python-version: '3.12'
-      - name: Verify immutable source, version and required CI jobs
-        id: verify
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-        run: python scripts/package_release.py verify-source --tag "$RELEASE_TAG" --github-output "$GITHUB_OUTPUT"
-
-  build:
-    name: Package ${{ matrix.target }}
-    needs: [verify]
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, ext: '' }
-          - { runner: windows-2025, target: x86_64-pc-windows-msvc, ext: '.exe' }
-          - { runner: macos-15, target: aarch64-apple-darwin, ext: '' }
-          - { runner: macos-15-intel, target: x86_64-apple-darwin, ext: '' }
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - name: Checkout verified source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ needs.verify.outputs.sha }}
-          persist-credentials: false
-      - name: Python
-        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
-        with:
-          python-version: '3.12'
-      - name: Rust toolchain
-        run: rustup toolchain install 1.96.1 --profile minimal --target ${{ matrix.target }}
-      - name: Build executable
-        env:
-          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
-        run: cargo build --locked --release --bins --target ${{ matrix.target }}
-      - name: Native PTY smoke
-        timeout-minutes: 5
-        run: python scripts/smoke.py target/${{ matrix.target }}/release/crew${{ matrix.ext }}
-      - name: Native automation API smoke
-        timeout-minutes: 8
-        run: python scripts/api_smoke.py target/${{ matrix.target }}/release/crew${{ matrix.ext }}
-      - name: Native workspace smoke
-        timeout-minutes: 5
-        run: python scripts/workspace_smoke.py target/${{ matrix.target }}/release/crew${{ matrix.ext }}
-      - name: Native workspace move smoke
-        timeout-minutes: 5
-        run: python scripts/workspace_move_smoke.py target/${{ matrix.target }}/release/crew${{ matrix.ext }}
-      - name: Native metadata smoke
-        timeout-minutes: 5
-        run: python scripts/metadata_smoke.py target/${{ matrix.target }}/release/crew${{ matrix.ext }}
-      - name: Native worktree smoke
-        timeout-minutes: 5
-        run: python scripts/worktree_smoke.py target/${{ matrix.target }}/release/crew${{ matrix.ext }}
-      - name: Native agent smoke
-        timeout-minutes: 5
-        run: python scripts/agent_identity_smoke.py target/${{ matrix.target }}/release/crew${{ matrix.ext }}
-      - name: Native bridge and events smoke
-        timeout-minutes: 5
-        run: python scripts/bridge_events_smoke.py target/${{ matrix.target }}/release/crew${{ matrix.ext }}
-      - name: Package
-        env:
-          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
-          SOURCE_SHA: ${{ needs.verify.outputs.sha }}
-          CI_RUN_ID: ${{ needs.verify.outputs.ci_run_id }}
-          CI_ATTEMPT: ${{ needs.verify.outputs.ci_attempt }}
-        run: |
-          python scripts/package_release.py package --target '${{ matrix.target }}' \
-            --tag "$RELEASE_TAG" --sha "$SOURCE_SHA" \
-            --ci-run-id "$CI_RUN_ID" --ci-attempt "$CI_ATTEMPT"
-      - name: Build Windows installer
-        id: windows_installer_build
-        if: runner.os == 'Windows'
-        timeout-minutes: 8
-        run: python scripts/windows_installer.py --package-dir dist --output dist --logs installer-logs
-      - name: Native Windows installer lifecycle smoke
-        if: runner.os == 'Windows'
-        timeout-minutes: 10
-        run: python scripts/windows_installer_smoke.py --input dist --logs installer-logs
-      - name: Upload completed package
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: release-${{ matrix.target }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 7
-      - name: Upload Windows installer logs
-        if: ${{ always() && runner.os == 'Windows' && steps.windows_installer_build.outcome != 'skipped' }}
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: windows-installer-logs
-          path: installer-logs/
-          if-no-files-found: error
-          retention-days: 14
-
-  publish:
-    name: Publish complete release
-    needs: [verify, build]
-    if: ${{ always() && inputs.allow_hosted_minutes == true }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
-      actions: read
-    steps:
-      - name: Require source verification and every package
-        env:
-          VERIFY_RESULT: ${{ needs.verify.result }}
-          BUILD_RESULT: ${{ needs.build.result }}
-        run: |
-          test "$GITHUB_REPOSITORY" = 'urtiger101-tw/Crew'
-          test "$VERIFY_RESULT" = success
-          test "$BUILD_RESULT" = success
-      - name: Checkout verified source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ needs.verify.outputs.sha }}
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Python
-        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
-        with:
-          python-version: '3.12'
-      - name: Download every package
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          pattern: release-*
-          path: artifacts
-          merge-multiple: true
-      - name: Validate all packages and write release manifest
-        env:
-          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
-          SOURCE_SHA: ${{ needs.verify.outputs.sha }}
-          CI_RUN_ID: ${{ needs.verify.outputs.ci_run_id }}
-          CI_ATTEMPT: ${{ needs.verify.outputs.ci_attempt }}
-        run: |
-          python scripts/package_release.py aggregate --input artifacts --output release \
-            --tag "$RELEASE_TAG" --sha "$SOURCE_SHA" \
-            --ci-run-id "$CI_RUN_ID" --ci-attempt "$CI_ATTEMPT"
-      - name: Recheck source and publish one complete release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
-          SOURCE_SHA: ${{ needs.verify.outputs.sha }}
-          CI_RUN_ID: ${{ needs.verify.outputs.ci_run_id }}
-          CI_ATTEMPT: ${{ needs.verify.outputs.ci_attempt }}
-        run: |
-          python scripts/package_release.py publish --input release \
-            --tag "$RELEASE_TAG" --sha "$SOURCE_SHA" \
-            --ci-run-id "$CI_RUN_ID" --ci-attempt "$CI_ATTEMPT"
+      - name: Publication is not authorized
+        run: echo 'CrewDesk release publication is disabled.'
