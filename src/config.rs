@@ -133,11 +133,8 @@ impl Default for Config {
     }
 }
 
-pub fn config_path() -> Option<PathBuf> {
-    if let Ok(p) = crate::brand::env_var("CONFIG") {
-        return Some(PathBuf::from(p));
-    }
-    dirs::config_dir().map(|d| crate::brand::compatible_file(&d, "config.toml"))
+pub fn config_path() -> Result<PathBuf, crate::api::ApiError> {
+    Ok(crate::brand::paths()?.config.clone())
 }
 
 /// Control, bidi formatting, directional mark, line/paragraph separator, BOM and interlinear
@@ -194,14 +191,16 @@ fn parse_bool(v: &str) -> Result<bool, String> {
 }
 
 impl Config {
-    pub fn load() -> Config {
-        match config_path().filter(|p| p.exists()) {
-            Some(p) => Config::load_from(&p).unwrap_or_else(|e| {
+    pub fn load() -> Result<Config, crate::api::ApiError> {
+        let path = config_path()?;
+        Ok(if path.exists() {
+            Config::load_from(&path).unwrap_or_else(|e| {
                 eprintln!("crew: {e}");
                 Config::default()
-            }),
-            None => Config::default(),
-        }
+            })
+        } else {
+            Config::default()
+        })
     }
 
     pub fn load_from(p: &std::path::Path) -> Result<Config, String> {

@@ -49,6 +49,7 @@ pub struct Pane {
     pub master: Box<dyn MasterPty + Send>,
     pub writer: Box<dyn Write + Send>,
     pub child: Box<dyn Child + Send + Sync>,
+    pub(crate) root_identity: Option<crate::process_tree::Identity>,
     pub rect: Rect,
     pub last_output: Instant,
     /// Start of an explicitly reported completion; visual decay does not change API status.
@@ -81,7 +82,7 @@ pub struct Pane {
     pub host_lost: Option<crate::server::host::HostLost>,
     /// Set when the pane's root process exited while its console host still serves processes
     /// under it: their last seen (pid, executable). The pane stays live, without a banner.
-    pub root_exited: Option<Vec<(u32, String)>>,
+    pub(crate) root_exited: Option<Vec<crate::agent_detection::Survivor>>,
 }
 
 impl Pane {

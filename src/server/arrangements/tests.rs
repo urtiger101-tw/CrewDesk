@@ -171,6 +171,7 @@ fn layouts_resize_each_existing_pty_at_most_once_without_input_or_history_reset(
                 master: Box::new(Master(count)),
                 writer: Box::new(Input(input.clone())),
                 child: Box::new(Process(id as u32 + 1000)),
+                root_identity: None,
                 rect: crate::layout::Rect {
                     x: 0,
                     y: 0,

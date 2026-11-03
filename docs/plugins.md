@@ -1,5 +1,10 @@
 # Crew plugin marketplace
 
+> CrewDesk validation status: the upstream smoke/installer examples in this document are historical and **NOT_RUN for this fork**. They still have legacy binary/environment assumptions; do not execute or simply retarget them. Follow the reviewed [Windows guardian](team/crewdesk/w1/guardian.md) and private namespace prerequisites. Full smoke/installer/SSH validation migration is tracked for W4.
+
+
+> CrewDesk fork: use `crewdesk-cli`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-cli.md).
+
 Crew 0.5.0 provides a working offline catalog, optional public GitHub discovery,
 reviewable installation, local development links and explicit command actions.
 Plugins use `crew-plugin.toml`. Herdr manifests and its full plugin API are not
@@ -8,13 +13,13 @@ wire-compatible with Crew.
 ## Browse and install
 
 ```sh
-crew plugin marketplace list
-crew plugin marketplace search worktree
-crew plugin marketplace show crew.workspaces
-crew plugin inspect crew.workspaces
-crew plugin install crew.workspaces
-crew plugin action list --plugin crew.workspaces
-crew plugin action invoke crew.workspaces.snapshot
+crewdesk-cli plugin marketplace list
+crewdesk-cli plugin marketplace search worktree
+crewdesk-cli plugin marketplace show crew.workspaces
+crewdesk-cli plugin inspect crew.workspaces
+crewdesk-cli plugin install crew.workspaces
+crewdesk-cli plugin action list --plugin crew.workspaces
+crewdesk-cli plugin action invoke crew.workspaces.snapshot
 ```
 
 The two bundled entries are real manifests embedded in the binary. Workspace
@@ -30,9 +35,9 @@ manifest; use `inspect owner/repo[/subdir]` to fetch and validate the manifest.
 No external marketplace service, account or API key is required.
 
 ```sh
-crew plugin inspect owner/repo/plugin --ref FULL_COMMIT_SHA
-crew plugin install owner/repo/plugin --ref FULL_COMMIT_SHA --yes
-crew plugin update owner/repo/plugin --yes
+crewdesk-cli plugin inspect owner/repo/plugin --ref FULL_COMMIT_SHA
+crewdesk-cli plugin install owner/repo/plugin --ref FULL_COMMIT_SHA --yes
+crewdesk-cli plugin update owner/repo/plugin --yes
 ```
 
 GitHub installation requires Git and accepts repository shorthand only. The
@@ -71,9 +76,9 @@ installation, `--yes` supplies approval. Review the source and build before
 using it.
 
 ```sh
-crew plugin agentcmd install
-crew plugin enable agentcmd.wc
-crew plugin list --json
+crewdesk-cli plugin agentcmd install
+crewdesk-cli plugin enable agentcmd.wc
+crewdesk-cli plugin list --json
 ```
 
 For a local source, `--source PATH` must point to a Git repository containing
@@ -83,13 +88,13 @@ work offline; the required dependencies must already be available locally.
 Without `--offline`, Cargo may download dependencies even with a local source.
 
 ```sh
-crew plugin agentcmd install --source /path/to/agentcmd-repository --offline
+crewdesk-cli plugin agentcmd install --source /path/to/agentcmd-repository --offline
 ```
 
 To reinstall or refresh the managed modules, rerun
-`crew plugin agentcmd install`, with the same source options if needed. Generic `crew plugin update`
+`crewdesk-cli plugin agentcmd install`, with the same source options if needed. Generic `crewdesk-cli plugin update`
 skips these managed local entries. Reinstallation preserves the enabled state
-of unchanged managed modules; check `crew plugin list --json` rather than
+of unchanged managed modules; check `crewdesk-cli plugin list --json` rather than
 assuming that every module is disabled afterward.
 Older agentcmd installation stages remain on disk so open panes keep their
 commands. Remove an old stage manually only after no pane still uses it.
@@ -112,7 +117,7 @@ absent.
 
 ### Verify and disable
 
-`crew plugin list --json` reports each module's `enabled`, `available`,
+`crewdesk-cli plugin list --json` reports each module's `enabled`, `available`,
 `diagnostic`, `resolved_path_dirs` and `effective_path_dirs`. A resolved path
 alone does not mean the module is enabled; `effective_path_dirs` describes the
 current directories eligible for new panes. To see what a particular pane
@@ -122,9 +127,9 @@ replace the IDs below with the ID from `pane list` and the new ID returned by
 `pane split`:
 
 ```sh
-crew pane list
-crew pane split PANE_ID --direction right --no-focus
-crew pane get NEW_PANE_ID
+crewdesk-cli pane list
+crewdesk-cli pane split PANE_ID --direction right --no-focus
+crewdesk-cli pane get NEW_PANE_ID
 ```
 
 In the new pane, compare the resolved `wc` path with that pane's injected
@@ -149,10 +154,10 @@ Both examples should count two words. When only `agentcmd.wc` is enabled,
 alias or system executable with either name may still exist.
 
 ```sh
-crew plugin disable agentcmd.wc
-crew plugin list --json
-crew pane split PANE_ID --direction right --no-focus
-crew pane get NEW_PANE_ID
+crewdesk-cli plugin disable agentcmd.wc
+crewdesk-cli plugin list --json
+crewdesk-cli pane split PANE_ID --direction right --no-focus
+crewdesk-cli pane get NEW_PANE_ID
 ```
 
 After disabling, compare the newly created pane's directories with the earlier
@@ -194,18 +199,18 @@ platforms = ["windows"]
 `platforms` is optional and otherwise inherits the plugin's platforms. The
 directory must exist, and absolute paths, traversal and symlink escapes are
 rejected. Only enabled, compatible plugins with unchanged, valid manifests
-contribute directories. Inspect `crew plugin list --json` for effective paths
+contribute directories. Inspect `crewdesk-cli plugin list --json` for effective paths
 and diagnostics.
 
 ```sh
-crew plugin link ./my-plugin --yes
-crew plugin action invoke example.tools.snapshot
-crew plugin disable example.tools
-crew plugin enable example.tools
-crew plugin log list --plugin example.tools --limit 10
-crew plugin config-dir example.tools
-crew plugin state-dir example.tools
-crew plugin unlink example.tools
+crewdesk-cli plugin link ./my-plugin --yes
+crewdesk-cli plugin action invoke example.tools.snapshot
+crewdesk-cli plugin disable example.tools
+crewdesk-cli plugin enable example.tools
+crewdesk-cli plugin log list --plugin example.tools --limit 10
+crewdesk-cli plugin config-dir example.tools
+crewdesk-cli plugin state-dir example.tools
+crewdesk-cli plugin unlink example.tools
 ```
 
 `link` validates and registers the existing directory without running build
@@ -230,14 +235,14 @@ per stream, with truncation recorded. The default deadline is 30 seconds;
 `--timeout-ms` accepts 1..300000. Nonzero exits, spawn errors and deadlines are
 failed actions and remain in the log, with the actual exit code and output.
 
-Actions receive `CREW_BIN_PATH`, `CREW_PLUGIN_ID`, `CREW_PLUGIN_ROOT`,
-`CREW_PLUGIN_CONFIG_DIR`, `CREW_PLUGIN_STATE_DIR`, `CREW_PLUGIN_ACTION_ID` and
-`CREW_PLUGIN_CONTEXT_JSON`. Existing socket/pane context is inherited; plugin
+Actions receive `CREWDESK_BIN_PATH`, `CREWDESK_PLUGIN_ID`, `CREWDESK_PLUGIN_ROOT`,
+`CREWDESK_PLUGIN_CONFIG_DIR`, `CREWDESK_PLUGIN_STATE_DIR`, `CREWDESK_PLUGIN_ACTION_ID` and
+`CREWDESK_PLUGIN_CONTEXT_JSON`. Existing socket/pane context is inherited; plugin
 context records the invoking cwd and pane ID. Durable settings belong in the
 config/state directories, not in managed installation directories.
 
 The registry uses an operating-system file lock for changes and atomic file
-replacement. `CREW_PLUGIN_HOME` overrides its user data directory, including
+replacement. `CREWDESK_PLUGIN_HOME` overrides its user data directory, including
 installations, config, state, build logs and command logs. JSON commands wrap
 their result in `{"result": ...}`; an unsuccessful action returns exit code 1.
 Use qualified `plugin.id.action` identifiers if local action names collide.

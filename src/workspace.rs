@@ -17,18 +17,18 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 pub const HELP: &str = r#"WORKSPACES AND TABS (stable wN / tN identifiers):
-  crew workspace list|get [ID|NAME]
-  crew workspace create [NAME] [--cwd PATH] [--env KEY=VALUE] [--command TEXT] [--focus]
-  crew workspace rename ID|NAME NEW_NAME
-  crew workspace move ID|NAME --index N
-  crew workspace focus|close ID|NAME
-  crew tab list|get [ID|NAME] [--workspace ID|NAME]
-  crew tab create [NAME] [--workspace ID|NAME] [--cwd PATH] [--env KEY=VALUE]
+  crewdesk-cli workspace list|get [ID|NAME]
+  crewdesk-cli workspace create [NAME] [--cwd PATH] [--env KEY=VALUE] [--command TEXT] [--focus]
+  crewdesk-cli workspace rename ID|NAME NEW_NAME
+  crewdesk-cli workspace move ID|NAME --index N
+  crewdesk-cli workspace focus|close ID|NAME
+  crewdesk-cli tab list|get [ID|NAME] [--workspace ID|NAME]
+  crewdesk-cli tab create [NAME] [--workspace ID|NAME] [--cwd PATH] [--env KEY=VALUE]
                   [--command TEXT] [--focus|--no-focus]
-  crew tab rename ID|NAME NEW_NAME [--workspace ID|NAME]
-  crew tab move ID|NAME --index N [--workspace ID|NAME]
-  crew tab move ID|NAME --to-workspace ID|NAME [--index N] [--workspace ID|NAME]
-  crew tab focus|close ID|NAME [--workspace ID|NAME]
+  crewdesk-cli tab rename ID|NAME NEW_NAME [--workspace ID|NAME]
+  crewdesk-cli tab move ID|NAME --index N [--workspace ID|NAME]
+  crewdesk-cli tab move ID|NAME --to-workspace ID|NAME [--index N] [--workspace ID|NAME]
+  crewdesk-cli tab focus|close ID|NAME [--workspace ID|NAME]
 Creation defaults to --no-focus. A workspace defaults to the caller's current directory;
 a tab inherits its workspace's directory and environment. --env can be repeated.
 IDs survive rename, unrelated deletion and restart. Processes do not survive a restart.
@@ -178,7 +178,11 @@ pub(crate) fn validate_env(env: &BTreeMap<String, String>) -> Result<(), ApiErro
         if crate::brand::is_legacy_env_name(key)
             || matches!(
                 key.to_ascii_uppercase().as_str(),
-                "CREW" | "CREW_PANE_ID" | "CREW_SOCKET" | "CREW_SERVER_PID"
+                "CREWDESK"
+                    | "CREWDESK_PANE_ID"
+                    | "CREWDESK_SOCKET"
+                    | "CREWDESK_SERVER_PID"
+                    | "CREWDESK_HOME"
             )
         {
             return Err(ApiError::invalid(format!(

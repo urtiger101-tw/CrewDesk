@@ -66,23 +66,63 @@ fn reader(mut input: impl Read + Send + 'static, limit: usize) -> mpsc::Receiver
     rx
 }
 
-fn terminate(child: &mut Child) {
+fn terminate(
+    child: &mut Child,
+    root: Option<&crate::process_tree::Identity>,
+    known: &[crate::agent_detection::Survivor],
+) -> Result<()> {
     #[cfg(unix)]
     unsafe {
         // Every captured child is placed in its own process group below.
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
     #[cfg(windows)]
+    let cleanup = match crate::agent_detection::live_tree_with(root, known) {
+        Some(processes) => {
+            let mut failures = Vec::new();
+            for process in processes
+                .iter()
+                .rev()
+                .filter(|p| p.identity.pid != child.id())
+            {
+                if let Err(error) = crate::process_tree::terminate(&process.identity) {
+                    failures.push(format!(
+                        "{} ({}): {error}",
+                        process.executable, process.identity.pid
+                    ));
+                }
+            }
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "descendants may remain: {}",
+                    failures.join(", ")
+                ))
+            }
+        }
+        None => Err(anyhow::anyhow!(
+            "process identity or snapshot unavailable; descendants may remain"
+        )),
+    };
+    #[cfg(not(windows))]
+    let _ = (root, known);
+    #[cfg(windows)]
     {
-        let _ = Command::new("taskkill.exe")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let child_result = match child.try_wait() {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => child.kill().and_then(|()| child.wait().map(|_| ())),
+            Err(error) => Err(error),
+        };
+        cleanup?;
+        child_result.context("could not stop owned plugin process")
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    #[cfg(not(windows))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        Ok(())
+    }
 }
 
 pub fn capture(mut command: Command, timeout: Duration, limit: usize) -> Result<Output> {
@@ -100,20 +140,37 @@ pub fn capture(mut command: Command, timeout: Duration, limit: usize) -> Result<
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
     }
+    crate::brand::configure_child(&mut command)?;
     let mut child = command.spawn().context("could not start plugin command")?;
+    let root = crate::process_tree::capture(child.id());
+    #[cfg(windows)]
+    let mut known = Vec::new();
+    #[cfg(not(windows))]
+    let known = Vec::new();
+    #[cfg(windows)]
+    let mut next_scan = Instant::now();
     let out = reader(child.stdout.take().expect("piped stdout"), limit);
     let err = reader(child.stderr.take().expect("piped stderr"), limit);
     let start = Instant::now();
     let (exit_code, timed_out) = loop {
+        #[cfg(windows)]
+        if Instant::now() >= next_scan {
+            if let Some(now) = crate::agent_detection::live_tree_with(root.as_ref(), &known) {
+                known = now;
+            }
+            next_scan = Instant::now() + Duration::from_millis(250);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break (status.code(), false),
             Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
-                terminate(&mut child);
+                terminate(&mut child, root.as_ref(), &known)
+                    .context("plugin process cleanup failed")?;
                 break (None, true);
             }
             Err(e) => {
-                terminate(&mut child);
+                terminate(&mut child, root.as_ref(), &known)
+                    .context("plugin process cleanup failed")?;
                 return Err(e.into());
             }
         }
@@ -130,7 +187,7 @@ pub fn capture(mut command: Command, timeout: Duration, limit: usize) -> Result<
     let (stdout, out_cut) = collect(out);
     let (stderr, err_cut) = collect(err);
     if output_incomplete {
-        terminate(&mut child);
+        terminate(&mut child, root.as_ref(), &known).context("plugin process cleanup failed")?;
     }
     Ok(Output {
         exit_code,
@@ -195,5 +252,50 @@ mod tests {
         let output = capture(c, Duration::from_millis(60), 1024).unwrap();
         assert!(output.timed_out);
         assert!(!output.output_incomplete);
+    }
+}
+
+#[cfg(test)]
+mod guard_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn capture_reinstalls_guard_after_env_clear_and_user_overrides() {
+        #[cfg(windows)]
+        let mut command = {
+            let shell = Path::new(&std::env::var_os("SystemRoot").expect("SystemRoot"))
+                .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+            let mut command = Command::new(shell);
+            command.args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::WriteLine($env:CREW_SOCKET); [Console]::WriteLine($env:PATH)",
+            ]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "printf '%s\\n%s\\n' \"$CREW_SOCKET\" \"$PATH\""]);
+            command
+        };
+        command
+            .env_clear()
+            .env("CREW_SOCKET", "unsafe-overridden.sock")
+            .env("PATH", "user-path");
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
+        let output = capture(command, Duration::from_secs(10), 65536).unwrap();
+        assert!(output.success());
+        let mut lines = output.stdout.lines();
+        assert_eq!(lines.next(), Some(crate::ipc::guard_base_name().as_str()));
+        let child_path = std::ffi::OsString::from(lines.next().expect("child PATH"));
+        let cli = crate::brand::cli_executable().unwrap();
+        assert_eq!(
+            std::env::split_paths(&child_path).next().as_deref(),
+            cli.parent()
+        );
     }
 }

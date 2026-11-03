@@ -1,5 +1,5 @@
 //! `pane` group: argv -> `Request::Pane*`. An omitted target falls back to the caller's pane
-//! (`current`, from `$CREW_PANE_ID`); without a caller pane the request carries `None`.
+//! (`current`, from `$CREWDESK_PANE_ID`); without a caller pane the request carries `None`.
 use super::args::{
     agent_label, check_count, lines_opt, none, one_id, opt_num, pane_id, ratio_opt, read_source,
     regex_arg, report_state, required, resume_cmd, source_id, unknown_sub,
@@ -126,9 +126,9 @@ fn flag_target(a: &Args, current: Option<usize>) -> Result<Option<usize>, String
     match (a.get("pane"), a.has("current")) {
         (Some(_), true) => Err("use only one of --pane or --current".into()),
         (Some(p), false) => pane_id(p).map(Some),
-        (None, true) => current
-            .map(Some)
-            .ok_or_else(|| "--current needs CREW_PANE_ID (run inside a crew pane)".to_string()),
+        (None, true) => current.map(Some).ok_or_else(|| {
+            "--current needs CREWDESK_PANE_ID (run inside a crewdesk-cli pane)".to_string()
+        }),
         (None, false) => Ok(None),
     }
 }
@@ -206,7 +206,7 @@ fn pane_focus(rest: &[String], current: Option<usize>) -> Result<Request, String
     let a = scan(rest, &[val("direction"), val("pane"), flag("current")])?;
     let Some(dir) = a.get("direction") else {
         if a.has("pane") || a.has("current") {
-            return Err(format!("usage: crew {DIR_USAGE}"));
+            return Err(format!("usage: crewdesk-cli {DIR_USAGE}"));
         }
         return Ok(Request::PaneFocus {
             pane: one_id(&a.words(), ID_USAGE)?,
@@ -333,7 +333,7 @@ fn pane_wait_output(rest: &[String]) -> Result<Request, String> {
     let pattern = match (a.get("match"), a.get("regex")) {
         (Some(text), _) => Pattern::Match(text.to_string()),
         (None, Some(pat)) => Pattern::Regex(regex_arg(pat)?),
-        (None, None) => return Err(format!("usage: crew {USAGE}")),
+        (None, None) => return Err(format!("usage: crewdesk-cli {USAGE}")),
     };
     Ok(Request::PaneWaitOutput {
         pane: one_id(&a.words(), USAGE)?,

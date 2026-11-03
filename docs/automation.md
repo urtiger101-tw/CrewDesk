@@ -1,16 +1,18 @@
 # Crew automation
 
+> CrewDesk fork: use `crewdesk-cli`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-cli.md).
+
 For named agents exchanging persistent handoffs, see [durable peer messages](inbox.md).
 
 ## Workspace and Git isolation
 
 ```sh
-crew workspace create backend --cwd /path/to/project --env ROLE=backend
-crew tab create tests --workspace backend --command "cargo test"
-crew worktree create --repo /path/to/project --path /path/to/project-review --branch review
-crew workspace list
-crew tab list --workspace backend
-crew pane list
+crewdesk-cli workspace create backend --cwd /path/to/project --env ROLE=backend
+crewdesk-cli tab create tests --workspace backend --command "cargo test"
+crewdesk-cli worktree create --repo /path/to/project --path /path/to/project-review --branch review
+crewdesk-cli workspace list
+crewdesk-cli tab list --workspace backend
+crewdesk-cli pane list
 ```
 
 Each create returns JSON containing the allocated ID and pane. Creation defaults to no-focus.
@@ -35,8 +37,8 @@ retrying; there is no force removal option.
 ## Layout selection and snapshots
 
 ```sh
-crew pane layout even-horizontal --session main --window 0
-crew pane layout tiled
+crewdesk-cli pane layout even-horizontal --session main --window 0
+crewdesk-cli pane layout tiled
 ```
 
 The five names are `even-horizontal` (equal side-by-side columns), `even-vertical`
@@ -44,7 +46,7 @@ The five names are `even-horizontal` (equal side-by-side columns), `even-vertica
 `main-vertical` (first pane left of a column of other panes), and `tiled` (near-square
 rows, longest rows first). Main layouts give the first pane a 60% share. Existing
 leaf order is retained. `--window` is a zero-based index and `--session` an exact
-session name. With no explicit target, the caller's `CREW_PANE_ID` selects its
+session name. With no explicit target, the caller's `CREWDESK_PANE_ID` selects its
 window; otherwise the most recently used session's current window is selected.
 An explicit session overrides the caller pane without moving focus.
 
@@ -118,7 +120,7 @@ the affected clients' dwell/prior-pane state together. A client in an unrelated
 session is not disturbed. Without clients the scheduler changes no focus and
 stores no pending jumps.
 
-`crew pane auto-focus p2 off` opts a noisy pane out; `on` opts it back in. The
+`crewdesk-cli pane auto-focus p2 off` opts a noisy pane out; `on` opts it back in. The
 setting appears as `auto_focus` in pane JSON and persists as an optional
 `auto_focus_disabled` field in version-1 leaf snapshots; absent means enabled.
 The bridge method is `pane.auto-focus` with the same CLI arguments. Runtime
@@ -135,8 +137,8 @@ processes; it does not transfer a tab to another workspace. See
 Display-only progress is separate from lifecycle reports:
 
 ```sh
-crew pane report-metadata p1 --source task:hook --token "task=review changes" --seq 1 --ttl-ms 60000
-crew workspace report-metadata w1 --source build:ci --token build=running --seq 1
+crewdesk-cli pane report-metadata p1 --source task:hook --token "task=review changes" --seq 1 --ttl-ms 60000
+crewdesk-cli workspace report-metadata w1 --source build:ci --token build=running --seq 1
 ```
 
 These bounded patches appear in `tokens` maps and metadata update/expiry events.
@@ -146,13 +148,13 @@ for expiry, clearing, source sequencing and restart behavior.
 Inside a Crew pane, a hook can use:
 
 ```sh
-crew integration report claude start --current --source my-hook --seq 1
-crew integration report claude blocked --current --source my-hook --seq 2 --message "Review requested"
-crew integration report claude idle --current --source my-hook --seq 3
-crew integration report claude exit --current --source my-hook --seq 4
+crewdesk-cli integration report claude start --current --source my-hook --seq 1
+crewdesk-cli integration report claude blocked --current --source my-hook --seq 2 --message "Review requested"
+crewdesk-cli integration report claude idle --current --source my-hook --seq 3
+crewdesk-cli integration report claude exit --current --source my-hook --seq 4
 ```
 
-Use `crew integration --help` for the complete contract. Events are generic and must be wired
+Use `crewdesk-cli integration --help` for the complete contract. Events are generic and must be wired
 to the provider's actual supported lifecycle. These examples do not install provider hooks.
 Doctor checks PATH files; explain shows explicit-report versus output-activity evidence.
 
@@ -163,7 +165,7 @@ Text already pasted cannot be recalled. Use one prompt producer per agent.
 
 ## JSON lines
 
-Launch `crew api serve` as a subprocess. Write one JSON object per line to stdin, and read
+Launch `crewdesk-cli api serve` as a subprocess. Write one JSON object per line to stdin, and read
 one JSON object per line from stdout. Do not assume response order; correlate by `id`.
 All live operations use Crew's local daemon; `ping` only verifies the bridge itself.
 
@@ -174,7 +176,7 @@ All live operations use Crew's local daemon; `ping` only verifies the bridge its
 ```
 
 Responses have either `result` or `error: {code,message}`. Text reads return a JSON string.
-Unknown methods/params return explicit errors. `crew api schema` lists all supported methods.
+Unknown methods/params return explicit errors. `crewdesk-cli api schema` lists all supported methods.
 The bridge permits 16 concurrent in-flight requests and a maximum 1 MiB input line. Further
 requests return `busy`; oversized input returns `request_too_large`. EOF waits for pending
 requests, so always set a finite `--timeout` on wait operations. Terminating the bridge does
@@ -183,8 +185,8 @@ not stop the daemon. This bridge is not a drop-in replacement for Herdr's socket
 ## Events and recovery
 
 ```sh
-crew events list --limit 100
-crew events wait --after 42 --epoch SERVER_EPOCH --timeout 30000
+crewdesk-cli events list --limit 100
+crewdesk-cli events wait --after 42 --epoch SERVER_EPOCH --timeout 30000
 ```
 
 Carry forward the returned `cursor`, not `latest_cursor`, while paginating. Each server run
@@ -195,6 +197,11 @@ contains a byte count, not terminal text. Workspace/tab/pane lifecycle and accep
 reports are recorded; this is not a log of every keystroke or every UI state change.
 
 ## Running tests safely
+
+> CrewDesk: the upstream smoke/installer validation commands below are historical and **NOT_RUN for this fork**. Do not execute or merely retarget them: their old binary/environment assumptions require migration. Use the reviewed [Windows guardian](team/crewdesk/w1/guardian.md) and private CrewDesk test roots; namespace/cleanup prerequisites and a built CLI+refusal guard are required. Full local packaging/installer validation is tracked for W4.
+
+> CrewDesk：以下舊版 smoke／installer 指令屬歷史參考，不能直接執行或僅替換 binary；請先使用 guardian 與獨立測試根目錄。
+
 
 The smoke tests clear inherited `CREW*` environment variables, then use their own
 socket and temporary config/state/Git paths. They do not connect to the caller's pane server.

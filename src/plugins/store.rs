@@ -57,18 +57,7 @@ pub fn stamp() -> u64 {
 }
 
 pub fn home() -> Result<PathBuf> {
-    if let Some(value) = crate::brand::env_os("PLUGIN_HOME") {
-        ensure!(!value.is_empty(), "CREW_PLUGIN_HOME must not be empty");
-        let path = PathBuf::from(value);
-        return Ok(if path.is_absolute() {
-            path
-        } else {
-            std::env::current_dir()?.join(path)
-        });
-    }
-    Ok(dirs::data_local_dir()
-        .context("could not locate user data directory")?
-        .join("crew/plugins"))
+    Ok(crate::brand::paths()?.plugin_home.clone())
 }
 
 pub fn read_limited(path: &Path, limit: usize) -> Result<String> {

@@ -1,4 +1,4 @@
-use std::process::Command;
+mod common;
 
 struct TempDir(std::path::PathBuf);
 
@@ -25,12 +25,16 @@ fn agentcmd_cli_reports_missing_cargo_and_rejects_offline_without_source() {
     std::fs::create_dir(&path).unwrap();
     let root = TempDir(path);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_crew"))
+        common::command(&root.0)
             .args(args)
             .env("PATH", "")
-            .env("CREW_PLUGIN_HOME", root.0.join("plugins"))
-            .env("CREW_STATE", root.0.join("state"))
-            .env("CREW_SOCKET", root.0.join("socket"))
+            .env("CREWDESK_HOME", &root.0)
+            .env("CREWDESK_PLUGIN_HOME", root.0.join("plugins"))
+            .env("CREWDESK_STATE", root.0.join("state"))
+            .env(
+                "CREWDESK_SOCKET",
+                format!("crewdesk-agentcmd-{}.sock", std::process::id()),
+            )
             .output()
             .unwrap()
     };

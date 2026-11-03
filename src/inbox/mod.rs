@@ -198,7 +198,8 @@ pub(crate) fn handle(shared: &Shared, req: Request) -> ApiResult {
             ));
         }
         if let Request::Send { caller, message } = &req {
-            let caller = caller.ok_or_else(|| ApiError::invalid("send requires CREW_PANE_ID"))?;
+            let caller =
+                caller.ok_or_else(|| ApiError::invalid("send requires CREWDESK_PANE_ID"))?;
             let name = st
                 .panes
                 .get(&caller)
@@ -228,17 +229,14 @@ pub(crate) fn handle(shared: &Shared, req: Request) -> ApiResult {
 }
 
 fn store_path() -> Result<std::path::PathBuf, ApiError> {
-    let override_path = crate::brand::env_os("INBOX_STORE").map(Into::into);
-    if override_path.is_some() {
-        return resolve_store_path(None, "", override_path);
-    }
-    resolve_store_path(crate::persist::state_path(), &crate::ipc::base_name(), None)
+    Ok(crate::brand::paths()?.inbox.clone())
 }
 
 pub(crate) fn open_counts() -> Result<std::collections::BTreeMap<String, usize>, ApiError> {
     store::open_counts(&store_path()?)
 }
 
+#[cfg(test)]
 fn resolve_store_path(
     state: Option<std::path::PathBuf>,
     socket: &str,
@@ -247,7 +245,7 @@ fn resolve_store_path(
     if let Some(path) = override_path {
         if !path.is_absolute() || path.file_name().is_none() {
             return Err(ApiError::invalid(
-                "CREW_INBOX_STORE must be an absolute file path",
+                "CREWDESK_INBOX_STORE must be an absolute file path",
             ));
         }
         return Ok(path);
@@ -274,7 +272,7 @@ fn resolve_store_path(
             .any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
     {
         return Err(ApiError::invalid(
-            "socket name needs CREW_INBOX_STORE: not a single filename component",
+            "socket name needs CREWDESK_INBOX_STORE: not a single filename component",
         ));
     }
     let state = state.ok_or_else(|| ApiError::new("internal", "cannot resolve Crew state file"))?;

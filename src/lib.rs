@@ -1,11 +1,13 @@
-/// Append a line to $CREW_LOG (if set). Used to diagnose the detached server.
+/// Append a line to $CREWDESK_LOG (if set). Used to diagnose the detached server.
 #[macro_export]
 macro_rules! log {
     ($($t:tt)*) => {{
-        if let Some(p) = $crate::brand::env_os("LOG") {
+        if let Ok(paths) = $crate::brand::paths() {
+            if let Some(p) = &paths.log {
             use std::io::Write as _;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
                 let _ = writeln!(f, "[{:?}] {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0), format!($($t)*));
+            }
             }
         }
     }};
@@ -36,6 +38,7 @@ mod pane_utf8;
 mod persist;
 mod plugins;
 mod process_path;
+mod process_tree;
 mod proto;
 mod remote;
 mod render;
@@ -172,15 +175,19 @@ fn help_args(args: &[String]) -> Option<Vec<String>> {
 
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(error) = crate::brand::paths() {
+        eprintln!("{}", serde_json::json!({"error": error}));
+        std::process::exit(2);
+    }
     let args = help_args(&args).unwrap_or(args);
     let sub = args.first().map(|s| s.as_str()).unwrap_or("");
     let lang = client::lang();
     let res = match sub {
         #[cfg(windows)]
         "__pane_utf8" => {
-            if std::env::var_os("CREW_PANE_ID").is_none() {
+            if crate::brand::env_os("PANE_ID").is_none() {
                 Err(anyhow::anyhow!(
-                    "internal pane bootstrap requires a Crew pane"
+                    "internal pane bootstrap requires a CrewDesk pane"
                 ))
             } else {
                 match pane_utf8::run(std::env::args_os().skip(2)) {
@@ -209,14 +216,14 @@ pub fn run() {
         },
         "api" if args.get(1).is_some_and(|s| s == "serve") => {
             if args.len() != 2 {
-                Err(anyhow::anyhow!("usage: crew api serve"))
+                Err(anyhow::anyhow!("usage: crewdesk-cli api serve"))
             } else {
                 bridge::serve()
             }
         }
         "api" if args.get(1).is_some_and(|s| s == "schema") => {
             if args.len() != 2 {
-                Err(anyhow::anyhow!("usage: crew api schema"))
+                Err(anyhow::anyhow!("usage: crewdesk-cli api schema"))
             } else {
                 println!("{}", bridge::schema());
                 Ok(())
@@ -274,17 +281,17 @@ pub fn run() {
         "new" | "new-session" => client::attach(flag(&args, "-s"), true),
         "attach" | "a" | "attach-session" => client::attach(flag(&args, "-t"), false),
         "attach-workspace" if args.len() == 2 => client::attach_workspace(&args[1]),
-        "attach-workspace" => Err(anyhow::anyhow!("usage: crew attach-workspace wN")),
+        "attach-workspace" => Err(anyhow::anyhow!("usage: crewdesk-cli attach-workspace wN")),
         "__attach-workspace-epoch" if args.len() == 3 => {
             client::attach_workspace_epoch(&args[1], &args[2])
         }
         "__attach-workspace-epoch" => Err(anyhow::anyhow!(
-            "usage: crew __attach-workspace-epoch wN EXPECTED_EPOCH"
+            "usage: crewdesk-cli __attach-workspace-epoch wN EXPECTED_EPOCH"
         )),
         "ls" | "list-sessions" => client::simple(Command::List),
         "kill-session" => match flag(&args, "-t") {
             Some(s) => client::simple(Command::Kill { session: s }),
-            None => Err(anyhow::anyhow!("usage: crew kill-session -t NAME")),
+            None => Err(anyhow::anyhow!("usage: crewdesk-cli kill-session -t NAME")),
         },
         "kill-server" => client::simple(Command::KillServer),
         "keys" | "list-keys" => {
@@ -292,13 +299,13 @@ pub fn run() {
             Ok(())
         }
         "-V" | "--version" | "version" => {
-            println!("crew {}", env!("CARGO_PKG_VERSION"));
+            println!("crewdesk-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "-h" | "--help" | "help" => {
             println!("{}", tr(lang, "cli.help"));
             println!(
-                "\ncrew workspace|tab|worktree|events|integration|plugin --help\n{}",
+                "\ncrewdesk-cli workspace|tab|worktree|events|integration|plugin --help\n{}",
                 bridge::HELP
             );
             println!("\n{}", remote::HELP);
@@ -473,11 +480,18 @@ mod tests {
             .collect()
     }
 
-    /// Usage lines (`crew new [-d] [-s NAME]`, `pane split [TARGET] ...`): the command
-    /// words (`crew new`, `pane split`) are never translated. The first line is a title;
+    /// Usage lines (`crewdesk-cli new [-d] [-s NAME]`, `pane split [TARGET] ...`): the command
+    /// words (`crewdesk-cli new`, `pane split`) are never translated. The first line is a title;
     /// prose lines (ending in a period) are not usage lines.
     fn usage_heads(text: &str) -> Vec<String> {
-        const GROUPS: [&str; 6] = ["crew ", "pane ", "agent ", "api ", "session ", "server "];
+        const GROUPS: [&str; 6] = [
+            "crewdesk-cli ",
+            "pane ",
+            "agent ",
+            "api ",
+            "session ",
+            "server ",
+        ];
         text.lines()
             .skip(1)
             .map(str::trim)
@@ -498,12 +512,13 @@ mod tests {
     #[test]
     fn english_help_keeps_its_original_first_lines() {
         assert!(
-            tr(Lang::En, "cli.help").starts_with("crew - a cross-platform terminal multiplexer")
+            tr(Lang::En, "cli.help")
+                .starts_with("crewdesk-cli - a cross-platform terminal multiplexer")
         );
         assert!(tr(Lang::En, "cli.keys").starts_with("Prefix: Ctrl-b (configurable), then:"));
         assert!(
             tr(Lang::En, "cli.api_help")
-                .starts_with("crew pane|agent|api|session|server  (herdr-style")
+                .starts_with("crewdesk-cli pane|agent|api|session|server  (herdr-style")
         );
     }
 

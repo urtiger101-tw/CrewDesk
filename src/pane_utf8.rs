@@ -23,7 +23,12 @@ pub(crate) fn resolve_shell(program: &str, cmd: &portable_pty::CommandBuilder) -
             vec![PathBuf::from(with_exe), path]
         }
     } else {
-        let mut directories = vec![std::env::current_exe()?.parent().unwrap().to_path_buf()];
+        let cli = crate::brand::cli_executable()?;
+        let mut directories = vec![
+            cli.parent()
+                .ok_or_else(|| anyhow!("CLI has no package directory"))?
+                .to_path_buf(),
+        ];
         for get_directory in [
             windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW,
             windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW,
@@ -82,10 +87,10 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<i32> {
             return Err(std::io::Error::last_os_error()).context("install pane control handler");
         }
     }
-    let status = Command::new(shell)
-        .args(args)
-        .status()
-        .context("start pane shell")?;
+    let mut command = Command::new(shell);
+    command.args(args);
+    crate::brand::configure_child(&mut command)?;
+    let status = command.status().context("start pane shell")?;
     Ok(status.code().unwrap_or(1))
 }
 

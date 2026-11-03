@@ -1,5 +1,7 @@
 # Automatic agent-kind detection
 
+> CrewDesk fork: use `crewdesk-cli`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-cli.md).
+
 Crew can show an agent kind from a live pane process without requiring a hook.
 This is a process-name hint, not verification of a vendor binary or knowledge of
 the agent's task state. The daemon never launches an agent or a shell probe to
@@ -12,9 +14,9 @@ agent_detection = false
 ```
 
 ```sh
-crew set agent-detection off
-crew set agent-detection on
-crew integration explain p1
+crewdesk-cli set agent-detection off
+crewdesk-cli set agent-detection on
+crewdesk-cli integration explain p1
 ```
 
 Disabling removes detected hints on the next sample. Re-enabling observes the
@@ -111,6 +113,11 @@ executable files on PATH only, does not start them, and does not claim they are
 running or that hooks were installed.
 
 ## Local verification
+
+> CrewDesk: the upstream smoke/installer validation commands below are historical and **NOT_RUN for this fork**. Do not execute or merely retarget them: their old binary/environment assumptions require migration. Use the reviewed [Windows guardian](team/crewdesk/w1/guardian.md) and private CrewDesk test roots; namespace/cleanup prerequisites and a built CLI+refusal guard are required. Full local packaging/installer validation is tracked for W4.
+
+> CrewDesk：以下舊版 smoke／installer 指令屬歷史參考，不能直接執行或僅替換 binary；請先使用 guardian 與獨立測試根目錄。
+
 
 ```sh
 cargo test --locked --offline --lib

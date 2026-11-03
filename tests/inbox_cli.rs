@@ -1,4 +1,6 @@
 //! B v1 acceptance through the real CLI and JSON-lines bridge on isolated daemons.
+mod common;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -27,7 +29,7 @@ impl Server {
                 .unwrap()
                 .as_nanos()
         );
-        let root = std::env::temp_dir().join(format!("crew-inbox-{suffix}"));
+        let root = std::env::temp_dir().join(format!("crewdesk-inbox-{suffix}"));
         fs::create_dir_all(&root).unwrap();
         let shell = if cfg!(windows) {
             format!(
@@ -47,35 +49,37 @@ impl Server {
         let inbox_store = Some(root.join("inbox.json"));
         Self {
             root,
-            socket: format!("crew-inbox-{suffix}.sock"),
+            socket: format!("crewdesk-inbox-{suffix}.sock"),
             inbox_store,
             artifact_links: Vec::new(),
         }
     }
 
     fn command(&self, caller: Option<&str>) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_crew"));
+        let mut command = common::command(&self.root);
         for (key, _) in std::env::vars_os() {
             let upper = key.to_string_lossy().to_ascii_uppercase();
-            if upper.starts_with("CREW_")
+            if upper.starts_with("CREWDESK_")
+                || upper.starts_with("CREW_")
                 || upper.starts_with("TMUXLIKE_")
-                || matches!(upper.as_str(), "CREW" | "TMUXLIKE")
+                || matches!(upper.as_str(), "CREWDESK" | "CREW" | "TMUXLIKE")
             {
                 command.env_remove(key);
             }
         }
         command
-            .env("CREW_SOCKET", &self.socket)
-            .env("CREW_STATE", self.root.join("state.json"))
-            .env("CREW_CONFIG", self.root.join("config.toml"))
-            .env("CREW_PLUGIN_HOME", self.root.join("plugins"))
-            .env("CREW_LOG", self.root.join("server.log"))
-            .env("CREW_LANG", "en");
+            .env("CREWDESK_HOME", &self.root)
+            .env("CREWDESK_SOCKET", &self.socket)
+            .env("CREWDESK_STATE", self.root.join("state.json"))
+            .env("CREWDESK_CONFIG", self.root.join("config.toml"))
+            .env("CREWDESK_PLUGIN_HOME", self.root.join("plugins"))
+            .env("CREWDESK_LOG", self.root.join("server.log"))
+            .env("CREWDESK_LANG", "en");
         if let Some(path) = &self.inbox_store {
-            command.env("CREW_INBOX_STORE", path);
+            command.env("CREWDESK_INBOX_STORE", path);
         }
         if let Some(caller) = caller {
-            command.env("CREW_PANE_ID", caller);
+            command.env("CREWDESK_PANE_ID", caller);
         }
         command
     }
@@ -299,9 +303,9 @@ fn artifact_link_escape_is_rejected_by_cli_and_bridge_without_storing_or_events(
             let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
                 .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
             let output = Command::new(powershell)
-                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "New-Item -ItemType Junction -Path $env:CREW_TEST_LINK -Target $env:CREW_TEST_OUTSIDE -ErrorAction Stop | Out-Null"])
-                .env("CREW_TEST_LINK", &link)
-                .env("CREW_TEST_OUTSIDE", &outside)
+                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "New-Item -ItemType Junction -Path $env:CREWDESK_TEST_LINK -Target $env:CREWDESK_TEST_OUTSIDE -ErrorAction Stop | Out-Null"])
+                .env("CREWDESK_TEST_LINK", &link)
+                .env("CREWDESK_TEST_OUTSIDE", &outside)
                 .output().unwrap();
             assert!(
                 output.status.success(),

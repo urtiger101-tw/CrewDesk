@@ -1,4 +1,5 @@
 //! Real isolated daemon/PTY coverage; mouse events enter through the client protocol.
+mod common;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -17,15 +18,16 @@ struct Server {
 
 impl Server {
     fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crew"));
-        cmd.env("CREW_SOCKET", &self.socket)
-            .env("CREW_CONFIG", self.root.join("config.toml"))
-            .env("CREW_STATE", self.root.join("state.json"))
-            .env("CREW_LOG", self.root.join("server.log"))
-            .env("CREW_LANG", "en")
-            .env_remove("CREW")
-            .env_remove("CREW_PANE_ID")
-            .env_remove("CREW_SERVER_PID");
+        let mut cmd = common::command(&self.root);
+        cmd.env("CREWDESK_HOME", &self.root)
+            .env("CREWDESK_SOCKET", &self.socket)
+            .env("CREWDESK_CONFIG", self.root.join("config.toml"))
+            .env("CREWDESK_STATE", self.root.join("state.json"))
+            .env("CREWDESK_LOG", self.root.join("server.log"))
+            .env("CREWDESK_LANG", "en")
+            .env_remove("CREWDESK")
+            .env_remove("CREWDESK_PANE_ID")
+            .env_remove("CREWDESK_SERVER_PID");
         cmd
     }
 
@@ -112,8 +114,8 @@ fn swapping_and_client_drags_preserve_live_occupants_and_saved_order() {
             .as_nanos()
     );
     let server = Server {
-        root: std::env::temp_dir().join(format!("crew-reorder-{suffix}")),
-        socket: format!("crew-reorder-{suffix}.sock"),
+        root: std::env::temp_dir().join(format!("crewdesk-reorder-{suffix}")),
+        socket: format!("crewdesk-reorder-{suffix}.sock"),
     };
     std::fs::create_dir_all(&server.root).unwrap();
     let shell = if cfg!(windows) {

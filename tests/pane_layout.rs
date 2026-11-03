@@ -1,4 +1,6 @@
 //! Real PTY/server test using an explicit private socket, config and state only.
+mod common;
+
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -17,7 +19,7 @@ impl PrivateServer {
             .unwrap()
             .as_nanos();
         let suffix = format!("{}-{nonce}", std::process::id());
-        let root = std::env::temp_dir().join(format!("crew-layout-test-{suffix}"));
+        let root = std::env::temp_dir().join(format!("crewdesk-layout-test-{suffix}"));
         std::fs::create_dir_all(&root).unwrap();
         let config = json!({"persist":true,"sidebar":false,"toolbar":false,"pane_titles":"off",
             "pane_utf8":false,"agent_detection":false,"lang":"en", "scrollback":1000,
@@ -35,7 +37,7 @@ impl PrivateServer {
         }]}).to_string()).unwrap();
         let mut server = Self {
             root,
-            socket: format!("crew-layout-test-{suffix}.sock"),
+            socket: format!("crewdesk-layout-test-{suffix}.sock"),
             child: None,
         };
         server.child = Some(
@@ -77,18 +79,19 @@ impl PrivateServer {
     }
 
     fn command(&self) -> Command {
-        assert!(self.socket.starts_with("crew-layout-test-"));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_crew"));
+        assert!(self.socket.starts_with("crewdesk-layout-test-"));
+        let mut command = common::command(&self.root);
         command
             .env_clear()
             .current_dir(&self.root)
             .env("HOME", &self.root)
             .env("USERPROFILE", &self.root)
-            .env("CREW_SOCKET", &self.socket)
-            .env("CREW_STATE", self.root.join("state.json"))
-            .env("CREW_CONFIG", self.root.join("config.toml"))
-            .env("CREW_LOG", self.root.join("server.log"))
-            .env("CREW_LANG", "en")
+            .env("CREWDESK_HOME", &self.root)
+            .env("CREWDESK_SOCKET", &self.socket)
+            .env("CREWDESK_STATE", self.root.join("state.json"))
+            .env("CREWDESK_CONFIG", self.root.join("config.toml"))
+            .env("CREWDESK_LOG", self.root.join("server.log"))
+            .env("CREWDESK_LANG", "en")
             .stdin(Stdio::null());
         for key in ["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR"] {
             if let Some(value) = std::env::var_os(key) {

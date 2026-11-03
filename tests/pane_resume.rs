@@ -1,5 +1,7 @@
 #![cfg(windows)]
 
+mod common;
+
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -18,7 +20,7 @@ impl RestoredServer {
             .unwrap()
             .as_nanos();
         let suffix = format!("{}-{stamp}", std::process::id());
-        let root = std::env::temp_dir().join(format!("crew-resume-{suffix}"));
+        let root = std::env::temp_dir().join(format!("crewdesk-resume-{suffix}"));
         std::fs::create_dir_all(&root).unwrap();
         // PSReadLine 2.0 can throw at the right margin when the temporary cwd fills
         // the prompt row. Keep its real input loop, with a short deterministic prompt.
@@ -34,7 +36,7 @@ shell = "powershell.exe -NoLogo -NoProfile -NoExit -Command \"function global:pr
             "version": 1,
             "sessions": [{
                 "id": 1, "name": "main", "cwd": root,
-                "env": {"CREW_TEST_RESUME_LOG": root.join("resume.log")},
+                "env": {"CREWDESK_TEST_RESUME_LOG": root.join("resume.log")},
                 "cols": 100, "rows": 24, "sidebar": true, "active_window": 0,
                 "windows": [{"id": 1, "name": "powershell", "manual_name": false,
                     "zoomed": false, "active": 0,
@@ -49,7 +51,7 @@ shell = "powershell.exe -NoLogo -NoProfile -NoExit -Command \"function global:pr
         .unwrap();
         let mut server = Self {
             root,
-            socket: format!("crew-resume-{suffix}.sock"),
+            socket: format!("crewdesk-resume-{suffix}.sock"),
             child: None,
         };
         let mut command = server.command();
@@ -92,16 +94,17 @@ shell = "powershell.exe -NoLogo -NoProfile -NoExit -Command \"function global:pr
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_crew"));
+        let mut command = common::command(&self.root);
         command
-            .env("CREW_SOCKET", &self.socket)
-            .env("CREW_STATE", self.root.join("state.json"))
-            .env("CREW_CONFIG", self.root.join("config.toml"))
-            .env("CREW_LOG", self.root.join("server.log"))
-            .env("CREW_LANG", "en")
-            .env_remove("CREW")
-            .env_remove("CREW_PANE_ID")
-            .env_remove("CREW_SERVER_PID");
+            .env("CREWDESK_HOME", &self.root)
+            .env("CREWDESK_SOCKET", &self.socket)
+            .env("CREWDESK_STATE", self.root.join("state.json"))
+            .env("CREWDESK_CONFIG", self.root.join("config.toml"))
+            .env("CREWDESK_LOG", self.root.join("server.log"))
+            .env("CREWDESK_LANG", "en")
+            .env_remove("CREWDESK")
+            .env_remove("CREWDESK_PANE_ID")
+            .env_remove("CREWDESK_SERVER_PID");
         command
     }
 
@@ -187,7 +190,7 @@ fn restored_agent_waits_for_explicit_resume_and_repeated_requests_execute_once()
         "powershell.exe".into(),
         "-NoProfile".into(),
         "-Command".into(),
-        "Add-Content -LiteralPath $env:CREW_TEST_RESUME_LOG -Value invoked".into(),
+        "Add-Content -LiteralPath $env:CREWDESK_TEST_RESUME_LOG -Value invoked".into(),
     ];
     let server = RestoredServer::new(argv.clone());
     let log = server.root.join("resume.log");

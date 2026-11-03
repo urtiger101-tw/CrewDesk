@@ -456,24 +456,34 @@ fn pane_user_env_drops_retired_tmuxlike_names_from_restored_or_supplied_env() {
         ("TMUXLIKE".to_string(), "x".to_string()),
         ("FOO".to_string(), "1".to_string()),
         ("CREW_KEEP".to_string(), "2".to_string()),
+        ("CREWDESK_KEEP".to_string(), "3".to_string()),
     ]);
     let kept: Vec<&str> = super::pane_user_env(&env)
         .map(|(key, _)| key.as_str())
         .collect();
-    assert_eq!(kept, vec!["CREW_KEEP", "FOO"]);
+    assert_eq!(kept, vec!["CREWDESK_KEEP", "FOO"]);
 }
 
 #[test]
-fn legacy_tmuxlike_vars_are_stripped_from_panes_but_crew_vars_are_kept() {
+fn original_product_vars_are_stripped_and_crewdesk_vars_are_kept() {
     for name in [
         "TMUXLIKE",
         "TMUXLIKE_PANE_ID",
         "TMUXLIKE_SOCKET",
         "tmuxlike_state",
+        "CREW",
+        "CREW_PANE_ID",
+        "CREW_SOCKET",
     ] {
         assert!(crate::brand::is_legacy_env_name(name), "{name}");
     }
-    for name in ["CREW", "CREW_PANE_ID", "CREW_SOCKET", "TMUXLIKEX", "PATH"] {
+    for name in [
+        "CREWDESK",
+        "CREWDESK_PANE_ID",
+        "CREWDESK_SOCKET",
+        "TMUXLIKEX",
+        "PATH",
+    ] {
         assert!(!crate::brand::is_legacy_env_name(name), "{name}");
     }
 }

@@ -270,7 +270,7 @@ mod tests {
         let mut state = test_state();
         state.cfg.shell = Some(
             if cfg!(windows) {
-                "powershell.exe"
+                "cmd.exe /D /Q"
             } else {
                 "/bin/sh"
             }
@@ -281,7 +281,7 @@ mod tests {
             &shared,
             workspace::Request::WorkspaceCreate {
                 name: Some("p2-test".into()),
-                cwd: None,
+                cwd: Some(std::env::temp_dir().to_string_lossy().into_owned()),
                 env: BTreeMap::new(),
                 command: None,
                 focus: true,
@@ -306,7 +306,7 @@ mod tests {
 
         let command = |suffix: &str| {
             if cfg!(windows) {
-                format!("Write-Output ('P2_' + '{suffix}')")
+                format!("echo P2_{suffix}")
             } else {
                 format!("printf 'P2_%s\\n' '{suffix}'")
             }

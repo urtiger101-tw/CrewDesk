@@ -60,30 +60,77 @@ pub fn run(argv: &[String], cwd: &Path, input: Option<&[u8]>, timeout_ms: u64) -
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    crate::brand::configure_child(&mut command)?;
     let mut child = command
         .spawn()
         .with_context(|| format!("start adapter {executable}"))?;
+    let root = crate::process_tree::capture(child.id());
+    #[cfg(windows)]
+    let mut known = Vec::new();
+    #[cfg(windows)]
+    let mut next_scan = Instant::now();
+    #[cfg(not(windows))]
+    let _ = root;
     let status = loop {
+        #[cfg(windows)]
+        if Instant::now() >= next_scan {
+            if let Some(now) = crate::agent_detection::live_tree_with(root.as_ref(), &known) {
+                known = now;
+            }
+            next_scan = Instant::now() + Duration::from_millis(250);
+        }
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if Instant::now() >= deadline {
             #[cfg(windows)]
+            let cleanup_error = match crate::agent_detection::live_tree_with(root.as_ref(), &known)
             {
-                // Agent CLIs commonly spawn a runtime child; kill that tree as well.
-                let _ = Command::new("taskkill.exe")
-                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
+                Some(processes) => {
+                    let mut failures = Vec::new();
+                    for process in processes
+                        .iter()
+                        .rev()
+                        .filter(|p| p.identity.pid != child.id())
+                    {
+                        if let Err(error) = crate::process_tree::terminate(&process.identity) {
+                            failures.push(format!(
+                                "{} ({}): {error}",
+                                process.executable, process.identity.pid
+                            ));
+                        }
+                    }
+                    (!failures.is_empty()).then(|| failures.join(", "))
+                }
+                None => Some("process identity or snapshot unavailable".to_owned()),
+            };
             #[cfg(unix)]
             unsafe {
                 libc::kill(-(child.id() as i32), libc::SIGKILL);
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            #[cfg(windows)]
+            let child_error = match child.try_wait() {
+                Ok(Some(_)) => None,
+                Ok(None) => child.kill().and_then(|()| child.wait().map(|_| ())).err(),
+                Err(error) => Some(error),
+            };
+            #[cfg(not(windows))]
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            #[cfg(windows)]
+            if let Some(error) = child_error {
+                bail!(
+                    "adapter {executable} timed out after {timeout_ms} ms; cleanup failed for owned process: {error}; descendant cleanup: {cleanup_error:?}"
+                );
+            }
+            #[cfg(windows)]
+            if let Some(error) = cleanup_error {
+                bail!(
+                    "adapter {executable} timed out after {timeout_ms} ms; cleanup failed, descendants may remain: {error}"
+                );
+            }
             bail!(
                 "adapter {executable} timed out after {timeout_ms} ms; task outcome requires inspection"
             );

@@ -1,5 +1,7 @@
 #![cfg(windows)]
 
+mod common;
+
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Command;
@@ -20,7 +22,7 @@ impl Server {
                 .unwrap()
                 .as_nanos()
         );
-        let root = std::env::temp_dir().join(format!("crew-nesting-{suffix}"));
+        let root = std::env::temp_dir().join(format!("crewdesk-nesting-{suffix}"));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join("config.toml"),
@@ -29,21 +31,22 @@ impl Server {
         .unwrap();
         Self {
             root,
-            socket: format!("crew-nesting-{suffix}.sock"),
+            socket: format!("crewdesk-nesting-{suffix}.sock"),
         }
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_crew"));
+        let mut command = common::command(&self.root);
         command
-            .env("CREW_SOCKET", &self.socket)
-            .env("CREW_CONFIG", self.root.join("config.toml"))
-            .env("CREW_STATE", self.root.join("state.json"))
-            .env("CREW_LOG", self.root.join("server.log"))
-            .env("CREW_LANG", "en")
-            .env_remove("CREW")
-            .env_remove("CREW_PANE_ID")
-            .env_remove("CREW_SERVER_PID");
+            .env("CREWDESK_HOME", &self.root)
+            .env("CREWDESK_SOCKET", &self.socket)
+            .env("CREWDESK_CONFIG", self.root.join("config.toml"))
+            .env("CREWDESK_STATE", self.root.join("state.json"))
+            .env("CREWDESK_LOG", self.root.join("server.log"))
+            .env("CREWDESK_LANG", "en")
+            .env_remove("CREWDESK")
+            .env_remove("CREWDESK_PANE_ID")
+            .env_remove("CREWDESK_SERVER_PID");
         command
     }
 
@@ -67,7 +70,7 @@ impl Server {
             clear
                 .map(|key| format!("Remove-Item Env:{key}; "))
                 .unwrap_or_default(),
-            env!("CARGO_BIN_EXE_crew").replace('\'', "''"),
+            env!("CARGO_BIN_EXE_crewdesk-cli").replace('\'', "''"),
             quote(&output),
             quote(&done),
         );
@@ -101,9 +104,9 @@ fn stale_markers_do_not_block_attach_but_live_pane_children_do() {
     // an outside shell with its inherited values is not a child of the replacement pane.
     for pane_marker in [Some("p1"), None, Some("p99999")] {
         let mut command = server.command();
-        command.env("CREW", "1");
+        command.env("CREWDESK", "1");
         if let Some(pane_marker) = pane_marker {
-            command.env("CREW_PANE_ID", pane_marker);
+            command.env("CREWDESK_PANE_ID", pane_marker);
         }
         let output = command.args(["attach", "-t", "missing"]).output().unwrap();
         let error = String::from_utf8_lossy(&output.stderr);
@@ -117,12 +120,12 @@ fn stale_markers_do_not_block_attach_but_live_pane_children_do() {
     let nested = server.pane_attach_error(None);
     assert!(nested.contains("nested with care"), "{nested}");
     assert!(!nested.contains("can't find session: missing"), "{nested}");
-    let legacy_nested = server.pane_attach_error(Some("CREW_SERVER_PID"));
+    let legacy_nested = server.pane_attach_error(Some("CREWDESK_SERVER_PID"));
     assert!(
         legacy_nested.contains("nested with care"),
         "{legacy_nested}"
     );
-    let forced = server.pane_attach_error(Some("CREW"));
+    let forced = server.pane_attach_error(Some("CREWDESK"));
     assert!(forced.contains("can't find session: missing"), "{forced}");
 }
 
@@ -140,7 +143,7 @@ fn stale_server_marker_attaches_after_isolated_restart() {
         "run",
         "p1",
         &format!(
-            "[IO.File]::WriteAllText('{}', $env:CREW_SERVER_PID)",
+            "[IO.File]::WriteAllText('{}', $env:CREWDESK_SERVER_PID)",
             pid_file.to_string_lossy().replace('\'', "''"),
         ),
     ]);
@@ -192,15 +195,16 @@ fn stale_server_marker_attaches_after_isolated_restart() {
             let _ = tx.send(bytes[..size].to_vec());
         }
     });
-    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_crew"));
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_crewdesk-cli"));
     command.args(["attach", "-t", "after-restart"]);
-    command.env("CREW_SOCKET", &server.socket);
-    command.env("CREW_CONFIG", server.root.join("config.toml"));
-    command.env("CREW_STATE", server.root.join("state.json"));
-    command.env("CREW_LANG", "en");
-    command.env("CREW", "1");
-    command.env("CREW_PANE_ID", "p1");
-    command.env("CREW_SERVER_PID", old_pid.trim());
+    command.env("CREWDESK_HOME", &server.root);
+    command.env("CREWDESK_SOCKET", &server.socket);
+    command.env("CREWDESK_CONFIG", server.root.join("config.toml"));
+    command.env("CREWDESK_STATE", server.root.join("state.json"));
+    command.env("CREWDESK_LANG", "en");
+    command.env("CREWDESK", "1");
+    command.env("CREWDESK_PANE_ID", "p1");
+    command.env("CREWDESK_SERVER_PID", old_pid.trim());
     let mut child = pair.slave.spawn_command(command).unwrap();
     drop(pair.slave);
     let deadline = Instant::now() + Duration::from_secs(15);

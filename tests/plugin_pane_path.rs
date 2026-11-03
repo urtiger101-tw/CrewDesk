@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
@@ -23,7 +25,7 @@ impl Server {
                 .unwrap()
                 .as_nanos()
         );
-        let root = std::env::temp_dir().join(format!("crew-plugin-pane-{suffix}"));
+        let root = std::env::temp_dir().join(format!("crewdesk-plugin-pane-{suffix}"));
         fs::create_dir_all(&root).unwrap();
         let config = root.join("config.toml");
         let shell = if cfg!(windows) {
@@ -45,7 +47,7 @@ impl Server {
         )
         .unwrap();
         Self {
-            socket: format!("crew-plugin-pane-{suffix}.sock"),
+            socket: format!("crewdesk-plugin-pane-{suffix}.sock"),
             state: root.join("state.json"),
             plugin_home: root.join("home"),
             config,
@@ -54,14 +56,15 @@ impl Server {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_crew"));
+        let mut command = common::command(&self.root);
         command
-            .env("CREW_SOCKET", &self.socket)
-            .env("CREW_STATE", &self.state)
-            .env("CREW_PLUGIN_HOME", &self.plugin_home)
-            .env("CREW_CONFIG", &self.config)
-            .env("CREW_LOG", self.root.join("server.log"))
-            .env_remove("CREW_PANE_ID");
+            .env("CREWDESK_HOME", &self.root)
+            .env("CREWDESK_SOCKET", &self.socket)
+            .env("CREWDESK_STATE", &self.state)
+            .env("CREWDESK_PLUGIN_HOME", &self.plugin_home)
+            .env("CREWDESK_CONFIG", &self.config)
+            .env("CREWDESK_LOG", self.root.join("server.log"))
+            .env_remove("CREWDESK_PANE_ID");
         command
     }
 
@@ -179,7 +182,16 @@ impl Server {
             "printf '%s' \"$PATH\""
         };
         let value = self.capture(pane, expr, tag);
-        std::env::split_paths(value.trim_start_matches('\u{feff}')).collect()
+        let paths: Vec<_> = std::env::split_paths(value.trim_start_matches('\u{feff}')).collect();
+        let package = Path::new(env!("CARGO_BIN_EXE_crewdesk-cli"))
+            .parent()
+            .unwrap();
+        assert_eq!(
+            paths.first().unwrap().canonicalize().unwrap(),
+            package.canonicalize().unwrap()
+        );
+        // Existing plugin ordering assertions apply after the mandatory trusted package dir.
+        paths.into_iter().skip(1).collect()
     }
 
     fn has_command(&self, pane: &str, name: &str, tag: &str) -> bool {

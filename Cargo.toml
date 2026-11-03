@@ -2,14 +2,18 @@
 name = "crew"
 version = "0.6.0"
 edition = "2024"
-default-run = "crew"
-description = "Cross-platform terminal workspaces for coding agent teams"
+default-run = "crewdesk-cli"
+description = "Native desktop workspaces for coding agent teams"
 license = "MIT"
-repository = "https://github.com/urtiger101-tw/Crew"
+repository = "https://github.com/urtiger101-tw/CrewDesk"
+
+[[bin]]
+name = "crewdesk-cli"
+path = "src/main.rs"
 
 [[bin]]
 name = "crew"
-path = "src/main.rs"
+path = "src/legacy_guard.rs"
 
 [dependencies]
 anyhow = "1.0.104"
@@ -34,4 +38,4 @@ codegen-units = 1
 strip = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemInformation", "Win32_System_Threading"] }

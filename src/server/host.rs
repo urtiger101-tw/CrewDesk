@@ -11,7 +11,7 @@ use std::time::Instant;
 pub struct HostLost {
     pub since: Instant,
     /// (pid, executable), the pane's root process first when it is still running
-    pub survivors: Vec<(u32, String)>,
+    pub(crate) survivors: Vec<crate::agent_detection::Survivor>,
 }
 
 impl State {
@@ -25,11 +25,15 @@ impl State {
             return;
         }
         // The root may have exited first; follow what was still running under it then.
-        let survivors = refreshed(p, p.root_exited.as_deref().unwrap_or_default());
-        if survivors.is_empty() {
+        let observed = refreshed(p, p.root_exited.as_deref().unwrap_or_default());
+        if observed.as_ref().is_some_and(Vec::is_empty) {
             self.pane_exited(id);
             return;
         }
+        let survivors = observed.unwrap_or_else(|| {
+            crate::log!("pane {id}: process identity unavailable; cleanup cannot be verified");
+            Vec::new()
+        });
         crate::log!("pane {id}: console host ended; still running {survivors:?}");
         self.events.record(
             "pane.host_lost",
@@ -58,11 +62,15 @@ impl State {
         if p.host_lost.is_some() || p.root_exited.is_some() {
             return;
         }
-        let survivors = refreshed(p, &[]);
-        if survivors.is_empty() {
+        let observed = refreshed(p, &[]);
+        if observed.as_ref().is_some_and(Vec::is_empty) {
             self.pane_exited(id);
             return;
         }
+        let survivors = observed.unwrap_or_else(|| {
+            crate::log!("pane {id}: process identity unavailable; cleanup cannot be verified");
+            Vec::new()
+        });
         crate::log!("pane {id}: root process exited; still running {survivors:?}");
         if let Some(p) = self.panes.get_mut(&id) {
             p.root_exited = Some(survivors);
@@ -80,7 +88,9 @@ impl State {
                 (None, Some(known)) => known.clone(),
                 (None, None) => continue,
             };
-            let now = refreshed(p, &known);
+            let Some(now) = refreshed(p, &known) else {
+                continue;
+            };
             if now.is_empty() {
                 // Nothing is left to end: forget the stale list so the close below cannot
                 // terminate a pid the system has since handed to an unrelated process.
@@ -105,56 +115,50 @@ impl State {
     }
 }
 
-fn root_pid(p: &Pane) -> Option<u32> {
-    p.child.process_id()
+/// Refresh only from a captured root and exact identities seen earlier.
+fn refreshed(
+    p: &Pane,
+    known: &[crate::agent_detection::Survivor],
+) -> Option<Vec<crate::agent_detection::Survivor>> {
+    crate::agent_detection::live_tree_with(p.root_identity.as_ref(), known)
 }
 
-/// The pane's processes still running now: its tree from the root, plus everything under
-/// processes seen running before (`known`), whose parents may have exited since.
-fn refreshed(p: &Pane, known: &[(u32, String)]) -> Vec<(u32, String)> {
-    match root_pid(p) {
-        Some(root) => crate::agent_detection::live_tree_with(root, known),
-        // u32::MAX is never a real process id, so only `known` seeds the walk
-        None => crate::agent_detection::live_tree_with(u32::MAX, known),
-    }
-}
-
-pub(crate) fn processes_json(survivors: &[(u32, String)]) -> serde_json::Value {
+pub(crate) fn processes_json(survivors: &[crate::agent_detection::Survivor]) -> serde_json::Value {
     survivors
         .iter()
-        .map(|(pid, exe)| serde_json::json!({ "pid": pid, "executable": exe }))
+        .map(|p| serde_json::json!({ "pid": p.identity.pid, "executable": p.executable }))
         .collect()
 }
 
-/// Closing a host-lost pane, or one whose root already exited: end every surviving process
-/// of its tree. Killing only the root (what a normal close does) would leave the
-/// descendants running unseen.
-pub(crate) fn kill_tree(p: &Pane) {
+/// Termination is limited to individually verified identities; never hand a raw tree to taskkill.
+pub(crate) fn kill_tree(p: &Pane) -> Result<(), String> {
     let known = match (&p.host_lost, &p.root_exited) {
         (Some(lost), _) => &lost.survivors,
         (None, Some(known)) => known,
-        (None, None) => return,
+        (None, None) => return Ok(()),
     };
-    // Rescan right before ending anything: the last list may be up to one tick old.
-    for (pid, exe) in &refreshed(p, known) {
-        crate::log!("ending surviving pane process {exe} ({pid})");
-        terminate(*pid);
+    let Some(survivors) = refreshed(p, known) else {
+        return Err("process identity or snapshot unavailable; descendants may remain".into());
+    };
+    #[cfg(windows)]
+    let mut failures = Vec::new();
+    #[cfg(windows)]
+    for survivor in survivors.iter().rev() {
+        if let Err(error) = crate::process_tree::terminate(&survivor.identity) {
+            failures.push(format!(
+                "{} ({}): {error}",
+                survivor.executable, survivor.identity.pid
+            ));
+        }
     }
+    #[cfg(not(windows))]
+    let _ = survivors;
+    #[cfg(windows)]
+    if !failures.is_empty() {
+        return Err(format!("descendants may remain: {}", failures.join(", ")));
+    }
+    Ok(())
 }
-
-#[cfg(windows)]
-fn terminate(pid: u32) {
-    // `taskkill /T` also ends children that appeared after the last survivor scan.
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
-#[cfg(not(windows))]
-fn terminate(_pid: u32) {}
 
 #[cfg(test)]
 mod tests {
@@ -162,7 +166,16 @@ mod tests {
 
     #[test]
     fn processes_json_lists_pid_and_executable() {
-        let v = processes_json(&[(4, "codex.exe".into()), (9, "node.exe".into())]);
+        let v = processes_json(&[
+            crate::agent_detection::Survivor {
+                identity: crate::process_tree::fixture(4, 1, "C:/private/codex.exe"),
+                executable: "codex.exe".into(),
+            },
+            crate::agent_detection::Survivor {
+                identity: crate::process_tree::fixture(9, 2, "C:/private/node.exe"),
+                executable: "node.exe".into(),
+            },
+        ]);
         assert_eq!(
             v,
             serde_json::json!([

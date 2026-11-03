@@ -1,0 +1,852 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "contract_version": "CD-1-UX",
+  "task_id": "CD-W1-FIXTURES",
+  "review_revision": "03-codex-agy-review",
+  "generated_at": "2026-11-03T12:10:37+08:00",
+  "synthetic_only": true,
+  "not_run_declaration": "All runtime, Cargo, database, agent execution, and GUI tests are explicitly NOT_RUN. Fixtures support pure parsers and test validations only.",
+  "cases": [
+    {
+      "case_id": "claude_summary_custom_title",
+      "agent": "claude",
+      "profile": "claude-sdk-e0da9b9",
+      "fixture_file": "claude/00000000-0000-4000-8000-000000000001.jsonl",
+      "description": "Claude session with user prompt and explicit summary row carrying customTitle; customTitle takes precedence over initial prompt",
+      "pinned_source_ref": "Anthropic SDK src/claude_agent_sdk/_internal/sessions.py and tests/test_sessions.py @ e0da9b9",
+      "parse_expectation": {
+        "status": "Success",
+        "entries": [
+          {
+            "key": {
+              "agent": "claude",
+              "id": "00000000-0000-4000-8000-000000000001"
+            },
+            "title": "Custom Architecture Plan",
+            "cwd": "C:\\fixture\\sample-project",
+            "last_activity": "2026-01-01T12:00:10Z",
+            "message_count": null,
+            "freshness": "Current",
+            "resume": "PendingValidation"
+          }
+        ],
+        "diagnostics": []
+      },
+      "resume_expectation": {
+        "availability": "Eligible",
+        "activation_preconditions": {
+          "verified_cwd_exists": true,
+          "native_executable_resolved": "claude",
+          "compatible_installed_profile": "claude-sdk-e0da9b9"
+        },
+        "resume_spec": {
+          "executable": "claude",
+          "args": [
+            "--resume",
+            "00000000-0000-4000-8000-000000000001"
+          ],
+          "verified_cwd": "C:\\fixture\\sample-project"
+        },
+        "full_argv_display": [
+          "claude",
+          "--resume",
+          "00000000-0000-4000-8000-000000000001"
+        ],
+        "process_launch_count": 1,
+        "fallback_behavior": "NoFallback"
+      }
+    },
+    {
+      "case_id": "claude_first_user_prompt",
+      "agent": "claude",
+      "profile": "claude-sdk-e0da9b9",
+      "fixture_file": "claude/00000000-0000-4000-8000-000000000002.jsonl",
+      "description": "Claude session without summary row; genuine first user text prompt is extracted as title",
+      "pinned_source_ref": "Anthropic SDK src/claude_agent_sdk/_internal/sessions.py @ e0da9b9",
+      "parse_expectation": {
+        "status": "Success",
+        "entries": [
+          {
+            "key": {
+              "agent": "claude",
+              "id": "00000000-0000-4000-8000-000000000002"
+            },
+            "title": "Explore session index implementation",
+            "cwd": "C:\\fixture\\prompt-project",
+            "last_activity": "2026-01-01T12:10:05Z",
+            "message_count": null,
+            "freshness": "Current",
+            "resume": "PendingValidation"
+          }
+        ],
+        "diagnostics": []
+      },
+      "resume_expectation": {
+        "availability": "Eligible",
+        "activation_preconditions": {
+          "verified_cwd_exists": true,
+          "native_executable_resolved": "claude",
+          "compatible_installed_profile": "claude-sdk-e0da9b9"
+        },
+        "resume_spec": {
+          "executable": "claude",
+          "args": [
+            "--resume",
+            "00000000-0000-4000-8000-000000000002"
+          ],
+          "verified_cwd": "C:\\fixture\\prompt-project"
+        },
+        "full_argv_display": [
+          "claude",
+          "--resume",
+          "00000000-0000-4000-8000-000000000002"
+        ],
+        "process_launch_count": 1,
+        "fallback_behavior": "NoFallback"
+      }
+    },
+    {
+      "case_id": "claude_cjk_title",
+      "agent": "claude",
+      "profile": "claude-sdk-e0da9b9",
+      "fixture_file": "claude/00000000-0000-4000-8000-000000000003.jsonl",
+      "description": "Claude session with mixed Traditional Chinese and English single-line title; ensures UTF-8 character preservation without truncation or corruption",
+      "pinned_source_ref": "Anthropic SDK src/claude_agent_sdk/_internal/sessions.py @ e0da9b9",
+      "parse_expectation": {
+        "status": "Success",
+        "entries": [
+          {
+            "key": {
+              "agent": "claude",
+              "id": "00000000-0000-4000-8000-000000000003"
+            },
+            "title": "修復 CrewDesk 側邊欄渲染 bug (PR #148)",
+            "cwd": "C:\\fixture\\cjk-project",
+            "last_activity": "2026-01-01T12:20:05Z",
+            "message_count": null,
+            "freshness": "Current",
+            "resume": "PendingValidation"
+          }
+        ],
+        "diagnostics": []
+      },
+      "resume_expectation": {
+        "availability": "Eligible",
+        "activation_preconditions": {
+          "verified_cwd_exists": true,
+          "native_executable_resolved": "claude",
+          "compatible_installed_profile": "claude-sdk-e0da9b9"
+        },
+        "resume_spec": {
+          "executable": "claude",
+          "args": [
+            "--resume",
+            "00000000-0000-4000-8000-000000000003"
+          ],
+          "verified_cwd": "C:\\fixture\\cjk-project"
+        },
+        "full_argv_display": [
+          "claude",
+          "--resume",
+          "00000000-0000-4000-8000-000000000003"
+        ],
+        "process_launch_count": 1,
+        "fallback_behavior": "NoFallback"
+      }
+    },
+    {
+      "case_id": "claude_meta_and_tool_result_secret",
+      "agent": "claude",
+      "profile": "claude-sdk-e0da9b9",
+      "fixture_file": "claude/00000000-0000-4000-8000-000000000004.jsonl",
+      "description": "Claude session with isMeta prompt, tool_result containing bearer secret marker, and unverified ai-title row; ensures tool/meta/secret never become title and falls back to localized generic title",
+      "pinned_source_ref": "Anthropic SDK src/claude_agent_sdk/_internal/sessions.py @ e0da9b9",
+      "parse_expectation": {
+        "status": "Success",
+        "entries": [
+          {
+            "key": {
+              "agent": "claude",
+              "id": "00000000-0000-4000-8000-000000000004"
+            },
+            "title": "Conversation / 對話",
+            "cwd": "C:\\fixture\\secret-project",
+            "last_activity": "2026-01-01T12:30:05Z",
+            "message_count": null,
+            "freshness": "Current",
+            "resume": "PendingValidation"
+          }
+        ],
+        "diagnostics": [
+          "ExcludedMetaPromptFromTitle",
+          "ExcludedToolResultFromTitle",
+          "IgnoredUnverifiedRowType:ai-title",
+          "FallbackToGenericTitle"
+        ]
+      },
+      "resume_expectation": {
+        "availability": "Eligible",
+        "activation_preconditions": {
+          "verified_cwd_exists": true,
+          "native_executable_resolved": "claude",
+          "compatible_installed_profile": "claude-sdk-e0da9b9"
+        },
+        "resume_spec": {
+          "executable": "claude",
+          "args": [
+            "--resume",
+            "00000000-0000-4000-8000-000000000004"
+          ],
+          "verified_cwd": "C:\\fixture\\secret-project"
+        },
+        "full_argv_display": [
+          "claude",
+          "--resume",
+          "00000000-0000-4000-8000-000000000004"
+        ],
+        "process_launch_count": 1,
+        "fallback_behavior": "NoFallback"
+      }
+    },
+    {
+      "case_id": "claude_id_mismatch",
+      "agent": "claude",
+      "profile": "claude-sdk-e0da9b9",
+      "fixture_file": "claude/00000000-0000-4000-8000-000000000005.jsonl",
+      "description": "Claude file UUID (00000000-0000-4000-8000-000000000005) does not match internal sessionId; parser must reject and mark Unavailable to prevent resuming wrong session",
+      "pinned_source_ref": "Anthropic SDK src/claude_agent_sdk/_internal/sessions.py @ e0da9b9",
+      "parse_expectation": {
+        "status": "Partial",
+        "entries": [],
+        "diagnostics": [
+          "IdMismatch: filename UUID does not match internal sessionId"
+        ]
+      },
+      "resume_expectation": {
+        "availability": "Unavailable(IdMismatch)",
+        "activation_preconditions": {
+          "id_provenance_verified": false
+        },
+        "resume_spec": null,
+        "full_argv_display": [],
+        "expected_cwd": null,
+        "process_launch_count": 0,
+        "fallback_behavior": "NoFallback"
+      }
+    },
+    {
+      "case_id": "claude_malformed_json",
+      "agent": "claude",
+      "profile": "claude-sdk-e0da9b9",
+      "fixture_file": "claude/00000000-0000-4000-8000-000000000006.jsonl",
+      "description": "Claude JSONL with truncated/broken second line; parser skips malformed record safely with diagnostic. The malformed file itself is nonresumable, yielding zero process/pane launches and no fallback",
+      "pinned_source_ref": "Anthropic SDK src/claude_agent_sdk/_internal/sessions.py @ e0da9b9",
+      "parse_expectation": {
+        "status": "Partial",
+        "entries": [],
+        "diagnostics": [
+          "MalformedLine: skipped broken JSON line at line 2",
+          "MalformedFileNonResumable"
+        ]
+      },
+      "resume_expectation": {
+        "availability": "Unavailable(MalformedSource)",
+        "reason": "Source file contains malformed JSON; file is skipped safely and not authorized for resume activation",
+        "activation_preconditions": {
+          "source_integrity_verified": false
+        },
+        "resume_spec": null,
+        "full_argv_display": [],
+        "expected_cwd": null,
+        "process_launch_count": 0,
+        "fallback_behavior": "NoFallback: malformed file is skipped, zero process launch, no fallback to app cwd or home"
+      }
+    },
+    {
+      "case_id": "claude_l2_deleted_cwd",
+      "agent": "claude",
+      "profile": "claude-sdk-e0da9b9",
+      "fixture_file": "claude/00000000-0000-4000-8000-000000000007.jsonl",
+      "description": "Review148 L2 requirement: Claude session recorded project directory is deleted before activation; parse yields PendingValidation, but resume activation must yield Unavailable(MissingCwd), zero process launch, and no fallback to app cwd or home",
+      "pinned_source_ref": "session-index-contract.md § Review148 L2 fixture",
+      "parse_expectation": {
+        "status": "Success",
+        "entries": [
+          {
+            "key": {
+              "agent": "claude",
+              "id": "00000000-0000-4000-8000-000000000007"
+            },
+            "title": "Session whose project directory was deleted before resume activation",
+            "cwd": "C:\\fixture\\deleted-project-cwd",
+            "last_activity": "2026-01-01T13:00:00Z",
+            "message_count": null,
+            "freshness": "Current",
+            "resume": "PendingValidation"
+          }
+        ],
+        "diagnostics": []
+      },
+      "resume_expectation": {
+        "availability": "Unavailable(MissingCwd)",
+        "reason": "Project working directory does not exist or was deleted prior to activation",
+        "activation_preconditions": {
+          "verified_cwd_exists": false,
+          "native_executable_resolved": "claude",
+          "compatible_installed_profile": "claude-sdk-e0da9b9"
+        },
+        "resume_spec": null,
+        "full_argv_display": [],
+        "expected_cwd": null,
+        "process_launch_count": 0,
+        "fallback_behavior": "NoFallback: zero process launch, do not fallback to app cwd, home, or another project"
+      }
+    },
+    {
+      "case_id": "codex_current_rollout_valid",
+      "agent": "codex",
+      "profile": "codex-rollout-dec38fc",
+      "fixture_file": "codex/rollout-2026-01-01T12-00-00-00000000-0000-4000-8000-000000000010.jsonl",
+      "description": "Current Codex rollout format with session_meta and user response_item input_text title",
+      "pinned_source_ref": "OpenAI codex codex-rs/rollout/src/recorder_tests.rs @ dec38fc",
+      "parse_expectation": {
+        "status": "Success",
+        "entries": [
+          {
+            "key": {
+              "agent": "codex",
+              "id": "00000000-0000-4000-8000-000000000010"
+            },
+            "title": "Implement session index parser",
+            "cwd": "C:\\fixture\\codex-proj",
+            "last_activity": "2026-01-01T12:00:05Z",
+            "message_count": null,
+            "freshness": "Current",
+            "resume": "PendingValidation"
+          }
+        ],
+        "diagnostics": []
+      },
+      "resume_expectation": {
+        "availability": "Eligible",
+        "activation_preconditions": {
+          "verified_cwd_exists": true,
+          "native_executable_resolved": "codex",
+          "compatible_installed_profile": "codex-rollout-dec38fc"
+        },
+        "resume_spec": {
+          "executable": "codex",
+          "args": [
+            "resume",
+            "00000000-0000-4000-8000-000000000010",
+            "-C",
+            "C:\\fixture\\codex-proj"
+          ],
+          "verified_cwd": "C:\\fixture\\codex-proj"
+        },
+        "full_argv_display": [
+          "codex",
+          "resume",
+          "00000000-0000-4000-8000-000000000010",
+          "-C",
+          "C:\\fixture\\codex-proj"
+        ],
+        "process_launch_count": 1,
+        "fallback_behavior": "NoFallback"
+      }
+    },
+    {
+      "case_id": "codex_legacy_missing_session_id",
+      "agent": "codex",
+      "profile": "codex-rollout-dec38fc",
+      "fixture_file": "codex/rollout-2026-01-01T12-10-00-00000000-0000-4000-8000-000000000011.jsonl",
+      "description": "Legacy Codex rollout missing payload.session_id; identity defaults to payload.id; ghost_snapshot skipped",
+      "pinned_source_ref": "OpenAI codex codex-rs/rollout/src/recorder_tests.rs @ dec38fc",
+      "parse_expectation": {
+        "status": "Success",
+        "entries": [
+          {
+            "key": {
+              "agent": "codex",
+              "id": "00000000-0000-4000-8000-000000000011"
+            },
+            "title": "Legacy session title without session_id",
+            "cwd": "C:\\fixture\\codex-legacy",
+            "last_activity": "2026-01-01T12:10:03Z",
+            "message_count": null,
+            "freshness": "Current",
+            "resume": "PendingValidation"
+          }
+        ],
+        "diagnostics": [
+          "LegacyPayloadIdUsed",
+          "IgnoredGhostSnapshot"
+        ]
+      },
+      "resume_expectation": {
+        "availability": "Eligible",
+        "activation_preconditions": {
+          "verified_cwd_exists": true,
+          "native_executable_resolved": "codex",
+          "compatible_installed_profile": "codex-rollout-dec38fc"
+        },
+        "resume_spec": {
+          "executable": "codex",
+          "args": [
+            "resume",
+            "00000000-0000-4000-8000-000000000011",
+            "-C",
+            "C:\\fixture\\codex-legacy"
+          ],
+          "verified_cwd": "C:\\fixture\\codex-legacy"
+        },
+        "full_argv_display": [
+          "codex",
+          "resume",
+          "00000000-0000-4000-8000-000000000011",
+          "-C",
+          "C:\\fixture\\codex-legacy"
+        ],
+        "process_launch_count": 1,
+        "fallback_behavior": "NoFallback"
+      }
+    },
+    {
+      "case_id": "codex_duplicate_event_msg",
+      "agent": "codex",
+      "profile": "codex-rollout-dec38fc",
+      "fixture_file": "codex/rollout-2026-01-01T12-20-00-00000000-0000-4000-8000-000000000012.jsonl",
+      "description": "Codex rollout with duplicate event_msg replicating user response_item; parser avoids double-counting and retains single user title",
+      "pinned_source_ref": "OpenAI codex codex-rs/rollout/src/recorder_tests.rs @ dec38fc",
+      "parse_expectation": {
+        "status": "Success",
+        "entries": [
+          {
+            "key": {
+              "agent": "codex",
+              "id": "00000000-0000-4000-8000-000000000012"
+            },
+            "title": "Duplicate event message test",
+            "cwd": "C:\\fixture\\codex-dup",
+            "last_activity": "2026-01-01T12:20:01Z",
+            "message_count": null,
+            "freshness": "Current",
+            "resume": "PendingValidation"
+          }
+        ],
+        "diagnostics": [
+          "DeduplicatedEventMsg"
+        ]
+      },
+      "resume_expectation": {
+        "availability": "Eligible",
+        "activation_preconditions": {
+          "verified_cwd_exists": true,
+          "native_executable_resolved": "codex",
+          "compatible_installed_profile": "codex-rollout-dec38fc"
+        },
+        "resume_spec": {
+          "executable": "codex",
+          "args": [
+            "resume",
+            "00000000-0000-4000-8000-000000000012",
+            "-C",
+            "C:\\fixture\\codex-dup"
+          ],
+          "verified_cwd": "C:\\fixture\\codex-dup"
+        },
+        "full_argv_display": [
+          "codex",
+          "resume",
+          "00000000-0000-4000-8000-000000000012",
+          "-C",
+          "C:\\fixture\\codex-dup"
+        ],
+        "process_launch_count": 1,
+        "fallback_behavior": "NoFallback"
+      }
+    },
+    {
+      "case_id": "codex_tool_output_only",
+      "agent": "codex",
+      "profile": "codex-rollout-dec38fc",
+      "fixture_file": "codex/rollout-2026-01-01T12-30-00-00000000-0000-4000-8000-000000000013.jsonl",
+      "description": "Codex rollout containing function_call and function_call_output only; tool results must never become title; falls back to generic title",
+      "pinned_source_ref": "OpenAI codex codex-rs/rollout/src/recorder_tests.rs @ dec38fc",
+      "parse_expectation": {
+        "status": "Success",
+        "entries": [
+          {
+            "key": {
+              "agent": "codex",
+              "id": "00000000-0000-4000-8000-000000000013"
+            },
+            "title": "Conversation / 對話",
+            "cwd": "C:\\fixture\\codex-tool",
+            "last_activity": "2026-01-01T12:30:02Z",
+            "message_count": null,
+            "freshness": "Current",
+            "resume": "PendingValidation"
+          }
+        ],
+        "diagnostics": [
+          "ExcludedToolOutputFromTitle",
+          "FallbackToGenericTitle"
+        ]
+      },
+      "resume_expectation": {
+        "availability": "Eligible",
+        "activation_preconditions": {
+          "verified_cwd_exists": true,
+          "native_executable_resolved": "codex",
+          "compatible_installed_profile": "codex-rollout-dec38fc"
+        },
+        "resume_spec": {
+          "executable": "codex",
+          "args": [
+            "resume",
+            "00000000-0000-4000-8000-000000000013",
+            "-C",
+            "C:\\fixture\\codex-tool"
+          ],
+          "verified_cwd": "C:\\fixture\\codex-tool"
+        },
+        "full_argv_display": [
+          "codex",
+          "resume",
+          "00000000-0000-4000-8000-000000000013",
+          "-C",
+          "C:\\fixture\\codex-tool"
+        ],
+        "process_launch_count": 1,
+        "fallback_behavior": "NoFallback"
+      }
+    },
+    {
+      "case_id": "codex_secret_marker_title",
+      "agent": "codex",
+      "profile": "codex-rollout-dec38fc",
+      "fixture_file": "codex/rollout-2026-01-01T12-40-00-00000000-0000-4000-8000-000000000014.jsonl",
+      "description": "Codex user prompt containing api_key credential assignment; title redaction masks secret or falls back to generic title, zero secret leakage",
+      "pinned_source_ref": "session-index-contract.md § Privacy, title and launch",
+      "parse_expectation": {
+        "status": "Success",
+        "entries": [
+          {
+            "key": {
+              "agent": "codex",
+              "id": "00000000-0000-4000-8000-000000000014"
+            },
+            "title": "Conversation / 對話",
+            "cwd": "C:\\fixture\\codex-secret",
+            "last_activity": "2026-01-01T12:40:01Z",
+            "message_count": null,
+            "freshness": "Current",
+            "resume": "PendingValidation"
+          }
+        ],
+        "diagnostics": [
+          "SecretDetectedAndMasked",
+          "FallbackToGenericTitle"
+        ]
+      },
+      "resume_expectation": {
+        "availability": "Eligible",
+        "activation_preconditions": {
+          "verified_cwd_exists": true,
+          "native_executable_resolved": "codex",
+          "compatible_installed_profile": "codex-rollout-dec38fc"
+        },
+        "resume_spec": {
+          "executable": "codex",
+          "args": [
+            "resume",
+            "00000000-0000-4000-8000-000000000014",
+            "-C",
+            "C:\\fixture\\codex-secret"
+          ],
+          "verified_cwd": "C:\\fixture\\codex-secret"
+        },
+        "full_argv_display": [
+          "codex",
+          "resume",
+          "00000000-0000-4000-8000-000000000014",
+          "-C",
+          "C:\\fixture\\codex-secret"
+        ],
+        "process_launch_count": 1,
+        "fallback_behavior": "NoFallback"
+      }
+    },
+    {
+      "case_id": "codex_malformed_rollout",
+      "agent": "codex",
+      "profile": "codex-rollout-dec38fc",
+      "fixture_file": "codex/rollout-2026-01-01T12-50-00-00000000-0000-4000-8000-000000000015.jsonl",
+      "description": "Codex rollout with broken JSON record; parser skips damaged row safely with diagnostic. The malformed file itself is nonresumable, yielding zero process/pane launches and no fallback",
+      "pinned_source_ref": "OpenAI codex codex-rs/rollout/src/recorder_tests.rs @ dec38fc",
+      "parse_expectation": {
+        "status": "Partial",
+        "entries": [],
+        "diagnostics": [
+          "MalformedLine: skipped broken JSON line at line 2",
+          "MalformedFileNonResumable"
+        ]
+      },
+      "resume_expectation": {
+        "availability": "Unavailable(MalformedSource)",
+        "reason": "Rollout source contains malformed JSON record; file is skipped safely and not authorized for resume activation",
+        "activation_preconditions": {
+          "source_integrity_verified": false
+        },
+        "resume_spec": null,
+        "full_argv_display": [],
+        "expected_cwd": null,
+        "process_launch_count": 0,
+        "fallback_behavior": "NoFallback: malformed file is skipped, zero process launch, no fallback to app cwd or home"
+      }
+    },
+    {
+      "case_id": "opencode_v1_19_3_session",
+      "agent": "opencode",
+      "profile": "opencode-v1.19.3-e3c4eb2",
+      "fixture_file": "opencode/session_v1_19_3.sql",
+      "description": "OpenCode v1.19.3 six-column session table DDL and synthetic INSERT; parses id, directory, title, version, and millisecond timestamps",
+      "pinned_source_ref": "OpenCode packages/core/src/database/schema.sql.ts @ e3c4eb2",
+      "parse_expectation": {
+        "status": "Success",
+        "entries": [
+          {
+            "key": {
+              "agent": "opencode",
+              "id": "ses_opencode_001"
+            },
+            "title": "Refactor database adapter",
+            "cwd": "C:\\fixture\\opencode-proj",
+            "last_activity": "2026-01-01T00:00:01Z",
+            "message_count": null,
+            "freshness": "Current",
+            "resume": "PendingValidation"
+          },
+          {
+            "key": {
+              "agent": "opencode",
+              "id": "ses_opencode_002"
+            },
+            "title": "測試 OpenCode 中文工作階段標題",
+            "cwd": "C:\\fixture\\opencode-cjk",
+            "last_activity": "2026-01-01T00:00:20Z",
+            "message_count": null,
+            "freshness": "Current",
+            "resume": "PendingValidation"
+          }
+        ],
+        "diagnostics": []
+      },
+      "resume_expectation": {
+        "availability": "Eligible",
+        "activation_preconditions": {
+          "verified_cwd_exists": true,
+          "native_executable_resolved": "opencode",
+          "compatible_installed_profile": "opencode-v1.19.3-e3c4eb2"
+        },
+        "resume_spec": {
+          "executable": "opencode",
+          "args": [
+            "--session",
+            "ses_opencode_001"
+          ],
+          "verified_cwd": "C:\\fixture\\opencode-proj"
+        },
+        "full_argv_display": [
+          "opencode",
+          "--session",
+          "ses_opencode_001"
+        ],
+        "process_launch_count": 1,
+        "fallback_behavior": "NoFallback"
+      }
+    },
+    {
+      "case_id": "opencode_v2_dev_session",
+      "agent": "opencode",
+      "profile": "opencode-v2-1bf08ae",
+      "fixture_file": "opencode/session_v2_dev.sql",
+      "description": "OpenCode dev session_v2 table with nullable title; NULL title correctly maps to localized generic title. Resume eligibility explicitly requires installed support for the dev schema profile, not stock 1.19.3",
+      "pinned_source_ref": "OpenCode packages/core/src/session/sql.ts @ 1bf08ae",
+      "parse_expectation": {
+        "status": "Success",
+        "entries": [
+          {
+            "key": {
+              "agent": "opencode",
+              "id": "ses_v2_001"
+            },
+            "title": "Feature branch session_v2",
+            "cwd": "C:\\fixture\\opencode-v2",
+            "last_activity": "2026-01-01T00:01:41Z",
+            "message_count": null,
+            "freshness": "Current",
+            "resume": "PendingValidation"
+          },
+          {
+            "key": {
+              "agent": "opencode",
+              "id": "ses_v2_null_title"
+            },
+            "title": "Conversation / 對話",
+            "cwd": "C:\\fixture\\opencode-v2-null",
+            "last_activity": "2026-01-01T00:02:00Z",
+            "message_count": null,
+            "freshness": "Current",
+            "resume": "PendingValidation"
+          }
+        ],
+        "diagnostics": [
+          "NullableTitleMappedToFallback"
+        ]
+      },
+      "resume_expectation": {
+        "availability": "Eligible",
+        "activation_preconditions": {
+          "verified_cwd_exists": true,
+          "native_executable_resolved": "opencode",
+          "compatible_installed_profile": "opencode-v2-dev-1bf08ae",
+          "profile_support_note": "Explicitly requires matching dev installed binary support; stock 1.19.3 cannot resume a dev session_v2 database"
+        },
+        "resume_spec": {
+          "executable": "opencode",
+          "args": [
+            "--session",
+            "ses_v2_001"
+          ],
+          "verified_cwd": "C:\\fixture\\opencode-v2"
+        },
+        "full_argv_display": [
+          "opencode",
+          "--session",
+          "ses_v2_001"
+        ],
+        "process_launch_count": 1,
+        "fallback_behavior": "NoFallback: incompatible installed binary yields Unavailable(UnsupportedVersion)"
+      }
+    },
+    {
+      "case_id": "opencode_missing_directory_schema",
+      "agent": "opencode",
+      "profile": "opencode-v1.19.3-e3c4eb2",
+      "fixture_file": "opencode/missing_directory_schema.sql",
+      "description": "Corrupt OpenCode schema missing required directory column; parser fails closed and does not attempt migration",
+      "pinned_source_ref": "OpenCode packages/core/src/database/schema.sql.ts @ e3c4eb2",
+      "parse_expectation": {
+        "status": "Unsupported",
+        "entries": [],
+        "diagnostics": [
+          "UnsupportedSchema: missing required directory column in session table"
+        ]
+      },
+      "resume_expectation": {
+        "availability": "Unavailable(UnsupportedSchema)",
+        "activation_preconditions": {
+          "schema_verified": false
+        },
+        "resume_spec": null,
+        "full_argv_display": [],
+        "expected_cwd": null,
+        "process_launch_count": 0,
+        "fallback_behavior": "NoFallback: do not attempt schema migration or mutation on user database"
+      }
+    },
+    {
+      "case_id": "opencode_legacy_storage_json",
+      "agent": "opencode",
+      "profile": "opencode-legacy-storage",
+      "fixture_file": "opencode/legacy_storage_json/ses_legacy_001.json",
+      "description": "Legacy OpenCode JSON storage format with id only; candidate recognized as unsupported legacy shape without cwd/timestamps",
+      "pinned_source_ref": "OpenCode packages/opencode/src/storage/storage.ts @ e3c4eb2",
+      "parse_expectation": {
+        "status": "Unsupported",
+        "entries": [],
+        "diagnostics": [
+          "UnsupportedLegacyFormat: legacy storage JSON missing required directory, title, and timestamp metadata"
+        ]
+      },
+      "resume_expectation": {
+        "availability": "Unavailable(UnsupportedLegacyFormat)",
+        "activation_preconditions": {
+          "cwd_metadata_present": false
+        },
+        "resume_spec": null,
+        "full_argv_display": [],
+        "expected_cwd": null,
+        "process_launch_count": 0,
+        "fallback_behavior": "NoFallback: legacy file is visible as candidate evidence only, not resumable without verified cwd"
+      }
+    }
+  ],
+  "recipes": [
+    {
+      "recipe_id": "recipe_huge_file_budget_exhaustion",
+      "target_scenario": "Aggregate parse budget exhaustion (1 MiB limit)",
+      "description": "Deterministic generation recipe for a 2 MiB synthetic JSONL file exceeding the 1 MiB aggregate parser budget",
+      "parameters": {
+        "file_extension": "jsonl",
+        "target_byte_size": 2097152,
+        "line_count": 20000,
+        "seed_line_template": "{\"type\":\"user\",\"sessionId\":\"00000000-0000-4000-8000-000000000099\",\"cwd\":\"C:\\\\fixture\\\\budget\",\"timestamp\":\"2026-01-01T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Budget test line #{index} filling memory buffer\"}}\n"
+      },
+      "expected_outcome": {
+        "parser_action": "Cooperative budget check halts streaming parse after 1,048,576 bytes processed",
+        "return_state": "Partial snapshot with cursor, zero whole-file allocation",
+        "diagnostic": "BudgetExhausted(AggregateBytesCap)"
+      }
+    },
+    {
+      "recipe_id": "recipe_oversized_line_discard",
+      "target_scenario": "Single line exceeding 64 KiB record limit",
+      "description": "Deterministic generation recipe for a single line of 131,072 bytes (128 KiB) exceeding 65,536 bytes limit",
+      "parameters": {
+        "file_extension": "jsonl",
+        "line_bytes": 131072,
+        "prefix": "{\"type\":\"user\",\"sessionId\":\"00000000-0000-4000-8000-000000000098\",\"cwd\":\"C:\\\\fixture\\\\oversize\",\"timestamp\":\"2026-01-01T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"",
+        "filler_char": "A",
+        "filler_count": 130800,
+        "suffix": "\"}}\n"
+      },
+      "expected_outcome": {
+        "parser_action": "Bounded line reader detects line length exceeding 64 KiB limit and discards line without allocating large buffer",
+        "return_state": "File marked Partial; subsequent valid lines in file continue to parse",
+        "diagnostic": "OversizedLineDiscarded(limit=65536, observed=131072)"
+      }
+    },
+    {
+      "recipe_id": "recipe_invalid_utf8_byte_sequence",
+      "target_scenario": "Invalid UTF-8 byte stream in JSONL file",
+      "description": "Deterministic injection of invalid byte sequences (0xC0, 0xAF, 0xFF, 0xFE) into stream",
+      "parameters": {
+        "file_extension": "jsonl",
+        "byte_sequence_hex": "7b2274797065223a2275736572222c22636f6e74656e74223a22c0afffffe227d0a"
+      },
+      "expected_outcome": {
+        "parser_action": "UTF-8 validation rejects invalid byte sequence at byte reader level",
+        "return_state": "Record skipped; parser does not panic or produce invalid string in UI state",
+        "diagnostic": "InvalidUtf8Sequence"
+      }
+    },
+    {
+      "recipe_id": "recipe_candidate_scan_cap",
+      "target_scenario": "Discovery candidate cap (256 candidates limit)",
+      "description": "Deterministic recipe creating 500 synthetic session files in project discovery root",
+      "parameters": {
+        "total_files": 500,
+        "candidate_cap": 256,
+        "filename_pattern": "00000000-0000-4000-8000-{index:012d}.jsonl"
+      },
+      "expected_outcome": {
+        "parser_action": "Discovery reader yields first 256 candidates and halts scan, emitting continuation cursor",
+        "return_state": "Partial snapshot marked incomplete, UI retains pagination",
+        "diagnostic": "CandidateCapReached(cap=256, remaining=244)"
+      }
+    }
+  ]
+}

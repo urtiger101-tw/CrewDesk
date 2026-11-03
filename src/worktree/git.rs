@@ -120,6 +120,8 @@ fn run(repo: &Path, args: &[&str]) -> Result<Output, ApiError> {
     ] {
         command.env_remove(key);
     }
+    crate::brand::configure_child(&mut command)
+        .map_err(|error| ApiError::new("git_failed", error.to_string()))?;
     command.output().map_err(|e| {
         ApiError::new(
             if e.kind() == std::io::ErrorKind::NotFound {

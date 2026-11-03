@@ -1,4 +1,6 @@
 //! Raw attached test client and fake PTY agents on an owned private endpoint.
+mod common;
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use interprocess::TryClone;
 use interprocess::local_socket::{GenericFilePath, GenericNamespaced, Stream, prelude::*};
@@ -21,7 +23,7 @@ impl PrivateServer {
             .unwrap()
             .as_nanos();
         let suffix = format!("{}-{nonce}", std::process::id());
-        let root = std::env::temp_dir().join(format!("crew-af-test-{suffix}"));
+        let root = std::env::temp_dir().join(format!("crewdesk-af-test-{suffix}"));
         std::fs::create_dir_all(&root).unwrap();
         let python = Command::new("python")
             .args(["-c", "import sys; print(sys.executable)"])
@@ -40,14 +42,14 @@ impl PrivateServer {
             "pane_utf8":false,"agent_detection":false,"lang":"en","hints":false,"auto_focus":"on",
             "shell":format!("\"{python}\" -u \"{fixture}\"")});
         std::fs::write(root.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
-        let leaf = || json!({"Leaf":{"cwd":root,"env":{"CREW_AF_TEST_ROOT":root},"label":"fake","agent":null,"agent_name":null,"resume":[]}});
+        let leaf = || json!({"Leaf":{"cwd":root,"env":{"CREWDESK_AF_TEST_ROOT":root},"label":"fake","agent":null,"agent_name":null,"resume":[]}});
         std::fs::write(root.join("state.json"),json!({"version":1,"sessions":[{
             "id":1,"name":"private-af","cwd":root,"env":{},"cols":120,"rows":30,"sidebar":false,"active_window":0,
             "windows":[{"id":1,"name":"fake-agents","manual_name":true,"zoomed":false,"active":0,
                 "layout":{"Split":{"dir":"H","ratio":0.5,"a":leaf(),"b":leaf()}}}]}]}).to_string()).unwrap();
         let mut server = Self {
             root,
-            socket: format!("crew-af-test-{suffix}.sock"),
+            socket: format!("crewdesk-af-test-{suffix}.sock"),
             child: None,
         };
         server.child = Some(
@@ -95,17 +97,18 @@ impl PrivateServer {
         server
     }
     fn command(&self) -> Command {
-        assert!(self.socket.starts_with("crew-af-test-"));
-        let mut c = Command::new(env!("CARGO_BIN_EXE_crew"));
+        assert!(self.socket.starts_with("crewdesk-af-test-"));
+        let mut c = common::command(&self.root);
         c.env_clear()
             .current_dir(&self.root)
             .env("HOME", &self.root)
             .env("USERPROFILE", &self.root)
-            .env("CREW_SOCKET", &self.socket)
-            .env("CREW_STATE", self.root.join("state.json"))
-            .env("CREW_CONFIG", self.root.join("config.toml"))
-            .env("CREW_LOG", self.root.join("server.log"))
-            .env("CREW_LANG", "en")
+            .env("CREWDESK_HOME", &self.root)
+            .env("CREWDESK_SOCKET", &self.socket)
+            .env("CREWDESK_STATE", self.root.join("state.json"))
+            .env("CREWDESK_CONFIG", self.root.join("config.toml"))
+            .env("CREWDESK_LOG", self.root.join("server.log"))
+            .env("CREWDESK_LANG", "en")
             .stdin(Stdio::null());
         for key in ["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR"] {
             if let Some(value) = std::env::var_os(key) {

@@ -441,7 +441,7 @@ impl State {
         let words = startup_shell.unwrap_or(&words);
         let program = words.first().map(|s| s.as_str()).unwrap_or("sh");
         let mut cmd = if cfg!(windows) && self.cfg.pane_utf8 {
-            let mut bootstrap = CommandBuilder::new(std::env::current_exe()?);
+            let mut bootstrap = CommandBuilder::new(crate::brand::cli_executable()?);
             bootstrap.arg("__pane_utf8");
             bootstrap.arg(program);
             bootstrap
@@ -480,10 +480,14 @@ impl State {
         for diagnostic in &plugin_paths.diagnostics {
             crate::log!("pane {id}: {diagnostic}");
         }
-        cmd.env("CREW", format!("{id}"));
-        cmd.env("CREW_PANE_ID", crate::api::pane_id_str(id));
-        cmd.env("CREW_SOCKET", ipc::base_name());
-        cmd.env("CREW_SERVER_PID", std::process::id().to_string());
+        let child_path = crate::brand::child_path(cmd.get_env("PATH"))?;
+        cmd.env("PATH", child_path);
+        cmd.env("CREW_SOCKET", ipc::guard_base_name());
+        cmd.env("CREWDESK", format!("{id}"));
+        cmd.env("CREWDESK_PANE_ID", crate::api::pane_id_str(id));
+        cmd.env("CREWDESK_SOCKET", ipc::base_name());
+        cmd.env("CREWDESK_HOME", &crate::brand::paths()?.home);
+        cmd.env("CREWDESK_SERVER_PID", std::process::id().to_string());
         let start_dir = match cwd {
             Some(d) if std::path::Path::new(d).is_dir() => Some(d.to_string()),
             Some(d) => return Err(anyhow!("cwd is not a directory: {d}")),
@@ -517,6 +521,7 @@ impl State {
             crate::log!("pane {id}: spawn failed: {e}");
             anyhow!("{e}")
         })?;
+        let root_identity = child.process_id().and_then(crate::process_tree::capture);
         crate::log!("pane {id}: spawned pid {:?}", child.process_id());
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(|e| anyhow!("{e}"))?;
@@ -531,6 +536,7 @@ impl State {
             master: pair.master,
             writer,
             child,
+            root_identity,
             rect: Rect {
                 x: 0,
                 y: 0,
@@ -1027,7 +1033,14 @@ impl State {
         if let Some(mut p) = self.panes.remove(&pid) {
             self.events
                 .record("pane.closed", Some(pid), serde_json::json!({}));
-            host::kill_tree(&p);
+            if let Err(error) = host::kill_tree(&p) {
+                crate::log!("pane {pid}: cleanup refused: {error}");
+                self.events.record(
+                    "pane.cleanup_failed",
+                    Some(pid),
+                    serde_json::json!({"error": error}),
+                );
+            }
             let _ = p.child.kill();
         }
         let Some((si, wi)) = self.locate(pid) else {
@@ -1232,8 +1245,9 @@ impl State {
 
     pub fn reload_config(&mut self, path: Option<&str>) -> Result<String, String> {
         let p = match path {
-            Some(p) => std::path::PathBuf::from(p),
-            None => config_path().ok_or("no config path")?,
+            Some(p) => crate::brand::external_path(std::path::Path::new(p))
+                .map_err(|error| error.message)?,
+            None => config_path().map_err(|error| error.message)?,
         };
         let is_toml = p.extension().is_some_and(|e| e == "toml");
         if is_toml {
@@ -2058,7 +2072,7 @@ pub fn run() -> Result<()> {
     enable_child_ctrl_c();
     let listener = ipc::listen().inspect_err(|e| crate::log!("listen failed: {e}"))?;
     let (tx, rx) = mpsc::channel();
-    let cfg = Config::load();
+    let cfg = Config::load()?;
     let (bindings, _) = cfg.bindings();
     let shared: Shared = Arc::new(Mutex::new(State {
         autofocus: Default::default(),

@@ -3,37 +3,61 @@ use interprocess::local_socket::{
     GenericFilePath, GenericNamespaced, ListenerOptions, Name, Stream, prelude::*,
 };
 use std::io;
-use std::sync::mpsc;
-use std::time::Duration;
+#[cfg(test)]
+use std::{sync::mpsc, time::Duration};
 
-/// Endpoint name: `CREW_SOCKET` when set, otherwise `crew-<user>.sock`.
+/// Endpoint name: CREWDESK_SOCKET, or the private per-user CrewDesk endpoint.
 pub fn base_name() -> String {
-    crate::brand::env_var("SOCKET").unwrap_or_else(|_| default_base_name())
-}
-
-/// True when `CREW_SOCKET` picks the endpoint, so the default names are not in use.
-pub fn socket_overridden() -> bool {
-    crate::brand::env_var("SOCKET").is_ok()
+    crate::brand::env_os("SOCKET")
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(default_base_name)
 }
 
 /// Default endpoint name for this user.
 pub fn default_base_name() -> String {
-    format!("crew-{}.sock", user())
+    format!("crewdesk-{}.sock", user())
 }
 
-/// Endpoint name used before the rename. A server started by an older build may still listen
-/// there, but this build never connects to it. It only names the old state file (`persist`).
-pub fn legacy_base_name() -> String {
-    format!("tmuxlike-{}.sock", user())
+/// Deliberately unserved by CrewDesk. Children export this to legacy binaries.
+pub(crate) fn guard_base_name() -> String {
+    format!("crewdesk-guard-{}.sock", user())
 }
 
 fn user() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "default".into())
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect()
+}
+
+pub(crate) fn validate_base_name(base: &str) -> io::Result<()> {
+    if !base.starts_with("crewdesk-")
+        // Windows pipe names are case-insensitive; reserve the same namespace everywhere.
+        || base.to_ascii_lowercase().starts_with("crewdesk-guard-")
+        || !base.ends_with(".sock")
+        || base.len() > 160
+        || base.len() <= "crewdesk-.sock".len()
+        || !base.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CREWDESK_SOCKET must be a crewdesk-*.sock filename outside the reserved crewdesk-guard-* namespace",
+        ));
+    }
+    Ok(())
 }
 
 fn name_for(base: &str) -> io::Result<Name<'static>> {
+    validate_base_name(base)?;
     if GenericNamespaced::is_supported() {
         base.to_owned().to_ns_name::<GenericNamespaced>()
     } else {
@@ -43,7 +67,7 @@ fn name_for(base: &str) -> io::Result<Name<'static>> {
     }
 }
 
-fn connect_named(base: &str) -> io::Result<Stream> {
+pub(crate) fn connect_named(base: &str) -> io::Result<Stream> {
     Stream::connect(name_for(base)?)
 }
 
@@ -60,7 +84,9 @@ pub(crate) fn server_is_absent(error: &io::Error) -> bool {
 }
 
 pub(crate) fn connection_error(socket: &str, error: &io::Error) -> crate::api::ApiError {
-    let (code, message) = if error.kind() == io::ErrorKind::PermissionDenied {
+    let (code, message) = if error.kind() == io::ErrorKind::InvalidInput {
+        ("invalid_argument", error.to_string())
+    } else if error.kind() == io::ErrorKind::PermissionDenied {
         (
             "ipc_permission_denied",
             format!(
@@ -83,13 +109,15 @@ pub(crate) fn connection_error(socket: &str, error: &io::Error) -> crate::api::A
 
 /// How long a liveness probe waits for its connect. A connect to a busy named pipe waits in the
 /// OS without a timeout, so a probe that has not returned by then counts as live.
+#[cfg(test)]
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// True when a server accepts connections on the endpoint `base`. A missing or stale endpoint is
 /// not live. Any other connect error (a busy pipe, say) and a connect that does not return within
 /// `PROBE_TIMEOUT` count as live, so state is never migrated out from under a server that may
 /// still be running.
-pub fn endpoint_is_live(base: &str) -> bool {
+#[cfg(test)]
+fn endpoint_is_live(base: &str) -> bool {
     let (tx, rx) = mpsc::channel();
     let base = base.to_owned();
     // The connect runs on its own thread so the probe can give up. A thread left blocked after
@@ -128,12 +156,14 @@ mod tests {
                 false,
             ),
             (io::ErrorKind::TimedOut, "transport_error", false),
-            (io::ErrorKind::InvalidInput, "transport_error", false),
+            (io::ErrorKind::InvalidInput, "invalid_argument", false),
         ] {
             let error = io::Error::from(kind);
             let result = connection_error("crew-test.sock", &error);
             assert_eq!(result.code, code);
-            assert!(result.message.contains("crew-test.sock"));
+            if kind != io::ErrorKind::InvalidInput {
+                assert!(result.message.contains("crew-test.sock"));
+            }
             assert_eq!(server_is_absent(&error), may_start);
             if kind == io::ErrorKind::PermissionDenied {
                 assert!(result.message.contains("may be running"));
@@ -156,22 +186,49 @@ mod tests {
     }
 
     #[test]
-    fn default_endpoint_is_crew_named() {
+    fn default_endpoint_is_crewdesk_named() {
         let name = default_base_name();
         assert!(
-            name.starts_with("crew-") && name.ends_with(".sock"),
+            name.starts_with("crewdesk-") && name.ends_with(".sock"),
             "{name}"
         );
-        assert_ne!(name, legacy_base_name());
+        assert!(validate_base_name(&name).is_ok());
     }
 
     #[test]
-    fn legacy_endpoint_keeps_the_pre_rename_name() {
-        let name = legacy_base_name();
-        assert!(
-            name.starts_with("tmuxlike-") && name.ends_with(".sock"),
-            "{name}"
-        );
+    fn original_guard_and_full_pipe_names_are_refused_before_ipc() {
+        for name in [
+            "crew-eda.sock",
+            "tmuxlike-eda.sock",
+            "crewdesk-guard-user.sock",
+            r"\\.\pipe\crew-eda.sock",
+            r"\\.\pipe\crewdesk-private.sock",
+            "../crewdesk-test.sock",
+            "",
+        ] {
+            assert_eq!(
+                name_for(name).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn guard_namespace_is_reserved_case_insensitively() {
+        for name in [
+            "crewdesk-GUARD-user.sock",
+            "crewdesk-GuArD-User.sock",
+            "crewdesk-guard-USER.sock",
+            "CREWDESK-GUARD-user.sock",
+        ] {
+            assert_eq!(
+                validate_base_name(name).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{name}"
+            );
+        }
+        assert!(validate_base_name("crewdesk-private-Guard.sock").is_ok());
     }
 
     #[test]
@@ -180,7 +237,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        let base = format!("crew-probe-test-{}-{nanos}.sock", std::process::id());
+        let base = format!("crewdesk-probe-test-{}-{nanos}.sock", std::process::id());
         assert!(!endpoint_is_live(&base), "nothing listens yet");
         let listener = ListenerOptions::new()
             .name(name_for(&base).unwrap())
@@ -201,7 +258,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        let base = format!("crew-busy-probe-test-{}-{nanos}.sock", std::process::id());
+        let base = format!(
+            "crewdesk-busy-probe-test-{}-{nanos}.sock",
+            std::process::id()
+        );
         let listener = ListenerOptions::new()
             .name(name_for(&base).unwrap())
             .create_sync()

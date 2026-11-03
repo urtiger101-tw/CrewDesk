@@ -1,5 +1,7 @@
 # Local validation and native packaging
 
+> Historical original Crew procedure. It is not a CrewDesk installer or validation recipe. Do not run these steps for CrewDesk; use [the W1 prerequisites](crewdesk-cli.md#w1-validation-prerequisites). No original Crew stop, migration or installation change is required.
+
 `scripts/validate_local.py` runs Crew's required checks on the current machine and
 writes evidence with `provider: "local"`. It does not call GitHub, start Actions,
 create a release, or supply a GitHub run ID. `scripts/package_local.py` accepts

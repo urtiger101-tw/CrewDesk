@@ -1,15 +1,12 @@
 //! Layout persistence: save sessions/windows/splits/cwd to a state file and restore them
 //! when the server starts. Processes do not survive a restart; only the layout does.
-//! A legacy file, once selected, is the active state file: clear, quarantine and partial restore
-//! may act on it, because no other binary owns it any more.
-//! OWNER: worker H4.
+//! CrewDesk runtime never discovers, probes or selects original Crew/tmuxlike data.
 mod resume;
 mod snapshot;
 #[cfg(test)]
 mod tests;
 
 use crate::api::{AgentInfo, Status};
-use crate::ipc;
 use crate::server::{Session, Shared, State, Window};
 pub(crate) use resume::quote_resume;
 use snapshot::{LeafSnap, SessionSnap};
@@ -17,7 +14,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -25,24 +22,14 @@ use std::time::Instant;
 const MIN_COLS: u16 = 10;
 const MIN_ROWS: u16 = 3;
 
-/// Path of the state file: `$CREW_STATE`, else a per-socket file in the local data dir.
+/// The validated private CrewDesk state file. Startup reports invalid overrides as errors.
 pub(crate) fn state_path() -> Option<PathBuf> {
-    if let Some(p) = crate::brand::env_os("STATE").filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(p));
-    }
-    let file = state_file_name(&ipc::base_name());
-    let legacy = legacy_state_file_name();
-    resolve_state_path(
-        &dirs::data_local_dir()?,
-        &file,
-        legacy.as_deref(),
-        &legacy_socket_live,
-    )
+    crate::brand::paths().ok().map(|paths| paths.state.clone())
 }
-
 /// The writable state file for the default socket, or `None` when this server must not read or
 /// write any state because a live older server owns the layout. Every write path takes this
 /// result, so `None` turns load, autosave, save-on-stop and clear into no-ops.
+#[cfg(test)]
 fn resolve_state_path(
     base: &Path,
     file: &str,
@@ -65,41 +52,33 @@ fn resolve_state_path(
 }
 
 /// Logged once per process when this server defers to a live older server.
+#[cfg(test)]
 fn log_deferred_once() {
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Ordering::Relaxed) {
         crate::log!(
             "older server on {} is still running; this server neither loads nor saves state until it stops",
-            ipc::legacy_base_name()
+            "synthetic legacy fixture"
         );
     }
 }
 
 /// State file name for `socket`: `state-<sanitized socket>.json`.
+#[cfg(test)]
 fn state_file_name(socket: &str) -> String {
     format!("state-{}.json", sanitize_file_part(socket))
 }
 
-/// The file the pre-rename build used for the default socket. `None` when `CREW_SOCKET` names
-/// the endpoint: an explicit socket has its own state and never reads the legacy one.
-fn legacy_state_file_name() -> Option<String> {
-    (!ipc::socket_overridden()).then(|| state_file_name(&ipc::legacy_base_name()))
-}
-
-/// Whether the pre-rename server still listens. Probed at most once per process, so the choice
-/// cannot flip while this server runs.
-fn legacy_socket_live() -> bool {
-    static LIVE: OnceLock<bool> = OnceLock::new();
-    *LIVE.get_or_init(|| ipc::endpoint_is_live(&ipc::legacy_base_name()))
-}
-
 /// Marker written when a server takes a file as its state.
+#[cfg(test)]
 const SELECTED: &str = ".crew-selected";
 /// Marker written when a server leaves a live older server's file alone.
+#[cfg(test)]
 const DEFERRED: &str = ".crew-deferred";
 
 /// One candidate of the state chain, with what is on disk for it.
 #[derive(Debug)]
+#[cfg(test)]
 struct Step {
     path: PathBuf,
     exists: bool,
@@ -111,6 +90,7 @@ struct Step {
     from_legacy_socket: bool,
 }
 
+#[cfg(test)]
 impl Step {
     fn read(path: PathBuf, from_legacy_socket: bool) -> Self {
         Self {
@@ -137,6 +117,7 @@ impl Step {
 
 /// What the legacy chain decides for one selection.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(test)]
 enum Choice {
     /// Take this existing file in place.
     Use(PathBuf),
@@ -148,6 +129,7 @@ enum Choice {
 
 /// Outcome of selecting the state for this server.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(test)]
 enum Selection {
     /// This file is the state: loaded, autosaved, saved on shutdown and cleared.
     State(PathBuf),
@@ -155,6 +137,7 @@ enum Selection {
     Deferred,
 }
 
+#[cfg(test)]
 impl Selection {
     /// The one file this server may read and write. A deferred selection has none, so nothing is
     /// loaded, autosaved, saved on shutdown or cleared until the next start.
@@ -172,6 +155,7 @@ impl Selection {
 /// first existing file is chosen. Before the chosen file, a candidate that was used and is now
 /// gone ends the walk (`Fresh`), so a later candidate never comes back. A live older server keeps
 /// an unselected legacy-socket file (`Defer`); a selected file is never deferred.
+#[cfg(test)]
 fn choose_legacy(steps: &[Step], legacy_live: bool) -> Choice {
     let chosen = steps
         .iter()
@@ -196,6 +180,7 @@ fn choose_legacy(steps: &[Step], legacy_live: bool) -> Choice {
 
 /// Candidates in priority order. The legacy-socket pair comes first and is present only for the
 /// default socket; `tmuxlike/<file>` is the directory fallback.
+#[cfg(test)]
 fn legacy_steps(base: &Path, file: &str, legacy: Option<&str>) -> Vec<Step> {
     let mut steps = Vec::with_capacity(3);
     if let Some(legacy) = legacy {
@@ -208,6 +193,7 @@ fn legacy_steps(base: &Path, file: &str, legacy: Option<&str>) -> Vec<Step> {
 
 /// The legacy decision for one selection: `None` once the new file has been used, otherwise the
 /// chain's choice. `legacy_live` is asked only when an unselected legacy-socket file exists.
+#[cfg(test)]
 fn legacy_choice(
     base: &Path,
     file: &str,
@@ -231,6 +217,7 @@ fn legacy_choice(
 /// Until the new file has been used, an existing legacy file is taken in place (see
 /// `choose_legacy`). `legacy_live` is asked only when an unselected legacy-socket file exists.
 /// A deferred result writes only its `.crew-deferred` marker, never state data.
+#[cfg(test)]
 fn default_state_path(
     base: &Path,
     file: &str,
@@ -256,24 +243,8 @@ fn default_state_path(
     }
 }
 
-/// Whether this process's state selection defers to a live older server: the default socket is
-/// in use, an unselected legacy-socket file exists, and the older endpoint is live. The CLI asks
-/// this before it starts a server, so the warning appears only when deferral will happen.
-pub(crate) fn legacy_deferral_expected() -> bool {
-    let Some(legacy) = legacy_state_file_name() else {
-        return false;
-    };
-    let Some(dir) = dirs::data_local_dir() else {
-        return false;
-    };
-    let file = state_file_name(&ipc::base_name());
-    matches!(
-        legacy_choice(&dir, &file, Some(&legacy), &legacy_socket_live),
-        Some(Choice::Defer(_))
-    )
-}
-
 /// Create an empty marker next to `path`, unless it already exists.
+#[cfg(test)]
 fn mark(path: &Path, suffix: &str) -> io::Result<()> {
     let marker = with_suffix(path, suffix);
     if marker.exists() {
@@ -294,6 +265,7 @@ fn mark(path: &Path, suffix: &str) -> io::Result<()> {
 }
 
 /// Keep only `[A-Za-z0-9._-]`; every other char becomes `_`.
+#[cfg(test)]
 fn sanitize_file_part(s: &str) -> String {
     s.chars()
         .map(|c| {

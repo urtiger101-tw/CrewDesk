@@ -1,0 +1,5 @@
+# p3 AGY fixture review
+
+Non-author lead reviewed data-only output and returned F1/F2/F3 via03 CRL. Final17cases/19smallfiles cover Claude/Codex/OpenCode profiles and boundedresource recipes. Parse entries PendingValidation; eligible fake activations explicitly require verified cwd/nativeexe/compatibleprofile; malformedfileszero launch; L2 missingcwdzero launch; devv2profiledoesnotclaimstock1.19compatibility. Executable and args are separate; fullargvdisplay explicitlyincludesargv0. File existence, relative-path boundary, total<=100KiB and exactcopyhashes inspected. NoSQL/database/Cargo/parser/resume runtime tests were run in this review. Source fixtures remain synthetic, generated data only; no realstore/transcript was read. Independent per-filehashes in fixtures-manifest.json.
+
+This accepts fixture DATA for upcoming indexer tests, not passing implementation or SQLite compatibility. No actualindexer exists yet. Rootownsconsumerintegration; authorAGYdidnotselfapprove. Authorworktreepreservedforrecovery.

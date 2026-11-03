@@ -1,0 +1,2 @@
+{"type":"user","sessionId":"00000000-0000-4000-8000-000000000003","cwd":"C:\\fixture\\cjk-project","timestamp":"2026-01-01T12:20:00Z","message":{"role":"user","content":"修復 CrewDesk 側邊欄渲染 bug (PR #148)"}}
+{"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000003","timestamp":"2026-01-01T12:20:05Z","message":{"role":"assistant","content":"收到，開始分析側邊欄渲染問題。"}}

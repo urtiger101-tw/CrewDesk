@@ -1,0 +1,2 @@
+{"type":"user","sessionId":"00000000-0000-4000-8000-000000000002","cwd":"C:\\fixture\\prompt-project","timestamp":"2026-01-01T12:10:00Z","message":{"role":"user","content":"Explore session index implementation"}}
+{"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000002","timestamp":"2026-01-01T12:10:05Z","message":{"role":"assistant","content":"Understood, beginning exploration."}}

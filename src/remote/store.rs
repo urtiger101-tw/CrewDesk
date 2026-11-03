@@ -50,10 +50,7 @@ impl Machine {
             bail!("remote binary must be a command name or absolute POSIX path");
         }
         if let Some(socket) = &self.socket {
-            validate_text(socket, 160, "remote socket")?;
-            if socket.contains(['/', '\\']) {
-                bail!("remote socket must be a socket name, not a path");
-            }
+            crate::ipc::validate_base_name(socket)?;
         }
         if self.ssh_config.as_ref().is_some_and(|p| !p.is_absolute()) {
             bail!("SSH config path must be absolute");
@@ -152,19 +149,7 @@ impl Catalog {
 }
 
 pub fn path() -> Result<PathBuf> {
-    if let Some(path) = crate::brand::env_os("MACHINES") {
-        if path.is_empty() {
-            bail!("CREW_MACHINES cannot be empty");
-        }
-        return Ok(PathBuf::from(path));
-    }
-    // A custom config gets an adjacent catalog, keeping test and project configs isolated.
-    let config =
-        crate::config::config_path().context("cannot determine Crew configuration directory")?;
-    Ok(config
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("machines.json"))
+    Ok(crate::brand::paths()?.machines.clone())
 }
 
 pub fn load(path: &Path) -> Result<Catalog> {

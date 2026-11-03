@@ -213,12 +213,6 @@ fn register(
             }
             let mut command = process::plugin_command(&prepared.root, &build.command[0]);
             command.args(&build.command[1..]);
-            for (key, _) in std::env::vars_os() {
-                let name = key.to_string_lossy();
-                if name == "CREW" || name.starts_with("CREW_") {
-                    command.env_remove(key);
-                }
-            }
             let output = process::capture(command, Duration::from_secs(120), 64 * 1024)?;
             let log = home.join("build-logs").join(format!(
                 "{}-{}-{index}.json",

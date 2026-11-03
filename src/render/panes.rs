@@ -142,7 +142,12 @@ fn draw_host_lost(g: &mut Grid, cx: &Ctx, r: &Rect, lost: &crate::server::host::
     let theme = &cx.theme;
     let attrs = if theme.mono { INVERSE } else { BOLD };
     let close_key = format!("{} x", cx.st.cfg.prefix_name());
-    let lines = host_lost_lines(cx.lang, &lost.survivors, &close_key);
+    let survivors = lost
+        .survivors
+        .iter()
+        .map(|process| (process.identity.pid, process.executable.clone()))
+        .collect::<Vec<_>>();
+    let lines = host_lost_lines(cx.lang, &survivors, &close_key);
     for (i, line) in lines.iter().enumerate() {
         let y = r.y + i as u16;
         if y >= r.y + r.h || y >= cx.h {

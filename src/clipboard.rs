@@ -45,10 +45,7 @@ pub(crate) fn read_image() -> Result<Option<PathBuf>> {
     if !has_png && !has_bitmap {
         return Ok(None);
     }
-    let directory = dirs::data_local_dir()
-        .ok_or_else(|| anyhow!("local data directory is unavailable"))?
-        .join("crew")
-        .join("clipboard");
+    let directory = crate::brand::paths()?.clipboard.clone();
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
@@ -105,12 +102,13 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $image = [System.Windows.Forms.Clipboard]::GetImage()
 if ($null -eq $image) { exit 3 }
-$file = $env:CREW_CLIPBOARD_FILE
+$file = $env:CREWDESK_CLIPBOARD_FILE
 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file)) | Out-Null
 $image.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
 $image.Dispose()
 "#;
-    let output = std::process::Command::new(powershell)
+    let mut command = std::process::Command::new(powershell);
+    command
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -119,11 +117,13 @@ $image.Dispose()
             "-Command",
             script,
         ])
-        .env("CREW_CLIPBOARD_FILE", &path)
+        .env("CREWDESK_CLIPBOARD_FILE", &path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    crate::brand::configure_child(&mut command)?;
+    let output = command
         .output()
         .context("read clipboard image with Windows PowerShell")?;
     match output.status.code() {

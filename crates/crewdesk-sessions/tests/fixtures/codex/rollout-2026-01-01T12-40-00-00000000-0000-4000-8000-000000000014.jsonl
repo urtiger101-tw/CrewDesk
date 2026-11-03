@@ -1,0 +1,2 @@
+{"timestamp":"2026-01-01T12:40:00Z","type":"session_meta","payload":{"id":"00000000-0000-4000-8000-000000000014","session_id":"00000000-0000-4000-8000-000000000014","timestamp":"2026-01-01T12:40:00Z","cwd":"C:\\fixture\\codex-secret","originator":"test","cli_version":"0.166.0","source":"cli"}}
+{"timestamp":"2026-01-01T12:40:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Connect to staging api_key=synthetic_secret_token_12345 now"}]}}

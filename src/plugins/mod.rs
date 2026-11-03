@@ -17,20 +17,20 @@ use std::process::Command;
 use std::time::Duration;
 
 const HELP: &str = r#"Crew plugin marketplace and explicit actions
-  crew plugin marketplace list [--json]
-  crew plugin marketplace search [QUERY] [--online] [--json]
-  crew plugin marketplace show ID [--json]
-  crew plugin inspect SOURCE|PATH [--ref REV] [--json]
-  crew plugin install ID|owner/repo[/subdir] [--ref REV] [--yes] [--disabled]
-  crew plugin agentcmd install [--source PATH] [--offline] [--yes]
-  crew plugin link PATH [--yes] [--disabled]
-  crew plugin update [ID|owner/repo[/subdir]] [--yes]
-  crew plugin list [--json]
-  crew plugin enable|disable|unlink|uninstall ID
-  crew plugin config-dir|state-dir ID
-  crew plugin action list [--plugin ID] [--json]
-  crew plugin action invoke ACTION [--plugin ID] [--timeout-ms N]
-  crew plugin log list [--plugin ID] [--limit N] [--json]
+  crewdesk-cli plugin marketplace list [--json]
+  crewdesk-cli plugin marketplace search [QUERY] [--online] [--json]
+  crewdesk-cli plugin marketplace show ID [--json]
+  crewdesk-cli plugin inspect SOURCE|PATH [--ref REV] [--json]
+  crewdesk-cli plugin install ID|owner/repo[/subdir] [--ref REV] [--yes] [--disabled]
+  crewdesk-cli plugin agentcmd install [--source PATH] [--offline] [--yes]
+  crewdesk-cli plugin link PATH [--yes] [--disabled]
+  crewdesk-cli plugin update [ID|owner/repo[/subdir]] [--yes]
+  crewdesk-cli plugin list [--json]
+  crewdesk-cli plugin enable|disable|unlink|uninstall ID
+  crewdesk-cli plugin config-dir|state-dir ID
+  crewdesk-cli plugin action list [--plugin ID] [--json]
+  crewdesk-cli plugin action invoke ACTION [--plugin ID] [--timeout-ms N]
+  crewdesk-cli plugin log list [--plugin ID] [--limit N] [--json]
 
 The bundled marketplace works offline. --online additionally searches public GitHub
 repositories tagged crew-plugin, using curl with HTTPS verification. A search result
@@ -41,7 +41,7 @@ sandbox. Link does not build; install builds only after approval. No action runs
 install, enable or server startup. Uninstall retains files, config, state and logs.
 Manifests are crew-plugin.toml with min_crew_version; Herdr manifests are not accepted.
 Actions expand whole argv tokens {crew} and {cwd}; no shell expansion is performed.
-Use CREW_PLUGIN_HOME to isolate the registry and all plugin files.
+Use CREWDESK_PLUGIN_HOME to isolate the registry and all plugin files.
 agentcmd installs one initially disabled plugin per command from the pinned source.
 --source PATH accepts a local Git repository containing the pinned commit; --offline
 requires --source and builds from Cargo's local cache. Reinstall with the same command;
@@ -102,7 +102,7 @@ fn parse(args: &[String], allowed_values: &[&str], allowed_flags: &[&str]) -> Re
 fn count(args: &Args, min: usize, max: usize) -> Result<()> {
     ensure!(
         (min..=max).contains(&args.positional.len()),
-        "expected {min}..{max} positional arguments; use crew plugin --help"
+        "expected {min}..{max} positional arguments; use crewdesk-cli plugin --help"
     );
     Ok(())
 }
@@ -171,7 +171,7 @@ fn marketplace(args: &[String]) -> Result<()> {
         );
     }
     println!(
-        "{} result(s). Inspect before installing: crew plugin inspect SOURCE",
+        "{} result(s). Inspect before installing: crewdesk-cli plugin inspect SOURCE",
         entries.len()
     );
     Ok(())
@@ -357,7 +357,7 @@ fn invoke(home: &Path, name: &str, filter: Option<&str>, timeout: u64) -> Result
         manifest::compatible(&action.platforms, &manifest.platforms),
         "action is not compatible with this platform"
     );
-    let executable = std::env::current_exe()?;
+    let executable = crate::brand::cli_executable()?;
     let cwd = std::env::current_dir()?;
     let (config, state) = store::user_dirs(home, &id)?;
     let command: Vec<String> = action
@@ -373,13 +373,16 @@ fn invoke(home: &Path, name: &str, filter: Option<&str>, timeout: u64) -> Result
     let mut child = process::plugin_command(&entry.root, &command[0]);
     child
         .args(&command[1..])
-        .env("CREW_BIN_PATH", &executable)
-        .env("CREW_PLUGIN_ID", &id)
-        .env("CREW_PLUGIN_ROOT", &entry.root)
-        .env("CREW_PLUGIN_CONFIG_DIR", &config)
-        .env("CREW_PLUGIN_STATE_DIR", &state)
-        .env("CREW_PLUGIN_ACTION_ID", &action.id)
-        .env("CREW_PLUGIN_CONTEXT_JSON", serde_json::to_string(&context)?);
+        .env("CREWDESK_BIN_PATH", &executable)
+        .env("CREWDESK_PLUGIN_ID", &id)
+        .env("CREWDESK_PLUGIN_ROOT", &entry.root)
+        .env("CREWDESK_PLUGIN_CONFIG_DIR", &config)
+        .env("CREWDESK_PLUGIN_STATE_DIR", &state)
+        .env("CREWDESK_PLUGIN_ACTION_ID", &action.id)
+        .env(
+            "CREWDESK_PLUGIN_CONTEXT_JSON",
+            serde_json::to_string(&context)?,
+        );
     let started = store::stamp();
     let captured = process::capture(child, Duration::from_millis(timeout), 64 * 1024);
     let (output, success) = match captured {
@@ -576,7 +579,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             count(&a, 0, 0)?;
             json!({"logs":logs(&home,a.values.get("--plugin").map(String::as_str),number(&a,"--limit",20,100)? as usize)?})
         }
-        _ => bail!("unknown plugin command: {verb}; use crew plugin --help"),
+        _ => bail!("unknown plugin command: {verb}; use crewdesk-cli plugin --help"),
     };
     emit(value)?;
     Ok(0)

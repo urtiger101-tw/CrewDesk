@@ -266,78 +266,116 @@ struct Process {
     pid: u32,
     parent: u32,
     executable: String,
+    identity: Option<crate::process_tree::Identity>,
 }
 
-/// `root` (if still running) and every running descendant of it, as (pid, executable),
-/// root first then by pid. A descendant whose parent already exited still counts: Windows
-/// keeps the parent id. Empty off Windows (a Unix PTY reaches EOF only when the session
-/// leader is gone) or when the process table cannot be read.
-///
-/// Also follows `known` processes seen in an earlier scan. When an
-/// intermediate process (say the shell) exits, its children keep a parent id that no longer
-/// resolves, so a walk from `root` alone would lose them. A known pid only counts while it
-/// still runs the same executable, so a reused pid is not adopted.
-pub(crate) fn live_tree_with(root: u32, known: &[(u32, String)]) -> Vec<(u32, String)> {
+/// A validated process from the pane tree. The full image path stays private.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Survivor {
+    pub(crate) identity: crate::process_tree::Identity,
+    pub(crate) executable: String,
+}
+
+pub(crate) fn live_tree_with(
+    root: Option<&crate::process_tree::Identity>,
+    known: &[Survivor],
+) -> Option<Vec<Survivor>> {
     #[cfg(windows)]
     {
-        windows_processes()
-            .map(|all| tree_from(root, known, &all))
-            .unwrap_or_default()
+        let (processes, _pinned) = windows_owned_processes()?;
+        tree_from(root?, known, &processes)
     }
     #[cfg(not(windows))]
     {
         let _ = (root, known);
-        Vec::new()
+        Some(Vec::new())
     }
 }
 
-/// A live root and candidate share a real Windows parent chain. None means the
-/// process table could not be read, so callers can retain their nesting guard.
+/// A live root and candidate share a real Windows parent chain.
 #[cfg(windows)]
 pub(crate) fn process_descends_from(root: u32, candidate: u32) -> Option<bool> {
-    let processes = windows_processes()?;
+    let root = crate::process_tree::capture(root)?;
+    let (processes, _pinned) = windows_owned_processes()?;
+    if !processes.iter().any(|p| p.identity.as_ref() == Some(&root)) {
+        return None;
+    }
     Some(
-        processes.iter().any(|process| process.pid == root)
-            && tree_from(root, &[], &processes)
-                .iter()
-                .any(|(pid, _)| *pid == candidate),
+        tree_from(&root, &[], &processes)?
+            .iter()
+            .any(|p| p.identity.pid == candidate),
     )
 }
 
-#[cfg(test)]
-fn tree_of(root: u32, processes: &[Process]) -> Vec<(u32, String)> {
-    tree_from(root, &[], processes)
-}
-
 #[cfg(any(windows, test))]
-fn tree_from(root: u32, known: &[(u32, String)], processes: &[Process]) -> Vec<(u32, String)> {
-    let mut members: Vec<u32> = vec![root];
-    for (pid, exe) in known {
-        let still_same = processes
+fn tree_from(
+    root: &crate::process_tree::Identity,
+    known: &[Survivor],
+    processes: &[Process],
+) -> Option<Vec<Survivor>> {
+    // The root's owned process handle is retained by the caller, including after exit.
+    // Its captured birth permits finding children whose root has already exited.
+    let mut members = Vec::new();
+    if processes
+        .iter()
+        .any(|p| p.pid == root.pid && p.identity.is_none())
+    {
+        return None;
+    }
+    if !processes
+        .iter()
+        .any(|p| p.pid == root.pid && p.identity.as_ref() != Some(root))
+    {
+        members.push(root.clone());
+    }
+    for survivor in known {
+        if processes
             .iter()
-            .any(|p| p.pid == *pid && p.executable.eq_ignore_ascii_case(exe));
-        if still_same && !members.contains(pid) {
-            members.push(*pid);
+            .any(|p| p.pid == survivor.identity.pid && p.identity.is_none())
+        {
+            return None;
+        }
+        if processes
+            .iter()
+            .any(|p| p.identity.as_ref() == Some(&survivor.identity))
+            && !members.contains(&survivor.identity)
+        {
+            members.push(survivor.identity.clone());
         }
     }
-    // breadth-first over parent links; bounded by the table size, so a pid cycle cannot loop
     let mut i = 0;
-    while i < members.len() && members.len() <= processes.len() {
-        let parent = members[i];
-        for p in processes {
-            if p.parent == parent && p.pid != parent && !members.contains(&p.pid) {
-                members.push(p.pid);
+    while i < members.len() && members.len() <= processes.len() + 1 {
+        let parent = &members[i].clone();
+        for process in processes {
+            if process.parent == parent.pid
+                && process.pid != parent.pid
+                && process.identity.is_none()
+            {
+                return None;
+            }
+            if let Some(identity) = &process.identity
+                && process.parent == parent.pid
+                && identity.pid != parent.pid
+                && identity.created >= parent.created
+                && !members.contains(identity)
+            {
+                members.push(identity.clone());
             }
         }
         i += 1;
     }
-    let mut out: Vec<(u32, String)> = processes
+    let mut out: Vec<_> = processes
         .iter()
-        .filter(|p| members.contains(&p.pid))
-        .map(|p| (p.pid, p.executable.clone()))
+        .filter_map(|p| {
+            let identity = p.identity.as_ref()?;
+            members.contains(identity).then(|| Survivor {
+                identity: identity.clone(),
+                executable: p.executable.clone(),
+            })
+        })
         .collect();
-    out.sort_by_key(|(pid, _)| (*pid != root, *pid));
-    out
+    out.sort_by_key(|p| (p.identity.pid != root.pid, p.identity.pid));
+    Some(out)
 }
 
 #[cfg(any(windows, test))]
@@ -381,6 +419,26 @@ fn select_descendant(root: u32, processes: &[Process]) -> Option<Detection> {
     })
 }
 
+/// Pin candidates before taking the parent snapshot. A reused PID can therefore never
+/// contribute an old PPID edge to a newly captured process object.
+#[cfg(windows)]
+fn windows_owned_processes() -> Option<(Vec<Process>, Vec<crate::process_tree::Handle>)> {
+    let candidates = windows_processes()?;
+    let mut identities = BTreeMap::new();
+    let mut pinned = Vec::new();
+    for process in candidates {
+        if let Some((identity, handle)) = crate::process_tree::pin(process.pid) {
+            identities.insert(process.pid, identity);
+            pinned.push(handle);
+        }
+    }
+    let mut fresh = windows_processes()?;
+    for process in &mut fresh {
+        process.identity = identities.remove(&process.pid);
+    }
+    Some((fresh, pinned))
+}
+
 #[cfg(windows)]
 fn windows_processes() -> Option<Vec<Process>> {
     use windows_sys::Win32::Foundation::{
@@ -420,6 +478,7 @@ fn windows_processes() -> Option<Vec<Process>> {
             pid: entry.th32ProcessID,
             parent: entry.th32ParentProcessID,
             executable: String::from_utf16(&entry.szExeFile[..len]).ok()?,
+            identity: None,
         });
         if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
             if unsafe { GetLastError() } != ERROR_NO_MORE_FILES {
@@ -476,6 +535,7 @@ mod tests {
             pid,
             parent,
             executable: exe.into(),
+            identity: Some(crate::process_tree::fixture(pid, pid as u64, exe)),
         };
         let mut tree = vec![
             process(1, 0, "powershell.exe"),
@@ -500,68 +560,50 @@ mod tests {
         );
     }
 
-    fn proc(pid: u32, parent: u32, exe: &str) -> Process {
-        Process {
+    #[test]
+    fn ownership_requires_birth_path_and_parent_age() {
+        let root = crate::process_tree::fixture(10, 100, "C:/owned/root.exe");
+        let known = Survivor {
+            identity: crate::process_tree::fixture(30, 150, "C:/owned/ping.exe"),
+            executable: "ping.exe".into(),
+        };
+        let process = |pid, parent, born: Option<u64>, path: &str| Process {
             pid,
             parent,
-            executable: exe.into(),
+            executable: path.rsplit('/').next().unwrap().into(),
+            identity: born.map(|created| crate::process_tree::fixture(pid, created, path)),
+        };
+        let cases = [
+            (vec![process(20, 10, Some(99), "C:/old/daemon.exe")], vec![]),
+            (vec![process(30, 4, Some(151), "C:/owned/ping.exe")], vec![]),
+            (vec![process(30, 4, Some(150), "C:/other/ping.exe")], vec![]),
+            (
+                vec![
+                    process(10, 1, Some(100), "C:/owned/root.exe"),
+                    process(11, 10, Some(110), "C:/owned/cmd.exe"),
+                ],
+                vec![10, 11],
+            ),
+            (
+                vec![process(50, 50, Some(200), "C:/owned/cycle.exe")],
+                vec![],
+            ),
+            (
+                vec![
+                    process(30, 99, Some(150), "C:/owned/ping.exe"),
+                    process(31, 30, Some(160), "C:/owned/child.exe"),
+                ],
+                vec![30, 31],
+            ),
+        ];
+        for (table, expected) in cases {
+            let found: Vec<_> = tree_from(&root, std::slice::from_ref(&known), &table)
+                .unwrap()
+                .iter()
+                .map(|p| p.identity.pid)
+                .collect();
+            assert_eq!(found, expected);
         }
-    }
-
-    #[test]
-    fn live_tree_keeps_orphaned_descendants_and_skips_strangers() {
-        // 10 = shell (already exited, so absent); 20 = codex started by it; 30 = codex child;
-        // 40 = unrelated; 50 = a pid-reuse cycle that must not hang the walk
-        let table = vec![
-            proc(20, 10, "codex.exe"),
-            proc(30, 20, "node.exe"),
-            proc(40, 1, "explorer.exe"),
-            proc(50, 50, "self-parent.exe"),
-        ];
-        assert_eq!(
-            tree_of(10, &table),
-            vec![(20, "codex.exe".to_string()), (30, "node.exe".to_string())]
-        );
-        assert_eq!(tree_of(99, &table), vec![]);
-        assert_eq!(
-            tree_of(50, &table),
-            vec![(50, "self-parent.exe".to_string())]
-        );
-    }
-
-    #[test]
-    fn known_grandchild_survives_after_helper_and_shell_exit() {
-        // 10 = helper, 20 = shell, 30 = ping: helper and shell exited, ping still runs with
-        // parent 20, which no longer resolves from root 10.
-        let known = vec![
-            (10, "crew.exe".to_string()),
-            (20, "powershell.exe".to_string()),
-            (30, "PING.EXE".to_string()),
-        ];
-        let table = vec![proc(30, 20, "PING.EXE"), proc(31, 30, "conhost.exe")];
-        assert_eq!(tree_of(10, &table), vec![]);
-        assert_eq!(
-            tree_from(10, &known, &table),
-            vec![
-                (30, "PING.EXE".to_string()),
-                (31, "conhost.exe".to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn reused_pid_with_another_executable_is_not_adopted() {
-        let known = vec![(30, "PING.EXE".to_string())];
-        let table = vec![proc(30, 4, "unrelated.exe")];
-        assert_eq!(tree_from(10, &known, &table), vec![]);
-    }
-
-    #[test]
-    fn live_tree_lists_a_running_root_first() {
-        let table = vec![proc(7, 5, "child.exe"), proc(5, 1, "shell.exe")];
-        assert_eq!(
-            tree_of(5, &table),
-            vec![(5, "shell.exe".to_string()), (7, "child.exe".to_string())]
-        );
+        assert!(tree_from(&root, &[], &[process(31, 10, None, "C:/owned/cmd.exe")]).is_none());
     }
 }

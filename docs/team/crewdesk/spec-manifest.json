@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "revision": "CD-SPEC-2",
+  "status": "REVIEW148_DELTA_FOLDED_W1_AUTHORIZED_SAFETY_FIRST",
+  "source_base": "a56b20d22ca88ed13ad1c8427b989092502dfa5a",
+  "review": "D:/Crew/docs/collab/claude-codex/log/148-claude.crl",
+  "created_at": "2026-11-03T11:50:09.5640249+08:00",
+  "toolchain": "1.96.1",
+  "files": [
+    {
+      "path": "docs/design/crewdesk-spec.md",
+      "sha256": "D151EFC1547728B7C7C2E5BFA589AE73D83771B0FB8370500EF06B7D153D679E",
+      "bytes": 22238
+    },
+    {
+      "path": "docs/design/inputs/architecture.md",
+      "sha256": "0FD5A6B264B14A70A85052D8A310E19D40A32AEDB38156D856B06BC60572DF53",
+      "bytes": 33823
+    },
+    {
+      "path": "docs/design/inputs/protocol-contract.md",
+      "sha256": "B1B52D71CEB198D67DCE6DD14A25E3D9D5CDE689F720E28EE78457A6E1B4C7D4",
+      "bytes": 19307
+    },
+    {
+      "path": "docs/design/inputs/ux.md",
+      "sha256": "7BE2BBB1B49E21EEFD025FE5EEA14A9FE328DCC1C1F64EFB31CD3685B8AA1C02",
+      "bytes": 10245
+    },
+    {
+      "path": "docs/design/inputs/session-index-contract.md",
+      "sha256": "0E2AD8A1913997081CA0FDC9085BC87F339A50F6A5F94ADDCCA1460C4550BED8",
+      "bytes": 21153
+    },
+    {
+      "path": "docs/design/inputs/ui.md",
+      "sha256": "AF96A737ED61DAC3369B58398492B1B830D43E825893192560E0DE12BA8495CD",
+      "bytes": 30778
+    },
+    {
+      "path": "docs/design/inputs/tokens.json",
+      "sha256": "C555EC5F88238AB2AE4B9CB2F371DF864C1DCD58065E2DEB68316CF28D19B976",
+      "bytes": 9221
+    },
+    {
+      "path": "docs/design/inputs/crewdesk-wireframe.svg",
+      "sha256": "3DD1504167A86C9792E48556D0D0AB8C45D8BB423A832C81DFDF77795E3A3C42",
+      "bytes": 12014
+    },
+    {
+      "path": "docs/team/crewdesk/brief.md",
+      "sha256": "7A884AE09CCF58CCBDABC2B5DFD9642C69030FB3F22C7AA880CE699B22DD6032",
+      "bytes": 6813
+    },
+    {
+      "path": "docs/team/crewdesk/dispatch-plan.md",
+      "sha256": "04CDBE7F73EA1DBAB90762FCF68F92188F0549D0AACE5B71502BE285E9BD5D3F",
+      "bytes": 7388
+    },
+    {
+      "path": "docs/team/crewdesk/baseline.md",
+      "sha256": "60382197A4CC3FFF05E5CB665D1E1A72921314C97D98B7758157DC7383CCEB84",
+      "bytes": 5328
+    },
+    {
+      "path": "docs/team/crewdesk/dropped-files.md",
+      "sha256": "E6B638AF61F1BFD1281D66A0AC60D5F114E12F1F3CA9B3744A550AD868DA1212",
+      "bytes": 6114
+    },
+    {
+      "path": "docs/team/crewdesk/reviews/148-delta.md",
+      "sha256": "1E2E62CFC9CE65878F9A5AC38EE28B7BA7E80F45022BA9BEF3F8A98122FE9C94",
+      "bytes": 5069
+    },
+    {
+      "path": "docs/team/crewdesk/audits/a56-rust-tests.md",
+      "sha256": "E39318AD3794955690CD96A3EB0457BA9B6E6B1104346742268C55D7B9C63FF7",
+      "bytes": 16135
+    },
+    {
+      "path": "docs/team/crewdesk/audits/a56-smokes.md",
+      "sha256": "A3B0F3959DC63EA6458FCB23B3B8E9EACF544FAC412C251C86A3EC921420F18C",
+      "bytes": 7964
+    },
+    {
+      "path": "docs/team/crewdesk/workers/01-codex-opencode.crl",
+      "sha256": "4BD7AC6F43E6DE544649671B628F8DA7A8FA90E392B930AE7139639D1309E33C",
+      "bytes": 3437
+    },
+    {
+      "path": "docs/team/crewdesk/workers/02-codex-agy.crl",
+      "sha256": "1020E5C51DD53E3EA18F4C803C40594E48101A36F24A6597674411087416A12D",
+      "bytes": 1840
+    }
+  ],
+  "previous_manifest_sha256": "F9AF5FA66FF74E1EC44A3953CE487C2AFF6A1D4F1983A5763ADE5819A4A6FE37",
+  "previous_archive": "target/crewdesk-evidence/spec-r1-frozen",
+  "safety_runtime_acceptance": "NOT_RUN",
+  "incident_cause": "UNPROVEN",
+  "push": "NOT_RUN"
+}

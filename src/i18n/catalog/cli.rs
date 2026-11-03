@@ -8,54 +8,54 @@ use super::super::Entry;
 pub const ENTRIES: &[Entry] = &[
     (
         "cli.help",
-        r#"crew - a cross-platform terminal multiplexer
+        r#"crewdesk-cli - a cross-platform terminal multiplexer
 
 USAGE:
-  crew                       attach to the last session, or create one
-  crew new [-d] [-s NAME]    create a new session and attach (-d: in background)
-  crew attach [-t NAME]      attach to an existing session (alias: a)
-  crew ls                    list sessions
-  crew kill-session -t NAME  kill a session
-  crew kill-server           kill the server and all sessions
-  crew keys                  show default key bindings
-  crew capture-pane -p [-t S] print the active pane of a session
-  crew send-keys [-t S] KEYS  type text / keys (Enter, C-c, ...) into it
-  crew source-file [PATH]    reload config in the running server
-  crew split-window [-h] [--command COMMAND]  split the active pane (-h: left/right)
-  crew <command> [args]      run any server command, e.g. `crew set mouse off`
+  crewdesk-cli                       attach to the last session, or create one
+  crewdesk-cli new [-d] [-s NAME]    create a new session and attach (-d: in background)
+  crewdesk-cli attach [-t NAME]      attach to an existing session (alias: a)
+  crewdesk-cli ls                    list sessions
+  crewdesk-cli kill-session -t NAME  kill a session
+  crewdesk-cli kill-server           kill the server and all sessions
+  crewdesk-cli keys                  show default key bindings
+  crewdesk-cli capture-pane -p [-t S] print the active pane of a session
+  crewdesk-cli send-keys [-t S] KEYS  type text / keys (Enter, C-c, ...) into it
+  crewdesk-cli source-file [PATH]    reload config in the running server
+  crewdesk-cli split-window [-h] [--command COMMAND]  split the active pane (-h: left/right)
+  crewdesk-cli <command> [args]      run any server command, e.g. `crewdesk-cli set mouse off`
 
 Use --help for command help; -h also shows help except for split-window/splitw.
 
-AUTOMATION (herdr-style, JSON output; see `crew pane --help`):
-  crew pane list|get|split|read|send-text|send-keys|run|submit|wait-output|...
-  crew agent list|get|read|prompt|wait|rename|focus|send-keys
-  crew session list   crew api snapshot   crew server [stop]
+AUTOMATION (herdr-style, JSON output; see `crewdesk-cli pane --help`):
+  crewdesk-cli pane list|get|split|read|send-text|send-keys|run|submit|wait-output|...
+  crewdesk-cli agent list|get|read|prompt|wait|rename|focus|send-keys
+  crewdesk-cli session list   crewdesk-cli api snapshot   crewdesk-cli server [stop]
 
-Config: $CREW_CONFIG or <config_dir>/crew/config.toml"#,
-        r#"crew - 跨平台終端多工器
+Config: $CREWDESK_CONFIG or <roaming-data>/crewdesk/config.toml"#,
+        r#"crewdesk-cli - 跨平台終端多工器
 
 用法 USAGE:
-  crew                       連線到最近的工作階段，若無則建立一個
-  crew new [-d] [-s NAME]    建立新工作階段並連線（-d：在背景建立）
-  crew attach [-t NAME]      連線到既有的工作階段（別名 alias：a）
-  crew ls                    列出工作階段
-  crew kill-session -t NAME  關閉一個工作階段
-  crew kill-server           關閉伺服器與所有工作階段
-  crew keys                  顯示預設按鍵
-  crew capture-pane -p [-t S] 印出工作階段的使用中窗格
-  crew send-keys [-t S] KEYS  將文字或按鍵（Enter、C-c 等）輸入到窗格
-  crew source-file [PATH]    在執行中的伺服器重新載入設定
-  crew split-window [-h] [--command COMMAND]  分割使用中窗格（-h：左右分割）
-  crew <command> [args]      執行任何伺服器指令，例如 `crew set mouse off`
+  crewdesk-cli                       連線到最近的工作階段，若無則建立一個
+  crewdesk-cli new [-d] [-s NAME]    建立新工作階段並連線（-d：在背景建立）
+  crewdesk-cli attach [-t NAME]      連線到既有的工作階段（別名 alias：a）
+  crewdesk-cli ls                    列出工作階段
+  crewdesk-cli kill-session -t NAME  關閉一個工作階段
+  crewdesk-cli kill-server           關閉伺服器與所有工作階段
+  crewdesk-cli keys                  顯示預設按鍵
+  crewdesk-cli capture-pane -p [-t S] 印出工作階段的使用中窗格
+  crewdesk-cli send-keys [-t S] KEYS  將文字或按鍵（Enter、C-c 等）輸入到窗格
+  crewdesk-cli source-file [PATH]    在執行中的伺服器重新載入設定
+  crewdesk-cli split-window [-h] [--command COMMAND]  分割使用中窗格（-h：左右分割）
+  crewdesk-cli <command> [args]      執行任何伺服器指令，例如 `crewdesk-cli set mouse off`
 
 使用 --help 查看指令說明；除 split-window/splitw 外，-h 也會顯示說明。
 
-自動化 AUTOMATION（herdr 風格，JSON 輸出；見 `crew pane --help`）：
-  crew pane list|get|split|read|send-text|send-keys|run|submit|wait-output|...
-  crew agent list|get|read|prompt|wait|rename|focus|send-keys
-  crew session list   crew api snapshot   crew server [stop]
+自動化 AUTOMATION（herdr 風格，JSON 輸出；見 `crewdesk-cli pane --help`）：
+  crewdesk-cli pane list|get|split|read|send-text|send-keys|run|submit|wait-output|...
+  crewdesk-cli agent list|get|read|prompt|wait|rename|focus|send-keys
+  crewdesk-cli session list   crewdesk-cli api snapshot   crewdesk-cli server [stop]
 
-設定檔 Config：$CREW_CONFIG，或 <config_dir>/crew/config.toml"#,
+設定檔 Config：$CREWDESK_CONFIG，或 <roaming-data>/crewdesk/config.toml"#,
     ),
     (
         "cli.keys",
@@ -117,11 +117,11 @@ Custom bindings: [bind] in config.toml, or `bind-key KEY COMMAND` at the : promp
     ),
     (
         "cli.api_help",
-        r#"crew pane|agent|api|session|server  (herdr-style JSON automation)
+        r#"crewdesk-cli pane|agent|api|session|server  (herdr-style JSON automation)
 
 Pane ids: p<N> (tmux-style %<N> also accepted). Pane TARGET is one of:
-  <id>  |  --pane ID  |  --current   (--current = $CREW_PANE_ID inside a pane)
-Omitted pane targets use the caller's pane ($CREW_PANE_ID) when set, else the focused
+  <id>  |  --pane ID  |  --current   (--current = $CREWDESK_PANE_ID inside a pane)
+Omitted pane targets use the caller's pane ($CREWDESK_PANE_ID) when set, else the focused
 pane of the most recently used session.
 Output: success prints {"result": ...} on stdout, exit 0; text replies print raw.
 Errors print {"error":{"code","message"}} on stderr, exit 1. Usage errors exit 2.
@@ -163,11 +163,11 @@ agent rename <target> <name>  |  agent rename <target> --clear
 <target> = pane id or agent name [a-z][a-z0-9_-]{0,31} (a name may not look like a pane id, e.g. p1).
 --until S: idle|working|blocked|done|unknown; repeatable (default: idle, done, blocked).
 --timeout MS: milliseconds; omitted = wait without limit."#,
-        r#"crew pane|agent|api|session|server  （herdr 風格 JSON 自動化）
+        r#"crewdesk-cli pane|agent|api|session|server  （herdr 風格 JSON 自動化）
 
 窗格 ID：p<N>（也接受 tmux 風格的 %<N>）。窗格目標 TARGET 為下列其一：
-  <id>  |  --pane ID  |  --current   （--current 指窗格內的 $CREW_PANE_ID）
-省略窗格目標時，使用呼叫者的窗格（若已設定 $CREW_PANE_ID），否則使用最近使用之工作階段的焦點窗格。
+  <id>  |  --pane ID  |  --current   （--current 指窗格內的 $CREWDESK_PANE_ID）
+省略窗格目標時，使用呼叫者的窗格（若已設定 $CREWDESK_PANE_ID），否則使用最近使用之工作階段的焦點窗格。
 輸出：成功時在 stdout 印出 {"result": ...} 並以 0 結束；文字回覆則原樣輸出。
 錯誤時在 stderr 印出 {"error":{"code","message"}} 並以 1 結束。用法錯誤以 2 結束。
 文字若以 '-' 開頭，前面加 --。值若以 '--' 開頭，請用 --opt=value。
@@ -221,13 +221,8 @@ agent rename <target> <name>  |  agent rename <target> --clear
     ),
     (
         "cli.err.nested",
-        "sessions should be nested with care, unset $CREW to force",
-        "工作階段不宜巢狀使用，請先取消設定 $CREW 以強制執行",
-    ),
-    (
-        "cli.warn.legacy_live",
-        "warning: an older Crew/tmuxlike server is still running on {socket}. This crew server will not load or save this session's layout until that server is stopped AND crew is restarted. Stop the old server with `crew server stop` run from that version, or from this build with CREW_SOCKET={socket} set. Never use kill-server on it: that deletes its saved layout. Then unset CREW_SOCKET and restart with `crew kill-server` and `crew`.",
-        "警告：仍有舊版 Crew/tmuxlike 伺服器在 {socket} 上執行。在該伺服器停止且本 crew 重新啟動之前，本工作階段的版面配置不會被載入或儲存。請用該版本的 `crew server stop` 停止舊伺服器，或於本版本設定 CREW_SOCKET={socket} 後執行 `crew server stop`；切勿對它使用 kill-server，那會刪除其已儲存的版面配置。之後先取消設定 CREW_SOCKET，再執行 `crew kill-server` 並重新啟動 crew。",
+        "sessions should be nested with care, unset $CREWDESK to force",
+        "工作階段不宜巢狀使用，請先取消設定 $CREWDESK 以強制執行",
     ),
     (
         "cli.exit.detached",

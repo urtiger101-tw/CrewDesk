@@ -1,0 +1,1 @@
+{"type":"user","sessionId":"00000000-0000-4000-8000-000000000007","cwd":"C:\\fixture\\deleted-project-cwd","timestamp":"2026-01-01T13:00:00Z","message":{"role":"user","content":"Session whose project directory was deleted before resume activation"}}

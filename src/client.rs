@@ -8,7 +8,7 @@ use std::io::Write;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// Language of client-side text (CLI help, connection and exit messages): `CREW_LANG`
+/// Language of client-side text (CLI help, connection and exit messages): `CREWDESK_LANG`
 /// (`en` | `zh-TW`) when set, otherwise the detected locale. The attached TUI keeps using the
 /// `lang` config option through each client's detected locale.
 pub fn lang() -> Lang {
@@ -47,7 +47,7 @@ fn exit_text(lang: Lang, reason: &str) -> String {
 }
 
 fn spawn_server() -> Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = crate::brand::cli_executable()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("__server")
         .stdin(std::process::Stdio::null())
@@ -84,21 +84,9 @@ fn spawn_server() -> Result<()> {
             });
         }
     }
+    crate::brand::configure_child(&mut cmd)?;
     cmd.spawn()?;
     Ok(())
-}
-
-/// Warn once, right before a new server starts, when that server will defer to a live older
-/// server: its layout is not loaded or saved until the older server stops and crew restarts.
-fn warn_if_legacy_server_live(lang: Lang) {
-    if ipc::socket_overridden() || !crate::persist::legacy_deferral_expected() {
-        return;
-    }
-    let legacy = ipc::legacy_base_name();
-    eprintln!(
-        "{}",
-        trf(lang, "cli.warn.legacy_live", &[("socket", &legacy)])
-    );
 }
 
 /// `lang` translates the connection errors. The JSON API passes `Lang::En` (its messages stay
@@ -114,7 +102,6 @@ pub fn connect(start: bool, lang: Lang) -> Result<Stream> {
             Err(failure.into())
         }
         Err(_) => {
-            warn_if_legacy_server_live(lang);
             spawn_server()?;
             let t = Instant::now();
             loop {

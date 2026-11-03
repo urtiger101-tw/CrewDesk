@@ -1,5 +1,7 @@
 #![cfg(windows)]
 
+mod common;
+
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -11,6 +13,7 @@ struct ProbeFile(PathBuf);
 impl Drop for ProbeFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(self.0.with_extension("home"));
     }
 }
 
@@ -108,13 +111,18 @@ fn bootstrap_preserves_shell_commands_and_child_console_encoding() {
                 }
             }
         });
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_crew"));
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_crewdesk-cli"));
         command.arg("__pane_utf8");
         command.arg(shell);
         for arg in args {
             command.arg(arg);
         }
-        command.env("CREW_PANE_ID", "p1");
+        command.env("CREWDESK_PANE_ID", "p1");
+        command.env("CREWDESK_HOME", probe.0.with_extension("home"));
+        command.env(
+            "CREWDESK_SOCKET",
+            format!("crewdesk-bootstrap-{}.sock", std::process::id()),
+        );
         command.env("P3_TEST_VALUE", "retained");
         let mut child = pair.slave.spawn_command(command).unwrap();
         eprintln!("testing {shell}, bootstrap pid {:?}", child.process_id());
@@ -154,6 +162,7 @@ fn bootstrap_preserves_shell_commands_and_child_console_encoding() {
 }
 
 struct IsolatedServer {
+    root: PathBuf,
     socket: String,
     state: PathBuf,
     config: PathBuf,
@@ -170,21 +179,30 @@ impl IsolatedServer {
                 .unwrap()
                 .as_nanos()
         );
+        let root = std::env::temp_dir().join(format!("crewdesk-p3-{suffix}"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("config.toml"),
+            "shell = 'powershell.exe -NoLogo -NoProfile'\n",
+        )
+        .unwrap();
         Self {
-            socket: format!("codex-p3-test-{suffix}.sock"),
-            state: std::env::temp_dir().join(format!("codex-p3-{suffix}.json")),
-            config: std::env::temp_dir().join(format!("codex-p3-{suffix}.toml")),
+            socket: format!("crewdesk-p3-test-{suffix}.sock"),
+            state: root.join("state.json"),
+            config: root.join("config.toml"),
+            root,
             running: true,
         }
     }
 
     fn command(&self) -> std::process::Command {
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_crew"));
+        let mut command = common::command(&self.root);
         command
-            .env("CREW_SOCKET", &self.socket)
-            .env("CREW_STATE", &self.state)
-            .env("CREW_CONFIG", &self.config)
-            .env_remove("CREW_PANE_ID");
+            .env("CREWDESK_HOME", &self.root)
+            .env("CREWDESK_SOCKET", &self.socket)
+            .env("CREWDESK_STATE", &self.state)
+            .env("CREWDESK_CONFIG", &self.config)
+            .env_remove("CREWDESK_PANE_ID");
         command
     }
 
@@ -218,6 +236,7 @@ impl Drop for IsolatedServer {
         }
         let _ = std::fs::remove_file(&self.state);
         let _ = std::fs::remove_file(&self.config);
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -328,12 +347,13 @@ fn isolated_server_default_and_startup_commands_use_utf8() {
 
 #[test]
 fn bootstrap_rejects_use_outside_a_pane() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_crew"))
-        .env_remove("CREW_PANE_ID")
+    let probe = write_probe();
+    let output = common::command(&probe.0.with_extension("home"))
+        .env_remove("CREWDESK_PANE_ID")
         .arg("__pane_utf8")
         .arg("cmd.exe")
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("requires a Crew pane"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires a CrewDesk pane"));
 }

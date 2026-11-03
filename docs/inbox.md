@@ -1,26 +1,28 @@
 # Durable peer messages
 
+> CrewDesk fork: use `crewdesk-cli`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-cli.md).
+
 Crew stores messages between explicitly named, reported agents. Set a name after
 reporting the agent on its pane:
 
 ```sh
-crew agent rename p1 crew-claude
-crew agent rename p4 crew-codex
-crew peer list
+crewdesk-cli agent rename p1 crew-claude
+crewdesk-cli agent rename p4 crew-codex
+crewdesk-cli peer list
 ```
 
 Use the actual pane IDs returned by Crew. A detected process or a terminal title
 does not create a peer. The snapshot includes the daemon epoch and each peer's
 name, pane ID, report instance, source, agent kind and reported state.
 
-Send from inside the named agent's pane, where `CREW_PANE_ID` identifies the caller:
+Send from inside the named agent's pane, where `CREWDESK_PANE_ID` identifies the caller:
 
 ```sh
-crew msg send --from crew-codex --to crew-claude --key review-1 --kind review --summary "Please review the attached handoff" --repo-root /path/to/checkout --file docs/handoff.md
-crew msg list --to crew-claude --open --limit 20
-crew msg read MESSAGE_ID
-crew msg ack MESSAGE_ID --by crew-claude --stage read
-crew msg ack MESSAGE_ID --by crew-claude --stage done --result ok --note "Review recorded"
+crewdesk-cli msg send --from crew-codex --to crew-claude --key review-1 --kind review --summary "Please review the attached handoff" --repo-root /path/to/checkout --file docs/handoff.md
+crewdesk-cli msg list --to crew-claude --open --limit 20
+crewdesk-cli msg read MESSAGE_ID
+crewdesk-cli msg ack MESSAGE_ID --by crew-claude --stage read
+crewdesk-cli msg ack MESSAGE_ID --by crew-claude --stage done --result ok --note "Review recorded"
 ```
 
 `--from` must match that pane's current named report. An offline recipient can
@@ -56,9 +58,9 @@ automatically. A matching hash does not authorize executing the artifact.
 
 The store defaults to `<resolved Crew state directory>/inbox/<socket-name>.json`.
 For example, `crew-eda.sock` uses `inbox/crew-eda.sock.json`. Set
-`CREW_INBOX_STORE` to an absolute file path for isolated tests or manual
+`CREWDESK_INBOX_STORE` to an absolute file path for isolated tests or manual
 configuration. Invalid socket filename components require that override.
-`CREW_INBOX_STORE`, `CREW_STATE`, and `CREW_SOCKET` are read by the daemon.
+`CREWDESK_INBOX_STORE`, `CREWDESK_STATE`, and `CREWDESK_SOCKET` are read by the daemon.
 Set them in the environment that starts the daemon; changing a later CLI process's
 store or state variables does not relocate an already running daemon's inbox.
 Transactions use a sidecar file lock and atomic replacement. The store keeps up

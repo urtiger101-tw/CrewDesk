@@ -1,17 +1,19 @@
 # Workspace ordering and live tab transfer
 
+> CrewDesk fork: use `crewdesk-cli`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-cli.md).
+
 Crew can reorder workspaces and tabs, and transfer a live tab to another workspace.
 Reordering within one list preserves the selected workspace, tab and pane. Both
 operations preserve stable tab/pane IDs, running processes, shell state, agent
 occupants, pane metadata, and the moved tab's active pane and zoom state.
 
 ```sh
-crew workspace move w3 --index 0
-crew workspace move 'project.alpha:中文' --index 3
-crew tab move t7 --index 0
-crew tab move 'review.second:中文' --index 3 --workspace w2
-crew tab move t7 --to-workspace w3
-crew tab move 'review.second:中文' --workspace w2 --to-workspace w3 --index 0
+crewdesk-cli workspace move w3 --index 0
+crewdesk-cli workspace move 'project.alpha:中文' --index 3
+crewdesk-cli tab move t7 --index 0
+crewdesk-cli tab move 'review.second:中文' --index 3 --workspace w2
+crewdesk-cli tab move t7 --to-workspace w3
+crewdesk-cli tab move 'review.second:中文' --workspace w2 --to-workspace w3 --index 0
 ```
 
 Targets use the existing exact-name and stable-ID rules. `--workspace` scopes a
@@ -33,7 +35,7 @@ cancel a pending agent wait. All panes in a split layout move together.
 The destination keeps its previously selected tab. The source also keeps its
 selected tab if that tab remains. If the moved tab was selected, the source
 selects the following tab, or the preceding tab when the moved one was last.
-Use `crew tab focus tN` afterward if you want to follow the moved tab.
+Use `crewdesk-cli tab focus tN` afterward if you want to follow the moved tab.
 
 Moving the source's **last tab closes the now-empty source workspace**. This
 does not close the moved tab or kill any of its panes. Clients attached to that
@@ -50,7 +52,7 @@ tab/pane IDs. A chooser row for a workspace that was removed closes the chooser.
 In-progress drags in affected workspaces are cleared because their old geometry
 no longer identifies the same boundary.
 
-Caller context uses `CREW_PANE_ID` (or its legacy alias) to resolve current
+Caller context uses `CREWDESK_PANE_ID` (or its legacy alias) to resolve current
 membership each time a request reaches the daemon. A command run by a moved
 pane therefore sees the new workspace even though that process's environment
 was created earlier. Existing processes retain their original working directory
@@ -179,6 +181,11 @@ pane IDs and agent occupant identity are only preserved by a move during the
 same server lifetime.
 
 ## Verification
+
+> CrewDesk: the upstream smoke/installer validation commands below are historical and **NOT_RUN for this fork**. Do not execute or merely retarget them: their old binary/environment assumptions require migration. Use the reviewed [Windows guardian](team/crewdesk/w1/guardian.md) and private CrewDesk test roots; namespace/cleanup prerequisites and a built CLI+refusal guard are required. Full local packaging/installer validation is tracked for W4.
+
+> CrewDesk：以下舊版 smoke／installer 指令屬歷史參考，不能直接執行或僅替換 binary；請先使用 guardian 與獨立測試根目錄。
+
 
 ```sh
 cargo test --locked workspace::

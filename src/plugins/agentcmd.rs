@@ -661,12 +661,6 @@ pub fn install(home: &Path, source: Option<&Path>, offline: bool, yes: bool) -> 
     if offline {
         build.arg("--offline").env("RUSTUP_AUTO_INSTALL", "0");
     }
-    for (key, _) in std::env::vars_os() {
-        let name = key.to_string_lossy().to_ascii_uppercase();
-        if name == "CREW" || name.starts_with("CREW_") {
-            build.env_remove(key);
-        }
-    }
     eprintln!("Building pinned agentcmd once; this may take several minutes.");
     let output = process::capture(build, Duration::from_secs(1800), 1024 * 1024)
         .context("could not run cargo build for agentcmd")?;

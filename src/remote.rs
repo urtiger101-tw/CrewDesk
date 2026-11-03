@@ -12,18 +12,18 @@ use store::Machine;
 pub use transport::serve as transport_serve;
 
 pub const HELP: &str = r#"SSH MACHINES (native OpenSSH, no remote installation or server restart):
-  crew machine add HOST [--label TEXT] [--binary ABSOLUTE_PATH|crew]
+  crewdesk-cli machine add HOST [--label TEXT] [--binary ABSOLUTE_PATH|crewdesk-cli]
                         [--socket NAME] [--ssh-config PATH] [--no-probe]
-  crew machine list [--json]
-  crew machine rename ID|LABEL --label TEXT
-  crew machine enable|disable|remove ID|LABEL
-  crew machine status [ID|LABEL] [--timeout-ms N] [--json]
-  crew machine reconnect ID|LABEL [--timeout-ms N]
-  crew machine attach ID|LABEL [--workspace NAME]
-  crew --machine ID|LABEL [--timeout-ms N] workspace|tab|pane|agent|worktree|events ...
-  crew --machine ID|LABEL api snapshot
-  crew federation [list|workspaces|agents] [--timeout-ms N] [--json]
-  crew federation watch [--timeout-ms N]
+  crewdesk-cli machine list [--json]
+  crewdesk-cli machine rename ID|LABEL --label TEXT
+  crewdesk-cli machine enable|disable|remove ID|LABEL
+  crewdesk-cli machine status [ID|LABEL] [--timeout-ms N] [--json]
+  crewdesk-cli machine reconnect ID|LABEL [--timeout-ms N]
+  crewdesk-cli machine attach ID|LABEL [--workspace NAME]
+  crewdesk-cli --machine ID|LABEL [--timeout-ms N] workspace|tab|pane|agent|worktree|events ...
+  crewdesk-cli --machine ID|LABEL api snapshot
+  crewdesk-cli federation [list|workspaces|agents] [--timeout-ms N] [--json]
+  crewdesk-cli federation watch [--timeout-ms N]
 HOST is a saved OpenSSH alias or user@host; set ports/keys in SSH config.
 The remote POSIX host must already have this Crew version and a running daemon.
 `--machine` never falls back to Local and never retries a possibly delivered request.
@@ -79,7 +79,7 @@ fn timeout(value: &str) -> Result<u64> {
 fn route(args: &[String]) -> Result<Value> {
     let (selector, rest) = args
         .split_first()
-        .context("usage: crew --machine ID|LABEL COMMAND ...")?;
+        .context("usage: crewdesk-cli --machine ID|LABEL COMMAND ...")?;
     let (duration, rest) = if rest.first().is_some_and(|s| s == "--timeout-ms") {
         (
             timeout(rest.get(1).context("missing timeout-ms")?)?,
@@ -109,7 +109,7 @@ fn machine_cli(args: &[String]) -> Result<i32> {
     match command.as_str() {
         "list" => {
             if !rest.is_empty() && rest != ["--json"] {
-                bail!("usage: crew machine list [--json]");
+                bail!("usage: crewdesk-cli machine list [--json]");
             }
             print_result(json!({"machines": store::load(&path)?.machines}));
         }
@@ -121,7 +121,7 @@ fn machine_cli(args: &[String]) -> Result<i32> {
                 id: "m1".into(),
                 label: destination.clone(),
                 destination: destination.clone(),
-                binary: "crew".into(),
+                binary: "crewdesk-cli".into(),
                 socket: None,
                 ssh_config: None,
                 enabled: true,
@@ -174,7 +174,7 @@ fn machine_cli(args: &[String]) -> Result<i32> {
                 .context("machine operation needs an id or label")?;
             let label = if command == "rename" {
                 if rest.len() != 3 || rest[1] != "--label" {
-                    bail!("usage: crew machine rename ID --label TEXT");
+                    bail!("usage: crewdesk-cli machine rename ID --label TEXT");
                 }
                 store::validate_label(&rest[2])?;
                 Some(rest[2].clone())
@@ -229,7 +229,7 @@ fn machine_cli(args: &[String]) -> Result<i32> {
             let workspace = match &rest[1..] {
                 [] => None,
                 [flag, value] if flag == "--workspace" => Some(value.as_str()),
-                _ => bail!("usage: crew machine attach ID|LABEL [--workspace NAME]"),
+                _ => bail!("usage: crewdesk-cli machine attach ID|LABEL [--workspace NAME]"),
             };
             let catalog = store::load(&path)?;
             return attach(
@@ -402,7 +402,7 @@ pub(super) fn attach(machine: Option<&Machine>, target: AttachTarget<'_>) -> Res
         let mut command = transport::ssh(machine, transport::DEFAULT_TIMEOUT, true, true);
         let mut words = vec!["env".into()];
         if let Some(socket) = &machine.socket {
-            words.push(format!("CREW_SOCKET={socket}"));
+            words.push(format!("CREWDESK_SOCKET={socket}"));
         }
         words.push(machine.binary.clone());
         words.extend(args.iter().map(|arg| (*arg).to_owned()));
@@ -416,11 +416,12 @@ pub(super) fn attach(machine: Option<&Machine>, target: AttachTarget<'_>) -> Res
         ));
         command
     } else {
-        let mut command = std::process::Command::new(std::env::current_exe()?);
+        let mut command = std::process::Command::new(crate::brand::cli_executable()?);
         command.args(args);
         command
     };
     // This uses inherited terminal I/O. Native SSH handles host-key and authentication prompts.
+    crate::brand::configure_child(&mut command)?;
     let status = command.status().context("start terminal attachment")?;
     Ok(status.code().unwrap_or(1))
 }

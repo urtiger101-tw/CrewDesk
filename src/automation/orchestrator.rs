@@ -484,7 +484,7 @@ pub fn run(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let [action, path, flags @ ..] = args else {
-        bail!("usage: crew orchestrator plan|run|status FILE [--execute]");
+        bail!("usage: crewdesk-cli orchestrator plan|run|status FILE [--execute]");
     };
     ensure!(
         matches!(action.as_str(), "plan" | "run" | "status"),

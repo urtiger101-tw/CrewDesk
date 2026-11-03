@@ -119,7 +119,7 @@ pub fn remote(
 /// The local endpoint uses the same bounded subprocess path as SSH. One hung daemon
 /// cannot prevent a healthy remote from reporting its result.
 pub fn local(args: &[String], summary: bool, budget: impl Into<Budget>) -> Result<Value> {
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(crate::brand::cli_executable()?);
     command.arg("__remote-api");
     let request = if summary {
         Request::summary(None)
@@ -214,6 +214,7 @@ pub(super) fn capture(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    crate::brand::configure_child(command)?;
     let mut owned = TransportChild(
         command
             .spawn()
@@ -279,22 +280,12 @@ pub(super) fn capture(
 fn native_request(req: crate::api::Request, socket: Option<&str>) -> crate::api::ApiResult {
     use crate::api::ApiError;
     use crate::proto::{ClientMsg, Command, ServerMsg, read_msg, write_msg};
-    use interprocess::local_socket::{GenericFilePath, GenericNamespaced, Stream, prelude::*};
+    use interprocess::local_socket::prelude::*;
     let stream = match socket {
         None => crate::client::connect(false, crate::i18n::Lang::En)
             .map_err(crate::client::api_connect_error),
         Some(name) => {
-            let result = if GenericNamespaced::is_supported() {
-                name.to_owned()
-                    .to_ns_name::<GenericNamespaced>()
-                    .and_then(Stream::connect)
-            } else {
-                std::env::temp_dir()
-                    .join(name)
-                    .to_fs_name::<GenericFilePath>()
-                    .and_then(Stream::connect)
-            };
-            result.map_err(|e| crate::ipc::connection_error(name, &e))
+            crate::ipc::connect_named(name).map_err(|e| crate::ipc::connection_error(name, &e))
         }
     }?;
     let (mut reader, mut writer) = stream.split();
@@ -317,11 +308,9 @@ fn execute(request: Request) -> crate::api::ApiResult {
     if request.protocol != PROTOCOL {
         return Err(ApiError::new("protocol_mismatch", "expected crew-ssh-v1"));
     }
-    if let Some(socket) = &request.socket
-        && (super::store::validate_text(socket, 160, "remote socket").is_err()
-            || socket.contains(['/', '\\']))
-    {
-        return Err(ApiError::invalid("invalid socket name"));
+    if let Some(socket) = &request.socket {
+        crate::ipc::validate_base_name(socket)
+            .map_err(|error| ApiError::invalid(error.to_string()))?;
     }
     if request.summary {
         if !request.args.is_empty() {

@@ -5,8 +5,8 @@ import sys
 import threading
 import time
 
-root = Path(os.environ["CREW_AF_TEST_ROOT"])
-pane = os.environ["CREW_PANE_ID"]
+root = Path(os.environ["CREWDESK_AF_TEST_ROOT"])
+pane = os.environ["CREWDESK_PANE_ID"]
 record = root / (pane + ".input")
 record.write_bytes(b"")
 

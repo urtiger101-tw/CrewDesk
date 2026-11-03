@@ -1,4 +1,4 @@
-//! argv -> `Request` for the herdr-style CLI (`crew pane ...`, `crew agent ...`).
+//! argv -> `Request` for the herdr-style CLI (`crewdesk-cli pane ...`, `crewdesk-cli agent ...`).
 //! Pure: no I/O, no environment access (the caller passes `current`).
 //! Public API: `API_COMMANDS`, `HELP`, `parse`. Submodules: `scan` (option scanner and option
 //! specs), `args` (validators), `pane_cmds`, `agent_cmds`, `tests`.
@@ -33,7 +33,7 @@ pub const API_COMMANDS: &[&str] = &[
 pub const HELP: &str = "__help__";
 
 /// Parse `args` (starting at the group word, e.g. `["pane", "list"]`).
-/// `current` is the caller's pane id from `$CREW_PANE_ID`, used by `--current` and as the
+/// `current` is the caller's pane id from `$CREWDESK_PANE_ID`, used by `--current` and as the
 /// fallback for omitted pane targets. Err = usage error message (CLI exits with status 2), or
 /// `HELP` exactly for every help request.
 pub fn parse(args: &[String], current: Option<usize>) -> Result<Request, String> {

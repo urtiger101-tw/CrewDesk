@@ -16,13 +16,13 @@ use std::time::{Duration, Instant};
 pub use cli::parse;
 
 pub const HELP: &str = r#"DISPLAY METADATA (independent of agent status):
-  crew pane report-metadata pN --source ID [--token KEY=VALUE] [--clear-token KEY]
+  crewdesk-cli pane report-metadata pN --source ID [--token KEY=VALUE] [--clear-token KEY]
                             [--title TEXT|--clear-title]
                             [--display-agent TEXT|--clear-display-agent]
                             [--state-label STATE=TEXT] [--clear-state-label STATE]
                             [--agent KIND] [--applies-to-source ID] [--clear-presentation]
                             [--seq N] [--ttl-ms N]
-  crew workspace report-metadata ID|NAME --source ID [--token KEY=VALUE]
+  crewdesk-cli workspace report-metadata ID|NAME --source ID [--token KEY=VALUE]
                                  [--title TEXT|--clear-title] [--clear-presentation]
                                  [--clear-token KEY] [--seq N] [--ttl-ms N]
 Repeat token/state-label flags to patch distinct keys; omitted fields remain unchanged.

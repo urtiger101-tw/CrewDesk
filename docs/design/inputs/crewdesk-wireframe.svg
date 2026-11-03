@@ -1,0 +1,187 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1420" viewBox="0 0 1600 1420" role="img" aria-labelledby="title desc">
+  <title id="title">CrewDesk documentary layout wireframe — proposed CD-1-UI</title>
+  <desc id="desc">Documentary vector diagram, not a rendered GUI or screenshot. Synthetic Studio legacy glyph states in a left Agents and Recent sidebar. A lower schematic shows compact hidden-sidebar behavior. Dimensions are logical DIPs; native caption is schematic.</desc>
+  <style>
+    text { font-family: 'Segoe UI', 'Microsoft JhengHei UI', sans-serif; font-size: 15px; fill: #d0d2d7; }
+    .doc { fill: #1f2937; }
+    .small { font-size: 12px; }
+    .meta { fill: #a4a8b1; font-size: 12px; }
+    .label { font-size: 14px; font-weight: 600; }
+    .heading { font-size: 22px; font-weight: 600; }
+    .mono { font-family: Consolas, monospace; font-size: 15px; }
+    .rule { stroke: #60646e; stroke-width: 1; }
+    .focus { fill: none; stroke: #a7bdcc; stroke-width: 2; }
+    .strong { fill: none; stroke: #a4a8b1; stroke-width: 1; }
+    .callout { fill: none; stroke: #1f2937; stroke-width: 1; stroke-dasharray: 5 4; }
+  </style>
+  <rect width="1600" height="1420" fill="#e5e7eb"/>
+  <text x="40" y="38" class="doc heading">CrewDesk · proposed native desktop layout</text>
+  <text x="40" y="64" class="doc">DOCUMENTARY DIAGRAM · synthetic content · no runtime or accessibility evidence · not approved</text>
+  <text x="40" y="88" class="doc small">A. 1280 × 720 logical envelope at 100% (schematic caption 32, actual OS frame measured at implementation)</text>
+
+  <g transform="translate(40,108)">
+    <rect width="1280" height="720" fill="#14161b" stroke="#6b7280"/>
+    <rect width="1280" height="32" fill="#1b1d22"/>
+    <text x="16" y="22" class="label">CrewDesk</text>
+    <text x="812" y="22" class="meta">OS caption · native drag / system menu / Snap</text>
+    <rect x="1142" width="138" height="32" fill="none" stroke="#a4a8b1"/>
+    <text x="1150" y="22" class="small">native caption controls</text>
+
+    <rect x="0" y="32" width="280" height="660" fill="#1b1d22"/>
+    <text x="12" y="59" class="label">代理 / Agents</text>
+    <rect x="232" y="36" width="36" height="36" rx="4" class="strong"/>
+    <text x="242" y="60">‹</text>
+    <rect x="12" y="80" width="256" height="36" rx="4" class="strong"/>
+    <text x="24" y="103">自焦：待回應 ▾</text>
+    <text x="12" y="140" class="meta">▾ synthetic project</text>
+
+    <rect x="4" y="152" width="3" height="56" fill="#a7bdcc"/>
+    <text x="12" y="174">›</text>
+    <text x="32" y="174" fill="#e89aa1" style="fill:#e89aa1">▲</text>
+    <text x="60" y="174" class="label">Claude</text>
+    <text x="232" y="174" class="meta">p2</text>
+    <text x="60" y="196">待回應 / needs input</text>
+    <text x="32" y="230" style="fill:#e5c07b">●</text>
+    <text x="60" y="230">Codex</text>
+    <text x="232" y="230" class="meta">p3</text>
+    <text x="60" y="252">執行中 / working</text>
+    <text x="32" y="286" style="fill:#a9c997">◆</text>
+    <text x="60" y="286">Build agent</text>
+    <text x="232" y="286" class="meta">p4</text>
+    <text x="60" y="308">已完成 / done</text>
+    <text x="32" y="342" style="fill:#a4a8b1">○</text>
+    <text x="60" y="342">Shell</text>
+    <text x="232" y="342" class="meta">p5</text>
+    <text x="60" y="364">閒置 / idle</text>
+
+    <rect x="0" y="391" width="280" height="8" fill="#14161b"/>
+    <line x1="0" y1="395" x2="280" y2="395" stroke="#a4a8b1"/>
+    <text x="12" y="426" class="label">最近的對話 / Recent</text>
+    <rect x="232" y="403" width="36" height="36" rx="4" class="strong"/>
+    <text x="240" y="427">↻</text>
+    <rect x="12" y="447" width="256" height="36" rx="4" class="strong"/>
+    <text x="24" y="470" class="meta">搜尋最近的對話</text>
+    <text x="12" y="512">Example design discussion</text>
+    <text x="12" y="533" class="meta">Claude · sample project · 09:20</text>
+    <text x="12" y="568">測試對話：終端配置</text>
+    <text x="12" y="589" class="meta">Codex · sample project · 08:40</text>
+    <text x="12" y="624">Untitled conversation</text>
+    <text x="12" y="645" class="meta">OpenCode · sample project · Yesterday</text>
+    <text x="12" y="679" class="meta">Read-only local index · synthetic titles</text>
+
+    <rect x="280" y="32" width="6" height="660" fill="#14161b"/>
+    <line x1="283" y1="32" x2="283" y2="692" stroke="#a4a8b1"/>
+
+    <rect x="286" y="32" width="994" height="40" fill="#1b1d22"/>
+    <text x="302" y="58" class="label">▲ Development · 1</text>
+    <line x1="294" y1="70" x2="514" y2="70" stroke="#a7bdcc" stroke-width="2"/>
+    <text x="542" y="58">Logs</text>
+    <text x="715" y="58">+</text>
+    <text x="1234" y="58">⋯</text>
+    <rect x="286" y="72" width="994" height="44" fill="#1b1d22"/>
+    <text x="302" y="100" class="small">F2 新視窗</text>
+    <text x="412" y="100" class="small">F3 左右分割</text>
+    <text x="534" y="100" class="small">F4 上下分割</text>
+    <text x="656" y="100" class="small">F5 縮放</text>
+    <text x="760" y="100" class="small">配置 ▾</text>
+    <text x="866" y="100" class="small">F7 複製</text>
+    <text x="972" y="100" class="small">F8 貼上</text>
+    <text x="1190" y="100" class="small">更多 ▾</text>
+    <line x1="286" y1="115" x2="1280" y2="115" class="rule"/>
+
+    <rect x="288" y="118" width="490" height="281" class="focus"/>
+    <rect x="286" y="116" width="494" height="32" fill="#1b1d22"/>
+    <text x="300" y="138" style="fill:#e89aa1">▲</text>
+    <text x="324" y="138" class="label">Claude · 待回應 · 目前</text>
+    <text x="744" y="138" class="meta">p2</text>
+    <text x="302" y="180" class="mono">Synthetic terminal fixture</text>
+    <text x="302" y="206" class="mono">Waiting for user input</text>
+    <text x="302" y="254" class="meta">IME candidate anchor follows the real caret.</text>
+    <rect x="302" y="272" width="9" height="22" fill="#d0d2d7"/>
+    <text x="302" y="376" class="meta">15 DIP terminal type · 22 line height · 8 inset</text>
+
+    <rect x="786" y="116" width="494" height="32" fill="#1b1d22"/>
+    <text x="800" y="138" style="fill:#e5c07b">●</text>
+    <text x="824" y="138">Codex · 執行中</text>
+    <text x="1242" y="138" class="meta">p3</text>
+    <text x="802" y="180" class="mono">Synthetic output</text>
+    <text x="802" y="206" class="meta">Explicit ANSI / RGB colors remain child-owned.</text>
+    <line x1="783" y1="116" x2="783" y2="692" class="rule"/>
+    <line x1="286" y1="404" x2="1280" y2="404" class="rule"/>
+    <rect x="286" y="407" width="494" height="32" fill="#1b1d22"/>
+    <text x="300" y="429" style="fill:#a9c997">◆</text>
+    <text x="324" y="429">Build agent · 已完成</text>
+    <text x="744" y="429" class="meta">p4</text>
+    <text x="302" y="472" class="mono">Synthetic completion fixture</text>
+    <rect x="786" y="407" width="494" height="32" fill="#1b1d22"/>
+    <text x="800" y="429" style="fill:#a4a8b1">○</text>
+    <text x="824" y="429">Shell · 閒置</text>
+    <text x="1242" y="429" class="meta">p5</text>
+    <text x="802" y="472" class="mono">&gt; _</text>
+    <rect x="0" y="692" width="1280" height="28" fill="#1b1d22"/>
+    <text x="12" y="712" class="small">Connected · synthetic workspace</text>
+    <text x="837" y="712" class="small">▲ 1 待回應   ● 1 執行中   ◆ 1 已完成   自焦：待回應</text>
+  </g>
+
+  <text x="1350" y="148" class="doc label">Native frame</text>
+  <text x="1350" y="171" class="doc small">No drawn caption buttons.</text>
+  <text x="1350" y="222" class="doc label">Left sidebar</text>
+  <text x="1350" y="245" class="doc small">280–480 DIP resize</text>
+  <text x="1350" y="268" class="doc small">48 rail / hidden / overlay</text>
+  <text x="1350" y="400" class="doc label">Main workspace</text>
+  <text x="1350" y="423" class="doc small">2 × 2 at this size</text>
+  <text x="1350" y="446" class="doc small">494 × 285 each pane</text>
+  <text x="1350" y="525" class="doc label">Sidebar splitter</text>
+  <text x="1350" y="548" class="doc small">Agents top / Recent below</text>
+  <text x="1350" y="571" class="doc small">Independent scroll areas</text>
+  <text x="1350" y="708" class="doc label">State is redundant</text>
+  <text x="1350" y="731" class="doc small">Color + glyph + label</text>
+  <text x="1350" y="754" class="doc small">Legacy Studio glyph set</text>
+
+  <text x="40" y="872" class="doc">B. 1280 × 720 physical at 200% DPI → 640 × 360 logical envelope</text>
+  <text x="40" y="896" class="doc small">Diagram at 1 logical DIP = 1 SVG unit. One pane, sidebar hidden; opener reveals left overlay without terminal resize.</text>
+  <g transform="translate(40,916)">
+    <rect width="640" height="360" fill="#14161b" stroke="#6b7280"/>
+    <rect width="640" height="32" fill="#1b1d22"/>
+    <text x="12" y="22" class="label">CrewDesk</text>
+    <text x="436" y="22" class="small">Native caption controls</text>
+    <rect y="32" width="640" height="36" fill="#1b1d22"/>
+    <text x="12" y="57" class="label">▲ Development</text>
+    <text x="544" y="57">+   ⋯</text>
+    <line x1="8" y1="66" x2="216" y2="66" stroke="#a7bdcc" stroke-width="2"/>
+    <rect y="68" width="640" height="36" fill="#1b1d22"/>
+    <rect x="4" y="68" width="60" height="36" rx="4" class="strong"/>
+    <text x="12" y="92" class="small">側欄</text>
+    <text x="86" y="92" class="small">F2 新視窗</text>
+    <text x="218" y="92" class="small">1 / 4 · 精簡檢視</text>
+    <text x="538" y="92" class="small">更多 ▾</text>
+    <rect x="2" y="106" width="636" height="228" class="focus"/>
+    <rect y="104" width="640" height="28" fill="#1b1d22"/>
+    <text x="12" y="125" style="fill:#e89aa1">▲</text>
+    <text x="36" y="125">Claude · 待回應 · 目前</text>
+    <text x="598" y="125" class="meta">p2</text>
+    <text x="12" y="164" class="mono">Synthetic terminal fixture</text>
+    <text x="12" y="191" class="mono">&gt; _</text>
+    <text x="12" y="300" class="meta">Do not shrink text or destroy the original pane preset.</text>
+    <rect y="336" width="640" height="24" fill="#1b1d22"/>
+    <text x="12" y="353" class="small">Connected</text>
+    <text x="440" y="353" class="small">▲ 1   自焦：待回應</text>
+  </g>
+
+  <g transform="translate(736,916)">
+    <rect width="824" height="360" fill="none" stroke="#6b7280"/>
+    <text x="20" y="34" class="doc label">Implementation acceptance remains NOT_RUN</text>
+    <text x="20" y="68" class="doc">• Real screenshots: both resolutions × light/dark × en/zh-TW</text>
+    <text x="20" y="102" class="doc">• 100/200% DPI and separate 200% text scaling</text>
+    <text x="20" y="136" class="doc">• Keyboard focus, splitters, overflow and native caption behavior</text>
+    <text x="20" y="170" class="doc">• Bopomofo composition retention and candidate positioning</text>
+    <text x="20" y="204" class="doc">• Narrator / UI Automation / Windows high contrast</text>
+    <text x="20" y="238" class="doc">• Four private panes idle CPU &lt; 2%, measured on real build</text>
+    <text x="20" y="284" class="doc small">Light labels use #1f2937 on #e5e7eb (11.85625:1).</text>
+    <text x="20" y="310" class="doc small">State colors remain exact Crew values; labels never depend on color.</text>
+    <text x="20" y="336" class="doc small">Final toolkit, glyph strategy and input routing are lead freeze decisions.</text>
+  </g>
+  <text x="40" y="1320" class="doc small">Source: Crew theme / semantic / render / i18n at a56b20d22ca88ed13ad1c8427b989092502dfa5a. Original vector, no embedded third-party assets.</text>
+  <text x="40" y="1346" class="doc small">This is a design document. It does not prove GUI rendering, IME correctness, privacy, accessibility support or performance.</text>
+  <text x="40" y="1380" class="doc small">CD-1-UI revision 1 · ui.md is authoritative for exact sizing, tokens, states and acceptance conditions.</text>
+</svg>

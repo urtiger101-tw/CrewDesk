@@ -589,7 +589,7 @@ where
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    const HELP: &str = "usage: crew workflow plan FILE\n       crew workflow advance FILE [--execute] [--allow-ci]\n       crew workflow run FILE [--execute] [--allow-ci] [--poll-ms N] [--timeout-ms N]\n\nrun polls until ready or timeout; --execute authorizes PR creation and reviewer requests; --allow-ci additionally authorizes configured CI dispatch.";
+    const HELP: &str = "usage: crewdesk-cli workflow plan FILE\n       crewdesk-cli workflow advance FILE [--execute] [--allow-ci]\n       crewdesk-cli workflow run FILE [--execute] [--allow-ci] [--poll-ms N] [--timeout-ms N]\n\nrun polls until ready or timeout; --execute authorizes PR creation and reviewer requests; --allow-ci additionally authorizes configured CI dispatch.";
     if args == ["--help"]
         || args == ["-h"]
         || (args.len() == 2 && (args[1] == "--help" || args[1] == "-h"))

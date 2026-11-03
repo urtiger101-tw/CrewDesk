@@ -11,19 +11,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const HELP: &str = "Crew explicit integration hooks
-  crew integration list [--json]
-  crew integration doctor [AGENT] [--json]
-  crew integration explain TARGET|--current [--json]
-  crew integration report AGENT EVENT --source ID [--pane pN|--current]
+  crewdesk-cli integration list [--json]
+  crewdesk-cli integration doctor [AGENT] [--json]
+  crewdesk-cli integration explain TARGET|--current [--json]
+  crewdesk-cli integration report AGENT EVENT --source ID [--pane pN|--current]
                           [--seq N] [--message TEXT] [-- RESUME_ARG...]
-  crew integration codex-progress --session-file PATH --pane pN --source ID
+  crewdesk-cli integration codex-progress --session-file PATH --pane pN --source ID
                                   [--title TEXT] [--once]
 
 Events: start/working -> working, blocked -> blocked, idle/done -> idle,
         unknown -> unknown, exit -> release-agent.
 done becomes the server's done badge only when the completion is unseen.
 Use one unique source ID per agent process and report exit before reusing it.
-Omitted --pane uses CREW_PANE_ID; it never guesses a pane.
+Omitted --pane uses CREWDESK_PANE_ID; it never guesses a pane.
 Arguments after -- are saved as resume argv, not executed by this command.
 explain distinguishes explicit reports, live process-kind hints and PTY activity.
 Kind hints never provide lifecycle completion or create an agent wait identity.
@@ -155,7 +155,7 @@ pub fn run(args: &[String]) -> Result<i32> {
     let action = match parse(args, current) {
         Ok(action) => action,
         Err(message) => {
-            eprintln!("crew integration: {message}");
+            eprintln!("crewdesk-cli integration: {message}");
             return Ok(2);
         }
     };
@@ -261,7 +261,7 @@ fn parse(args: &[String], current: Option<usize>) -> std::result::Result<Action,
                 .filter(|v| *v != "--json")
                 .collect();
             if rest.iter().filter(|v| *v == "--json").count() > 1 || words.len() > 1 {
-                return Err("usage: crew integration doctor [AGENT] [--json]".into());
+                return Err("usage: crewdesk-cli integration doctor [AGENT] [--json]".into());
             }
             let agent = words.first().copied();
             if agent.is_some_and(|id| !REGISTRY.iter().any(|d| d.id == id)) {
@@ -276,10 +276,12 @@ fn parse(args: &[String], current: Option<usize>) -> std::result::Result<Action,
                 .filter(|v| *v != "--json")
                 .collect();
             if rest.iter().filter(|v| *v == "--json").count() > 1 || words.len() != 1 {
-                return Err("usage: crew integration explain TARGET|--current [--json]".into());
+                return Err(
+                    "usage: crewdesk-cli integration explain TARGET|--current [--json]".into(),
+                );
             }
             let target = if words[0] == "--current" {
-                Target::Pane(current.ok_or("--current requires CREW_PANE_ID")?)
+                Target::Pane(current.ok_or("--current requires CREWDESK_PANE_ID")?)
             } else if let Some(pane) = crate::api::parse_pane_id(words[0]) {
                 Target::Pane(pane)
             } else if crate::api::is_agent_name(words[0]) {
@@ -309,7 +311,8 @@ fn identifier(value: &str) -> bool {
 fn parse_report(args: &[String], current: Option<usize>) -> std::result::Result<Request, String> {
     let [agent, event, rest @ ..] = args else {
         return Err(
-            "usage: crew integration report AGENT EVENT --source ID [--pane pN|--current]".into(),
+            "usage: crewdesk-cli integration report AGENT EVENT --source ID [--pane pN|--current]"
+                .into(),
         );
     };
     if !identifier(agent) {
@@ -374,7 +377,7 @@ fn parse_report(args: &[String], current: Option<usize>) -> std::result::Result<
     let pane = if let Some(value) = options.get("--pane") {
         crate::api::parse_pane_id(value).ok_or("--pane must be a pane ID such as p1")?
     } else {
-        current.ok_or("specify --pane or set CREW_PANE_ID; no pane is guessed")?
+        current.ok_or("specify --pane or set CREWDESK_PANE_ID; no pane is guessed")?
     };
     let source = *options
         .get("--source")

@@ -8,18 +8,18 @@ use std::io::Read;
 use std::path::Path;
 
 pub(crate) const HELP: &str = "\
-crew peer list
-crew msg send --from NAME --to NAME --key KEY --kind handoff|review|question|answer|done --summary TEXT [--reply-to ID] [--repo-root ABSOLUTE_PATH --file RELATIVE_PATH ...]
-crew msg list --to NAME [--open | --unread] [--after CURSOR] [--limit 1..100]
-crew msg read ID
-crew msg ack ID --by NAME --stage read [--note TEXT]
-crew msg ack ID --by NAME --stage done --result ok|failed [--note TEXT]
+crewdesk-cli peer list
+crewdesk-cli msg send --from NAME --to NAME --key KEY --kind handoff|review|question|answer|done --summary TEXT [--reply-to ID] [--repo-root ABSOLUTE_PATH --file RELATIVE_PATH ...]
+crewdesk-cli msg list --to NAME [--open | --unread] [--after CURSOR] [--limit 1..100]
+crewdesk-cli msg read ID
+crewdesk-cli msg ack ID --by NAME --stage read [--note TEXT]
+crewdesk-cli msg ack ID --by NAME --stage done --result ok|failed [--note TEXT]
 
-Send uses CREW_PANE_ID to check the caller's live reported peer name.
+Send uses CREWDESK_PANE_ID to check the caller's live reported peer name.
 Artifact paths use / and stay within the explicit --repo-root; the frontend records SHA-256 and byte length.
 Reading a message does not acknowledge it. Done requires an earlier read acknowledgement.
 --open includes read messages that are not done. Inbox cursors survive daemon restarts.
-CREW_INBOX_STORE overrides the per-socket message store with an absolute file path.
+CREWDESK_INBOX_STORE overrides the per-socket message store with an absolute file path.
 ";
 
 pub(crate) fn parse(

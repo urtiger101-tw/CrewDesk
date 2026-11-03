@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+#[path = "../src/process_tree.rs"]
+mod process_tree;
+
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,9 +15,11 @@ struct Process {
     pid: u32,
     parent: u32,
     name: String,
+    identity: Option<process_tree::Identity>,
+    _handle: Option<process_tree::Handle>,
 }
 
-fn processes() -> Vec<Process> {
+fn snapshot() -> Vec<Process> {
     // SAFETY: A process-only snapshot is read using a correctly sized entry and closed below.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -29,6 +34,8 @@ fn processes() -> Vec<Process> {
                 pid: entry.th32ProcessID,
                 parent: entry.th32ParentProcessID,
                 name: String::from_utf16_lossy(&entry.szExeFile[..len]),
+                identity: None,
+                _handle: None,
             });
             ok = Process32NextW(snapshot, &mut entry);
         }
@@ -38,22 +45,35 @@ fn processes() -> Vec<Process> {
     }
 }
 
-fn terminate(pid: u32) {
-    let status = Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success(), "could not terminate test process {pid}");
+fn processes() -> Vec<Process> {
+    let mut pinned = std::collections::BTreeMap::new();
+    for process in snapshot() {
+        if let Some((identity, handle)) = process_tree::pin(process.pid) {
+            pinned.insert(process.pid, (identity, handle));
+        }
+    }
+    let mut fresh = snapshot();
+    for process in &mut fresh {
+        if let Some((identity, handle)) = pinned.remove(&process.pid) {
+            process.identity = Some(identity);
+            process._handle = Some(handle);
+        }
+    }
+    fresh
+}
+
+fn terminate(identity: &process_tree::Identity) {
+    process_tree::terminate(identity).expect("could not terminate verified test process");
 }
 
 struct IsolatedServer {
+    root: PathBuf,
     socket: String,
+    daemon: Option<std::process::Child>,
     config: PathBuf,
     state: PathBuf,
-    ping: Option<(u32, u32)>,
-    shell: Option<(u32, u32)>,
+    ping: Option<process_tree::Identity>,
+    shell: Option<process_tree::Identity>,
 }
 
 impl IsolatedServer {
@@ -66,28 +86,80 @@ impl IsolatedServer {
                 .unwrap()
                 .as_nanos()
         );
-        let config = std::env::temp_dir().join(format!("crew-p5-{suffix}.toml"));
+        let root = std::env::temp_dir().join(format!("crewdesk-p5-{suffix}"));
+        std::fs::create_dir(&root).unwrap();
+        let config = root.join("config.toml");
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let shell_command = format!("\"{}\" -NoLogo -NoProfile", shell.display());
         std::fs::write(
             &config,
-            "persist = false\nshell = \"powershell.exe -NoProfile\"\n",
+            format!(
+                "persist = false\nshell = {}\n",
+                serde_json::to_string(&shell_command).unwrap()
+            ),
         )
         .unwrap();
-        Self {
-            socket: format!("crew-p5-test-{suffix}.sock"),
+        let mut server = Self {
+            root: root.clone(),
+            socket: format!("crewdesk-p5-test-{suffix}.sock"),
+            daemon: None,
             config,
-            state: std::env::temp_dir().join(format!("crew-p5-{suffix}.json")),
+            state: root.join("state.json"),
             ping: None,
             shell: None,
+        };
+        server.daemon = Some(
+            server
+                .command()
+                .arg("__server")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let output = server
+                .command()
+                .args(["doctor", "--json"])
+                .output()
+                .unwrap();
+            if output.status.success() {
+                let doctor: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(
+                    doctor["result"]["pid"],
+                    server.daemon.as_ref().unwrap().id()
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "private server startup failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::thread::sleep(Duration::from_millis(100));
         }
+        server
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_crew"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_crewdesk-cli"));
         command
-            .env("CREW_SOCKET", &self.socket)
-            .env("CREW_CONFIG", &self.config)
-            .env("CREW_STATE", &self.state)
-            .env_remove("CREW_PANE_ID");
+            .env_clear()
+            .current_dir(&self.root)
+            .env("HOME", &self.root)
+            .env("USERPROFILE", &self.root)
+            .env("CREWDESK_HOME", &self.root)
+            .env("CREWDESK_SOCKET", &self.socket)
+            .env("CREWDESK_CONFIG", &self.config)
+            .env("CREWDESK_STATE", &self.state);
+        for key in ["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
         command
     }
 
@@ -104,30 +176,33 @@ impl IsolatedServer {
 
 impl Drop for IsolatedServer {
     fn drop(&mut self) {
-        for (item, name) in [(self.ping, "ping.exe"), (self.shell, "powershell.exe")] {
-            if let Some((pid, parent)) = item
-                && processes().iter().any(|p| {
-                    p.pid == pid && p.parent == parent && p.name.eq_ignore_ascii_case(name)
-                })
+        for identity in [self.ping.take(), self.shell.take()].into_iter().flatten() {
+            if process_tree::capture(identity.pid).as_ref() == Some(&identity)
+                && let Err(error) = process_tree::terminate(&identity)
             {
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/F"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                eprintln!("fixture cleanup failed for {}: {error}", identity.pid);
             }
         }
         let _ = self.command().arg("kill-server").output();
-        let _ = std::fs::remove_file(&self.state);
-        let _ = std::fs::remove_file(&self.config);
+        if let Some(mut daemon) = self.daemon.take() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while daemon.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if daemon.try_wait().ok().flatten().is_none() {
+                let _ = daemon.kill();
+            }
+            let _ = daemon.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
 struct TestTree {
-    host: u32,
-    helper: u32,
-    shell: u32,
-    ping: u32,
+    host: process_tree::Identity,
+    helper: process_tree::Identity,
+    shell: process_tree::Identity,
+    ping: process_tree::Identity,
 }
 
 fn start_test_pane(server: &mut IsolatedServer) -> TestTree {
@@ -173,12 +248,13 @@ fn start_test_pane(server: &mut IsolatedServer) -> TestTree {
         .iter()
         .find(|p| p.pid == shell_process.parent)
         .unwrap();
-    assert!(helper.name.eq_ignore_ascii_case("crew.exe"));
+    assert!(helper.name.eq_ignore_ascii_case("crewdesk-cli.exe"));
     let daemon = helper.parent;
+    assert_eq!(daemon, server.daemon.as_ref().unwrap().id());
     assert!(
         table
             .iter()
-            .any(|p| p.pid == daemon && p.name.eq_ignore_ascii_case("crew.exe"))
+            .any(|p| p.pid == daemon && p.name.eq_ignore_ascii_case("crewdesk-cli.exe"))
     );
     let hosts: Vec<_> = table
         .iter()
@@ -188,13 +264,38 @@ fn start_test_pane(server: &mut IsolatedServer) -> TestTree {
     let ping = table
         .iter()
         .find(|p| p.parent == shell && p.name.eq_ignore_ascii_case("ping.exe"))
+        .unwrap();
+    let host = hosts[0]
+        .identity
+        .clone()
+        .expect("host identity unavailable");
+    let helper = helper
+        .identity
+        .clone()
+        .expect("helper identity unavailable");
+    let shell = shell_process
+        .identity
+        .clone()
+        .expect("shell identity unavailable");
+    let ping = ping.identity.clone().expect("ping identity unavailable");
+    let daemon_identity = table
+        .iter()
+        .find(|p| p.pid == daemon)
         .unwrap()
-        .pid;
-    server.ping = Some((ping, shell));
-    server.shell = Some((shell, helper.pid));
+        .identity
+        .clone()
+        .expect("daemon identity unavailable");
+    assert!(
+        host.created >= daemon_identity.created
+            && helper.created >= daemon_identity.created
+            && shell.created >= helper.created
+            && ping.created >= shell.created
+    );
+    server.ping = Some(ping.clone());
+    server.shell = Some(shell.clone());
     TestTree {
-        host: hosts[0].pid,
-        helper: helper.pid,
+        host,
+        helper,
         shell,
         ping,
     }
@@ -222,26 +323,26 @@ fn wait_for_host_lost(server: &IsolatedServer, ping: u32) {
 fn host_lost_keeps_surviving_grandchild_after_intermediate_shell_exits() {
     let mut server = IsolatedServer::new();
     let tree = start_test_pane(&mut server);
-    terminate(tree.host);
-    wait_for_host_lost(&server, tree.ping);
+    terminate(&tree.host);
+    wait_for_host_lost(&server, tree.ping.pid);
 
-    terminate(tree.shell);
+    terminate(&tree.shell);
     std::thread::sleep(Duration::from_secs(2));
     let table = processes();
     assert!(
         !table
             .iter()
-            .any(|p| p.pid == tree.shell || p.pid == tree.helper)
+            .any(|p| p.pid == tree.shell.pid || p.pid == tree.helper.pid)
     );
     assert!(
-        table.iter().any(|p| p.pid == tree.ping),
+        table.iter().any(|p| p.pid == tree.ping.pid),
         "surviving child was killed"
     );
     let pane = server.run(&["pane", "get", "p1"]);
     assert!(
         pane["result"]["pane"]["host_lost"]["processes"]
             .as_array()
-            .is_some_and(|ps| ps.iter().any(|p| p["pid"] == tree.ping)),
+            .is_some_and(|ps| ps.iter().any(|p| p["pid"] == tree.ping.pid)),
         "surviving child was not retained: {pane}"
     );
 
@@ -249,7 +350,7 @@ fn host_lost_keeps_surviving_grandchild_after_intermediate_shell_exits() {
     server.run(&["workspace", "create", "keeper"]);
     server.run(&["pane", "close", "p1"]);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while processes().iter().any(|p| p.pid == tree.ping) {
+    while processes().iter().any(|p| p.pid == tree.ping.pid) {
         assert!(Instant::now() < deadline, "pane close did not stop ping");
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -261,22 +362,19 @@ fn host_lost_keeps_descendants_when_helper_exits_before_detection() {
     for _ in 0..3 {
         let mut server = IsolatedServer::new();
         let tree = start_test_pane(&mut server);
-        let status = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("Stop-Process -Id {},{} -Force", tree.host, tree.helper),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "could not terminate test host and helper");
+        terminate(&tree.host);
+        terminate(&tree.helper);
         std::thread::sleep(Duration::from_secs(2));
         let table = processes();
-        assert!(table.iter().any(|p| p.pid == tree.shell), "shell was lost");
-        assert!(table.iter().any(|p| p.pid == tree.ping), "ping was lost");
-        wait_for_host_lost(&server, tree.ping);
+        assert!(
+            table.iter().any(|p| p.pid == tree.shell.pid),
+            "shell was lost"
+        );
+        assert!(
+            table.iter().any(|p| p.pid == tree.ping.pid),
+            "ping was lost"
+        );
+        wait_for_host_lost(&server, tree.ping.pid);
 
         // Keep the close reply separate from the daemon's final-session shutdown.
         server.run(&["workspace", "create", "keeper"]);
@@ -284,7 +382,7 @@ fn host_lost_keeps_descendants_when_helper_exits_before_detection() {
         let deadline = Instant::now() + Duration::from_secs(5);
         while processes()
             .iter()
-            .any(|p| p.pid == tree.ping || p.pid == tree.shell)
+            .any(|p| p.pid == tree.ping.pid || p.pid == tree.shell.pid)
         {
             assert!(
                 Instant::now() < deadline,
@@ -303,11 +401,14 @@ fn live_host_is_not_reported_lost_when_helper_exits() {
     let tree = start_test_pane(&mut server);
     // Keep the server alive while p1 closes so its reply cannot race server shutdown.
     server.run(&["workspace", "create", "keeper"]);
-    terminate(tree.helper);
+    terminate(&tree.helper);
     std::thread::sleep(Duration::from_secs(2));
     let table = processes();
-    assert!(table.iter().any(|p| p.pid == tree.host), "host exited");
-    assert!(table.iter().any(|p| p.pid == tree.shell), "shell exited");
+    assert!(table.iter().any(|p| p.pid == tree.host.pid), "host exited");
+    assert!(
+        table.iter().any(|p| p.pid == tree.shell.pid),
+        "shell exited"
+    );
     let pane = server.run(&["pane", "get", "p1"]);
     assert!(
         pane["result"]["pane"]["host_lost"].is_null(),
@@ -343,7 +444,7 @@ fn live_host_is_not_reported_lost_when_helper_exits() {
     ]);
     server.run(&["pane", "close", "p1"]);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while processes().iter().any(|p| p.pid == tree.shell) {
+    while processes().iter().any(|p| p.pid == tree.shell.pid) {
         assert!(
             Instant::now() < deadline,
             "pane close did not stop the shell"
@@ -361,26 +462,17 @@ fn host_and_shell_exiting_together_do_not_orphan_running_child() {
     let tree = start_test_pane(&mut server);
     // Give a healthy pane time to observe its process tree before the simultaneous failure.
     std::thread::sleep(Duration::from_millis(1200));
-    let status = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!("Stop-Process -Id {},{} -Force", tree.host, tree.shell),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success(), "could not terminate test host and shell");
+    terminate(&tree.host);
+    terminate(&tree.shell);
     std::thread::sleep(Duration::from_secs(2));
     assert!(
-        processes().iter().any(|p| p.pid == tree.ping),
+        processes().iter().any(|p| p.pid == tree.ping.pid),
         "surviving child was killed"
     );
-    wait_for_host_lost(&server, tree.ping);
+    wait_for_host_lost(&server, tree.ping.pid);
     server.run(&["pane", "close", "p1"]);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while processes().iter().any(|p| p.pid == tree.ping) {
+    while processes().iter().any(|p| p.pid == tree.ping.pid) {
         assert!(Instant::now() < deadline, "pane close did not stop ping");
         std::thread::sleep(Duration::from_millis(50));
     }

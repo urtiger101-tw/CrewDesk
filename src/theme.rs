@@ -67,7 +67,7 @@ pub struct ClientEnv {
     pub no_color: bool,
     /// TERM=dumb
     pub dumb: bool,
-    /// CREW_ASCII=1 or a non-UTF-8 locale
+    /// CREWDESK_ASCII=1 or a non-UTF-8 locale
     pub ascii: bool,
     /// UI language detected from the client's locale (None = not recognised)
     #[serde(default)]
