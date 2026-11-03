@@ -260,9 +260,21 @@ fn start_test_pane(server: &mut IsolatedServer) -> TestTree {
     );
     let hosts: Vec<_> = table
         .iter()
-        .filter(|p| p.parent == daemon && p.name.eq_ignore_ascii_case("conhost.exe"))
+        .filter(|p| {
+            p.parent == daemon
+                && (p.name.eq_ignore_ascii_case("conhost.exe")
+                    || p.name.eq_ignore_ascii_case("OpenConsole.exe"))
+        })
         .collect();
-    assert_eq!(hosts.len(), 1, "expected one host in the isolated server");
+    assert_eq!(
+        hosts.len(),
+        1,
+        "expected one system or packaged host in the isolated server"
+    );
+    eprintln!(
+        "isolated console host: {} pid={}",
+        hosts[0].name, hosts[0].pid
+    );
     let ping = table
         .iter()
         .find(|p| p.parent == shell && p.name.eq_ignore_ascii_case("ping.exe"))

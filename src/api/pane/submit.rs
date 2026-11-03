@@ -71,19 +71,22 @@ pub(super) fn submit_checked(
     if settle_ms > MAX_SETTLE_MS {
         return Err(ApiError::invalid("settle_ms must be in 0..=10000"));
     }
-    let agent_instance = {
+    let (agent_instance, paste) = {
         let mut st = lock(shared);
         ensure_pane(&st, pane)?;
         let instance = st.panes[&pane].agent.as_ref().map(|a| a.instance);
-        let wrote = st.paste_checked(pane, text).is_ok();
+        let receipt = st.paste_checked(pane, text);
         st.mark_dirty();
-        if !wrote {
-            return result("unconfirmed", "paste_attempted", "paste_write_failed");
-        }
-        instance
+        (instance, receipt)
     };
+    if paste
+        .and_then(|receipt| receipt.wait_timeout(Duration::from_secs(2)))
+        .is_err()
+    {
+        return result("unconfirmed", "paste_attempted", "paste_write_failed");
+    }
     std::thread::sleep(Duration::from_millis(settle_ms));
-    let before = {
+    let (before, enter) = {
         let mut st = lock(shared);
         let Some(p) = st.panes.get(&pane) else {
             return result("unconfirmed", "pasted", "pane_closed_before_enter");
@@ -94,13 +97,16 @@ pub(super) fn submit_checked(
         let before = capture(&mut st, pane)
             .ok()
             .and_then(|(screen, cursor)| composer_before(&screen, cursor, text));
-        let wrote = st.write_pane_checked(pane, b"\r").is_ok();
+        let receipt = st.write_pane_checked(pane, b"\r");
         st.mark_dirty();
-        if !wrote {
-            return result("unconfirmed", "enter_attempted", "enter_write_failed");
-        }
-        before
+        (before, receipt)
     };
+    if enter
+        .and_then(|receipt| receipt.wait_timeout(Duration::from_secs(2)))
+        .is_err()
+    {
+        return result("unconfirmed", "enter_attempted", "enter_write_failed");
+    }
     let Some(before) = before else {
         return result(
             "unconfirmed",
@@ -268,12 +274,14 @@ mod tests {
         let mut st = lock(&shared);
         let writer = std::mem::replace(
             &mut st.panes.get_mut(&pane).unwrap().writer,
-            Box::new(std::io::sink()),
+            crate::server::input_writer::QueuedWriter::new(Box::new(std::io::sink())).unwrap(),
         );
-        st.panes.get_mut(&pane).unwrap().writer = Box::new(RecordingWriter {
-            inner: writer,
-            bytes: bytes.clone(),
-        });
+        st.panes.get_mut(&pane).unwrap().writer =
+            crate::server::input_writer::QueuedWriter::new(Box::new(RecordingWriter {
+                inner: Box::new(writer),
+                bytes: bytes.clone(),
+            }))
+            .unwrap();
         drop(st);
         (shared, pane, bytes)
     }
@@ -337,11 +345,16 @@ mod tests {
             {
                 let mut st = lock(&shared);
                 let p = st.panes.get_mut(&pane).unwrap();
-                let writer = std::mem::replace(&mut p.writer, Box::new(std::io::sink()));
-                p.writer = Box::new(FailOnWrite {
-                    inner: writer,
+                let writer = std::mem::replace(
+                    &mut p.writer,
+                    crate::server::input_writer::QueuedWriter::new(Box::new(std::io::sink()))
+                        .unwrap(),
+                );
+                p.writer = crate::server::input_writer::QueuedWriter::new(Box::new(FailOnWrite {
+                    inner: Box::new(writer),
                     remaining: successful_writes,
-                });
+                }))
+                .unwrap();
             }
             let Reply::Json(reply) = submit_checked(&shared, pane, "hello", Some(250)).unwrap()
             else {

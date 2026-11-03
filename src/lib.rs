@@ -23,6 +23,24 @@ mod clipboard;
 mod commands;
 mod config;
 mod copy;
+#[cfg(all(windows, feature = "desktop"))]
+mod desktop_backend;
+#[cfg(all(windows, feature = "desktop"))]
+mod desktop_glyphs;
+#[cfg(all(windows, feature = "desktop"))]
+mod desktop_index_worker;
+#[cfg(all(windows, feature = "desktop"))]
+pub mod desktop_lifecycle;
+pub mod desktop_protocol;
+#[cfg(test)]
+mod desktop_reflow_tests;
+pub mod desktop_sessions;
+#[cfg(test)]
+mod desktop_snapshot_budget;
+#[cfg(all(windows, feature = "desktop"))]
+mod desktop_style;
+#[cfg(all(windows, feature = "desktop"))]
+pub mod desktop_ui;
 mod doctor;
 mod events;
 mod i18n;
@@ -50,6 +68,24 @@ mod worktree;
 
 use i18n::tr;
 use proto::Command;
+
+#[cfg(all(windows, feature = "desktop"))]
+pub fn desktop_run(instance: desktop_lifecycle::PrimaryInstance) -> anyhow::Result<()> {
+    let paths = brand::paths()?;
+    std::fs::create_dir_all(&paths.home)?;
+    config::ensure_desktop_profile(&paths.config)?;
+    let theme = config::Config::load()?.theme;
+    let mut backend = desktop_backend::Backend::new()?;
+    let index = desktop_index_worker::IndexWorker::start(backend.sessions_handle());
+    backend.set_session_refresh_callback(index.refresh_callback());
+    desktop_ui::run(
+        Box::new(backend),
+        paths.home.join("desktop.ron"),
+        theme,
+        instance,
+    )
+    .map_err(|error| anyhow::anyhow!("could not open the native desktop: {error}"))
+}
 
 fn flag(args: &[String], f: &str) -> Option<String> {
     args.iter()

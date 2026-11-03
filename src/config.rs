@@ -1,6 +1,6 @@
 use crate::commands::{DEFAULT_BINDINGS, key_name, normalize_key, parse};
 use crossterm::event::KeyEvent;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
@@ -9,6 +9,51 @@ use unicode_width::UnicodeWidthStr;
 pub const TOOLBAR_MAX_BUTTONS: usize = 12;
 /// Widest toolbar label, in display columns.
 const TOOLBAR_LABEL_MAX: usize = 24;
+
+/// Placement side of the sidebar in the TUI / GUI layout.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Default)]
+pub enum SidebarSide {
+    #[serde(alias = "LEFT", alias = "Left")]
+    Left,
+    #[serde(alias = "RIGHT", alias = "Right")]
+    #[default]
+    Right,
+}
+
+impl SidebarSide {
+    #[inline]
+    pub const fn is_left(&self) -> bool {
+        matches!(self, SidebarSide::Left)
+    }
+
+    #[inline]
+    pub const fn is_right(&self) -> bool {
+        matches!(self, SidebarSide::Right)
+    }
+}
+
+impl std::str::FromStr for SidebarSide {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" => Ok(SidebarSide::Left),
+            "right" => Ok(SidebarSide::Right),
+            other => Err(format!("sidebar-side: expected left|right, got {other}")),
+        }
+    }
+}
+
+impl std::fmt::Display for SidebarSide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SidebarSide::Left => write!(f, "left"),
+            SidebarSide::Right => write!(f, "right"),
+        }
+    }
+}
 
 /// One `[[toolbar_buttons]]` entry: the label drawn after its F-key chip and the command line
 /// a click (or the F-key) runs.
@@ -40,6 +85,9 @@ pub struct Config {
     pub mouse: bool,
     /// Show herdr-like sidebar with pane/agent status
     pub sidebar: bool,
+    /// Placement side of the sidebar: left (default in CrewDesk) | right (Crew compatibility)
+    #[serde(alias = "sidebar-side")]
+    pub sidebar_side: SidebarSide,
     pub sidebar_width: u16,
     /// Optional left workspace tree; separate from the legacy right agents sidebar.
     pub workspace_tree: bool,
@@ -103,6 +151,7 @@ impl Default for Config {
             scrollback: 10000,
             mouse: true,
             sidebar: false,
+            sidebar_side: SidebarSide::Right,
             sidebar_width: 28,
             workspace_tree: false,
             dim_inactive: false,
@@ -130,6 +179,24 @@ impl Default for Config {
             scroll_keys: true,
             toolbar_buttons: Vec::new(),
         }
+    }
+}
+
+/// Initialize only the new desktop profile; an existing user configuration wins.
+#[cfg(any(all(windows, feature = "desktop"), test))]
+pub(crate) fn ensure_desktop_profile(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => file.write_all(b"# CrewDesk desktop profile\nsidebar_side = 'left'\n"),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -309,6 +376,9 @@ impl Config {
             "pane-utf8" => self.pane_utf8 = parse_bool(val)?,
             "mouse" => self.mouse = parse_bool(val)?,
             "sidebar" => self.sidebar = parse_bool(val)?,
+            "sidebar-side" => {
+                self.sidebar_side = val.parse()?;
+            }
             "workspace-tree" => self.workspace_tree = parse_bool(val)?,
             "sidebar-width" => self.sidebar_width = num(val)?.clamp(10.0, 100.0) as u16,
             "dim-inactive" => self.dim_inactive = parse_bool(val)?,
@@ -590,5 +660,85 @@ sidebar_pane_segments = ["$workspace", {template="$task", fg="#abc", bold=false,
         assert_eq!(c2.scrollback, 500);
         assert!(c2.set("prefix", "C-").is_err() || c2.prefix == "C-");
         assert!(c2.set("bogus", "1").is_err());
+    }
+
+    #[test]
+    fn sidebar_side_default_keeps_plain_config_compatible() {
+        assert_eq!(Config::default().sidebar_side, SidebarSide::Right);
+        assert!(!Config::default().sidebar_side.is_left());
+        assert!(Config::default().sidebar_side.is_right());
+        assert_eq!(load_text("").unwrap().sidebar_side, SidebarSide::Right);
+    }
+
+    #[test]
+    fn desktop_profile_uses_left_and_preserves_an_existing_user_file() {
+        let root = std::env::temp_dir().join(format!(
+            "crewdesk-desktop-profile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("config.toml");
+        ensure_desktop_profile(&path).unwrap();
+        let fresh: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(fresh.sidebar_side, SidebarSide::Left);
+        let existing = "sidebar_side = 'right'\n# retained user setting\n";
+        std::fs::write(&path, existing).unwrap();
+        ensure_desktop_profile(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), existing);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn sidebar_side_parses_toml_snake_and_kebab_case() {
+        let cfg_right = load_text("sidebar_side = 'right'\n").unwrap();
+        assert_eq!(cfg_right.sidebar_side, SidebarSide::Right);
+        assert!(cfg_right.sidebar_side.is_right());
+
+        let cfg_kebab = load_text("sidebar-side = 'right'\n").unwrap();
+        assert_eq!(cfg_kebab.sidebar_side, SidebarSide::Right);
+
+        let cfg_left = load_text("sidebar_side = 'left'\n").unwrap();
+        assert_eq!(cfg_left.sidebar_side, SidebarSide::Left);
+
+        let cfg_kebab_left = load_text("sidebar-side = 'left'\n").unwrap();
+        assert_eq!(cfg_kebab_left.sidebar_side, SidebarSide::Left);
+    }
+
+    #[test]
+    fn sidebar_side_rejects_invalid_toml_values() {
+        assert!(load_text("sidebar_side = 'invalid'\n").is_err());
+        assert!(load_text("sidebar-side = 'top'\n").is_err());
+        assert!(load_text("sidebar_side = true\n").is_err());
+    }
+
+    #[test]
+    fn sidebar_side_set_option_supports_both_cases_and_rejects_unknown() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.sidebar_side, SidebarSide::Right);
+
+        cfg.set("sidebar-side", "right").unwrap();
+        assert_eq!(cfg.sidebar_side, SidebarSide::Right);
+
+        cfg.set("sidebar_side", "left").unwrap();
+        assert_eq!(cfg.sidebar_side, SidebarSide::Left);
+
+        cfg.set("sidebar-side", "RIGHT").unwrap();
+        assert_eq!(cfg.sidebar_side, SidebarSide::Right);
+
+        let err = cfg.set("sidebar-side", "bottom").unwrap_err();
+        assert!(
+            err.contains("expected left|right"),
+            "unexpected error: {err}"
+        );
+
+        let err_unknown = cfg.set("sidebar_side", "middle").unwrap_err();
+        assert!(
+            err_unknown.contains("expected left|right"),
+            "unexpected error: {err_unknown}"
+        );
     }
 }

@@ -198,7 +198,7 @@ pub(super) fn draw_files(g: &mut Grid, cx: &Ctx) {
     if width == 0 {
         return;
     }
-    let x = cx.w - cx.st.sidebar_width(cx.s) - width;
+    let x = cx.st.files_x(cx.s);
     let t = &cx.theme;
     for y in 0..cx.h.saturating_sub(1) {
         g.text(

@@ -7,6 +7,23 @@ description = "Native desktop workspaces for coding agent teams"
 license = "MIT"
 repository = "https://github.com/urtiger101-tw/CrewDesk"
 
+[workspace]
+members = ["crates/crewdesk-sessions"]
+default-members = [".", "crates/crewdesk-sessions"]
+resolver = "2"
+
+[patch.crates-io]
+vt100 = { path = "vendor/vt100" }
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:wgpu"]
+
+[[bin]]
+name = "crewdesk"
+path = "src/desktop_main.rs"
+required-features = ["desktop"]
+
 [[bin]]
 name = "crewdesk-cli"
 path = "src/main.rs"
@@ -28,6 +45,7 @@ sha2 = "0.10.9"
 toml = "1.1.8"
 unicode-width = "0.2.2"
 vt100 = "0.16.2"
+crewdesk-sessions = { path = "crates/crewdesk-sessions" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -38,4 +56,6 @@ codegen-units = 1
 strip = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+eframe = { version = "=0.33.3", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "persistence"], optional = true }
+wgpu = { version = "=27.0.1", default-features = false, features = ["std", "dx12", "vulkan", "wgsl"], optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }

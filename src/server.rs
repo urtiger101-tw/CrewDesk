@@ -12,14 +12,16 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use interprocess::local_socket::prelude::*;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 mod arrangements;
 pub(crate) mod autofocus;
 pub(crate) mod chrome;
+pub(crate) mod desktop;
 pub(crate) mod host;
+pub(crate) mod input_writer;
 mod model;
 mod mru;
 pub(crate) mod plugin_paths;
@@ -27,6 +29,7 @@ mod reorder;
 pub use model::*;
 
 pub struct State {
+    pub(crate) desktop: desktop::Hub,
     pub autofocus: autofocus::Tracker,
     pub chrome: chrome::Cache,
     pub diagnostics: serde_json::Value,
@@ -109,11 +112,13 @@ pub(crate) fn test_state() -> State {
     let cfg = Config {
         toolbar: false,
         pane_utf8: false,
+        sidebar_side: crate::config::SidebarSide::Right,
         ..Config::default()
     };
     let (bindings, _) = cfg.bindings();
     let (notify, _) = mpsc::channel();
     State {
+        desktop: desktop::Hub::default(),
         autofocus: Default::default(),
         chrome: chrome::Cache::default(),
         diagnostics: crate::doctor::snapshot(),
@@ -220,6 +225,24 @@ impl State {
         }
     }
 
+    pub(crate) fn sidebar_x(&self, s: &Session) -> u16 {
+        if self.cfg.sidebar_side.is_left() {
+            self.tree_width(s)
+        } else {
+            s.cols - self.sidebar_width(s)
+        }
+    }
+
+    pub(crate) fn files_x(&self, s: &Session) -> u16 {
+        s.cols
+            - self.files_width(s)
+            - if self.cfg.sidebar_side.is_right() {
+                self.sidebar_width(s)
+            } else {
+                0
+            }
+    }
+
     /// Whether the toolbar row is drawn for `s`: the option is on and the session has at least
     /// 5 rows (toolbar, separator, 2 pane rows, status bar).
     pub fn toolbar_shown(&self, s: &Session) -> bool {
@@ -259,12 +282,17 @@ impl State {
     }
 
     /// Columns and rows the panes share: below the toolbar and divider (when shown), above the status
-    /// row, left of the sidebar.
+    /// row, excluding the configured sidebar and auxiliary rails.
     pub fn pane_area(&self, s: &Session) -> Rect {
         let top = 2 * u16::from(self.toolbar_shown(s));
         let sidebar = self.sidebar_width(s);
         Rect {
-            x: self.tree_width(s),
+            x: self.tree_width(s)
+                + if self.cfg.sidebar_side.is_left() {
+                    sidebar
+                } else {
+                    0
+                },
             y: top,
             w: s.cols - sidebar - self.tree_width(s) - self.files_width(s),
             h: s.rows.saturating_sub(1 + top).max(1),
@@ -274,7 +302,15 @@ impl State {
     /// Pane rects from the layout tree, before title rows are reserved. Zoom gives the active
     /// pane the whole area.
     fn layout_rects(&self, s: &Session, w: &Window) -> Vec<(usize, Rect)> {
-        let area = self.pane_area(s);
+        let area = self.desktop.native_viewport(s.id).map_or_else(
+            || self.pane_area(s),
+            |viewport| Rect {
+                x: 0,
+                y: 0,
+                w: viewport.cols,
+                h: viewport.rows,
+            },
+        );
         if w.zoomed {
             return vec![(w.active, area)];
         }
@@ -325,6 +361,9 @@ impl State {
     /// rect starts one row lower (PTY size and mouse hit-tests use this rect).
     pub fn visible_rects(&self, s: &Session, w: &Window) -> Vec<(usize, Rect)> {
         let rects = self.layout_rects(s, w);
+        if self.desktop.native_viewport(s.id).is_some() {
+            return rects;
+        }
         let titled = self.titled_panes(w, &rects);
         rects
             .into_iter()
@@ -532,7 +571,9 @@ impl State {
         crate::log!("pane {id}: spawned pid {:?}", child.process_id());
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(|e| anyhow!("{e}"))?;
-        let writer = pair.master.take_writer().map_err(|e| anyhow!("{e}"))?;
+        let writer = input_writer::QueuedWriter::new(
+            pair.master.take_writer().map_err(|e| anyhow!("{e}"))?,
+        )?;
         let pane = Pane {
             parser: PaneParser::new_with_callbacks(
                 size.rows,
@@ -573,6 +614,8 @@ impl State {
             root_exited: None,
         };
         self.panes.insert(id, pane);
+        self.desktop
+            .pane_changed(id, (size.rows, size.cols), false, false);
         self.events
             .record("pane.created", Some(id), serde_json::json!({}));
         let shared = shared.clone();
@@ -602,7 +645,7 @@ impl State {
                         let Some(p) = st.panes.get_mut(&id) else {
                             return;
                         };
-                        p.vt(scrollback, |vt| vt.process(&buf[..n]));
+                        let reset = p.vt(scrollback, |vt| vt.process(&buf[..n])).is_none();
                         // Answer terminal queries (ConPTY and many apps block waiting for these).
                         let replies = crate::keys::query_replies(
                             &buf[..n],
@@ -620,6 +663,9 @@ impl State {
                         if p.started.elapsed() >= ATTENTION_GRACE {
                             p.attention = true;
                         }
+                        let size = p.parser.screen().size();
+                        let alternate = p.parser.screen().alternate_screen();
+                        st.desktop.pane_changed(id, size, alternate, reset);
                         st.events
                             .record("pane.output", Some(id), serde_json::json!({"bytes": n}));
                         st.autofocus_update(Instant::now());
@@ -979,7 +1025,9 @@ impl State {
                 && r.h > 0
             {
                 p.rect = r;
-                p.vt(scrollback, |vt| vt.screen_mut().set_size(r.h, r.w));
+                let reset = p
+                    .vt(scrollback, |vt| vt.screen_mut().set_size(r.h, r.w))
+                    .is_none();
                 let _ = p.master.resize(PtySize {
                     rows: r.h,
                     cols: r.w,
@@ -990,6 +1038,9 @@ impl State {
                     c.cx = c.cx.min(r.w - 1);
                     c.cy = c.cy.min(r.h - 1);
                 }
+                let size = p.parser.screen().size();
+                let alternate = p.parser.screen().alternate_screen();
+                self.desktop.pane_changed(id, size, alternate, reset);
             }
         }
         self.mark_dirty();
@@ -1038,6 +1089,7 @@ impl State {
     /// Remove a pane (after its process exited or it was killed) and clean up empty windows/sessions.
     pub fn pane_exited(&mut self, pid: usize) {
         if let Some(mut p) = self.panes.remove(&pid) {
+            self.desktop.pane_removed(pid);
             self.events
                 .record("pane.closed", Some(pid), serde_json::json!({}));
             if let Err(error) = host::kill_tree(&p) {
@@ -1141,6 +1193,7 @@ impl State {
             );
             for pid in w.panes() {
                 if let Some(mut p) = self.panes.remove(&pid) {
+                    self.desktop.pane_removed(pid);
                     self.events
                         .record("pane.closed", Some(pid), serde_json::json!({}));
                     let _ = p.child.kill();
@@ -1192,7 +1245,11 @@ impl State {
     }
 
     /// Checked writes for pane submit, which must distinguish partial delivery from success.
-    pub(crate) fn write_pane_checked(&mut self, pid: usize, bytes: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn write_pane_checked(
+        &mut self,
+        pid: usize,
+        bytes: &[u8],
+    ) -> std::io::Result<input_writer::Receipt> {
         let p = self
             .panes
             .get_mut(&pid)
@@ -1205,11 +1262,14 @@ impl State {
         if !bytes.is_empty() {
             p.restored_shell = false;
         }
-        p.writer.write_all(bytes)?;
-        p.writer.flush()
+        p.writer.submit(bytes.to_vec())
     }
 
-    pub(crate) fn paste_checked(&mut self, pid: usize, text: &str) -> std::io::Result<()> {
+    pub(crate) fn paste_checked(
+        &mut self,
+        pid: usize,
+        text: &str,
+    ) -> std::io::Result<input_writer::Receipt> {
         let data = self.paste_data(pid, text);
         self.write_pane_checked(pid, data.as_bytes())
     }
@@ -1236,6 +1296,10 @@ impl State {
         let Some(si) = self.client_si(cid) else {
             return;
         };
+        let previous_workspace = self.sessions[si].id;
+        let selected_workspace = self.sessions[ni].id;
+        self.desktop
+            .shared_workspace_changed(previous_workspace, selected_workspace);
         let (cols, rows) = (self.sessions[si].cols, self.sessions[si].rows);
         let s = &mut self.sessions[ni];
         s.cols = cols;
@@ -1835,10 +1899,18 @@ fn handle_client_event(shared: &Shared, cid: usize, event: crossterm::event::Eve
 }
 
 fn handle_conn(shared: Shared, cid: usize, stream: interprocess::local_socket::Stream) {
-    let (mut r, mut w) = stream.split();
-    let Ok(ClientMsg::Hello(cmd)) = read_msg::<ClientMsg>(&mut r) else {
-        return;
+    let cmd = {
+        let mut initial = &stream;
+        let Ok(cmd) = crate::proto::read_hello(&mut initial) else {
+            return;
+        };
+        cmd
     };
+    if let Command::AttachGrid(hello) = cmd {
+        desktop::attach(hello, Arc::new(stream), shared);
+        return;
+    }
+    let (mut r, mut w) = stream.split();
     // Keep both the stable ID and the observed daemon epoch until the same lock
     // that registers the client. Separate preflight reads could race a restart.
     let (cmd, workspace_id, expected_epoch) = match cmd {
@@ -2064,9 +2136,13 @@ fn handle_conn(shared: Shared, cid: usize, stream: interprocess::local_socket::S
                         }
                     }
                     ClientMsg::Hello(_) => {}
+                    ClientMsg::Grid(_) => break,
                 }
             }
             crate::api::lock(&shared).clients.remove(&cid);
+        }
+        Command::AttachGrid(_) => {
+            unreachable!("native attachment was routed before the ANSI split")
         }
         Command::AttachWorkspace { .. } | Command::AttachWorkspaceEpoch { .. } => {
             unreachable!("workspace attachment was normalized above")
@@ -2082,6 +2158,7 @@ pub fn run() -> Result<()> {
     let cfg = Config::load()?;
     let (bindings, _) = cfg.bindings();
     let shared: Shared = Arc::new(Mutex::new(State {
+        desktop: desktop::Hub::default(),
         autofocus: Default::default(),
         chrome: chrome::Cache::default(),
         diagnostics: crate::doctor::snapshot(),
@@ -2221,6 +2298,9 @@ pub fn run() -> Result<()> {
                 continue;
             }
             st.autofocus_update(Instant::now());
+            if st.dirty {
+                st.desktop.invalidate();
+            }
             st.dirty = false;
             st.track_window_mru();
             // clear attention for panes being looked at
@@ -2254,6 +2334,10 @@ pub fn run() -> Result<()> {
     });
 
     for (cid, conn) in listener.incoming().flatten().enumerate() {
+        // The upper half is reserved for native subscription viewer identities.
+        if cid >= usize::MAX / 2 {
+            continue;
+        }
         let sh = shared.clone();
         let id = cid + 1;
         std::thread::spawn(move || handle_conn(sh, id, conn));

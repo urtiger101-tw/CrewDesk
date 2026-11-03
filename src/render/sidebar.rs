@@ -1,4 +1,4 @@
-//! Right-hand sidebar: agents grouped by session, a legend and a key hint.
+//! Configurable-side sidebar: agents grouped by session, a legend and a key hint.
 //!
 //! Layout is pure: [`sidebar_rows`] decides what each line shows. The drawer and the mouse
 //! handler both use it, so a click always lands on the line that was drawn.
@@ -572,17 +572,22 @@ struct Lane<'a> {
     lang: Lang,
 }
 
-/// Draw the sidebar (if the session has room for one) along the right edge.
+/// Draw the sidebar on its configured side, if the session has room.
 pub(super) fn draw_sidebar(g: &mut Grid, cx: &Ctx) {
-    let (st, s, w, h) = (cx.st, cx.s, cx.w, cx.h);
+    let (st, s, h) = (cx.st, cx.s, cx.h);
     let sw = st.sidebar_width(s);
     if sw == 0 {
         return;
     }
-    let sx = w - sw;
+    let sx = st.sidebar_x(s);
+    let rule_x = if st.cfg.sidebar_side.is_left() {
+        sx + sw - 1
+    } else {
+        sx
+    };
     let t = &cx.theme;
     for y in 0..h.saturating_sub(1) {
-        for x in sx..w {
+        for x in sx..sx + sw {
             g.put(
                 x,
                 y,
@@ -594,7 +599,7 @@ pub(super) fn draw_sidebar(g: &mut Grid, cx: &Ctx) {
             );
         }
         g.put(
-            sx,
+            rule_x,
             y,
             Cell {
                 s: t.g.vline.into(),

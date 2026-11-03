@@ -202,9 +202,20 @@ impl State {
             let pane = &self.panes[&id];
             let status = crate::api::agent::status(pane, &self.cfg);
             let occupant = pane.agent.as_ref().map(|a| a.instance);
+            if self
+                .autofocus
+                .observed
+                .get(&id)
+                .is_none_or(|prior| prior.status != status || prior.occupant != occupant)
+            {
+                self.desktop.invalidate();
+            }
             if let Some(edge) = self.autofocus.observe(id, status, occupant) {
                 fresh.push(edge);
             }
+        }
+        if self.desktop_autofocus_update(&fresh, now) {
+            return;
         }
         if self.clients.is_empty() {
             return;
@@ -284,7 +295,7 @@ impl State {
         }
     }
 
-    fn autofocus_candidates(&self) -> Vec<Candidate> {
+    pub(crate) fn autofocus_candidates(&self) -> Vec<Candidate> {
         self.autofocus
             .observed
             .iter()
@@ -332,8 +343,9 @@ impl State {
         .map(|p| (p.edge.pane, p.edge.status))
     }
 
-    fn autofocus_viewers(&self) -> Vec<Viewer> {
-        self.clients
+    pub(crate) fn autofocus_viewers(&self) -> Vec<Viewer> {
+        let mut viewers: Vec<_> = self
+            .clients
             .iter()
             .filter_map(|(&id, c)| {
                 let si = self.sidx(&c.session)?;
@@ -354,7 +366,9 @@ impl State {
                         || self.panes.get(&w.active).is_some_and(|p| p.copy.is_some()),
                 })
             })
-            .collect()
+            .collect();
+        viewers.extend(self.desktop.autofocus_viewers(&self.sessions));
+        viewers
     }
 
     pub(crate) fn autofocus_jump(&mut self, cid: usize, pid: usize, automatic: bool, now: Instant) {
@@ -377,8 +391,13 @@ impl State {
             .into_iter()
             .filter(|v| v.id == cid || (changes && v.session == target.id))
             .collect();
+        self.desktop
+            .note_shared_jump(&affected, pid, automatic, now);
         for viewer in affected {
-            let focus = &mut self.clients.get_mut(&viewer.id).unwrap().focus;
+            let Some(client) = self.clients.get_mut(&viewer.id) else {
+                continue;
+            };
+            let focus = &mut client.focus;
             focus.prior = Some(viewer.pane);
             if automatic {
                 focus.last_jump = Some(now);

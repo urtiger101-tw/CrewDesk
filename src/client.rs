@@ -351,6 +351,11 @@ fn attach_target(
                     return;
                 }
                 Ok(ServerMsg::Text(_) | ServerMsg::Api(_)) => {}
+                Ok(ServerMsg::Grid(_)) => {
+                    let _ =
+                        tx.send("unexpected native-grid message on a terminal attachment".into());
+                    return;
+                }
                 Err(_) => {
                     let _ = tx.send("server exited".into());
                     return;

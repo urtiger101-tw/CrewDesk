@@ -1,0 +1,1173 @@
+//! Private native-grid client. All socket operations run on worker threads.
+use crate::desktop_protocol::{self as grid, GridAction, GridClientMessage as Message};
+use crate::desktop_ui::{
+    AgentRow, ConnectionState, DesktopBackend, GuiAction, GuiState, RecentRow, SessionIndexState,
+};
+use crate::proto::{ClientMsg, Command, ServerMsg};
+use interprocess::local_socket::Stream;
+use std::collections::BTreeMap;
+use std::hash::BuildHasher;
+use std::sync::{Arc, Mutex, mpsc};
+
+const QUEUE: usize = 128;
+
+/// Values must already be sanitized by the session index.
+#[derive(Clone)]
+pub struct SessionEntry {
+    pub row: RecentRow,
+}
+
+/// Called on the connection worker, never on the GUI thread.
+pub trait SessionSource: Send + Sync {
+    fn snapshot(&self) -> Vec<SessionEntry>;
+}
+
+struct Shared {
+    state: GuiState,
+    changed: bool,
+    closed: bool,
+    stream: Option<Arc<Stream>>,
+    repaint: Option<Arc<dyn Fn() + Send + Sync>>,
+    request_id: u64,
+    input_seq: u64,
+    limits: grid::GridLimits,
+    capabilities: Vec<String>,
+    sessions: Vec<SessionEntry>,
+    nonce_seed: std::collections::hash_map::RandomState,
+    session_refresh: Option<Arc<dyn Fn() + Send + Sync>>,
+    wake_writer: mpsc::SyncSender<Message>,
+    session_generation: u64,
+    resume_requests: BTreeMap<u64, String>,
+}
+
+impl Shared {
+    fn finish_resume(&mut self, reply: &grid::GridReply) -> bool {
+        if reply.status == grid::DeliveryStatus::DeliveryUncertain {
+            return false;
+        }
+        let Some(key) = self.resume_requests.remove(&reply.request_id) else {
+            return false;
+        };
+        self.state.pending_resumes.remove(&key)
+    }
+}
+
+pub struct Backend {
+    shared: Arc<Mutex<Shared>>,
+    outgoing: mpsc::SyncSender<Message>,
+}
+
+/// A background session index may publish a new, already sanitized snapshot.
+#[derive(Clone)]
+pub struct SessionsHandle {
+    shared: Arc<Mutex<Shared>>,
+}
+
+impl SessionsHandle {
+    pub fn publish(&self, entries: Vec<SessionEntry>) {
+        self.publish_index(entries, SessionIndexState::Ready);
+    }
+
+    pub fn publish_index(&self, entries: Vec<SessionEntry>, index: SessionIndexState) {
+        self.publish_snapshot(entries, index, Vec::new(), 0);
+    }
+
+    pub fn publish_snapshot(
+        &self,
+        entries: Vec<SessionEntry>,
+        index: SessionIndexState,
+        sources: Vec<crate::desktop_sessions::SourceStatus>,
+        generation: u64,
+    ) {
+        let entries: Vec<_> = entries
+            .into_iter()
+            .take(256)
+            .filter(|entry| !entry.row.id.is_empty() && entry.row.id.len() <= 256)
+            .collect();
+        {
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if s.closed {
+                return;
+            }
+            if generation != 0 && generation < s.session_generation {
+                return;
+            }
+            s.session_generation = s.session_generation.max(generation);
+            let rows: Vec<_> = entries.iter().map(|entry| entry.row.clone()).collect();
+            if s.state.recent == rows
+                && s.state.session_index == index
+                && s.state.session_sources == sources
+            {
+                return;
+            }
+            s.state.recent = rows;
+            s.state.session_index = index;
+            s.state.session_sources = sources;
+            s.sessions = entries;
+        }
+        wake(&self.shared);
+    }
+}
+
+fn wake(shared: &Arc<Mutex<Shared>>) {
+    let callback = {
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        s.changed = true;
+        s.repaint.clone()
+    };
+    if let Some(callback) = callback {
+        callback();
+    }
+}
+
+fn disconnected(shared: &Arc<Mutex<Shared>>, unavailable: bool) {
+    let (stream, writer) = {
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return;
+        }
+        s.closed = true;
+        s.state.connection = if unavailable {
+            ConnectionState::Unavailable
+        } else {
+            ConnectionState::Disconnected
+        };
+        s.state.notice = Some("Private desktop connection unavailable".into());
+        (s.stream.take(), s.wake_writer.clone())
+    };
+    // The writer may be waiting for an action while the reader observes EOF.
+    // Wake it so it sees closed and releases this connection's retained handle.
+    let _ = writer.try_send(Message::Detach { request_id: 0 });
+    if let Some(stream) = stream {
+        cancel_pending(stream);
+    }
+    wake(shared);
+}
+
+#[cfg(windows)]
+fn cancel(stream: &Stream) {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    let Stream::NamedPipe(pipe) = stream;
+    // SAFETY: The borrowed per-connection handle remains owned by the retained Arc for this call.
+    unsafe {
+        windows_sys::Win32::System::IO::CancelIoEx(
+            pipe.as_handle().as_raw_handle(),
+            std::ptr::null(),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn cancel(_stream: &Stream) {}
+
+fn cancel_pending(stream: Arc<Stream>) {
+    // A worker may have passed its closed check just before cancellation.
+    // Hold only this connection owner and cancel until its workers release it.
+    std::thread::spawn(move || {
+        while Arc::strong_count(&stream) > 1 {
+            cancel(&stream);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    });
+}
+
+fn install_stream(shared: &Arc<Mutex<Shared>>, stream: Arc<Stream>) -> bool {
+    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if s.closed {
+        return false;
+    }
+    s.stream = Some(stream);
+    true
+}
+
+fn request_id(s: &mut Shared) -> Result<u64, String> {
+    s.request_id = s
+        .request_id
+        .checked_add(1)
+        .ok_or("Request sequence exhausted")?;
+    Ok(s.request_id)
+}
+
+fn input_seq(s: &mut Shared) -> Result<u64, String> {
+    s.input_seq = s
+        .input_seq
+        .checked_add(1)
+        .ok_or("Input sequence exhausted")?;
+    Ok(s.input_seq)
+}
+
+fn api_call(
+    shared: &Arc<Mutex<Shared>>,
+    request: crate::api::Request,
+) -> Result<crate::api::Reply, ()> {
+    let stream = Arc::new(crate::client::connect(true, crate::i18n::Lang::En).map_err(|_| ())?);
+    if !install_stream(shared, stream.clone()) {
+        return Err(());
+    }
+    let mut io = &*stream;
+    grid::write_frame(
+        &mut io,
+        &ClientMsg::Hello(Command::Api(request)),
+        grid::MAX_FRAME_BYTES,
+    )
+    .map_err(|_| ())?;
+    match grid::read_frame::<ServerMsg>(&mut io, grid::MAX_FRAME_BYTES).map_err(|_| ())? {
+        ServerMsg::Api(Ok(reply)) => Ok(reply),
+        _ => Err(()),
+    }
+}
+
+fn startup(shared: &Arc<Mutex<Shared>>) -> Result<(), ()> {
+    let reply = api_call(shared, crate::api::Request::SessionList)?;
+    let crate::api::Reply::Json(value) = reply else {
+        return Err(());
+    };
+    let sessions = value.get("sessions").and_then(|v| v.as_array()).ok_or(())?;
+    if sessions.is_empty() {
+        api_call(
+            shared,
+            crate::api::Request::Workspace(crate::workspace::Request::WorkspaceCreate {
+                name: None,
+                cwd: None,
+                env: BTreeMap::new(),
+                command: None,
+                focus: true,
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+fn reader(
+    shared: Arc<Mutex<Shared>>,
+    stream: Arc<Stream>,
+    outgoing: mpsc::SyncSender<Message>,
+    hello: grid::GridHello,
+) {
+    let mut io = &*stream;
+    let welcome = match grid::read_frame::<ServerMsg>(&mut io, grid::MAX_FRAME_BYTES) {
+        Ok(ServerMsg::Grid(message)) => match *message {
+            grid::GridServerMessage::Welcome(welcome) => welcome,
+            _ => {
+                disconnected(&shared, true);
+                cancel(&stream);
+                let _ = outgoing.try_send(Message::Detach { request_id: 0 });
+                return;
+            }
+        },
+        _ => {
+            disconnected(&shared, true);
+            cancel(&stream);
+            let _ = outgoing.try_send(Message::Detach { request_id: 0 });
+            return;
+        }
+    };
+    let valid = welcome.request_id == hello.request_id
+        && welcome.protocol == grid::GRID_PROTOCOL
+        && welcome.version.major == grid::GRID_VERSION.major
+        && welcome.version.minor == grid::GRID_VERSION.minor
+        && welcome.client_id != 0
+        && !welcome.daemon_epoch.is_empty()
+        && welcome.daemon_epoch.len() <= 256
+        && welcome.limits.validate().is_ok()
+        && hello
+            .required_capabilities
+            .iter()
+            .all(|c| welcome.enabled_capabilities.contains(c))
+        && welcome.enabled_capabilities.len() <= 32
+        && welcome.enabled_capabilities.iter().all(|c| {
+            hello.required_capabilities.contains(c) || hello.optional_capabilities.contains(c)
+        });
+    if !valid {
+        disconnected(&shared, true);
+        cancel(&stream);
+        let _ = outgoing.try_send(Message::Detach { request_id: 0 });
+        return;
+    }
+    let Ok(mut assembler) =
+        grid::TransactionAssembler::new(welcome.daemon_epoch, welcome.limits.clone())
+    else {
+        disconnected(&shared, true);
+        cancel(&stream);
+        let _ = outgoing.try_send(Message::Detach { request_id: 0 });
+        return;
+    };
+    {
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        s.limits = welcome.limits.clone();
+        s.capabilities = welcome.enabled_capabilities.clone();
+    }
+    while let Ok(ServerMsg::Grid(message)) =
+        grid::read_frame::<ServerMsg>(&mut io, welcome.limits.frame_bytes)
+    {
+        match *message {
+            grid::GridServerMessage::SnapshotBegin(_)
+            | grid::GridServerMessage::SnapshotChunk(_)
+            | grid::GridServerMessage::SnapshotEnd(_) => match assembler.push(*message) {
+                Ok(Some(applied)) => {
+                    let frame = Arc::new(assembler.current().unwrap().frame.clone());
+                    let queued = {
+                        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        if s.closed {
+                            break;
+                        }
+                        let Ok(id) = request_id(&mut s) else {
+                            break;
+                        };
+                        if outgoing
+                            .try_send(Message::Ack {
+                                request_id: id,
+                                stream_id: applied.stream_id,
+                                applied_seq: applied.seq,
+                            })
+                            .is_err()
+                        {
+                            false
+                        } else {
+                            s.state.agents = frame
+                                .layouts
+                                .iter()
+                                .map(|p| {
+                                    let meta =
+                                        frame.pane_metadata.iter().find(|m| m.pane_id == p.pane_id);
+                                    let state = meta.map(|m| m.state).unwrap_or_default();
+                                    AgentRow {
+                                        pane_id: p.pane_id,
+                                        tab_id: p.tab_id,
+                                        title: meta
+                                            .map(|m| m.title.clone())
+                                            .unwrap_or_else(|| format!("Pane {}", p.pane_id)),
+                                        state,
+                                    }
+                                })
+                                .collect();
+                            s.state.autofocus =
+                                if frame.focus.autofocus { "on" } else { "off" }.into();
+                            s.state.frame = Some(frame);
+                            s.state.connection = ConnectionState::Connected;
+                            s.state.notice = None;
+                            true
+                        }
+                    };
+                    if !queued {
+                        break;
+                    }
+                    wake(&shared);
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    let queued = {
+                        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        s.state.connection = ConnectionState::Connecting;
+                        match request_id(&mut s) {
+                            Ok(id) => outgoing
+                                .try_send(assembler.resync_request(id, reason))
+                                .is_ok(),
+                            Err(_) => false,
+                        }
+                    };
+                    wake(&shared);
+                    if !queued {
+                        break;
+                    }
+                }
+            },
+            grid::GridServerMessage::Reply(reply) => {
+                let resume_completed = {
+                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    s.finish_resume(&reply)
+                };
+                if resume_completed {
+                    wake(&shared);
+                }
+                if reply.status != grid::DeliveryStatus::Delivered {
+                    if matches!(
+                        reply.error,
+                        Some(grid::GridError::WrongEpoch | grid::GridError::StaleTarget)
+                    ) {
+                        let _ = assembler.finish_eof();
+                        let queued = {
+                            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            s.state.connection = ConnectionState::Connecting;
+                            match request_id(&mut s) {
+                                Ok(id) => outgoing
+                                    .try_send(assembler.resync_request(id, reply.error.unwrap()))
+                                    .is_ok(),
+                                Err(_) => false,
+                            }
+                        };
+                        if !queued {
+                            break;
+                        }
+                    }
+                    {
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .state
+                            .notice = Some(
+                            if reply.status == grid::DeliveryStatus::DeliveryUncertain {
+                                "Delivery uncertain; do not retry automatically"
+                            } else {
+                                "Desktop action rejected"
+                            }
+                            .into(),
+                        );
+                    }
+                    wake(&shared);
+                }
+            }
+            grid::GridServerMessage::Controls(model) => {
+                if !welcome
+                    .enabled_capabilities
+                    .iter()
+                    .any(|value| value == "controls")
+                    || model.validate().is_err()
+                {
+                    break;
+                }
+                let changed = {
+                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.state.controls.as_deref() == Some(&model) {
+                        false
+                    } else {
+                        s.state.controls = Some(Arc::new(model));
+                        true
+                    }
+                };
+                if changed {
+                    wake(&shared);
+                }
+            }
+            grid::GridServerMessage::HistoryPage(_) => {}
+            grid::GridServerMessage::ResyncRequired(reason) => {
+                let _ = assembler.finish_eof();
+                let queued = {
+                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    s.state.connection = ConnectionState::Connecting;
+                    match request_id(&mut s) {
+                        Ok(id) => outgoing
+                            .try_send(assembler.resync_request(id, reason))
+                            .is_ok(),
+                        Err(_) => false,
+                    }
+                };
+                wake(&shared);
+                if !queued {
+                    break;
+                }
+            }
+            grid::GridServerMessage::Welcome(_) => break,
+        }
+    }
+    let _ = assembler.finish_eof();
+    disconnected(&shared, false);
+    cancel(&stream);
+    // Wake the writer if it is blocked in recv; a full queue already wakes it.
+    let _ = outgoing.try_send(Message::Detach { request_id: 0 });
+}
+
+impl Backend {
+    pub fn set_session_refresh_callback(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_refresh = Some(callback);
+    }
+    pub fn new() -> anyhow::Result<Self> {
+        Self::with_sessions(None)
+    }
+
+    pub fn sessions_handle(&self) -> SessionsHandle {
+        SessionsHandle {
+            shared: self.shared.clone(),
+        }
+    }
+
+    pub fn with_sessions(source: Option<Arc<dyn SessionSource>>) -> anyhow::Result<Self> {
+        crate::brand::paths().map_err(|_| anyhow::anyhow!("Invalid CrewDesk private paths"))?;
+        crate::ipc::validate_base_name(&crate::ipc::base_name())
+            .map_err(|_| anyhow::anyhow!("Invalid CrewDesk private socket"))?;
+        crate::brand::cli_executable()
+            .map_err(|_| anyhow::anyhow!("Packaged CrewDesk CLI unavailable"))?;
+        let (outgoing, receiver) = mpsc::sync_channel(QUEUE);
+        let shared = Arc::new(Mutex::new(Shared {
+            state: GuiState::default(),
+            changed: true,
+            closed: false,
+            stream: None,
+            repaint: None,
+            request_id: 1,
+            input_seq: 0,
+            limits: grid::GridLimits::default(),
+            capabilities: Vec::new(),
+            sessions: Vec::new(),
+            nonce_seed: std::collections::hash_map::RandomState::new(),
+            session_refresh: None,
+            wake_writer: outgoing.clone(),
+            session_generation: 0,
+            resume_requests: BTreeMap::new(),
+        }));
+        let worker_shared = shared.clone();
+        let writer = outgoing.clone();
+        if let Some(source) = source {
+            let handle = SessionsHandle {
+                shared: shared.clone(),
+            };
+            std::thread::spawn(move || handle.publish(source.snapshot()));
+        }
+        std::thread::spawn(move || {
+            wake(&worker_shared);
+            if startup(&worker_shared).is_err() {
+                disconnected(&worker_shared, true);
+                return;
+            }
+            let stream = match crate::client::connect(true, crate::i18n::Lang::En) {
+                Ok(s) => Arc::new(s),
+                Err(_) => {
+                    disconnected(&worker_shared, true);
+                    return;
+                }
+            };
+            if !install_stream(&worker_shared, stream.clone()) {
+                return;
+            }
+            let hello = grid::GridHello {
+                optional_capabilities: [
+                    "text",
+                    "key",
+                    "paste",
+                    "pointer",
+                    "focus",
+                    "resize",
+                    "history",
+                    "scroll",
+                    "composition",
+                    "new_pane",
+                    "new_tab",
+                    "layout",
+                    "autofocus",
+                    "resume",
+                    "quit_all",
+                    "controls",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                ..Default::default()
+            };
+            let mut io = &*stream;
+            if grid::write_frame(
+                &mut io,
+                &ClientMsg::Hello(Command::AttachGrid(hello.clone())),
+                grid::MAX_FRAME_BYTES,
+            )
+            .is_err()
+            {
+                disconnected(&worker_shared, true);
+                cancel(&stream);
+                return;
+            }
+            let reader_shared = worker_shared.clone();
+            let reader_stream = stream.clone();
+            std::thread::spawn(move || reader(reader_shared, reader_stream, writer, hello));
+            while let Ok(message) = receiver.recv() {
+                if worker_shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .closed
+                {
+                    break;
+                }
+                let limit = worker_shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .limits
+                    .frame_bytes;
+                if grid::write_frame(&mut io, &ClientMsg::Grid(message), limit).is_err() {
+                    disconnected(&worker_shared, false);
+                    cancel(&stream);
+                    break;
+                }
+            }
+        });
+        Ok(Self { shared, outgoing })
+    }
+}
+
+impl DesktopBackend for Backend {
+    fn poll(&mut self) -> Option<GuiState> {
+        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.changed {
+            return None;
+        }
+        s.changed = false;
+        Some(s.state.clone())
+    }
+
+    fn set_repaint_callback(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
+        let changed = {
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            s.repaint = Some(callback.clone());
+            s.changed
+        };
+        if changed {
+            callback();
+        }
+    }
+
+    fn send(&mut self, action: GuiAction) -> Result<(), String> {
+        if matches!(action, GuiAction::RefreshSessions) {
+            let callback = self
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .session_refresh
+                .clone();
+            if let Some(callback) = callback {
+                callback();
+                return Ok(());
+            }
+            return Err("Conversation index is unavailable".into());
+        }
+        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed || s.state.connection != ConnectionState::Connected {
+            return Err("Desktop connection unavailable".into());
+        }
+        let frame = s.state.frame.clone().ok_or("No current desktop frame")?;
+        let resume_key = if let GuiAction::Resume { id, .. } = &action {
+            if s.state.pending_resumes.contains(id) || s.resume_requests.len() >= QUEUE {
+                return Err("Conversation activation is already pending".into());
+            }
+            Some(id.clone())
+        } else {
+            None
+        };
+        let capability = match &action {
+            GuiAction::TextCommit { .. } => "text",
+            GuiAction::RefreshSessions => "sessions",
+            GuiAction::Paste { .. } => "paste",
+            GuiAction::Key { .. } => "key",
+            GuiAction::Pointer { .. } => "pointer",
+            GuiAction::Composition { .. } => "composition",
+            GuiAction::FocusPane { .. } | GuiAction::SwitchTab { .. } => "focus",
+            GuiAction::Resize { .. } => "resize",
+            GuiAction::History { .. } => "scroll",
+            GuiAction::NewPane => "new_pane",
+            GuiAction::NewTab => "new_tab",
+            GuiAction::Layout { .. } => "layout",
+            GuiAction::ToggleAutofocus => "autofocus",
+            GuiAction::Resume { .. } => "resume",
+            GuiAction::QuitAll => "quit_all",
+            GuiAction::InvokeControl { .. } | GuiAction::SetCopyBuffer { .. } => "controls",
+        };
+        if !s.capabilities.iter().any(|item| item == capability) {
+            return Err("Desktop action is not supported by the daemon".into());
+        }
+        let target_ok = |target: &grid::GridTarget| {
+            target.daemon_epoch == frame.daemon_epoch
+                && frame
+                    .panes
+                    .iter()
+                    .any(|p| p.pane_id == target.pane_id && p.grid_epoch == target.grid_epoch)
+        };
+        let id = request_id(&mut s)?;
+        let message = match action {
+            GuiAction::TextCommit { target, text } => {
+                if !target_ok(&target) || text.len() > s.limits.max_text_bytes as usize {
+                    return Err("Stale target or text too large".into());
+                }
+                Message::TextCommit {
+                    request_id: id,
+                    target,
+                    input_seq: input_seq(&mut s)?,
+                    text,
+                }
+            }
+            GuiAction::Paste { target, text } => {
+                if !target_ok(&target) || text.len() > s.limits.max_text_bytes as usize {
+                    return Err("Stale target or text too large".into());
+                }
+                Message::Paste {
+                    request_id: id,
+                    target,
+                    input_seq: input_seq(&mut s)?,
+                    text,
+                }
+            }
+            GuiAction::Key {
+                target,
+                key,
+                modifiers,
+                repeat,
+            } => {
+                if !target_ok(&target) {
+                    return Err("Stale target".into());
+                }
+                Message::Key {
+                    request_id: id,
+                    target,
+                    input_seq: input_seq(&mut s)?,
+                    key,
+                    modifiers,
+                    repeat,
+                }
+            }
+            GuiAction::Pointer {
+                target,
+                row,
+                col,
+                button,
+                kind,
+                modifiers,
+            } => {
+                if !target_ok(&target) {
+                    return Err("Stale target".into());
+                }
+                Message::Pointer {
+                    request_id: id,
+                    target,
+                    input_seq: input_seq(&mut s)?,
+                    row,
+                    col,
+                    button,
+                    kind,
+                    modifiers,
+                }
+            }
+            GuiAction::Composition { target, active } => {
+                if !target_ok(&target) {
+                    return Err("Stale target".into());
+                }
+                Message::Composition {
+                    request_id: id,
+                    target,
+                    active,
+                }
+            }
+            GuiAction::FocusPane { pane_id } => {
+                let pane = frame
+                    .panes
+                    .iter()
+                    .find(|p| p.pane_id == pane_id)
+                    .ok_or("Stale pane")?;
+                Message::SelectPane {
+                    request_id: id,
+                    target: grid::GridTarget {
+                        daemon_epoch: frame.daemon_epoch.clone(),
+                        pane_id,
+                        grid_epoch: pane.grid_epoch,
+                    },
+                }
+            }
+            GuiAction::SwitchTab { tab_id } => {
+                if !frame.tabs.iter().any(|t| t.tab_id == tab_id) {
+                    return Err("Stale tab".into());
+                }
+                Message::SelectTab {
+                    request_id: id,
+                    daemon_epoch: frame.daemon_epoch.clone(),
+                    tab_id,
+                }
+            }
+            GuiAction::Resize { cols, rows } => {
+                if cols == 0 || rows == 0 || cols > s.limits.max_cols || rows > s.limits.max_rows {
+                    return Err("Invalid viewport".into());
+                }
+                Message::ResizeViewport {
+                    request_id: id,
+                    daemon_epoch: frame.daemon_epoch.clone(),
+                    viewport: grid::Viewport { cols, rows },
+                    foreground: true,
+                }
+            }
+            GuiAction::History { target, offset } => {
+                if !target_ok(&target) {
+                    return Err("Stale target".into());
+                }
+                Message::SetScroll {
+                    request_id: id,
+                    target,
+                    offset_from_live_rows: offset,
+                }
+            }
+            GuiAction::NewPane => Message::Action {
+                request_id: id,
+                daemon_epoch: frame.daemon_epoch.clone(),
+                action: GridAction::NewPane {
+                    pane_id: frame.active_pane.ok_or("No active pane")?,
+                },
+            },
+            GuiAction::NewTab => Message::Action {
+                request_id: id,
+                daemon_epoch: frame.daemon_epoch.clone(),
+                action: GridAction::NewTab {
+                    workspace_id: frame.active_workspace.ok_or("No active workspace")?,
+                },
+            },
+            GuiAction::Layout { name } => {
+                if name.len() > 256 {
+                    return Err("Invalid layout".into());
+                }
+                Message::Action {
+                    request_id: id,
+                    daemon_epoch: frame.daemon_epoch.clone(),
+                    action: GridAction::Layout {
+                        pane_id: frame.active_pane.ok_or("No active pane")?,
+                        name,
+                    },
+                }
+            }
+            GuiAction::ToggleAutofocus => Message::Action {
+                request_id: id,
+                daemon_epoch: frame.daemon_epoch.clone(),
+                action: GridAction::SetAutoFocus {
+                    pane_id: frame.active_pane.ok_or("No active pane")?,
+                    enabled: !frame.focus.autofocus,
+                },
+            },
+            GuiAction::InvokeControl {
+                revision,
+                id: control_id,
+                pane_id,
+                confirmed,
+            } => {
+                let model = s
+                    .state
+                    .controls
+                    .as_ref()
+                    .ok_or("Desktop controls unavailable")?;
+                let control = model
+                    .control(&control_id)
+                    .ok_or("Unknown desktop control")?;
+                if model.revision != revision
+                    || control.action != grid::GridControlAction::Core
+                    || (control.confirmation && !confirmed)
+                {
+                    return Err("Desktop control changed or needs confirmation".into());
+                }
+                if frame.active_pane != Some(pane_id)
+                    || !frame.panes.iter().any(|pane| pane.pane_id == pane_id)
+                {
+                    return Err("Stale desktop control target".into());
+                }
+                Message::Action {
+                    request_id: id,
+                    daemon_epoch: frame.daemon_epoch.clone(),
+                    action: GridAction::InvokeControl {
+                        revision,
+                        id: control_id,
+                        pane_id,
+                        confirmed,
+                        input_seq: input_seq(&mut s)?,
+                    },
+                }
+            }
+            GuiAction::SetCopyBuffer { text } => {
+                if text.len() > s.limits.max_text_bytes as usize {
+                    return Err("Copy text is too large".into());
+                }
+                Message::Action {
+                    request_id: id,
+                    daemon_epoch: frame.daemon_epoch.clone(),
+                    action: GridAction::SetCopyBuffer { text },
+                }
+            }
+            GuiAction::Resume { id: key, new_tab } => {
+                if !s.sessions.iter().any(|entry| entry.row.id == key) {
+                    return Err("Session unavailable".into());
+                }
+
+                let activation_nonce = s.nonce_seed.hash_one((id, &frame.daemon_epoch));
+                Message::Resume {
+                    request_id: id,
+                    daemon_epoch: frame.daemon_epoch.clone(),
+                    session_key: key,
+                    activation_nonce,
+                    new_tab,
+                }
+            }
+            GuiAction::QuitAll => Message::QuitAll {
+                request_id: id,
+                expected_epoch: frame.daemon_epoch.clone(),
+                explicit_confirmation: true,
+            },
+            GuiAction::RefreshSessions => return Ok(()),
+        };
+        self.outgoing
+            .try_send(message)
+            .map_err(|_| "Desktop action queue unavailable".to_owned())?;
+        if let Some(key) = resume_key {
+            s.state.pending_resumes.insert(key.clone());
+            s.resume_requests.insert(id, key);
+            drop(s);
+            wake(&self.shared);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        let stream = {
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(id) = request_id(&mut s) {
+                let _ = self.outgoing.try_send(Message::Detach { request_id: id });
+            }
+            s.closed = true;
+            s.stream.take()
+        };
+        if let Some(stream) = stream {
+            cancel_pending(stream);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn handle(counter: Arc<AtomicUsize>) -> (SessionsHandle, mpsc::Receiver<Message>) {
+        let (sender, receiver) = mpsc::sync_channel(QUEUE);
+        let shared = Arc::new(Mutex::new(Shared {
+            state: GuiState::default(),
+            changed: false,
+            closed: false,
+            stream: None,
+            repaint: Some(Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })),
+            request_id: 1,
+            input_seq: 0,
+            limits: grid::GridLimits::default(),
+            capabilities: Vec::new(),
+            sessions: Vec::new(),
+            nonce_seed: std::collections::hash_map::RandomState::new(),
+            session_refresh: None,
+            wake_writer: sender,
+            session_generation: 0,
+            resume_requests: BTreeMap::new(),
+        }));
+        (SessionsHandle { shared }, receiver)
+    }
+
+    fn entry(title: &str) -> SessionEntry {
+        SessionEntry {
+            row: RecentRow {
+                id: "synthetic-key".into(),
+                title: title.into(),
+                agent: "Codex".into(),
+                project: "fixture".into(),
+                activity: String::new(),
+                activity_source: crate::desktop_sessions::ActivitySource::Unknown,
+                message_count: None,
+                resume_unavailable: None,
+                stale: false,
+            },
+        }
+    }
+
+    #[test]
+    fn unchanged_and_stale_index_results_do_not_repaint_or_replace_newer_rows() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (handle, _) = handle(counter.clone());
+        handle.publish_snapshot(
+            vec![entry("latest")],
+            SessionIndexState::Ready,
+            Vec::new(),
+            20,
+        );
+        handle.publish_snapshot(
+            vec![entry("latest")],
+            SessionIndexState::Ready,
+            Vec::new(),
+            21,
+        );
+        handle.publish_snapshot(
+            vec![entry("stale")],
+            SessionIndexState::Ready,
+            Vec::new(),
+            19,
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            handle.shared.lock().unwrap().state.recent[0].title,
+            "latest"
+        );
+    }
+
+    #[test]
+    fn disconnect_wakes_an_idle_writer_without_waiting_for_another_user_action() {
+        let (handle, receiver) = handle(Arc::new(AtomicUsize::new(0)));
+        disconnected(&handle.shared, false);
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Message::Detach { .. }
+        ));
+        assert!(handle.shared.lock().unwrap().closed);
+    }
+
+    #[test]
+    fn configured_control_queue_rejects_missing_capability_local_stale_and_unconfirmed_actions() {
+        let (handle, receiver) = handle(Arc::new(AtomicUsize::new(0)));
+        let parser = vt100::Parser::new(1, 1, 0);
+        {
+            let mut s = handle.shared.lock().unwrap();
+            s.state.connection = ConnectionState::Connected;
+            s.state.frame = Some(Arc::new(grid::GridFrame {
+                daemon_epoch: "fixture".into(),
+                view_revision: 1,
+                viewport: grid::Viewport { cols: 1, rows: 1 },
+                workspaces: Vec::new(),
+                tabs: Vec::new(),
+                pane_metadata: Vec::new(),
+                active_workspace: Some(1),
+                active_tab: Some(1),
+                active_pane: Some(9),
+                focus: grid::FocusState::default(),
+                layouts: Vec::new(),
+                panes: vec![grid::pane_from_screen(9, 1, 1, 1, parser.screen()).unwrap()],
+            }));
+            s.state.controls = Some(Arc::new(grid::GridControls {
+                revision: 42,
+                toolbar_visible: true,
+                toolbar_fkeys: true,
+                prefix: "C-b".into(),
+                buttons: vec![grid::GridControl {
+                    id: "fixture-control".into(),
+                    key: "F1".into(),
+                    label: "close".into(),
+                    label_zh_tw: "關閉".into(),
+                    action: grid::GridControlAction::Core,
+                    confirmation: true,
+                }],
+                bindings: Vec::new(),
+            }));
+        }
+        let mut backend = Backend {
+            outgoing: handle.shared.lock().unwrap().wake_writer.clone(),
+            shared: handle.shared.clone(),
+        };
+        let invoke = |revision, pane_id, confirmed| GuiAction::InvokeControl {
+            revision,
+            id: "fixture-control".into(),
+            pane_id,
+            confirmed,
+        };
+        assert!(backend.send(invoke(42, 9, true)).is_err());
+        handle
+            .shared
+            .lock()
+            .unwrap()
+            .capabilities
+            .push("controls".into());
+        assert!(backend.send(invoke(41, 9, true)).is_err());
+        assert!(backend.send(invoke(42, 3, true)).is_err());
+        assert!(backend.send(invoke(42, 9, false)).is_err());
+        assert!(receiver.try_recv().is_err());
+        backend.send(invoke(42, 9, true)).unwrap();
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Message::Action {
+                action: GridAction::InvokeControl {
+                    input_seq: 1,
+                    confirmed: true,
+                    ..
+                },
+                ..
+            }
+        ));
+        {
+            let mut s = handle.shared.lock().unwrap();
+            Arc::make_mut(s.state.controls.as_mut().unwrap()).buttons[0].action =
+                grid::GridControlAction::Copy { page_up: false };
+        }
+        assert!(backend.send(invoke(42, 9, true)).is_err());
+        assert!(
+            backend
+                .send(GuiAction::SetCopyBuffer {
+                    text: "x".repeat(grid::GridLimits::default().max_text_bytes as usize + 1)
+                })
+                .is_err()
+        );
+        backend
+            .send(GuiAction::SetCopyBuffer {
+                text: "explicit selection".into(),
+            })
+            .unwrap();
+        assert!(
+            matches!(receiver.try_recv().unwrap(), Message::Action { action: GridAction::SetCopyBuffer { text }, .. } if text == "explicit selection")
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn repeated_activation_queues_only_one_resume_until_the_reply() {
+        let (handle, receiver) = handle(Arc::new(AtomicUsize::new(0)));
+        {
+            let mut state = handle.shared.lock().unwrap();
+            state.state.connection = ConnectionState::Connected;
+            state.capabilities = vec!["resume".into()];
+            state.sessions = vec![entry("Synthetic conversation")];
+            state.state.frame = Some(Arc::new(grid::GridFrame {
+                daemon_epoch: "synthetic-daemon".into(),
+                view_revision: 1,
+                viewport: grid::Viewport { cols: 80, rows: 24 },
+                workspaces: Vec::new(),
+                tabs: Vec::new(),
+                pane_metadata: Vec::new(),
+                active_workspace: None,
+                active_tab: None,
+                active_pane: None,
+                focus: grid::FocusState::default(),
+                layouts: Vec::new(),
+                panes: Vec::new(),
+            }));
+        }
+        let mut backend = Backend {
+            outgoing: handle.shared.lock().unwrap().wake_writer.clone(),
+            shared: handle.shared.clone(),
+        };
+        let action = || GuiAction::Resume {
+            id: "synthetic-key".into(),
+            new_tab: false,
+        };
+        assert!(backend.send(action()).is_ok());
+        assert!(backend.send(action()).is_err());
+        let Message::Resume { request_id, .. } = receiver.try_recv().unwrap() else {
+            panic!("expected a single resume request");
+        };
+        assert!(receiver.try_recv().is_err());
+        assert!(
+            backend
+                .poll()
+                .unwrap()
+                .pending_resumes
+                .contains("synthetic-key")
+        );
+        let mut reply = grid::GridReply {
+            request_id: request_id + 1,
+            view_revision: 1,
+            workspace_id: None,
+            pane_id: None,
+            status: grid::DeliveryStatus::Delivered,
+            error: None,
+        };
+        {
+            let mut state = handle.shared.lock().unwrap();
+            assert!(!state.finish_resume(&reply));
+            reply.request_id = request_id;
+            reply.status = grid::DeliveryStatus::DeliveryUncertain;
+            assert!(!state.finish_resume(&reply));
+            assert!(state.state.pending_resumes.contains("synthetic-key"));
+        }
+        assert!(backend.send(action()).is_err());
+        reply.status = grid::DeliveryStatus::Delivered;
+        assert!(handle.shared.lock().unwrap().finish_resume(&reply));
+        assert!(backend.send(action()).is_ok());
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Message::Resume { .. }
+        ));
+    }
+}

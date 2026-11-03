@@ -46,6 +46,7 @@ impl State {
         }
         match ev {
             Event::Resize(cols, rows) => {
+                self.desktop.clear_native_viewport(self.sessions[si].id);
                 let s = &mut self.sessions[si];
                 s.cols = cols.max(10);
                 s.rows = rows.max(3);

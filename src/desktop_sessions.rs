@@ -1,0 +1,1671 @@
+//! On-demand, in-memory recent sessions. Loading this module performs no I/O.
+//! Run `refresh` on a worker. Only explicit activation calls native resolution;
+//! this module never starts an agent, creates a pane, or persists display data.
+use crewdesk_sessions::{
+    self as core, Agent, Budget, Cancel, Clock, Completeness, Diagnostic, Entry, Profile,
+    discovery::{self, DiscoveryCursor},
+};
+use serde::Deserialize;
+use std::{
+    collections::{HashMap, VecDeque},
+    ffi::OsString,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const MAX_ROOTS: usize = 16;
+const MAX_ROWS: usize = 100;
+const MAX_BYTES: usize = 1024 * 1024;
+const MAX_RECORDS: usize = 4096;
+const MAX_FILES: usize = 256;
+const LINE_LIMIT: usize = 64 * 1024;
+const TICK_MS: u64 = 250;
+pub const BURST_MS: u64 = 500;
+pub const POLL_MS: u64 = 10_000;
+
+/// Fixed categories only: never format parser errors, paths, IDs or raw titles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SafeReason {
+    Configuration,
+    Unavailable,
+    Denied,
+    Unsupported,
+    Budget,
+    Cancelled,
+    Stale,
+    MissingCwd,
+    NativeUnavailable,
+    NativeVersion,
+    NativeArchitecture,
+}
+impl std::fmt::Display for SafeReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Configuration => "Session configuration is unavailable",
+            Self::Unavailable => "Session source is unavailable; retry refresh",
+            Self::Denied => "Session source is not an approved local path",
+            Self::Unsupported => "Session format is not supported",
+            Self::Budget => "Session refresh is partial; retry refresh",
+            Self::Cancelled => "Session refresh was cancelled",
+            Self::Stale => "Session changed; refresh before opening",
+            Self::MissingCwd => "Session project directory is unavailable",
+            Self::NativeUnavailable => "Configure a supported native agent installation",
+            Self::NativeVersion => "Installed agent version does not support this session profile",
+            Self::NativeArchitecture => "Native agent architecture is not supported",
+        })
+    }
+}
+impl std::error::Error for SafeReason {}
+impl From<Diagnostic> for SafeReason {
+    fn from(value: Diagnostic) -> Self {
+        match value {
+            Diagnostic::Budget | Diagnostic::Oversized => Self::Budget,
+            Diagnostic::Cancelled => Self::Cancelled,
+            Diagnostic::Stale | Diagnostic::IdMismatch => Self::Stale,
+            Diagnostic::MissingCwd => Self::MissingCwd,
+            Diagnostic::Denied => Self::Denied,
+            Diagnostic::Io => Self::Unavailable,
+            Diagnostic::Malformed | Diagnostic::Unsupported => Self::Unsupported,
+        }
+    }
+}
+
+/// Paths remain private to the worker, and intentionally have no Debug/Serialize.
+pub struct SessionRoot {
+    pub agent: Agent,
+    pub profile: Profile,
+    pub path: PathBuf,
+}
+pub struct SessionConfig {
+    roots: Vec<SessionRoot>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootConfig {
+    agent: String,
+    path: PathBuf,
+    #[serde(default)]
+    profile: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootFile {
+    roots: Vec<RootConfig>,
+}
+impl SessionConfig {
+    /// Explicit roots replace all discovery defaults, including an empty list.
+    pub fn explicit(roots: Vec<SessionRoot>) -> Result<Self, SafeReason> {
+        if roots.len() > MAX_ROOTS
+            || roots.iter().any(|r| {
+                !r.path.is_absolute()
+                    || discovery::is_network(&r.path)
+                    || r.path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    || !matches!(
+                        (r.agent, r.profile),
+                        (Agent::Claude, Profile::ClaudeSdk)
+                            | (Agent::Codex, Profile::CodexRollout)
+                            | (
+                                Agent::OpenCode,
+                                Profile::OpenCode1193
+                                    | Profile::OpenCodeV2
+                                    | Profile::OpenCodeLegacy
+                            )
+                    )
+            })
+        {
+            return Err(SafeReason::Configuration);
+        }
+        Ok(Self { roots })
+    }
+
+    /// `CREWDESK_SESSION_ROOTS` is either a JSON array of root objects or an
+    /// absolute local JSON file containing `{"roots":[...]}`. Invalid explicit
+    /// configuration fails closed; it never falls back to real agent homes.
+    pub fn from_environment() -> Result<Self, SafeReason> {
+        if let Some(value) = std::env::var_os("CREWDESK_SESSION_ROOTS") {
+            let text = value.to_str().ok_or(SafeReason::Configuration)?;
+            let objects: Vec<RootConfig> = if text.trim_start().starts_with('[') {
+                if text.len() > LINE_LIMIT {
+                    return Err(SafeReason::Configuration);
+                }
+                serde_json::from_str(text).map_err(|_| SafeReason::Configuration)?
+            } else {
+                let path = Path::new(text);
+                if !discovery::approved_local(path) || !path.is_file() {
+                    return Err(SafeReason::Configuration);
+                }
+                let bytes = bounded_file(path, LINE_LIMIT)?;
+                serde_json::from_slice::<RootFile>(&bytes)
+                    .map_err(|_| SafeReason::Configuration)?
+                    .roots
+            };
+            let mut roots = Vec::with_capacity(objects.len().min(MAX_ROOTS));
+            for object in objects {
+                let (agent, profile) = match (object.agent.as_str(), object.profile.as_deref()) {
+                    ("claude", None | Some("claude_sdk")) => (Agent::Claude, Profile::ClaudeSdk),
+                    ("codex", None | Some("codex_rollout")) => {
+                        (Agent::Codex, Profile::CodexRollout)
+                    }
+                    ("opencode", None | Some("1.19.3")) => (Agent::OpenCode, Profile::OpenCode1193),
+                    ("opencode", Some("session_v2")) => (Agent::OpenCode, Profile::OpenCodeV2),
+                    ("opencode", Some("legacy")) => (Agent::OpenCode, Profile::OpenCodeLegacy),
+                    _ => return Err(SafeReason::Configuration),
+                };
+                roots.push(SessionRoot {
+                    agent,
+                    profile,
+                    path: object.path,
+                });
+            }
+            return Self::explicit(roots);
+        }
+        let home = dirs::home_dir().ok_or(SafeReason::Configuration)?;
+        let claude = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".claude"));
+        let codex = std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".codex"));
+        let opencode = std::env::var_os("OPENCODE_DB")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var_os("XDG_DATA_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".local/share"))
+                    .join("opencode")
+            });
+        Self::explicit(vec![
+            SessionRoot {
+                agent: Agent::Claude,
+                profile: Profile::ClaudeSdk,
+                path: claude.join("projects"),
+            },
+            SessionRoot {
+                agent: Agent::Codex,
+                profile: Profile::CodexRollout,
+                path: codex.join("sessions"),
+            },
+            SessionRoot {
+                agent: Agent::OpenCode,
+                profile: Profile::OpenCode1193,
+                path: opencode,
+            },
+        ])
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionRow {
+    pub id: String,
+    pub title: String,
+    pub agent: String,
+    pub project: String,
+    pub activity: String,
+    pub activity_source: ActivitySource,
+    pub message_count: Option<u64>,
+    /// A candidate is revalidated at activation; this is not agent readiness.
+    pub resume_unavailable: Option<SafeReason>,
+    pub stale: bool,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActivitySource {
+    RecordTimestamp,
+    StoreUpdated,
+    Unknown,
+}
+impl SessionRow {
+    /// Search is deliberately restricted to exactly the displayed safe values.
+    pub fn matches(&self, query: &str) -> bool {
+        let query = query.to_lowercase();
+        [&self.title, &self.agent, &self.project, &self.activity]
+            .iter()
+            .any(|value| value.to_lowercase().contains(&query))
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SafeDiagnostic {
+    pub reason: SafeReason,
+    pub count: usize,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceStatus {
+    pub agent: String,
+    pub profile: &'static str,
+    pub partial: bool,
+    pub reason: Option<SafeReason>,
+}
+#[derive(Clone, Default)]
+pub struct SessionSnapshot {
+    pub generation: u64,
+    pub rows: Vec<SessionRow>,
+    pub partial: bool,
+    pub scanning: bool,
+    pub changed_ids: Vec<String>,
+    pub removed_ids: Vec<String>,
+    pub diagnostics: Vec<SafeDiagnostic>,
+    pub sources: Vec<SourceStatus>,
+}
+#[derive(Clone, Copy, Default)]
+pub struct RefreshRequest {
+    pub force: bool,
+    pub privacy: bool,
+}
+pub struct SystemClock(Instant);
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self(Instant::now())
+    }
+}
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        self.0.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+}
+pub struct NeverCancel;
+impl Cancel for NeverCancel {
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+struct SourceScan {
+    cursor: Option<DiscoveryCursor>,
+    pending: VecDeque<PathBuf>,
+    done: bool,
+    partial: bool,
+    reason: Option<SafeReason>,
+}
+pub struct SessionService {
+    config: SessionConfig,
+    resolver: Box<dyn NativeResolver>,
+    scans: Vec<SourceScan>,
+    entries: Vec<Entry>,
+    seen: HashMap<String, u64>,
+    availability: HashMap<String, Option<SafeReason>>,
+    entry_source: HashMap<String, usize>,
+    generation: u64,
+    next_source: usize,
+    last_tick: Option<u64>,
+    last_completed: Option<u64>,
+    scanning: bool,
+    partial: bool,
+    diagnostics: Vec<SafeDiagnostic>,
+    previous: Vec<SessionRow>,
+}
+impl SessionService {
+    /// Inert: even filesystem/native installation discovery is delayed.
+    pub fn new(config: SessionConfig) -> Self {
+        Self::with_resolver(config, Box::new(InstalledNativeResolver::default()))
+    }
+    pub fn with_resolver(config: SessionConfig, resolver: Box<dyn NativeResolver>) -> Self {
+        Self {
+            config,
+            resolver,
+            scans: Vec::new(),
+            entries: Vec::new(),
+            seen: HashMap::new(),
+            availability: HashMap::new(),
+            entry_source: HashMap::new(),
+            generation: 0,
+            next_source: 0,
+            last_tick: None,
+            last_completed: None,
+            scanning: false,
+            partial: false,
+            diagnostics: Vec::new(),
+            previous: Vec::new(),
+        }
+    }
+    fn record(&mut self, reason: SafeReason) {
+        self.partial = true;
+        if let Some(item) = self.diagnostics.iter_mut().find(|d| d.reason == reason) {
+            item.count = item.count.saturating_add(1);
+        } else {
+            self.diagnostics.push(SafeDiagnostic { reason, count: 1 });
+        }
+    }
+    pub fn snapshot(&self, privacy: bool) -> SessionSnapshot {
+        let rows = self
+            .entries
+            .iter()
+            .take(MAX_ROWS)
+            .map(|entry| {
+                let id = opaque_key(entry);
+                SessionRow {
+                    stale: self.seen.get(&id) != Some(&self.generation),
+                    id,
+                    title: if privacy {
+                        core::GENERIC_TITLE.into()
+                    } else {
+                        entry.title.clone()
+                    },
+                    agent: agent_label(entry.agent).into(),
+                    project: if privacy {
+                        "Project".into()
+                    } else {
+                        core::safe_title(
+                            entry
+                                .cwd
+                                .as_ref()
+                                .and_then(|p| p.file_name())
+                                .and_then(|n| n.to_str()),
+                            false,
+                        )
+                    },
+                    activity: entry.activity.clone().unwrap_or_default(),
+                    activity_source: if entry.activity.is_none() {
+                        ActivitySource::Unknown
+                    } else if entry.agent == Agent::OpenCode {
+                        ActivitySource::StoreUpdated
+                    } else {
+                        ActivitySource::RecordTimestamp
+                    },
+                    message_count: entry.message_count,
+                    resume_unavailable: self
+                        .availability
+                        .get(&opaque_key(entry))
+                        .copied()
+                        .flatten(),
+                }
+            })
+            .collect();
+        let sources = self
+            .config
+            .roots
+            .iter()
+            .enumerate()
+            .map(|(i, root)| SourceStatus {
+                agent: agent_label(root.agent).into(),
+                profile: profile_label(root.profile),
+                partial: self.scans.get(i).is_none_or(|s| s.partial || !s.done),
+                reason: self.scans.get(i).and_then(|s| s.reason),
+            })
+            .collect();
+        SessionSnapshot {
+            generation: self.generation,
+            rows,
+            sources,
+            partial: self.partial || self.scanning,
+            scanning: self.scanning,
+            diagnostics: self.diagnostics.clone(),
+            ..Default::default()
+        }
+    }
+    /// Serialized mutable access coalesces refresh triggers. Each source gets at
+    /// most 64 discovery records before rotation; candidate parsing also rotates.
+    /// The deadline is cooperative, not a claim about arbitrary OS I/O latency.
+    pub fn refresh(
+        &mut self,
+        request: RefreshRequest,
+        clock: &dyn Clock,
+        cancel: &dyn Cancel,
+    ) -> SessionSnapshot {
+        let now = clock.now_ms();
+        let due = request.force
+            || if self.scanning {
+                self.last_tick
+                    .is_none_or(|last| now.saturating_sub(last) >= BURST_MS)
+            } else {
+                self.last_completed
+                    .is_none_or(|last| now.saturating_sub(last) >= POLL_MS)
+            };
+        if due {
+            self.last_tick = Some(now);
+            if !self.scanning {
+                self.generation = self.generation.saturating_add(1);
+                self.partial = false;
+                self.diagnostics.clear();
+                self.scans.clear();
+                for root in &self.config.roots {
+                    if !discovery::approved_local(&root.path) {
+                        self.scans.push(SourceScan {
+                            cursor: None,
+                            pending: VecDeque::new(),
+                            done: true,
+                            partial: true,
+                            reason: Some(if root.path.exists() {
+                                SafeReason::Denied
+                            } else {
+                                SafeReason::Unavailable
+                            }),
+                        });
+                    } else if root.path.is_file() {
+                        self.scans.push(SourceScan {
+                            cursor: None,
+                            pending: VecDeque::from([root.path.clone()]),
+                            done: false,
+                            partial: false,
+                            reason: None,
+                        });
+                    } else {
+                        self.scans.push(SourceScan {
+                            cursor: Some(DiscoveryCursor::new(
+                                std::slice::from_ref(&root.path),
+                                5,
+                                MAX_FILES,
+                            )),
+                            pending: VecDeque::new(),
+                            done: false,
+                            partial: false,
+                            reason: None,
+                        });
+                    }
+                }
+                let unavailable: Vec<_> = self.scans.iter().filter_map(|s| s.reason).collect();
+                for reason in unavailable {
+                    self.record(reason);
+                }
+                self.scanning = true;
+            }
+            let mut budget = Budget {
+                bytes_left: MAX_BYTES,
+                records_left: MAX_RECORDS,
+                line_limit: LINE_LIMIT,
+                deadline_ms: now.saturating_add(TICK_MS),
+                clock,
+                cancel,
+            };
+            for _ in 0..MAX_FILES {
+                if self.scans.is_empty() || self.scans.iter().all(|s| s.done) {
+                    break;
+                }
+                if let Err(reason) = budget.check() {
+                    // Continuation after a normal tick boundary is not a
+                    // permanently incomplete generation; no candidate was lost.
+                    if reason != Diagnostic::Budget {
+                        self.record(reason.into());
+                    }
+                    break;
+                }
+                let index = self.next_source % self.scans.len();
+                self.next_source = (index + 1) % self.scans.len();
+                if self.scans[index].done {
+                    continue;
+                }
+                if self.scans[index].pending.is_empty()
+                    && let Some(cursor) = self.scans[index].cursor.as_mut()
+                {
+                    let allotment = budget.records_left.min(64);
+                    let mut quantum = Budget {
+                        bytes_left: budget.bytes_left,
+                        records_left: allotment,
+                        line_limit: LINE_LIMIT,
+                        deadline_ms: budget.deadline_ms,
+                        clock,
+                        cancel,
+                    };
+                    let page = cursor.next_page(&mut quantum, 1);
+                    budget.records_left -= allotment - quantum.records_left;
+                    for reason in page.diagnostics {
+                        // Quantum exhaustion is normal continuation, not a source failure.
+                        if reason != Diagnostic::Budget || !page.has_more {
+                            self.scans[index].partial = true;
+                            self.scans[index].reason = Some(reason.into());
+                            self.record(reason.into());
+                        }
+                    }
+                    if page.completeness == Completeness::Partial && !page.has_more {
+                        self.partial = true;
+                        self.scans[index].partial = true;
+                    }
+                    self.scans[index]
+                        .pending
+                        .extend(page.candidates.into_iter().map(|c| c.path().to_owned()));
+                    if !page.has_more {
+                        self.scans[index].cursor = None;
+                    }
+                }
+                if let Some(path) = self.scans[index].pending.pop_front() {
+                    let root = &self.config.roots[index];
+                    // Table profiles are distinct stores even inside one DB;
+                    // never merge session/session_v2 solely on a shared ID.
+                    let mut store = root.path.as_os_str().as_encoded_bytes().to_vec();
+                    store.push(0);
+                    store.extend_from_slice(profile_label(root.profile).as_bytes());
+                    let mut entries = Vec::new();
+                    let mut errors = Vec::new();
+                    let file_root = if root.path.is_file() {
+                        root.path.parent().unwrap_or(&root.path)
+                    } else {
+                        &root.path
+                    };
+                    if root.agent == Agent::OpenCode {
+                        if root.profile == Profile::OpenCodeLegacy
+                            || path.extension().is_some_and(|x| x == "json")
+                        {
+                            errors.push(Diagnostic::Unsupported);
+                        } else if root.path == path || path.extension().is_some_and(|x| x == "db") {
+                            let started = Instant::now();
+                            let remaining = Duration::from_millis(
+                                budget
+                                    .deadline_ms
+                                    .saturating_sub(clock.now_ms())
+                                    .min(TICK_MS),
+                            );
+                            let parsed = core::sqlite::read_database(
+                                file_root,
+                                &path,
+                                root.profile,
+                                &store,
+                                &mut budget,
+                                false,
+                                MAX_ROWS,
+                                Arc::new(move || started.elapsed() >= remaining),
+                            );
+                            entries = parsed.entries;
+                            errors = parsed.diagnostics;
+                        }
+                    } else if let Some(id) = filename_id(root.agent, &path) {
+                        let parsed = core::index_jsonl(
+                            file_root,
+                            &path,
+                            root.agent,
+                            &id,
+                            &store,
+                            &mut budget,
+                            false,
+                        );
+                        entries.extend(parsed.entry);
+                        errors = parsed.diagnostics;
+                    } else if path.extension().is_some_and(|x| x == "jsonl") {
+                        errors.push(Diagnostic::Unsupported);
+                    }
+                    for reason in errors {
+                        self.scans[index].partial = true;
+                        self.scans[index].reason = Some(reason.into());
+                        self.record(reason.into());
+                    }
+                    for entry in entries {
+                        let id = opaque_key(&entry);
+                        if let Some(old) = self.entries.iter().position(|e| e.key == entry.key) {
+                            self.entries.remove(old);
+                        }
+                        let cwd_ok = entry
+                            .cwd
+                            .as_ref()
+                            .is_some_and(|p| discovery::approved_local(p) && p.is_dir());
+                        self.availability
+                            .insert(id.clone(), (!cwd_ok).then_some(SafeReason::MissingCwd));
+                        self.entry_source.insert(id.clone(), index);
+                        self.seen.insert(id, self.generation);
+                        self.entries.push(entry);
+                    }
+                    core::sort_entries(&mut self.entries);
+                    // Keep the new generation's top rows separately from stale
+                    // display rows: a deleted recent row must not evict an older
+                    // valid candidate before final removal can run.
+                    let mut current = 0;
+                    let mut stale = 0;
+                    self.entries.retain(|entry| {
+                        let count = if self.seen.get(&opaque_key(entry)) == Some(&self.generation) {
+                            &mut current
+                        } else {
+                            &mut stale
+                        };
+                        *count += 1;
+                        *count <= MAX_ROWS
+                    });
+                    if current > MAX_ROWS {
+                        self.record(SafeReason::Budget);
+                    }
+                    self.seen
+                        .retain(|key, _| self.entries.iter().any(|e| opaque_key(e) == *key));
+                    self.availability
+                        .retain(|key, _| self.seen.contains_key(key));
+                    self.entry_source
+                        .retain(|key, _| self.seen.contains_key(key));
+                }
+                self.scans[index].done =
+                    self.scans[index].cursor.is_none() && self.scans[index].pending.is_empty();
+            }
+            if self.scans.iter().all(|s| s.done) {
+                // Only a complete walk may remove unseen entries. A partial walk
+                // retains them with stale=true, and activation rechecks the source.
+                self.entries.retain(|e| {
+                    let id = opaque_key(e);
+                    self.seen.get(&id) == Some(&self.generation)
+                        || self
+                            .entry_source
+                            .get(&id)
+                            .is_none_or(|i| self.scans[*i].partial)
+                });
+                self.seen
+                    .retain(|key, _| self.entries.iter().any(|e| opaque_key(e) == *key));
+                self.availability
+                    .retain(|key, _| self.seen.contains_key(key));
+                self.entry_source
+                    .retain(|key, _| self.seen.contains_key(key));
+                self.scanning = false;
+                self.last_completed = Some(now);
+            }
+        }
+        let mut snapshot = self.snapshot(request.privacy);
+        snapshot.changed_ids = snapshot
+            .rows
+            .iter()
+            .filter(|row| self.previous.iter().find(|old| old.id == row.id) != Some(*row))
+            .map(|r| r.id.clone())
+            .collect();
+        snapshot.removed_ids = self
+            .previous
+            .iter()
+            .filter(|old| !snapshot.rows.iter().any(|row| row.id == old.id))
+            .map(|r| r.id.clone())
+            .collect();
+        self.previous = snapshot.rows.clone();
+        snapshot
+    }
+    pub fn prepare_resume(
+        &self,
+        key: &str,
+        clock: &dyn Clock,
+        cancel: &dyn Cancel,
+    ) -> Result<NativeResumePlan, SafeReason> {
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SafeReason::Stale);
+        }
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| opaque_key(entry) == key)
+            .ok_or(SafeReason::Stale)?;
+        let native = self.resolver.resolve(entry.agent, entry.profile)?;
+        let mut budget = Budget {
+            bytes_left: MAX_BYTES,
+            records_left: MAX_RECORDS,
+            line_limit: LINE_LIMIT,
+            deadline_ms: clock.now_ms().saturating_add(TICK_MS),
+            clock,
+            cancel,
+        };
+        let spec = core::prepare_resume(
+            entry,
+            &core::ResumeEvidence {
+                source_unchanged: true,
+                installed_profile: native.profile,
+                native_executable_verified: true,
+            },
+            &mut budget,
+        )
+        .map_err(SafeReason::from)?;
+        Ok(NativeResumePlan {
+            program: native.program,
+            args: spec.args,
+            cwd: spec.cwd,
+        })
+    }
+}
+
+/// Explicit server activation helper; ordinary CLI startup must not call it.
+/// Bounded retries cannot guarantee discovery of an arbitrarily large store.
+pub fn prepare_default(key: &str) -> Result<NativeResumePlan, SafeReason> {
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(SafeReason::Stale);
+    }
+    let mut service = SessionService::new(SessionConfig::from_environment()?);
+    let clock = SystemClock::default();
+    for _ in 0..8 {
+        let snapshot = service.refresh(
+            RefreshRequest {
+                force: true,
+                privacy: true,
+            },
+            &clock,
+            &NeverCancel,
+        );
+        if snapshot.rows.iter().any(|row| row.id == key) {
+            return service.prepare_resume(key, &clock, &NeverCancel);
+        }
+        if !snapshot.scanning || clock.now_ms() >= 2_000 {
+            break;
+        }
+    }
+    Err(SafeReason::Stale)
+}
+
+fn agent_label(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Claude => "Claude",
+        Agent::Codex => "Codex",
+        Agent::OpenCode => "OpenCode",
+    }
+}
+fn profile_label(profile: Profile) -> &'static str {
+    match profile {
+        Profile::ClaudeSdk => "claude_sdk",
+        Profile::CodexRollout => "codex_rollout",
+        Profile::OpenCode1193 => "1.19.3",
+        Profile::OpenCodeV2 => "session_v2",
+        Profile::OpenCodeLegacy => "legacy",
+    }
+}
+fn opaque_key(entry: &Entry) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(64);
+    for byte in entry.key.bytes() {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+fn filename_id(agent: Agent, path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".jsonl")?;
+    let id = match agent {
+        Agent::Claude => stem,
+        Agent::Codex if stem.starts_with("rollout-") && stem.len() >= 37 => {
+            stem.get(stem.len() - 36..)?
+        }
+        _ => return None,
+    };
+    core::valid_id(agent, id).then(|| id.to_owned())
+}
+
+/// Deliberately no Debug/Serialize: OS argv/cwd contain private identifiers.
+pub struct NativeResumePlan {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub cwd: PathBuf,
+}
+pub struct VerifiedNative {
+    pub program: PathBuf,
+    pub profile: Profile,
+}
+/// Injection boundary for synthetic native fixtures; implementations own trust
+/// verification. Production uses the fixed layouts below, never a session path.
+pub trait NativeResolver: Send + Sync {
+    fn resolve(&self, agent: Agent, profile: Profile) -> Result<VerifiedNative, SafeReason>;
+}
+#[derive(Clone, Copy)]
+pub enum NativeArchitecture {
+    X64,
+    Arm64,
+}
+impl NativeArchitecture {
+    fn machine(self) -> u16 {
+        match self {
+            Self::X64 => 0x8664,
+            Self::Arm64 => 0xaa64,
+        }
+    }
+}
+/// An explicit installation allowlist. Direct candidates need native PE version
+/// resources; npm roots must be the active package, never a backup scan root.
+pub struct InstalledNativeResolver {
+    pub direct: Vec<(Agent, PathBuf)>,
+    pub npm_bins: Vec<PathBuf>,
+    pub architecture: NativeArchitecture,
+    discover_environment: bool,
+}
+impl Default for InstalledNativeResolver {
+    fn default() -> Self {
+        Self {
+            direct: Vec::new(),
+            npm_bins: Vec::new(),
+            architecture: if cfg!(target_arch = "aarch64") {
+                NativeArchitecture::Arm64
+            } else {
+                NativeArchitecture::X64
+            },
+            discover_environment: true,
+        }
+    }
+}
+impl InstalledNativeResolver {
+    pub fn explicit(
+        direct: Vec<(Agent, PathBuf)>,
+        npm_bins: Vec<PathBuf>,
+        architecture: NativeArchitecture,
+    ) -> Self {
+        Self {
+            direct,
+            npm_bins,
+            architecture,
+            discover_environment: false,
+        }
+    }
+}
+impl NativeResolver for InstalledNativeResolver {
+    fn resolve(&self, agent: Agent, profile: Profile) -> Result<VerifiedNative, SafeReason> {
+        let mut direct = self.direct.clone();
+        let mut bins = self.npm_bins.clone();
+        if self.discover_environment {
+            // This explicit fixture/configuration boundary replaces both direct
+            // discovery and PATH probing. Invalid configuration never falls back.
+            if let Some(value) = std::env::var_os("CREWDESK_NATIVE_NPM_BINS") {
+                let text = value.to_str().ok_or(SafeReason::Configuration)?;
+                if text.len() > LINE_LIMIT {
+                    return Err(SafeReason::Configuration);
+                }
+                let bins: Vec<PathBuf> =
+                    serde_json::from_str(text).map_err(|_| SafeReason::Configuration)?;
+                if bins.len() > 64
+                    || bins
+                        .iter()
+                        .any(|p| !discovery::approved_local(p) || !p.is_dir() || backup_path(p))
+                {
+                    return Err(SafeReason::Configuration);
+                }
+                return Self::explicit(Vec::new(), bins, self.architecture).resolve(agent, profile);
+            }
+            if let Some(home) = dirs::home_dir() {
+                direct.push((Agent::Claude, home.join(".local/bin/claude.exe")));
+            }
+            if let Some(value) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&value)
+                    .take(64)
+                    .filter(|p| p.is_absolute())
+                {
+                    direct.push((
+                        agent,
+                        dir.join(format!("{}.exe", agent_label(agent).to_ascii_lowercase())),
+                    ));
+                    bins.push(dir);
+                }
+            }
+        }
+        let mut failure = SafeReason::NativeUnavailable;
+        for (candidate_agent, path) in direct.into_iter().take(64) {
+            if candidate_agent != agent || !path.is_file() {
+                continue;
+            }
+            let result = (|| {
+                let native = verify_pe(&path, self.architecture, None)?;
+                let version = pe_version(&native, agent)?;
+                if !compatible(agent, profile, &version) {
+                    return Err(SafeReason::NativeVersion);
+                }
+                Ok(VerifiedNative {
+                    program: native,
+                    profile,
+                })
+            })();
+            match result {
+                Ok(native) => return Ok(native),
+                Err(reason) => failure = reason,
+            }
+        }
+        for bin in bins.into_iter().take(64) {
+            match resolve_npm(&bin, agent, profile, self.architecture) {
+                Ok(native) => return Ok(native),
+                Err(SafeReason::NativeUnavailable) => (),
+                Err(reason) => failure = reason,
+            }
+        }
+        Err(failure)
+    }
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    version: String,
+    #[serde(default)]
+    os: Vec<String>,
+    #[serde(default)]
+    cpu: Vec<String>,
+    #[serde(default, rename = "optionalDependencies")]
+    optional: HashMap<String, String>,
+}
+fn bounded_file(path: &Path, limit: usize) -> Result<Vec<u8>, SafeReason> {
+    let file = File::open(path).map_err(|_| SafeReason::Unavailable)?;
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= limit as u64)
+    {
+        return Err(SafeReason::Budget);
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| SafeReason::Unavailable)?;
+    if bytes.len() > limit {
+        return Err(SafeReason::Budget);
+    }
+    Ok(bytes)
+}
+fn package(path: &Path, name: &str) -> Result<Package, SafeReason> {
+    let metadata = path.join("package.json");
+    if !discovery::approved_local(&metadata) {
+        return Err(SafeReason::NativeUnavailable);
+    }
+    let parsed: Package = serde_json::from_slice(&bounded_file(&metadata, LINE_LIMIT)?)
+        .map_err(|_| SafeReason::NativeVersion)?;
+    if parsed.name != name || parsed.version.len() > 64 {
+        return Err(SafeReason::NativeVersion);
+    }
+    Ok(parsed)
+}
+fn compatible(agent: Agent, profile: Profile, version: &str) -> bool {
+    match (agent, profile) {
+        (Agent::Claude, Profile::ClaudeSdk) => version.starts_with("2.") && semver(version),
+        (Agent::Codex, Profile::CodexRollout) => version == "0.166.0",
+        (Agent::OpenCode, Profile::OpenCode1193) => version == "1.19.3",
+        (Agent::OpenCode, Profile::OpenCodeV2) => version == "dev",
+        _ => false,
+    }
+}
+fn semver(version: &str) -> bool {
+    let mut count = 0;
+    for part in version.split('.') {
+        if part.is_empty() || part.len() > 10 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count == 3
+}
+fn resolve_npm(
+    bin: &Path,
+    agent: Agent,
+    profile: Profile,
+    arch: NativeArchitecture,
+) -> Result<VerifiedNative, SafeReason> {
+    if !discovery::approved_local(bin) || backup_path(bin) {
+        return Err(SafeReason::NativeUnavailable);
+    }
+    // Only fixed active roots adjacent to PATH shims. No wrappers are read.
+    let (root, name) = match agent {
+        Agent::Codex => (bin.join("node_modules/@openai/codex"), "@openai/codex"),
+        Agent::OpenCode => (bin.join("node_modules/opencode-ai"), "opencode-ai"),
+        Agent::Claude => return Err(SafeReason::NativeUnavailable),
+    };
+    let parent = package(&root, name)?;
+    if !compatible(agent, profile, &parent.version) {
+        return Err(SafeReason::NativeVersion);
+    }
+    // These are the reviewed Windows-x64 package profiles. Arm64 is explicit
+    // unavailable until an architecture-specific package contract is approved.
+    if !matches!(arch, NativeArchitecture::X64) {
+        return Err(SafeReason::NativeArchitecture);
+    }
+    let (dependency, relative) = match agent {
+        Agent::Codex => (
+            "@openai/codex-win32-x64",
+            "vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+        ),
+        Agent::OpenCode => ("opencode-windows-x64", "bin/opencode.exe"),
+        Agent::Claude => return Err(SafeReason::NativeUnavailable),
+    };
+    let alias = format!("npm:@openai/codex@{}-win32-x64", parent.version);
+    let dependency_version = parent
+        .optional
+        .get(dependency)
+        .ok_or(SafeReason::NativeVersion)?;
+    let alias_install = agent == Agent::Codex && dependency_version == &alias;
+    if dependency_version != &parent.version && !alias_install {
+        return Err(SafeReason::NativeVersion);
+    }
+    for platform in [
+        root.join("node_modules").join(dependency),
+        bin.join("node_modules").join(dependency),
+    ] {
+        if !platform.exists() {
+            continue;
+        }
+        let metadata = package(
+            &platform,
+            if alias_install {
+                "@openai/codex"
+            } else {
+                dependency
+            },
+        )?;
+        let expected_version = if alias_install {
+            format!("{}-win32-x64", parent.version)
+        } else {
+            parent.version.clone()
+        };
+        if metadata.version != expected_version
+            || metadata.os != ["win32"]
+            || metadata.cpu != ["x64"]
+        {
+            return Err(SafeReason::NativeVersion);
+        }
+        let program = verify_pe(&platform.join(relative), arch, Some(&platform))?;
+        return Ok(VerifiedNative { program, profile });
+    }
+    let program = verify_pe(&root.join(relative), arch, Some(&root))?;
+    Ok(VerifiedNative { program, profile })
+}
+
+fn verify_pe(
+    path: &Path,
+    arch: NativeArchitecture,
+    contained: Option<&Path>,
+) -> Result<PathBuf, SafeReason> {
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        || !discovery::approved_local(path)
+        || backup_path(path)
+    {
+        return Err(SafeReason::NativeUnavailable);
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| SafeReason::NativeUnavailable)?;
+    if let Some(root) = contained {
+        let root = std::fs::canonicalize(root).map_err(|_| SafeReason::NativeUnavailable)?;
+        if !canonical.starts_with(root) {
+            return Err(SafeReason::Denied);
+        }
+    }
+    let mut file = File::open(&canonical).map_err(|_| SafeReason::NativeUnavailable)?;
+    let mut dos = [0u8; 64];
+    file.read_exact(&mut dos)
+        .map_err(|_| SafeReason::NativeUnavailable)?;
+    if &dos[..2] != b"MZ" {
+        return Err(SafeReason::NativeUnavailable);
+    }
+    let offset = u32::from_le_bytes(
+        dos[60..64]
+            .try_into()
+            .map_err(|_| SafeReason::NativeUnavailable)?,
+    ) as u64;
+    if offset > 1024 * 1024 {
+        return Err(SafeReason::NativeUnavailable);
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|_| SafeReason::NativeUnavailable)?;
+    let mut header = [0u8; 24];
+    file.read_exact(&mut header)
+        .map_err(|_| SafeReason::NativeUnavailable)?;
+    if &header[..4] != b"PE\0\0" {
+        return Err(SafeReason::NativeUnavailable);
+    }
+    if u16::from_le_bytes([header[4], header[5]]) != arch.machine() {
+        return Err(SafeReason::NativeArchitecture);
+    }
+    if u16::from_le_bytes([header[22], header[23]]) & 0x2002 != 0x0002 {
+        return Err(SafeReason::NativeUnavailable);
+    }
+    let optional_size = u16::from_le_bytes([header[20], header[21]]);
+    if optional_size < 112 || u16::from_le_bytes([header[6], header[7]]) == 0 {
+        return Err(SafeReason::NativeUnavailable);
+    }
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic)
+        .map_err(|_| SafeReason::NativeUnavailable)?;
+    if u16::from_le_bytes(magic) != 0x20b {
+        return Err(SafeReason::NativeArchitecture);
+    }
+    Ok(canonical)
+}
+
+fn backup_path(path: &Path) -> bool {
+    path.components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .any(|part| {
+            let part = part.to_ascii_lowercase();
+            part.starts_with(".codex-")
+                || matches!(part.as_str(), "backup" | "backups" | "staging" | ".staging")
+        })
+}
+
+/// Bounded PE resource inspection; never run `--version` or a package script.
+/// A direct native install without recognizable identity/version is unavailable.
+fn pe_version(path: &Path, agent: Agent) -> Result<String, SafeReason> {
+    let mut file = File::open(path).map_err(|_| SafeReason::NativeUnavailable)?;
+    let mut dos = [0u8; 64];
+    file.read_exact(&mut dos)
+        .map_err(|_| SafeReason::NativeUnavailable)?;
+    let offset = u32::from_le_bytes(
+        dos[60..64]
+            .try_into()
+            .map_err(|_| SafeReason::NativeUnavailable)?,
+    ) as u64;
+    file.seek(SeekFrom::Start(offset + 6))
+        .map_err(|_| SafeReason::NativeUnavailable)?;
+    let mut count = [0u8; 2];
+    file.read_exact(&mut count)
+        .map_err(|_| SafeReason::NativeUnavailable)?;
+    let sections = u16::from_le_bytes(count) as usize;
+    if sections > 96 {
+        return Err(SafeReason::NativeVersion);
+    }
+    file.seek(SeekFrom::Start(offset + 20))
+        .map_err(|_| SafeReason::NativeUnavailable)?;
+    file.read_exact(&mut count)
+        .map_err(|_| SafeReason::NativeUnavailable)?;
+    file.seek(SeekFrom::Start(
+        offset + 24 + u16::from_le_bytes(count) as u64,
+    ))
+    .map_err(|_| SafeReason::NativeUnavailable)?;
+    let mut table = vec![0; sections * 40];
+    file.read_exact(&mut table)
+        .map_err(|_| SafeReason::NativeVersion)?;
+    for section in table.chunks_exact(40) {
+        if &section[..5] != b".rsrc" {
+            continue;
+        }
+        let size = u32::from_le_bytes(
+            section[16..20]
+                .try_into()
+                .map_err(|_| SafeReason::NativeVersion)?,
+        ) as usize;
+        let start = u32::from_le_bytes(
+            section[20..24]
+                .try_into()
+                .map_err(|_| SafeReason::NativeVersion)?,
+        ) as u64;
+        if size > 2 * 1024 * 1024 {
+            return Err(SafeReason::NativeVersion);
+        }
+        let mut bytes = vec![0; size];
+        file.seek(SeekFrom::Start(start))
+            .map_err(|_| SafeReason::NativeVersion)?;
+        file.read_exact(&mut bytes)
+            .map_err(|_| SafeReason::NativeVersion)?;
+        let words: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        let resource = String::from_utf16_lossy(&words).to_ascii_lowercase();
+        if !resource.contains(&agent_label(agent).to_ascii_lowercase()) {
+            return Err(SafeReason::NativeVersion);
+        }
+        let marker: Vec<u16> = "FileVersion\0".encode_utf16().collect();
+        if let Some(index) = words.windows(marker.len()).position(|w| w == marker) {
+            let value: Vec<u16> = words[index + marker.len()..]
+                .iter()
+                .copied()
+                .skip_while(|w| *w == 0)
+                .take_while(|w| *w != 0)
+                .take(64)
+                .collect();
+            return String::from_utf16(&value).map_err(|_| SafeReason::NativeVersion);
+        }
+    }
+    Err(SafeReason::NativeVersion)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::Cell,
+        fs,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "crewdesk-session-fixture-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+        fn dir(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::create_dir_all(&path).unwrap();
+            path
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    struct Fixed(Cell<u64>);
+    impl Clock for Fixed {
+        fn now_ms(&self) -> u64 {
+            self.0.get()
+        }
+    }
+    impl Cancel for Fixed {
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+    struct FakeNative(PathBuf);
+    impl NativeResolver for FakeNative {
+        fn resolve(&self, _: Agent, profile: Profile) -> Result<VerifiedNative, SafeReason> {
+            Ok(VerifiedNative {
+                program: self.0.clone(),
+                profile,
+            })
+        }
+    }
+    fn service(roots: Vec<SessionRoot>, f: &Fixture) -> SessionService {
+        SessionService::with_resolver(
+            SessionConfig::explicit(roots).unwrap(),
+            Box::new(FakeNative(f.0.join("argv-echo.exe"))),
+        )
+    }
+    fn root(agent: Agent, path: PathBuf) -> SessionRoot {
+        SessionRoot {
+            agent,
+            path,
+            profile: match agent {
+                Agent::Claude => Profile::ClaudeSdk,
+                Agent::Codex => Profile::CodexRollout,
+                Agent::OpenCode => Profile::OpenCode1193,
+            },
+        }
+    }
+    fn jsonl(agent: Agent, store: &Path, cwd: &Path, id: &str, title: &str) -> PathBuf {
+        let (path, lines) = match agent {
+            Agent::Claude => (
+                store.join(format!("{id}.jsonl")),
+                vec![serde_json::json!({
+                    "type":"user", "sessionId":id, "cwd":cwd, "timestamp":"2026-01-01T00:00:00Z",
+                    "message":{"role":"user","content":title}
+                })],
+            ),
+            Agent::Codex => (
+                store.join(format!("rollout-2026-01-01T00-00-00-{id}.jsonl")),
+                vec![
+                    serde_json::json!({"type":"session_meta","timestamp":"2026-01-01T00:00:00Z","payload":{"id":id,"cwd":cwd}}),
+                    serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":title}]}}),
+                ],
+            ),
+            Agent::OpenCode => unreachable!(),
+        };
+        let mut bytes = Vec::new();
+        for line in lines {
+            serde_json::to_writer(&mut bytes, &line).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+    fn finish(service: &mut SessionService, clock: &Fixed) -> SessionSnapshot {
+        for _ in 0..16 {
+            let snapshot = service.refresh(
+                RefreshRequest {
+                    force: true,
+                    privacy: false,
+                },
+                clock,
+                clock,
+            );
+            if !snapshot.scanning {
+                return snapshot;
+            }
+        }
+        panic!("synthetic scan did not complete within fixture bound")
+    }
+    fn pe(path: &Path, machine: u16) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = vec![0; 512];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&128u32.to_le_bytes());
+        bytes[128..132].copy_from_slice(b"PE\0\0");
+        bytes[132..134].copy_from_slice(&machine.to_le_bytes());
+        bytes[134..136].copy_from_slice(&1u16.to_le_bytes());
+        bytes[148..150].copy_from_slice(&112u16.to_le_bytes());
+        bytes[150..152].copy_from_slice(&2u16.to_le_bytes());
+        bytes[152..154].copy_from_slice(&0x20bu16.to_le_bytes());
+        fs::write(path, bytes).unwrap();
+    }
+    fn npm(f: &Fixture, agent: Agent, version: &str) -> (PathBuf, PathBuf) {
+        let bin = f.dir("npm");
+        let (name, dep, relative) = if agent == Agent::Codex {
+            (
+                "@openai/codex",
+                "@openai/codex-win32-x64",
+                "vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+            )
+        } else {
+            ("opencode-ai", "opencode-windows-x64", "bin/opencode.exe")
+        };
+        let package_root = bin.join("node_modules").join(name);
+        let platform = package_root.join("node_modules").join(dep);
+        fs::create_dir_all(&platform).unwrap();
+        fs::write(package_root.join("package.json"), serde_json::to_vec(&serde_json::json!({"name":name,"version":version,"optionalDependencies":HashMap::from([(dep, version)])})).unwrap()).unwrap();
+        fs::write(
+            platform.join("package.json"),
+            serde_json::to_vec(
+                &serde_json::json!({"name":dep,"version":version,"os":["win32"],"cpu":["x64"]}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let program = platform.join(relative);
+        pe(&program, 0x8664);
+        (bin, program)
+    }
+
+    #[test]
+    fn construction_and_explicit_empty_config_are_inert() {
+        let f = Fixture::new();
+        let mut service = service(vec![], &f);
+        assert!(service.snapshot(false).rows.is_empty());
+        assert_eq!(service.snapshot(false).generation, 0);
+        assert!(finish(&mut service, &Fixed(Cell::new(0))).rows.is_empty());
+        assert!(
+            SessionConfig::explicit(vec![root(Agent::Claude, PathBuf::from("relative"))]).is_err()
+        );
+    }
+
+    #[test]
+    fn stale_source_and_deleted_cwd_never_produce_a_plan() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        let source = jsonl(
+            Agent::Claude,
+            &store,
+            &cwd,
+            "00000000-0000-4000-8000-000000000001",
+            "Synthetic topic",
+        );
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store)], &f);
+        let snapshot = finish(&mut service, &clock);
+        let key = &snapshot.rows[0].id;
+        assert!(service.prepare_resume(key, &clock, &clock).is_ok());
+        fs::remove_dir(&cwd).unwrap();
+        assert_eq!(
+            service.prepare_resume(key, &clock, &clock).err(),
+            Some(SafeReason::MissingCwd)
+        );
+        fs::create_dir(&cwd).unwrap();
+        fs::write(source, b"changed\n").unwrap();
+        assert_eq!(
+            service.prepare_resume(key, &clock, &clock).err(),
+            Some(SafeReason::Stale)
+        );
+    }
+
+    #[test]
+    fn argv_and_cwd_remain_separate_lossless_os_values() {
+        let f = Fixture::new();
+        let store = f.dir("codex");
+        let cwd = f.dir("space 空間 '&;$()` project");
+        let id = "00000000-0000-4000-8000-000000000002";
+        jsonl(Agent::Codex, &store, &cwd, id, "Synthetic topic");
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Codex, store)], &f);
+        let snapshot = finish(&mut service, &clock);
+        let plan = service
+            .prepare_resume(&snapshot.rows[0].id, &clock, &clock)
+            .unwrap();
+        let canonical = fs::canonicalize(cwd).unwrap();
+        assert_eq!(
+            plan.args,
+            vec![
+                OsString::from("resume"),
+                id.into(),
+                "-C".into(),
+                canonical.as_os_str().to_owned()
+            ]
+        );
+        assert_eq!(plan.cwd, canonical);
+        assert_eq!(plan.program, f.0.join("argv-echo.exe"));
+    }
+
+    #[test]
+    fn unchanged_rows_debounce_privacy_and_deletion_are_visible() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        let source = jsonl(
+            Agent::Claude,
+            &store,
+            &cwd,
+            "00000000-0000-4000-8000-000000000001",
+            "Synthetic topic",
+        );
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store)], &f);
+        let first = finish(&mut service, &clock);
+        assert_eq!(first.changed_ids.len(), 1);
+        let same = service.refresh(RefreshRequest::default(), &clock, &clock);
+        assert_eq!(same.generation, first.generation);
+        assert!(same.changed_ids.is_empty());
+        let private = service.refresh(
+            RefreshRequest {
+                force: false,
+                privacy: true,
+            },
+            &clock,
+            &clock,
+        );
+        assert_eq!(private.rows[0].title, core::GENERIC_TITLE);
+        assert_eq!(private.rows[0].project, "Project");
+        assert!(!private.rows[0].matches("Synthetic topic"));
+        fs::remove_file(source).unwrap();
+        clock.0.set(POLL_MS);
+        let deleted = finish(&mut service, &clock);
+        assert!(deleted.rows.is_empty());
+        assert_eq!(deleted.removed_ids.len(), 1);
+    }
+
+    #[test]
+    fn busy_source_does_not_starve_quiet_source_across_ticks() {
+        struct Stepping(Cell<u64>);
+        impl Clock for Stepping {
+            fn now_ms(&self) -> u64 {
+                let now = self.0.get();
+                self.0.set(now + 1);
+                now
+            }
+        }
+        let f = Fixture::new();
+        let busy = f.dir("busy");
+        let quiet = f.dir("quiet");
+        let cwd = f.dir("project");
+        for i in 0..300 {
+            fs::write(busy.join(format!("ignored-{i}.txt")), b"synthetic").unwrap();
+        }
+        jsonl(
+            Agent::Codex,
+            &quiet,
+            &cwd,
+            "00000000-0000-4000-8000-000000000002",
+            "Quiet topic",
+        );
+        let mut service = service(
+            vec![root(Agent::Claude, busy), root(Agent::Codex, quiet)],
+            &f,
+        );
+        let clock = Stepping(Cell::new(0));
+        let first = service.refresh(
+            RefreshRequest {
+                force: true,
+                privacy: false,
+            },
+            &clock,
+            &NeverCancel,
+        );
+        let next = service.refresh(
+            RefreshRequest {
+                force: true,
+                privacy: false,
+            },
+            &clock,
+            &NeverCancel,
+        );
+        assert!(
+            first
+                .rows
+                .iter()
+                .chain(&next.rows)
+                .any(|r| r.agent == "Codex")
+        );
+        assert!(first.partial);
+    }
+
+    #[test]
+    fn legacy_and_unknown_sqlite_sources_are_visible_unavailable() {
+        let f = Fixture::new();
+        let legacy = f.dir("legacy");
+        let unknown = f.dir("unknown");
+        fs::write(legacy.join("ses_fixture.json"), b"{\"id\":\"ses_fixture\"}").unwrap();
+        fs::write(
+            unknown.join("opencode.db"),
+            b"synthetic unsupported database",
+        )
+        .unwrap();
+        let mut service = service(
+            vec![
+                SessionRoot {
+                    agent: Agent::OpenCode,
+                    profile: Profile::OpenCodeLegacy,
+                    path: legacy,
+                },
+                root(Agent::OpenCode, unknown),
+            ],
+            &f,
+        );
+        let snapshot = finish(&mut service, &Fixed(Cell::new(0)));
+        assert!(snapshot.rows.is_empty());
+        assert!(snapshot.partial);
+        assert!(
+            snapshot
+                .sources
+                .iter()
+                .all(|s| s.partial && s.reason.is_some())
+        );
+    }
+
+    #[test]
+    fn native_npm_package_version_and_pe_architecture_are_verified() {
+        let f = Fixture::new();
+        let (bin, program) = npm(&f, Agent::Codex, "0.166.0");
+        let resolver =
+            InstalledNativeResolver::explicit(vec![], vec![bin], NativeArchitecture::X64);
+        assert_eq!(
+            resolver
+                .resolve(Agent::Codex, Profile::CodexRollout)
+                .unwrap()
+                .program,
+            fs::canonicalize(&program).unwrap()
+        );
+        pe(&program, 0xaa64);
+        assert_eq!(
+            resolver.resolve(Agent::Codex, Profile::CodexRollout).err(),
+            Some(SafeReason::NativeArchitecture)
+        );
+        let f2 = Fixture::new();
+        let (bin, _) = npm(&f2, Agent::OpenCode, "1.19.3");
+        let resolver =
+            InstalledNativeResolver::explicit(vec![], vec![bin], NativeArchitecture::X64);
+        assert!(
+            resolver
+                .resolve(Agent::OpenCode, Profile::OpenCode1193)
+                .is_ok()
+        );
+        assert_eq!(
+            resolver.resolve(Agent::OpenCode, Profile::OpenCodeV2).err(),
+            Some(SafeReason::NativeVersion)
+        );
+    }
+
+    #[test]
+    fn wrappers_backups_and_untrusted_platform_metadata_cannot_resolve() {
+        let f = Fixture::new();
+        let bin = f.dir("wrappers");
+        for ext in ["cmd", "ps1"] {
+            fs::write(
+                bin.join(format!("codex.{ext}")),
+                b"synthetic wrapper must never execute",
+            )
+            .unwrap();
+        }
+        let resolver = InstalledNativeResolver::explicit(
+            vec![(Agent::Codex, bin.join("codex.cmd"))],
+            vec![bin],
+            NativeArchitecture::X64,
+        );
+        assert!(
+            resolver
+                .resolve(Agent::Codex, Profile::CodexRollout)
+                .is_err()
+        );
+        let backup = f.dir(".codex-backup").join("codex.exe");
+        pe(&backup, 0x8664);
+        assert_eq!(
+            verify_pe(&backup, NativeArchitecture::X64, None).err(),
+            Some(SafeReason::NativeUnavailable)
+        );
+        let f2 = Fixture::new();
+        let (bin, program) = npm(&f2, Agent::Codex, "0.166.0");
+        let platform = program.ancestors().nth(4).unwrap();
+        fs::write(platform.join("package.json"), br#"{"name":"@openai/codex-win32-x64","version":"0.166.0","os":["linux"],"cpu":["x64"]}"#).unwrap();
+        assert!(
+            InstalledNativeResolver::explicit(vec![], vec![bin], NativeArchitecture::X64)
+                .resolve(Agent::Codex, Profile::CodexRollout)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn display_and_search_exclude_secret_markers_and_assistant_text() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("password=synthetic_project_secret");
+        let id = "00000000-0000-4000-8000-000000000001";
+        let source = jsonl(
+            Agent::Claude,
+            &store,
+            &cwd,
+            id,
+            "Authorization: Bearer synthetic_title_secret",
+        );
+        let mut bytes = fs::read(&source).unwrap();
+        bytes.extend(serde_json::to_vec(&serde_json::json!({"type":"assistant","sessionId":id,"message":{"role":"assistant","content":"synthetic_assistant_secret"}})).unwrap());
+        bytes.push(b'\n');
+        fs::write(source, bytes).unwrap();
+        let mut service = service(vec![root(Agent::Claude, store)], &f);
+        let snapshot = finish(&mut service, &Fixed(Cell::new(0)));
+        assert_eq!(snapshot.rows.len(), 1);
+        for marker in [
+            "synthetic_title_secret",
+            "synthetic_project_secret",
+            "synthetic_assistant_secret",
+        ] {
+            assert!(!snapshot.rows[0].matches(marker));
+        }
+    }
+
+    #[test]
+    fn cancellation_returns_a_partial_generation_without_a_launch_plan() {
+        struct Stop;
+        impl Cancel for Stop {
+            fn cancelled(&self) -> bool {
+                true
+            }
+        }
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        jsonl(
+            Agent::Claude,
+            &store,
+            &cwd,
+            "00000000-0000-4000-8000-000000000001",
+            "Synthetic topic",
+        );
+        let mut service = service(vec![root(Agent::Claude, store)], &f);
+        let clock = Fixed(Cell::new(0));
+        let snapshot = service.refresh(
+            RefreshRequest {
+                force: true,
+                privacy: false,
+            },
+            &clock,
+            &Stop,
+        );
+        assert!(snapshot.partial && snapshot.scanning && snapshot.rows.is_empty());
+        assert!(
+            snapshot
+                .diagnostics
+                .iter()
+                .any(|d| d.reason == SafeReason::Cancelled)
+        );
+        assert_eq!(
+            service.prepare_resume(&"0".repeat(64), &clock, &Stop).err(),
+            Some(SafeReason::Stale)
+        );
+    }
+}

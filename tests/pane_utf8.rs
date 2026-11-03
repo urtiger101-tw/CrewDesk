@@ -106,9 +106,9 @@ fn bootstrap_preserves_shell_commands_and_child_console_encoding() {
                     }
                 }
                 let _ = tx.send(output.clone());
-                if output.windows(11).any(|part| part == b"P3TEST_DONE") {
-                    break;
-                }
+                // Keep both PTY directions alive until the child exits. Closing
+                // them at the last output marker sends a console close signal
+                // before the packaged host can report the natural exit status.
             }
         });
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_crewdesk-cli"));
@@ -144,7 +144,11 @@ fn bootstrap_preserves_shell_commands_and_child_console_encoding() {
                 }
             }
         }
-        assert!(child.wait().unwrap().success(), "{shell}: nonzero exit");
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "{shell}: status={status:?}; output={output:?}"
+        );
         for expected in [
             "P3INPUT=65001",
             "P3OUTPUT=65001",

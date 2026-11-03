@@ -9,6 +9,7 @@ mod sidebar;
 pub use sidebar::{SidebarKind, sidebar_rows_lang, sidebar_text_width};
 mod status;
 mod toolbar;
+pub(crate) use toolbar::toolbar_items;
 pub use toolbar::{toolbar_command, toolbar_hit_at};
 
 pub use overlay::{

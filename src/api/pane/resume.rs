@@ -2,6 +2,7 @@
 use crate::api::{ApiError, ApiResult, Reply, lock, pane_id_str, pane_json};
 use crate::server::{Shared, State};
 use serde_json::json;
+use std::io::Write;
 
 /// Shared by the JSON API and the focused pane's keyboard action. The state lock
 /// owns both the duplicate check and the single write ending in Enter.

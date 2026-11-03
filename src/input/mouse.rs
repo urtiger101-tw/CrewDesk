@@ -12,6 +12,7 @@ use crate::render::{
 };
 use crate::server::{Drag, State};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use std::io::Write;
 
 /// Lines one wheel tick moves a key popup or a pane.
 const WHEEL_LINES: usize = 3;
@@ -69,8 +70,8 @@ impl State {
                 || m.row == s.rows - 1
                 || m.column < self.tree_width(s)
                 || (self.files_width(s) > 0
-                    && m.column >= s.cols - self.sidebar_width(s) - self.files_width(s)
-                    && m.column < s.cols - self.sidebar_width(s));
+                    && m.column >= self.files_x(s)
+                    && m.column < self.files_x(s) + self.files_width(s));
             match hit {
                 Some(crate::render::aurora::Hit::Chooser) => return Some("choose-tree".into()),
                 Some(crate::render::aurora::Hit::Attention) => {
@@ -150,7 +151,8 @@ impl State {
     fn click_sidebar(&mut self, cid: usize, si: usize, col: u16, row: u16) -> bool {
         let s = &self.sessions[si];
         let sw = self.sidebar_width(s);
-        if sw == 0 || col <= s.cols - sw {
+        let sx = self.sidebar_x(s);
+        if sw == 0 || col < sx || col >= sx + sw {
             return false;
         }
         let tw = sidebar_text_width(self, s);
@@ -888,6 +890,23 @@ mod tests {
         let mut off = toolbar_state(false);
         assert_eq!(click(&mut off, 0, 0), None);
         assert_eq!(click(&mut off, 119, 0), None);
+    }
+
+    #[test]
+    fn sidebar_hit_columns_follow_the_configured_side() {
+        for side in [
+            crate::config::SidebarSide::Left,
+            crate::config::SidebarSide::Right,
+        ] {
+            let mut state = toolbar_state(false);
+            state.cfg.sidebar_side = side;
+            state.sessions[0].sidebar = true;
+            let session = &state.sessions[0];
+            let x = state.sidebar_x(session);
+            let pane_x = state.pane_area(session).x;
+            assert!(state.click_sidebar(1, 0, x + 2, 10));
+            assert!(!state.click_sidebar(1, 0, pane_x + 2, 10));
+        }
     }
 
     #[test]

@@ -74,8 +74,11 @@ fn closing_a_pane_restarts_layout_cycle() {
     );
 }
 
-#[test]
-fn layouts_resize_each_existing_pty_at_most_once_without_input_or_history_reset() {
+pub(crate) fn mock_pane_state() -> (
+    crate::server::State,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Vec<Arc<std::sync::atomic::AtomicUsize>>,
+) {
     use portable_pty::{Child, ChildKiller, ExitStatus, MasterPty, PtySize};
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -169,7 +172,10 @@ fn layouts_resize_each_existing_pty_at_most_once_without_input_or_history_reset(
             crate::server::Pane {
                 parser,
                 master: Box::new(Master(count)),
-                writer: Box::new(Input(input.clone())),
+                writer: crate::server::input_writer::QueuedWriter::new(Box::new(Input(
+                    input.clone(),
+                )))
+                .unwrap(),
                 child: Box::new(Process(id as u32 + 1000)),
                 root_identity: None,
                 rect: crate::layout::Rect {
@@ -203,6 +209,13 @@ fn layouts_resize_each_existing_pty_at_most_once_without_input_or_history_reset(
             },
         );
     }
+    (st, input, counts)
+}
+
+#[test]
+fn layouts_resize_each_existing_pty_at_most_once_without_input_or_history_reset() {
+    use std::sync::atomic::Ordering;
+    let (mut st, input, counts) = mock_pane_state();
     for preset in Preset::ALL {
         for count in &counts {
             count.store(0, Ordering::SeqCst);

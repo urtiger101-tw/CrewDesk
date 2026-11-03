@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="CrewDesk">
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="#142538"/>
+  <path d="M28 30h72v53H28z" fill="none" stroke="#80e3ce" stroke-width="8" stroke-linejoin="round"/>
+  <path d="m41 46 12 10-12 10m19 2h22M43 100h42m-21-17v17" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

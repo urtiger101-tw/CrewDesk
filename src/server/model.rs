@@ -47,7 +47,7 @@ pub type PaneParser = vt100::Parser<PaneCallbacks>;
 pub struct Pane {
     pub parser: PaneParser,
     pub master: Box<dyn MasterPty + Send>,
-    pub writer: Box<dyn Write + Send>,
+    pub writer: super::input_writer::QueuedWriter,
     pub child: Box<dyn Child + Send + Sync>,
     pub(crate) root_identity: Option<crate::process_tree::Identity>,
     pub rect: Rect,

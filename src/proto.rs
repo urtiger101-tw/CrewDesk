@@ -1,9 +1,12 @@
 //! Wire protocol between client and server: u32-LE length prefix + JSON.
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
+mod hello;
+pub(crate) use hello::read_hello;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum Command {
+    AttachGrid(crate::desktop_protocol::GridHello),
     Attach {
         session: Option<String>,
         create: bool,
@@ -53,11 +56,13 @@ pub enum Command {
 #[derive(Serialize, Deserialize, Debug)]
 pub enum ClientMsg {
     Hello(Command),
+    Grid(crate::desktop_protocol::GridClientMessage),
     Event(crossterm::event::Event),
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum ServerMsg {
+    Grid(Box<crate::desktop_protocol::GridServerMessage>),
     Output(String),
     Text(String),
     Exit(String),

@@ -43,6 +43,9 @@ impl Server {
                 "pane after timeout: {}",
                 String::from_utf8_lossy(&capture.stdout)
             );
+            if let Ok(trace) = std::fs::read_to_string(self.root.join("server.log")) {
+                eprintln!("isolated server trace before cleanup:\n{trace}");
+            }
         }
         assert!(
             out.status.success(),

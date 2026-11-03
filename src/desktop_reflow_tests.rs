@@ -1,0 +1,285 @@
+//! Public-parser regressions for ConPTY's resize-driven logical-line reflow.
+
+#[test]
+fn recorded_conpty_reorder_reflows_before_host_cursor_update() {
+    // Pane 3 output from reorder-preserved-trace-34. OSC titles and terminal
+    // queries are retained: they must not create or erase any screen rows.
+    let mut parser = vt100::Parser::new(13, 36, 64);
+    for chunk in [
+        "\x1b[1t",
+        "\x1b[6n\x1b[c\x1b[?1004h\x1b[?9001h",
+        "\x1b[1;1H",
+        "\x1b[?7l",
+        "\x1b[?7h",
+        "Microsoft Windows [Version 10.0.19045.6466]",
+        "\r\n(c) Microsoft Corporation. 著作權所有，並保留一切權利。\r\n",
+        "\r\n",
+        "D:\\CrewDesk>",
+        "\x1b[6;13Hset \"REORDER_VALUE=p3\"&echo READY_p3\x1b[7;13H",
+        "\x1b[7;13H",
+        "\r\n",
+        "\x1b]0;\\\\?\\D:\\CrewDesk\\target\\debug\\crewdesk-cli.exe - set  \"REORDER_VALUE=p3\"\x1b\\",
+        "\x1b]0;\\\\?\\D:\\CrewDesk\\target\\debug\\crewdesk-cli.exe\x1b\\\x1b]0;\\\\?\\D:\\CrewDesk\\target\\debug\\crewdesk-cli.exe - echo  READY_p3\x1b\\",
+        "READY_p3\r\n\x1b]0;\\\\?\\D:\\CrewDesk\\target\\debug\\crewdesk-cli.exe\x1b\\",
+        "\r\n",
+        "D:\\CrewDesk>",
+    ] {
+        parser.process(chunk.as_bytes());
+    }
+    assert_eq!(parser.screen().cursor_position(), (9, 12));
+    assert!(parser.screen().row_wrapped(0));
+    assert!(parser.screen().row_wrapped(2));
+    assert!(parser.screen().row_wrapped(5));
+
+    // Repositioning a pane can repeat its dimensions before the actual widen.
+    parser.screen_mut().set_size(13, 36);
+    parser.screen_mut().set_size(29, 120);
+    assert_eq!(parser.screen().cursor_position(), (6, 12));
+    for chunk in [
+        "\x1b[7;13Hecho KEPT_%REORDER_VALUE%\x1b[7;38H",
+        "\x1b[7;38H",
+        "\r\n",
+        "\x1b]0;\\\\?\\D:\\CrewDesk\\target\\debug\\crewdesk-cli.exe - echo  KEPT_p3\x1b\\KEPT_p3\r\n",
+        "\x1b]0;\\\\?\\D:\\CrewDesk\\target\\debug\\crewdesk-cli.exe\x1b\\",
+        "\r\n",
+        "D:\\CrewDesk>",
+        "\x1b[6n",
+        "\x1b[10;13H",
+    ] {
+        parser.process(chunk.as_bytes());
+    }
+    assert_eq!(
+        parser.screen().contents(),
+        concat!(
+            "Microsoft Windows [Version 10.0.19045.6466]\n",
+            "(c) Microsoft Corporation. 著作權所有，並保留一切權利。\n\n",
+            "D:\\CrewDesk>set \"REORDER_VALUE=p3\"&echo READY_p3\n",
+            "READY_p3\n\n",
+            "D:\\CrewDesk>echo KEPT_%REORDER_VALUE%\n",
+            "KEPT_p3\n\nD:\\CrewDesk>"
+        )
+    );
+    assert_eq!(parser.screen().cursor_position(), (9, 12));
+    assert!(
+        parser
+            .screen()
+            .contents()
+            .lines()
+            .any(|line| line == "KEPT_p3")
+    );
+}
+
+#[test]
+fn same_width_and_height_only_changes_preserve_soft_wraps() {
+    let mut parser = vt100::Parser::new(5, 4, 16);
+    parser.process(b"abcdef");
+    assert!(parser.screen().row_wrapped(0));
+    for rows in [5, 8, 5] {
+        parser.screen_mut().set_size(rows, 4);
+        assert!(parser.screen().row_wrapped(0));
+        assert_eq!(parser.screen().contents(), "abcdef");
+        assert_eq!(parser.screen().cursor_position(), (1, 2));
+    }
+    parser.screen_mut().set_size(5, 12);
+    assert_eq!(parser.screen().contents(), "abcdef");
+    assert_eq!(parser.screen().cursor_position(), (0, 6));
+}
+
+#[test]
+fn narrow_wide_round_trip_keeps_hard_lines_and_delayed_wrap() {
+    let mut parser = vt100::Parser::new(6, 12, 16);
+    parser.process(b"abcdefgh\r\nWXYZ");
+    parser.screen_mut().set_size(6, 4);
+    assert_eq!(parser.screen().contents(), "abcdefgh\nWXYZ");
+    assert!(parser.screen().row_wrapped(0));
+    assert!(!parser.screen().row_wrapped(1));
+    assert_eq!(parser.screen().cursor_position(), (2, 4));
+    // A new character after an exactly full logical line must wrap once.
+    parser.process(b"!");
+    assert_eq!(parser.screen().cursor_position(), (3, 1));
+    parser.screen_mut().set_size(6, 12);
+    assert_eq!(parser.screen().contents(), "abcdefgh\nWXYZ!");
+    assert_eq!(parser.screen().cursor_position(), (1, 5));
+}
+
+#[test]
+fn odd_width_reflow_keeps_cjk_combining_and_attributes() {
+    let mut parser = vt100::Parser::new(8, 12, 32);
+    parser.process("\x1b[1;3;4;7;38;2;12;34;56;48;5;42ma界e\u{301}語Z\x1b[0m".as_bytes());
+    for cols in [3, 5, 4, 12] {
+        parser.screen_mut().set_size(8, cols);
+        assert_eq!(parser.screen().contents(), "a界e\u{301}語Z");
+        for row in 0..8 {
+            for col in 0..cols {
+                let cell = parser.screen().cell(row, col).unwrap();
+                if cell.has_contents() {
+                    assert_eq!(cell.fgcolor(), vt100::Color::Rgb(12, 34, 56));
+                    assert_eq!(cell.bgcolor(), vt100::Color::Idx(42));
+                    assert!(cell.bold() && cell.italic() && cell.underline() && cell.inverse());
+                }
+                if cell.is_wide() {
+                    assert!(col + 1 < cols);
+                    assert!(
+                        parser
+                            .screen()
+                            .cell(row, col + 1)
+                            .unwrap()
+                            .is_wide_continuation()
+                    );
+                }
+                if cell.is_wide_continuation() {
+                    assert!(col > 0);
+                    assert_eq!(cell.fgcolor(), vt100::Color::Default);
+                    assert_eq!(cell.bgcolor(), vt100::Color::Default);
+                    assert!(parser.screen().cell(row, col - 1).unwrap().is_wide());
+                }
+            }
+        }
+    }
+    assert_eq!(parser.screen().cell(0, 3).unwrap().contents(), "e\u{301}");
+    assert_eq!(parser.screen().cursor_position(), (0, 7));
+}
+
+#[test]
+fn original_wide_character_padding_rejoins_after_resize() {
+    let mut parser = vt100::Parser::new(4, 3, 8);
+    parser.process("ab界e\u{301}".as_bytes());
+    assert!(parser.screen().row_wrapped(0));
+    parser.screen_mut().set_size(4, 9);
+    assert_eq!(parser.screen().contents(), "ab界e\u{301}");
+    assert_eq!(parser.screen().cursor_position(), (0, 5));
+}
+
+#[test]
+fn reflow_crosses_history_boundary_and_maps_saved_cursor_and_viewport() {
+    let mut parser = vt100::Parser::new(3, 4, 8);
+    parser.process(b"abcdefghijklmnop");
+    assert_eq!(parser.screen().cursor_position(), (2, 4));
+    parser.process(b"\x1b7");
+    parser.screen_mut().set_scrollback(1);
+    assert_eq!(parser.screen().scrollback(), 1);
+    parser.screen_mut().set_size(3, 8);
+    assert_eq!(parser.screen().scrollback(), 0);
+    assert_eq!(parser.screen().contents(), "abcdefghijklmnop");
+    assert_eq!(parser.screen().cursor_position(), (1, 8));
+    parser.process(b"\x1b[H\x1b8!");
+    assert_eq!(parser.screen().cursor_position(), (2, 1));
+    assert_eq!(parser.screen().contents(), "abcdefghijklmnop!");
+}
+
+#[test]
+fn reflow_history_is_bounded_and_keeps_a_scrolled_logical_anchor() {
+    let mut parser = vt100::Parser::new(3, 8, 2);
+    parser.process(b"111111\r\n222222\r\n333333\r\n444444\r\n555555");
+    parser.screen_mut().set_scrollback(1);
+    assert!(parser.screen().contents().starts_with("222222"));
+    parser.screen_mut().set_size(3, 4);
+    assert!(parser.screen().scrollback() <= 2);
+    parser.screen_mut().set_scrollback(usize::MAX);
+    assert_eq!(parser.screen().scrollback(), 2);
+    assert_eq!(parser.screen().contents(), "33\n444444");
+    parser.screen_mut().set_scrollback(0);
+    assert_eq!(parser.screen().cursor_position(), (2, 2));
+    assert_eq!(parser.screen().contents(), "44\n555555");
+    parser.process(b"!");
+    assert_eq!(parser.screen().contents(), "44\n555555!");
+}
+
+#[test]
+fn alternate_screen_keeps_physical_rows_while_main_screen_reflows() {
+    let mut parser = vt100::Parser::new(6, 4, 8);
+    parser.process(b"main-line\x1b[?1049hABCDEFGH");
+    assert!(parser.screen().alternate_screen());
+    assert!(parser.screen().row_wrapped(0));
+    parser.screen_mut().set_size(6, 4);
+    assert!(parser.screen().row_wrapped(0));
+    parser.screen_mut().set_size(6, 12);
+    assert_eq!(parser.screen().contents(), "ABCD\nEFGH");
+    assert!(!parser.screen().row_wrapped(0));
+    parser.screen_mut().set_scrollback(usize::MAX);
+    assert_eq!(parser.screen().scrollback(), 0);
+    parser.process(b"\x1b[?1049l");
+    assert!(!parser.screen().alternate_screen());
+    assert_eq!(parser.screen().contents(), "main-line");
+    assert_eq!(parser.screen().cursor_position(), (0, 9));
+}
+
+#[test]
+fn one_column_resize_physically_clips_existing_cjk_without_panicking() {
+    let mut parser = vt100::Parser::new(4, 4, 8);
+    parser.process("ab\r\n界Z\r\nlast".as_bytes());
+    parser.screen_mut().set_size(4, 1);
+    assert_eq!(parser.screen().size(), (4, 1));
+    assert_eq!(parser.screen().contents(), "a\n\nl");
+    assert_eq!(parser.screen().cursor_position(), (2, 0));
+    for row in 0..4 {
+        let cell = parser.screen().cell(row, 0).unwrap();
+        assert!(!cell.is_wide() && !cell.is_wide_continuation());
+    }
+    // The resize leaves a usable parser; this does not claim that a new
+    // two-cell glyph can be drawn in a one-column grid.
+    parser.process(b"!");
+    parser.screen_mut().set_size(4, 4);
+    assert_eq!(parser.screen().contents(), "a\n\n!");
+}
+
+#[test]
+fn narrowing_keeps_active_cursor_on_its_cell_and_crops_lower_rows() {
+    let mut parser = vt100::Parser::new(3, 4, 8);
+    parser.process(b"abcd\r\nEFGH\r\nijkl\x1b[1;1H");
+    parser.screen_mut().set_size(3, 2);
+    assert_eq!(parser.screen().cursor_position(), (0, 0));
+    assert_eq!(parser.screen().contents(), "abcd\nEF");
+    assert!(!parser.screen().row_wrapped(2));
+    parser.process(b"X");
+    assert_eq!(parser.screen().contents(), "Xbcd\nEF");
+    assert_eq!(parser.screen().cursor_position(), (0, 1));
+    parser.screen_mut().set_scrollback(usize::MAX);
+    assert_eq!(parser.screen().scrollback(), 0);
+}
+
+#[test]
+fn narrowing_maps_saved_cursor_inside_the_retained_cursor_viewport() {
+    let mut parser = vt100::Parser::new(3, 4, 8);
+    parser.process(b"abcd\r\nEFGH\r\nijkl\x1b[1;2H\x1b7\x1b[1;1H");
+    parser.screen_mut().set_size(3, 2);
+    parser.process(b"X\x1b[3;1H\x1b8");
+    assert_eq!(parser.screen().cursor_position(), (0, 1));
+    parser.process(b"Y");
+    assert_eq!(parser.screen().contents(), "XYcd\nEF");
+    assert_eq!(parser.screen().cursor_position(), (0, 2));
+}
+
+#[test]
+fn saved_cursor_above_reflow_viewport_restores_at_visible_top_boundary() {
+    let mut parser = vt100::Parser::new(3, 4, 8);
+    parser.process(b"abcd\r\nEFGH\r\nijkl\x1b[1;1H\x1b7\x1b[3;1H");
+    parser.screen_mut().set_size(3, 2);
+    assert_eq!(parser.screen().contents(), "GH\nijkl");
+    assert_eq!(parser.screen().cursor_position(), (1, 0));
+    parser.process(b"\x1b8");
+    assert_eq!(parser.screen().cursor_position(), (0, 0));
+    parser.process(b"X");
+    assert_eq!(parser.screen().cursor_position(), (0, 1));
+    assert_eq!(parser.screen().contents(), "XH\nijkl");
+    assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "X");
+    assert_eq!(parser.screen().cell(0, 1).unwrap().contents(), "H");
+    assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "i");
+}
+
+#[test]
+fn saved_cursor_below_cropped_reflow_viewport_restores_at_bottom_boundary() {
+    let mut parser = vt100::Parser::new(3, 4, 8);
+    parser.process(b"abcd\r\nEFGH\r\nijkl\x1b[3;1H\x1b7\x1b[1;1H");
+    parser.screen_mut().set_size(3, 2);
+    assert_eq!(parser.screen().contents(), "abcd\nEF");
+    assert_eq!(parser.screen().cursor_position(), (0, 0));
+    parser.process(b"\x1b8");
+    assert_eq!(parser.screen().cursor_position(), (2, 0));
+    parser.process(b"X");
+    assert_eq!(parser.screen().cursor_position(), (2, 1));
+    assert_eq!(parser.screen().contents(), "abcd\nXF");
+    assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "a");
+    assert_eq!(parser.screen().cell(2, 0).unwrap().contents(), "X");
+    assert_eq!(parser.screen().cell(2, 1).unwrap().contents(), "F");
+}

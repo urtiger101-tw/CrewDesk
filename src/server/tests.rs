@@ -270,6 +270,33 @@ fn toolbar_needs_five_rows() {
 }
 
 #[test]
+fn sidebar_side_keeps_panes_and_auxiliary_rails_in_disjoint_columns() {
+    use crate::config::SidebarSide;
+    let mut state = super::test_state();
+    state.cfg.theme.preset = "aurora".into();
+    state.cfg.workspace_tree = true;
+    state.cfg.changed_files = true;
+    let mut session = super::test_session("sides", 200, 30, 7);
+    session.sidebar = true;
+    for side in [SidebarSide::Left, SidebarSide::Right] {
+        state.cfg.sidebar_side = side;
+        let pane = state.pane_area(&session);
+        let sidebar_x = state.sidebar_x(&session);
+        let sidebar_end = sidebar_x + state.sidebar_width(&session);
+        let files_x = state.files_x(&session);
+        assert!(pane.x >= state.tree_width(&session));
+        assert!(pane.x >= sidebar_end || pane.x + pane.w <= sidebar_x);
+        assert_eq!(pane.x + pane.w, files_x);
+        assert!(files_x + state.files_width(&session) <= session.cols);
+        if side == SidebarSide::Left {
+            assert_eq!(sidebar_x, state.tree_width(&session));
+        } else {
+            assert_eq!(sidebar_end, session.cols);
+        }
+    }
+}
+
+#[test]
 fn split_layout_starts_below_the_toolbar() {
     use crate::layout::{Dir, Node, Rect};
     let mut st = super::test_state();
@@ -344,16 +371,27 @@ fn title_policy_always_and_off() {
 }
 
 #[test]
-fn vt100_wide_char_resize_panic_is_contained() {
+fn vt100_wide_char_resize_preserves_text_without_a_parser_reset() {
     let mut p = vt100::Parser::new(5, 4, 0);
     p.process("中中中中".as_bytes());
     p.screen_mut().set_size(5, 3);
     let r = contain_vt(&mut p, 5, 3, 0, |vt| vt.process("x中y".as_bytes()));
-    assert!(
-        r.is_none(),
-        "vt100 no longer panics here; the guard can be revisited"
-    );
+    assert_eq!(r, Some(()));
     assert_eq!(p.screen().size(), (5, 3));
+    assert_eq!(
+        p.screen().contents().replace(['\n', '\r', ' '], ""),
+        "中中中中x中y"
+    );
+}
+
+#[test]
+fn vt_panic_guard_still_recovers_from_an_unexpected_parser_panic() {
+    let mut p = vt100::Parser::new(5, 3, 0);
+    p.process(b"before");
+    let r: Option<()> = contain_vt(&mut p, 5, 3, 0, |_| panic!("synthetic parser failure"));
+    assert!(r.is_none());
+    assert_eq!(p.screen().size(), (5, 3));
+    assert!(p.screen().contents().is_empty());
     p.process(b"ok");
     assert!(p.screen().contents().contains("ok"));
     assert_eq!(contain_vt(&mut p, 5, 3, 0, |_| 7), Some(7));
