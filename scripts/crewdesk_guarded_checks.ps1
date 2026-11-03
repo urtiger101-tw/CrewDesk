@@ -21,6 +21,28 @@ function Get-GuardianDecision($Before, $After, [string] $ChildStatus) {
     return 'PASS'
 }
 
+# Persistent block only for evidence that the protected daemon may be affected or
+# that owned processes survived. An ordinary child failure with a stable identity
+# and no survivors is recorded in the receipt and releases the block.
+# TIMEOUT kills only the direct handle and INCOMPLETE_OUTPUT means a descendant
+# still holds the pipes; both may leave out-of-tree descendants, so they block.
+function Get-BlockPolicy([string] $Decision, [int] $SurvivorCount) {
+    if ($SurvivorCount -ne 0) { return 'block' }
+    if ($Decision -in @('child-FAIL', 'child-START_OR_CAPTURE_ERROR')) { return 'release' }
+    return 'block'
+}
+
+# Processes started from the project tree (target\debug, target\release, ...)
+# that are alive now but were not in the pre-batch baseline. Path-prefix only:
+# out-of-tree descendants and unreadable paths are not detected (see guardian.md).
+function Get-ProjectSurvivors([string] $Root, $Processes, $BaselinePids = @()) {
+    $prefix = $Root.TrimEnd('\') + '\'
+    @($Processes | Where-Object {
+        $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
+        $_.ProcessId -notin $BaselinePids
+    } | ForEach-Object { [pscustomobject]@{ pid=$_.ProcessId; executable=$_.ExecutablePath } })
+}
+
 # The caller supplies internal callbacks; the CLI always binds these to the real
 # verified doctor and trusted command. Self-tests bind only synthetic callbacks.
 function Invoke-GuardianStep($Probe, $Child, $OnBefore) {
@@ -157,6 +179,8 @@ try {
     $lease.Write($bytes, 0, $bytes.Length)
 } finally { $lease.Dispose() }
 $ok = $false
+$released = $false
+$baselinePids = @(Get-ProjectSurvivors $root (Get-CimInstance Win32_Process) | ForEach-Object { $_.pid })
 try {
     [void] (New-Item -ItemType Directory -Path $runDir -ErrorAction Stop)
     $receipt = [ordered]@{ status='RUNNING'; protected=$protected; run=$RunName; commands=@() }
@@ -215,12 +239,20 @@ try {
     if ($receipt.status -ne 'FAIL') { $receipt.status = 'PASS' }
     [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Depth 12))
     if ($receipt.status -eq 'PASS') { $ok = $true }
-    else { $pending.reason = "Run $RunName failed: $($item.decision). Inspect receipt and any surviving owned descendants before lead recovery." }
+    else {
+        $survivors = @(Get-ProjectSurvivors $root (Get-CimInstance Win32_Process) $baselinePids)
+        $receipt.survivors = $survivors
+        $receipt.block_policy = Get-BlockPolicy $item.decision $survivors.Count
+        [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Depth 12))
+        if ($receipt.block_policy -eq 'release') { $released = $true }
+        $pending.reason = "Run $RunName failed: $($item.decision); survivors=$($survivors.Count). Inspect receipt and any surviving owned descendants before lead recovery."
+    }
 } catch {
     $pending.reason = "Run $RunName encountered an error; inspect its partial evidence and any surviving owned descendants before lead recovery."
 } finally {
-    if ($ok) { [IO.File]::Delete($block) }
+    if ($ok -or $released) { [IO.File]::Delete($block) }
     else { [IO.File]::WriteAllText($block, ($pending | ConvertTo-Json)) }
 }
+if ($released) { Write-Error "Guardian: run failed ($($item.decision)); protected identity stable and no survivors, block released. Receipt: $runDir"; exit 1 }
 if (-not $ok) { Write-Error "Guardian failed; persistent block: $block"; exit 1 }
 Write-Output "PASS: $runDir"

@@ -52,4 +52,20 @@ Assert-Equal $r.decision 'identity-changed' 'identity failure takes precedence'
 $r = Run-Fake $first $first 'pass' 'identity-changed-between-commands'
 Assert-Equal $r.decision 'identity-changed-between-commands' 'batch gate'
 Assert-Equal $script:childCount 0 'batch gate prevents child'
-Write-Output 'PASS: synthetic guardian decision and after-probe rules'
+foreach ($releasable in @('child-FAIL', 'child-START_OR_CAPTURE_ERROR')) {
+    Assert-Equal (Get-BlockPolicy $releasable 0) 'release' "release $releasable"
+    Assert-Equal (Get-BlockPolicy $releasable 1) 'block' "survivor blocks $releasable"
+}
+foreach ($hard in @('child-TIMEOUT', 'child-INCOMPLETE_OUTPUT', 'identity-changed', 'identity-unreadable', 'identity-changed-between-commands', 'NOT_RUN', '')) {
+    Assert-Equal (Get-BlockPolicy $hard 0) 'block' "hard block $hard"
+}
+$procs = @(
+    [pscustomobject]@{ ProcessId=1; ExecutablePath='D:\Proj\target\debug\app.exe' },
+    [pscustomobject]@{ ProcessId=2; ExecutablePath='d:\proj\TARGET\x.exe' },
+    [pscustomobject]@{ ProcessId=3; ExecutablePath='D:\Proj2\target\app.exe' },
+    [pscustomobject]@{ ProcessId=4; ExecutablePath=$null },
+    [pscustomobject]@{ ProcessId=5; ExecutablePath='C:\Windows\System32\cmd.exe' }
+)
+Assert-Equal ((@(Get-ProjectSurvivors 'D:\Proj' $procs) | ForEach-Object { $_.pid }) -join ',') '1,2' 'in-tree prefix, case-insensitive, sibling dir excluded'
+Assert-Equal ((@(Get-ProjectSurvivors 'D:\Proj\' $procs @(1)) | ForEach-Object { $_.pid }) -join ',') '2' 'baseline subtracted, trailing slash root'
+Write-Output 'PASS: synthetic guardian decision, after-probe, block-policy and survivor rules'
