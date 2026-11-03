@@ -91,7 +91,10 @@ impl IsolatedServer {
         let config = root.join("config.toml");
         let shell = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
             .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-        let shell_command = format!("\"{}\" -NoLogo -NoProfile", shell.display());
+        let shell_command = format!(
+            "\"{}\" -NoLogo -NoProfile",
+            shell.to_string_lossy().replace('\\', "/")
+        );
         std::fs::write(
             &config,
             format!(
