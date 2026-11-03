@@ -102,7 +102,6 @@ impl PrivateServer {
         c.env_clear()
             .current_dir(&self.root)
             .env("HOME", &self.root)
-            .env("USERPROFILE", &self.root)
             .env("CREWDESK_HOME", &self.root)
             .env("CREWDESK_SOCKET", &self.socket)
             .env("CREWDESK_STATE", self.root.join("state.json"))
@@ -117,6 +116,7 @@ impl PrivateServer {
         }
         #[cfg(windows)]
         {
+            c.env("USERPROFILE", dirs::home_dir().expect("Windows OS profile"));
             use std::os::windows::process::CommandExt;
             c.creation_flags(0x0800_0000);
         }

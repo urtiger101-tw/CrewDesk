@@ -294,8 +294,12 @@ mod guard_boundary_tests {
         let child_path = std::ffi::OsString::from(lines.next().expect("child PATH"));
         let cli = crate::brand::cli_executable().unwrap();
         assert_eq!(
-            std::env::split_paths(&child_path).next().as_deref(),
-            cli.parent()
+            std::env::split_paths(&child_path)
+                .next()
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            cli.parent().unwrap().canonicalize().unwrap()
         );
     }
 }

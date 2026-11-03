@@ -410,7 +410,7 @@ fn destructive_help_is_recognized_after_unrelated_options_and_separators() {
                     String::from_utf8_lossy(&output.stderr)
                 );
                 assert!(
-                    String::from_utf8_lossy(&output.stdout).contains("crew "),
+                    String::from_utf8_lossy(&output.stdout).contains("crewdesk-cli "),
                     "{command:?} {option} {help} did not show help"
                 );
                 let panes = server.run(&["pane", "list"]);
@@ -430,7 +430,7 @@ fn destructive_help_is_recognized_after_unrelated_options_and_separators() {
             "{command:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("crew "));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("crewdesk-cli "));
         assert_eq!(server.newest_pane(), pane);
     }
     for title in ["-h", "--help"] {
@@ -667,7 +667,7 @@ fn help_does_not_change_the_server_and_split_h_still_splits() {
             );
             let text = String::from_utf8_lossy(&output.stdout);
             assert!(
-                text.contains("crew "),
+                text.contains("crewdesk-cli "),
                 "{command} {flag} did not print usage: {text}"
             );
             assert_eq!(snapshot(), before, "{command} {flag} changed the server");

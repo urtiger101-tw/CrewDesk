@@ -126,8 +126,14 @@ $separator = [IO.Path]::DirectorySeparatorChar
 $protectedExeRoot = (Resolve-Path -LiteralPath 'D:/Crew/target/releases').ProviderPath.TrimEnd($separator) + $separator
 if (-not $exe.StartsWith($protectedExeRoot, [StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($exe) -ine 'crew.exe') { throw 'OriginalExe must be the verified original crew.exe in D:/Crew/target/releases.' }
 if ($OriginalExeSha256 -notmatch '^[0-9a-fA-F]{64}$' -or (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ine $OriginalExeSha256) { throw 'Original executable hash mismatch.' }
-if (-not $env:APPDATA -or -not $env:LOCALAPPDATA) { throw 'Protected data roots are unavailable.' }
-$protected = [ordered]@{ endpoint='crew-eda.sock'; roaming=[IO.Path]::GetFullPath((Join-Path $env:APPDATA 'crew')); local=[IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'crew')); executable_tree=$protectedExeRoot; executable=$exe; executable_sha256=$OriginalExeSha256.ToUpperInvariant() }
+$osProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+if (-not $osProfile -or -not [IO.Path]::IsPathFullyQualified($osProfile) -or -not [IO.Directory]::Exists($osProfile)) { throw 'Windows profile folder is unavailable.' }
+if (-not $env:USERPROFILE -or -not [IO.Path]::IsPathFullyQualified($env:USERPROFILE) -or
+    -not [string]::Equals([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($env:USERPROFILE)), [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($osProfile)), [StringComparison]::OrdinalIgnoreCase)) { throw 'Parent USERPROFILE does not match the Windows profile folder.' }
+$roamingRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData, [Environment+SpecialFolderOption]::DoNotVerify)
+$localRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData, [Environment+SpecialFolderOption]::DoNotVerify)
+if (-not $roamingRoot -or -not $localRoot -or -not [IO.Path]::IsPathFullyQualified($roamingRoot) -or -not [IO.Path]::IsPathFullyQualified($localRoot)) { throw 'Windows protected data roots are unavailable.' }
+$protected = [ordered]@{ endpoint='crew-eda.sock'; roaming=[IO.Path]::GetFullPath((Join-Path $roamingRoot 'crew')); local=[IO.Path]::GetFullPath((Join-Path $localRoot 'crew')); executable_tree=$protectedExeRoot; executable=$exe; executable_sha256=$OriginalExeSha256.ToUpperInvariant() }
 $commands = @(Get-Content -LiteralPath $CommandsJson -Raw | ConvertFrom-Json)
 if ($commands.Count -eq 0) { throw 'Command list must not be empty.' }
 foreach ($command in $commands) {
@@ -162,6 +168,8 @@ try {
         $id = [guid]::NewGuid().ToString('N')
         $private = Join-Path $runDir "private-$id"
         [void] (New-Item -ItemType Directory -Path $private -ErrorAction Stop)
+        [void] (New-Item -ItemType Directory -Path (Join-Path $private 'roaming') -ErrorAction Stop)
+        [void] (New-Item -ItemType Directory -Path (Join-Path $private 'local') -ErrorAction Stop)
         $socket = "crewdesk-test-$id.sock"
         $guardUser = $env:USERNAME -replace '[^a-zA-Z0-9_-]', '_'
         if (-not $guardUser) { throw 'Cannot construct reserved guard socket.' }
@@ -170,7 +178,7 @@ try {
             CREWDESK_STATE=(Join-Path $private 'state.json'); CREWDESK_PLUGIN_HOME=(Join-Path $private 'plugins');
             CREWDESK_INBOX_STORE=(Join-Path $private 'inbox.json'); CREWDESK_MACHINES=(Join-Path $private 'machines.json');
             CREWDESK_LOG=(Join-Path $private 'crewdesk.log'); CREW_SOCKET="crewdesk-guard-$guardUser.sock";
-            HOME=$private; USERPROFILE=$private; APPDATA=(Join-Path $private 'roaming'); LOCALAPPDATA=(Join-Path $private 'local')
+            HOME=$private; USERPROFILE=$osProfile; APPDATA=(Join-Path $private 'roaming'); LOCALAPPDATA=(Join-Path $private 'local')
         }
         if ($PackageBin) {
             $childEnv.PATH = "$PackageBin$([IO.Path]::PathSeparator)$env:PATH"

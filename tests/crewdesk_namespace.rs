@@ -83,6 +83,34 @@ fn original_socket_overrides_are_rejected_without_ipc_or_autostart() {
     assert!(!fixture.root.join("forbidden-state.json").exists());
 }
 
+#[cfg(windows)]
+#[test]
+fn redirected_or_missing_os_profile_is_rejected_before_command_dispatch() {
+    let fixture = Fixture::new();
+    let redirected = fixture.root.join("redirected-profile");
+    std::fs::create_dir(&redirected).unwrap();
+    for profile in [None, Some(redirected.as_os_str())] {
+        let mut command = fixture.command();
+        match profile {
+            Some(profile) => command.env("USERPROFILE", profile),
+            None => command.env_remove("USERPROFILE"),
+        };
+        let output = command.args(["workspace", "list"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "invalid_argument");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("USERPROFILE")
+        );
+        assert!(std::fs::read_dir(&redirected).unwrap().next().is_none());
+    }
+    assert!(!fixture.root.join("state.json").exists());
+    assert!(!fixture.root.join("forbidden-state.json").exists());
+}
+
 #[test]
 fn private_root_boundary_rejects_relative_and_original_data_paths() {
     let fixture = Fixture::new();

@@ -1,8 +1,8 @@
 use std::path::Path;
 use std::process::Command;
 
-/// KnownFolder APIs do not honor a child APPDATA override. Every integration fixture uses
-/// the product's explicit private root and discards inherited product controls first.
+/// Keep the Windows OS USERPROFILE identity for protected KnownFolder discovery. Product
+/// isolation uses CREWDESK_HOME; discard inherited product controls first.
 pub fn command(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_crewdesk-cli"));
     for (key, _) in std::env::vars_os() {
@@ -17,5 +17,10 @@ pub fn command(root: &Path) -> Command {
         }
     }
     command.env("CREWDESK_HOME", root);
+    #[cfg(windows)]
+    command.env(
+        "USERPROFILE",
+        dirs::home_dir().expect("authoritative Windows OS profile"),
+    );
     command
 }

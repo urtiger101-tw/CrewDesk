@@ -487,6 +487,13 @@ impl State {
         cmd.env("CREWDESK_PANE_ID", crate::api::pane_id_str(id));
         cmd.env("CREWDESK_SOCKET", ipc::base_name());
         cmd.env("CREWDESK_HOME", &crate::brand::paths()?.home);
+        #[cfg(windows)]
+        cmd.env(
+            "USERPROFILE",
+            crate::process_path::for_child(
+                crate::brand::windows_profile().map_err(anyhow::Error::msg)?,
+            )?,
+        );
         cmd.env("CREWDESK_SERVER_PID", std::process::id().to_string());
         let start_dir = match cwd {
             Some(d) if std::path::Path::new(d).is_dir() => Some(d.to_string()),

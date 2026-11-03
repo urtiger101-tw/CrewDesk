@@ -150,12 +150,11 @@ impl IsolatedServer {
             .env_clear()
             .current_dir(&self.root)
             .env("HOME", &self.root)
-            .env("USERPROFILE", &self.root)
             .env("CREWDESK_HOME", &self.root)
             .env("CREWDESK_SOCKET", &self.socket)
             .env("CREWDESK_CONFIG", &self.config)
             .env("CREWDESK_STATE", &self.state);
-        for key in ["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP"] {
+        for key in ["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP", "USERPROFILE"] {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
             }

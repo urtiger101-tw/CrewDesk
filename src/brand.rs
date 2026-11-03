@@ -102,20 +102,49 @@ fn validated_path(path: &Path, name: &str, protected: &[PathBuf]) -> Result<Path
     Ok(resolved)
 }
 
+#[cfg(any(windows, test))]
+fn validated_windows_profile(supplied: Option<&OsStr>, actual: &Path) -> Result<PathBuf, String> {
+    let restore = "restore the Windows OS USERPROFILE; use CREWDESK_HOME for private product data";
+    let supplied = supplied.ok_or_else(|| format!("USERPROFILE is missing; {restore}"))?;
+    let supplied = resolved_absolute(Path::new(supplied))
+        .map_err(|error| format!("invalid USERPROFILE: {error}; {restore}"))?;
+    let actual = resolved_absolute(actual)?;
+    if !within(&supplied, &actual) || !within(&actual, &supplied) {
+        return Err(format!(
+            "USERPROFILE differs from the Windows OS profile; {restore}"
+        ));
+    }
+    Ok(actual)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_profile() -> Result<&'static PathBuf, String> {
+    static PROFILE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    PROFILE
+        .get_or_init(|| {
+            // FOLDERID_Profile identifies the OS user. Roaming/Local KnownFolder expansion
+            // consumes USERPROFILE, so reject a redirected identity before those queries.
+            let actual = dirs::home_dir().ok_or("cannot locate the Windows OS profile")?;
+            validated_windows_profile(std::env::var_os("USERPROFILE").as_deref(), &actual)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 impl RuntimePaths {
     fn resolve(
-        roaming: &Path,
+        roaming: Option<&Path>,
         protected: &[PathBuf],
         socket: &str,
         lookup: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self, String> {
-        let home = validated_path(
-            &lookup("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| roaming.join("crewdesk")),
-            "CREWDESK_HOME",
-            protected,
-        )?;
+        let home = match lookup("HOME") {
+            Some(path) => PathBuf::from(path),
+            None => roaming
+                .ok_or("cannot locate roaming configuration directory")?
+                .join("crewdesk"),
+        };
+        let home = validated_path(&home, "CREWDESK_HOME", protected)?;
         let override_path = |suffix: &str| -> Result<Option<PathBuf>, String> {
             lookup(suffix)
                 .map(|path| validated_path(Path::new(&path), &env_name(suffix), protected))
@@ -159,14 +188,19 @@ pub(crate) fn paths() -> Result<&'static RuntimePaths, ApiError> {
     static PATHS: OnceLock<Result<RuntimePaths, String>> = OnceLock::new();
     PATHS
         .get_or_init(|| {
+            #[cfg(windows)]
+            windows_profile()?;
             let roaming =
                 dirs::config_dir().ok_or("cannot locate roaming configuration directory")?;
+            let local = dirs::data_local_dir();
+            #[cfg(windows)]
+            let local = Some(local.ok_or("cannot locate protected original local data directory")?);
             let mut protected = Vec::new();
             for root in [
                 Some(roaming.join("crew")),
                 Some(roaming.join("tmuxlike")),
-                dirs::data_local_dir().map(|p| p.join("crew")),
-                dirs::data_local_dir().map(|p| p.join("tmuxlike")),
+                local.as_ref().map(|p| p.join("crew")),
+                local.as_ref().map(|p| p.join("tmuxlike")),
             ]
             .into_iter()
             .flatten()
@@ -177,7 +211,7 @@ pub(crate) fn paths() -> Result<&'static RuntimePaths, ApiError> {
             protected.push(resolved_absolute(Path::new("D:/Crew/target/releases"))?);
             let socket = crate::ipc::base_name();
             crate::ipc::validate_base_name(&socket).map_err(|error| error.to_string())?;
-            RuntimePaths::resolve(&roaming, &protected, &socket, env_os)
+            RuntimePaths::resolve(Some(&roaming), &protected, &socket, env_os)
         })
         .as_ref()
         .map_err(|error| ApiError::invalid(error.clone()))
@@ -289,6 +323,11 @@ pub(crate) fn configure_child(command: &mut std::process::Command) -> anyhow::Re
         .env("CREW_SOCKET", crate::ipc::guard_base_name())
         .env("CREWDESK_SOCKET", crate::ipc::base_name())
         .env("CREWDESK_HOME", &paths.home);
+    #[cfg(windows)]
+    command.env(
+        "USERPROFILE",
+        crate::process_path::for_child(windows_profile().map_err(anyhow::Error::msg)?)?,
+    );
     Ok(())
 }
 
@@ -314,10 +353,11 @@ mod tests {
         let original = root.join("original");
         std::fs::create_dir_all(&original).unwrap();
         let protected = [original.canonicalize().unwrap()];
-        let paths = RuntimePaths::resolve(&root, &protected, "crewdesk-private.sock", |key| {
-            (key == "HOME").then(|| root.join("private").into_os_string())
-        })
-        .unwrap();
+        let paths =
+            RuntimePaths::resolve(Some(&root), &protected, "crewdesk-private.sock", |key| {
+                (key == "HOME").then(|| root.join("private").into_os_string())
+            })
+            .unwrap();
         assert_eq!(paths.config, paths.home.join("config.toml"));
         assert_eq!(paths.plugin_home, paths.home.join("plugins"));
         assert_eq!(paths.machines, paths.home.join("machines.json"));
@@ -356,6 +396,64 @@ mod tests {
     }
 
     #[test]
+    fn explicit_home_needs_no_default_roaming_and_keeps_protected_root_refusal() {
+        let root =
+            std::env::temp_dir().join(format!("crewdesk-explicit-home-{}", std::process::id()));
+        let original = root.join("original");
+        std::fs::create_dir_all(&original).unwrap();
+        let protected = [original.canonicalize().unwrap()];
+        let lookup = |key: &str| (key == "HOME").then(|| root.join("private").into_os_string());
+        let paths =
+            RuntimePaths::resolve(None, &protected, "crewdesk-private.sock", lookup).unwrap();
+        assert_eq!(paths.config, paths.home.join("config.toml"));
+        assert!(
+            RuntimePaths::resolve(None, &protected, "crewdesk-private.sock", |_| None).is_err()
+        );
+        assert!(
+            RuntimePaths::resolve(None, &protected, "crewdesk-private.sock", |key| {
+                (key == "HOME").then(|| original.join("new").into_os_string())
+            })
+            .is_err()
+        );
+        assert!(
+            RuntimePaths::resolve(None, &protected, "crewdesk-private.sock", |key| {
+                match key {
+                    "HOME" => Some(root.join("private").into_os_string()),
+                    "CONFIG" => Some(original.join("config.toml").into_os_string()),
+                    _ => None,
+                }
+            })
+            .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn windows_profile_boundary_rejects_missing_or_redirected_identity() {
+        let root =
+            std::env::temp_dir().join(format!("crewdesk-profile-boundary-{}", std::process::id()));
+        let actual = root.join("os-profile");
+        let private = root.join("private");
+        std::fs::create_dir_all(&actual).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        assert_eq!(
+            validated_windows_profile(Some(actual.as_os_str()), &actual).unwrap(),
+            actual.canonicalize().unwrap()
+        );
+        assert!(
+            validated_windows_profile(None, &actual)
+                .unwrap_err()
+                .contains("restore")
+        );
+        assert!(validated_windows_profile(Some(private.as_os_str()), &actual).is_err());
+        assert!(
+            validated_windows_profile(Some(actual.join("child").as_os_str()), &actual).is_err()
+        );
+        assert!(validated_windows_profile(Some(OsStr::new("relative")), &actual).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn child_boundary_reinstalls_guard_after_environment_clear_and_overrides() {
         let mut command = std::process::Command::new("synthetic-not-executed");
         command
@@ -365,6 +463,8 @@ mod tests {
             .env("crew_state", "fake-original")
             .env("TMUXLIKE_SOCKET", "tmuxlike-fake-original.sock")
             .env("CREWDESK_SOCKET", "crew-fake-original.sock");
+        #[cfg(windows)]
+        command.env("USERPROFILE", "C:/synthetic-fake-profile");
         configure_child(&mut command).unwrap();
         let env: std::collections::BTreeMap<_, _> = command
             .get_envs()
@@ -383,6 +483,11 @@ mod tests {
         assert_eq!(
             first.canonicalize().unwrap(),
             cli_executable().unwrap().parent().unwrap()
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            Path::new(&env["USERPROFILE"]).canonicalize().unwrap(),
+            *windows_profile().unwrap()
         );
     }
 }
