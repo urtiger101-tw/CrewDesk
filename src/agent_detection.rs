@@ -295,13 +295,15 @@ pub(crate) fn live_tree_with(
 /// A live root and candidate share a real Windows parent chain.
 #[cfg(windows)]
 pub(crate) fn process_descends_from(root: u32, candidate: u32) -> Option<bool> {
-    let root = crate::process_tree::capture(root)?;
     let (processes, _pinned) = windows_owned_processes()?;
-    if !processes.iter().any(|p| p.identity.as_ref() == Some(&root)) {
-        return None;
-    }
+    let Some(root) = processes.iter().find(|process| process.pid == root) else {
+        // An absent old daemon cannot own a newly attached client. An entry whose
+        // identity could not be queried remains uncertain and retains the nesting guard.
+        return Some(false);
+    };
+    let root = root.identity.as_ref()?;
     Some(
-        tree_from(&root, &[], &processes)?
+        tree_from(root, &[], &processes)?
             .iter()
             .any(|p| p.identity.pid == candidate),
     )
