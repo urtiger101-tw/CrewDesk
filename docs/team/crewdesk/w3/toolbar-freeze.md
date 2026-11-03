@@ -1,0 +1,13 @@
+# W3 controls contract freeze 1
+
+Lead freeze: the proposal in the core author's toolbar-contract.md is accepted with the following exact refinements. Implementation is authorized within the two assigned worktrees and file ownership. This is an implementation contract, not completed acceptance.
+
+- Negotiate optional `controls`; use bounded independent `Controls(GridControls)` messages before the initial grid and on changed controls. Do not change legacy TUI wire or use an ANSI client as a native adapter.
+- Keep the proposed model/actions, opaque configured IDs, revision/current-pane checks and server-owned command resolution. `GridControl.label` is English and `label_zh_tw` is Traditional Chinese; generate both from the existing toolbar model. Custom labels remain identical. No locale roundtrip or raw command text is added.
+- Wire `InvokeControl` also carries backend-assigned `input_seq`; GUI action fields stay as proposed. Reuse the existing sequence and receipt machinery without a new replay store. SetCopyBuffer is explicit, bounded and memory-only; it never enters shared Pane.copy.
+- F1 allows Shift and rejects Ctrl/Alt. Direct F2-F12 and prefix toolbar fallback use the existing empty-modifier predicate. Explicit prefix bindings take precedence; the effective bindings table includes defaults/config/unbind as the current State already supplies it.
+- Implement all twelve default toolbar actions and the proposed common default prefix operations. Include canonical zoom/unzoom and directional split. Keep chooser selection atomic through existing SwitchTab, which already crosses workspaces. No redundant workspace selection message is needed.
+- Retain the proposed core command allowlist initially. Every unsupported command stays visible with a bounded reason; report the exact unsupported DEFAULT bindings to the lead before handoff so remaining contract work is explicit. Never silently forward a recognized core binding to the PTY. Window/session/server destruction remains outside generic invocation; QuitAll uses its existing explicit scope/dialog.
+- Preserve configured labels/order and expose all configured controls through overflow, including disabled explanations. Keep terminal composition/prefix/selection safeguards. F6 regains its configured role; use a distinct native chrome-navigation shortcut and document it.
+
+The lead owns lib.rs/render/mod.rs exports and runtime integration. Authors request any additional file ownership before editing. Workers remain source-only plus rustfmt, with no Cargo/runtime/IPC/Git execution or original-Crew actions. Actual gates, synthetic GUI/clipboard/IME tests and independent review follow integration.
