@@ -46,6 +46,9 @@ pub struct GuiState {
     pub session_sources: Vec<crate::desktop_sessions::SourceStatus>,
     pub autofocus: String,
     pub notice: Option<String>,
+    /// The daemon's answer to the latest rename request. The backend clears it
+    /// whenever a new rename is sent, so an old answer never settles a prompt.
+    pub rename_outcome: Option<RenameOutcome>,
 }
 
 #[derive(Clone, Debug)]
@@ -164,6 +167,31 @@ impl DesktopPreferences {
 
 type CopyCursor = (GridTarget, (u16, u16), Option<(u16, u16)>);
 
+/// One rename the GUI sent. The daemon's answer is matched against this value,
+/// so a late answer can never settle a different prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameAttempt {
+    pub target: grid::RenameTarget,
+    pub id: u64,
+    pub name: String,
+}
+
+/// What the daemon answered for a rename request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenameReply {
+    Applied,
+    Rejected(grid::GridError),
+    /// Delivery is uncertain, so the name may or may not have changed.
+    Uncertain,
+}
+
+/// The daemon's answer for one rename attempt, published by the backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameOutcome {
+    pub attempt: RenameAttempt,
+    pub reply: RenameReply,
+}
+
 /// GUI-local rename prompt. The name is display-only: it never becomes a
 /// command, path or launcher argument, and the daemon re-validates it.
 struct RenamePrompt {
@@ -176,6 +204,9 @@ struct RenamePrompt {
     /// An IME composition is in progress, so Enter selects a candidate instead
     /// of submitting the name.
     composing: bool,
+    /// The sent attempt the daemon has not answered yet. The prompt stays open
+    /// and refuses further submissions until the answer arrives.
+    pending: Option<RenameAttempt>,
 }
 
 struct Desktop {
@@ -1011,6 +1042,7 @@ impl Desktop {
             focus_needed: true,
             error: None,
             composing: false,
+            pending: None,
         });
         self.prefix_pending = false;
         self.prefix_target = None;
@@ -1031,70 +1063,130 @@ impl Desktop {
 
     /// GUI-side check before sending; the daemon validates again and is
     /// authoritative. Composition blocks submission so a candidate Enter never
-    /// commits a half-composed name.
-    fn submit_rename(&mut self, ctx: &egui::Context) {
+    /// commits a half-composed name. A sent name stays pending until the
+    /// daemon answers, so a rejection is shown in this prompt.
+    fn submit_rename(&mut self) {
         let Some(prompt) = self.rename.as_ref() else {
             return;
         };
-        if prompt.composing {
-            let message = label(
+        if prompt.pending.is_some() {
+            return;
+        }
+        let attempt = RenameAttempt {
+            target: prompt.target,
+            id: prompt.id,
+            name: prompt.text.clone(),
+        };
+        let checked = if prompt.composing {
+            Err(label(
                 self.language,
                 "Finish composition before renaming",
                 "請先完成輸入再重新命名",
             )
-            .to_owned();
-            self.rename.as_mut().unwrap().error = Some(message);
+            .to_owned())
+        } else {
+            self.rename_precheck(&attempt)
+        };
+        if let Err(message) = checked {
+            if let Some(prompt) = self.rename.as_mut() {
+                prompt.error = Some(message);
+            }
             return;
         }
-        let name = prompt.text.clone();
-        let reserved_prefix = match prompt.target {
+        let action = match attempt.target {
+            grid::RenameTarget::Window => GuiAction::RenameTab {
+                tab_id: attempt.id,
+                name: attempt.name.clone(),
+            },
+            grid::RenameTarget::Session => GuiAction::RenameWorkspace {
+                workspace_id: attempt.id,
+                name: attempt.name.clone(),
+            },
+        };
+        let sent = self.backend.send(action);
+        let Some(prompt) = self.rename.as_mut() else {
+            return;
+        };
+        match sent {
+            Ok(()) => {
+                prompt.pending = Some(attempt);
+                prompt.error = None;
+                // Drop any earlier answer so only this attempt's reply can settle it.
+                self.state.rename_outcome = None;
+            }
+            Err(error) => prompt.error = Some(error),
+        }
+    }
+
+    /// Local rules that mirror the daemon's, so an obvious mistake costs no
+    /// round trip. Returns the localized message for the first rule broken.
+    fn rename_precheck(&self, attempt: &RenameAttempt) -> Result<(), String> {
+        if let Err(error) = grid::validate_display_name(&attempt.name) {
+            return Err(rename_error(error, self.language));
+        }
+        let reserved_prefix = match attempt.target {
             grid::RenameTarget::Window => 't',
             grid::RenameTarget::Session => 'w',
         };
-        let action = if let Err(error) = grid::validate_display_name(&name) {
-            let message = rename_error(error, self.language);
-            self.rename.as_mut().unwrap().error = Some(message);
-            return;
-        } else if crate::workspace::reserved_name(&name, reserved_prefix) {
-            let message = label(
+        if crate::workspace::reserved_name(&attempt.name, reserved_prefix) {
+            return Err(label(
                 self.language,
                 "ID-shaped names (such as t1 or w1) and the name: prefix are reserved",
                 "形如 ID 的名稱（如 t1、w1）與 name: 前綴為保留字，不可使用",
             )
-            .to_owned();
-            self.rename.as_mut().unwrap().error = Some(message);
-            return;
-        } else if self.rename_target_stale() {
-            let message = label(
+            .to_owned());
+        }
+        if self.rename_target_stale() {
+            return Err(label(
                 self.language,
                 "Rename cancelled because its tab or workspace changed",
                 "分頁或工作區已變更，重新命名已取消",
             )
-            .to_owned();
-            self.rename.as_mut().unwrap().error = Some(message);
+            .to_owned());
+        }
+        Ok(())
+    }
+
+    /// Apply the daemon's answer to the in-flight rename. Only an answer for
+    /// the exact attempt settles the prompt; anything else is ignored.
+    fn settle_rename(&mut self, ctx: &egui::Context) {
+        let Some(attempt) = self
+            .rename
+            .as_ref()
+            .and_then(|prompt| prompt.pending.clone())
+        else {
             return;
-        } else {
-            match prompt.target {
-                grid::RenameTarget::Window => GuiAction::RenameTab {
-                    tab_id: prompt.id,
-                    name,
-                },
-                grid::RenameTarget::Session => GuiAction::RenameWorkspace {
-                    workspace_id: prompt.id,
-                    name,
-                },
-            }
         };
-        match self.backend.send(action) {
-            Ok(()) => {
-                self.rename = None;
+        let reply = self
+            .state
+            .rename_outcome
+            .as_ref()
+            .filter(|outcome| outcome.attempt == attempt)
+            .map(|outcome| outcome.reply.clone());
+        let message = match reply {
+            Some(RenameReply::Applied) => {
                 self.close_rename(ctx);
+                return;
             }
-            Err(error) => {
-                if let Some(prompt) = self.rename.as_mut() {
-                    prompt.error = Some(error);
-                }
-            }
+            Some(RenameReply::Rejected(error)) => rename_rejection(error, self.language),
+            Some(RenameReply::Uncertain) => label(
+                self.language,
+                "Delivery uncertain; check the name before renaming again",
+                "傳送結果不確定，請確認名稱後再重新命名",
+            )
+            .to_owned(),
+            None if self.state.connection == ConnectionState::Connected => return,
+            None => label(
+                self.language,
+                "Rename not confirmed: the desktop connection changed",
+                "未確認重新命名：桌面連線已變更",
+            )
+            .to_owned(),
+        };
+        if let Some(prompt) = self.rename.as_mut() {
+            prompt.pending = None;
+            prompt.error = Some(message);
+            prompt.focus_needed = true;
         }
     }
 
@@ -1173,6 +1265,7 @@ impl Desktop {
     /// The rename prompt is a modal: it owns the keyboard, so the terminal
     /// receives nothing while it is open.
     fn rename_modal(&mut self, ctx: &egui::Context) {
+        self.settle_rename(ctx);
         let lang = self.language;
         let Some(prompt) = self.rename.as_mut() else {
             return;
@@ -1183,9 +1276,12 @@ impl Desktop {
         };
         let name_label = label(lang, "Name", "名稱");
         let error = prompt.error.clone();
-        let mut submit = false;
+        let pending = prompt.pending.is_some();
+        let mut clicked_submit = false;
         let mut cancel = false;
+        let mut focused = false;
         let mut text = std::mem::take(&mut prompt.text);
+        let before = text.clone();
         let focus_needed = std::mem::replace(&mut prompt.focus_needed, false);
         let (tokens, privacy) = (self.tokens(), self.privacy);
         let response = egui::Modal::new(egui::Id::new("crewdesk-rename")).show(ctx, |ui| {
@@ -1196,7 +1292,9 @@ impl Desktop {
                     .id(egui::Id::new("crewdesk-rename-name"))
                     .hint_text(name_label)
                     .font(FontId::monospace(12.5))
-                    .char_limit(grid::MAX_DISPLAY_NAME_BYTES)
+                    // No char_limit: the limit is in bytes and is enforced after
+                    // each edit by `truncate_to_bytes`.
+                    .interactive(!pending)
                     // Enter submits explicitly below so IME candidate selection
                     // never commits a half-composed name.
                     .return_key(None),
@@ -1213,6 +1311,16 @@ impl Desktop {
                         .font(FontId::monospace(11.5))
                         .color(tokens.accent),
                 );
+            } else if pending {
+                ui.label(
+                    egui::RichText::new(label(
+                        lang,
+                        "Waiting for CrewDesk to confirm",
+                        "等待 CrewDesk 確認",
+                    ))
+                    .font(FontId::monospace(11.0))
+                    .color(tokens.text2),
+                );
             } else if privacy {
                 ui.label(
                     egui::RichText::new(label(
@@ -1226,57 +1334,78 @@ impl Desktop {
             }
             ui.horizontal(|ui| {
                 cancel = ui.button(label(lang, "Cancel", "取消")).clicked();
-                submit = ui.button(label(lang, "Rename", "重新命名")).clicked();
+                clicked_submit = ui
+                    .add_enabled(
+                        !pending,
+                        egui::Button::new(label(lang, "Rename", "重新命名")),
+                    )
+                    .clicked();
             });
+            focused = field.has_focus();
         });
-        if let Some(prompt) = self.rename.as_mut() {
-            prompt.text = text;
-            let (composing, escaped, ime_active, entered) = ctx.input(|input| {
-                let mut composing = prompt.composing;
-                let mut ime_active = false;
-                let mut entered = false;
-                for event in &input.events {
-                    match event {
-                        egui::Event::Ime(egui::ImeEvent::Enabled) => {
-                            composing = false;
-                            ime_active = true;
-                        }
-                        egui::Event::Ime(egui::ImeEvent::Preedit(text)) => {
-                            composing = !text.is_empty();
-                            ime_active = true;
-                        }
-                        egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled) => {
-                            composing = false;
-                            ime_active = true;
-                        }
-                        egui::Event::Key {
-                            key: egui::Key::Enter,
-                            pressed: true,
-                            modifiers,
-                            ..
-                        } if !modifiers.any() => entered = true,
-                        _ => {}
+        let Some(prompt) = self.rename.as_mut() else {
+            return;
+        };
+        prompt.text = text;
+        let was_composing = prompt.composing;
+        let (composing, escaped, ime_active, entered) = ctx.input(|input| {
+            let mut composing = was_composing;
+            let mut ime_active = false;
+            let mut entered = false;
+            for event in &input.events {
+                match event {
+                    egui::Event::Ime(egui::ImeEvent::Enabled) => {
+                        composing = false;
+                        ime_active = true;
                     }
+                    egui::Event::Ime(egui::ImeEvent::Preedit(text)) => {
+                        composing = !text.is_empty();
+                        ime_active = true;
+                    }
+                    egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled) => {
+                        composing = false;
+                        ime_active = true;
+                    }
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.any() => entered = true,
+                    _ => {}
                 }
-                (
-                    composing,
-                    input.key_pressed(egui::Key::Escape),
-                    ime_active,
-                    entered,
-                )
-            });
-            prompt.composing = composing;
-            if escaped || cancel || response.should_close() {
-                self.close_rename(ctx);
-                return;
             }
-            // An IME candidate Enter must not rename; only a quiet Enter submits.
-            if entered && !ime_active && !composing {
-                submit = true;
+            (
+                composing,
+                input.key_pressed(egui::Key::Escape),
+                ime_active,
+                entered,
+            )
+        });
+        prompt.composing = composing;
+        if escaped || cancel || response.should_close() {
+            self.close_rename(ctx);
+            return;
+        }
+        // An IME candidate Enter must not rename; only a quiet Enter submits.
+        let submit = clicked_submit || (entered && !ime_active && !composing);
+        if prompt.text != before {
+            // Editing clears a stale message. The limit is applied only to edits,
+            // so an over-long existing name is still reported on submit. A
+            // composition in progress is left alone; its preedit is still changing.
+            prompt.error = None;
+            if !composing && truncate_to_bytes(&mut prompt.text, grid::MAX_DISPLAY_NAME_BYTES) {
+                prompt.error = Some(rename_error(grid::GridError::LimitExceeded, lang));
             }
         }
         if submit {
-            self.submit_rename(ctx);
+            self.submit_rename();
+        }
+        // Composition can continue only inside the focused field. If focus left
+        // it, no IME event may ever end it, so it must stop blocking submission.
+        // This runs after the submit above, which still saw the composition.
+        if !focused && let Some(prompt) = self.rename.as_mut() {
+            prompt.composing = false;
         }
     }
 
@@ -2579,6 +2708,47 @@ fn rename_error(error: grid::GridError, lang: Lang) -> String {
         )
         .into(),
     }
+}
+
+/// Localized message for a daemon rejection of a rename request. The GUI has
+/// already checked the local rules, so an `InvalidRequest` from the daemon is
+/// most likely a name that another tab or workspace already uses.
+fn rename_rejection(error: grid::GridError, lang: Lang) -> String {
+    match error {
+        grid::GridError::LimitExceeded => rename_error(error, lang),
+        grid::GridError::StaleTarget | grid::GridError::WrongEpoch => label(
+            lang,
+            "Rename cancelled because its tab or workspace changed",
+            "分頁或工作區已變更，重新命名已取消",
+        )
+        .into(),
+        grid::GridError::InvalidRequest => label(
+            lang,
+            "Name is already in use or was rejected by CrewDesk",
+            "名稱已被使用，或遭 CrewDesk 拒絕",
+        )
+        .into(),
+        _ => label(
+            lang,
+            "Rename rejected by CrewDesk",
+            "CrewDesk 拒絕了重新命名",
+        )
+        .into(),
+    }
+}
+
+/// Cut `text` down to at most `max_bytes` bytes, on a char boundary. Returns
+/// true when anything was removed.
+fn truncate_to_bytes(text: &mut String, max_bytes: usize) -> bool {
+    if text.len() <= max_bytes {
+        return false;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    true
 }
 
 /// One row of the key-list overlay: the binding key, its localized label and,
@@ -4667,12 +4837,22 @@ mod tests {
             vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
             true,
         );
-        assert!(app.rename.is_none());
         assert!(matches!(
             &actions.lock().unwrap()[0],
             GuiAction::RenameTab { tab_id: 4, name } if name == "Build"
         ));
+        // The prompt waits for the daemon's answer instead of closing at send time.
+        assert!(app.rename.as_ref().is_some_and(|p| p.pending.is_some()));
         assert!(app.error.is_none());
+        answer_rename(
+            &mut app,
+            grid::RenameTarget::Window,
+            4,
+            "Build",
+            RenameReply::Applied,
+        );
+        draw_modal(&mut app, &ctx, vec![], true);
+        assert!(app.rename.is_none());
     }
 
     #[test]
@@ -4778,18 +4958,18 @@ mod tests {
 
         // A live pre-edit is also enough to refuse the name.
         app.rename.as_mut().unwrap().composing = true;
-        app.submit_rename(&ctx);
+        app.submit_rename();
         assert!(app.rename.is_some());
         assert!(actions.lock().unwrap().is_empty());
 
         // Once composition settles, the explicit submit succeeds.
         app.rename.as_mut().unwrap().composing = false;
-        app.submit_rename(&ctx);
-        assert!(app.rename.is_none());
+        app.submit_rename();
         assert!(matches!(
             &actions.lock().unwrap()[0],
             GuiAction::RenameTab { tab_id: 4, name } if name == "工作"
         ));
+        assert!(app.rename.as_ref().is_some_and(|p| p.pending.is_some()));
     }
 
     #[test]
@@ -4838,13 +5018,326 @@ mod tests {
         ));
 
         // Without a layout rect and without an active tab there is nothing to
-        // rename, so the prompt refuses instead of guessing.
+        // rename, so the prompt refuses instead of guessing. The first prompt is
+        // still waiting on its answer, so dismiss it before trying again.
+        app.rename = None;
         let mut frame = named_frame();
         frame.layouts.clear();
         frame.active_tab = None;
         with_controls(&mut app, frame);
         app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
         assert!(app.rename.is_none());
+    }
+
+    /// Stand in for the backend publishing the daemon's answer to a rename.
+    fn answer_rename(
+        app: &mut Desktop,
+        target: grid::RenameTarget,
+        id: u64,
+        name: &str,
+        reply: RenameReply,
+    ) {
+        app.state.rename_outcome = Some(RenameOutcome {
+            attempt: RenameAttempt {
+                target,
+                id,
+                name: name.into(),
+            },
+            reply,
+        });
+    }
+
+    fn prompt_error(app: &Desktop) -> Option<&str> {
+        app.rename.as_ref().and_then(|p| p.error.as_deref())
+    }
+
+    #[test]
+    fn rename_prompt_refuses_reserved_names_locally_for_each_target() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        // A tab may not use a tab ID shape or the name: prefix.
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        for bad in ["t1", "name:x"] {
+            app.rename.as_mut().unwrap().text = bad.into();
+            app.submit_rename();
+            assert!(
+                prompt_error(&app).is_some_and(|e| e.contains("reserved")),
+                "{bad}"
+            );
+        }
+        assert!(actions.lock().unwrap().is_empty(), "no request was sent");
+
+        // A workspace reserves w<digits> instead.
+        app.rename = None;
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Session));
+        for bad in ["w1", "name:x"] {
+            app.rename.as_mut().unwrap().text = bad.into();
+            app.submit_rename();
+            assert!(
+                prompt_error(&app).is_some_and(|e| e.contains("reserved")),
+                "{bad}"
+            );
+        }
+        assert!(actions.lock().unwrap().is_empty(), "no request was sent");
+
+        // Each target reserves only its own prefix, so w1 is a valid tab name.
+        app.rename = None;
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        app.rename.as_mut().unwrap().text = "w1".into();
+        app.submit_rename();
+        assert!(matches!(
+            &actions.lock().unwrap()[0],
+            GuiAction::RenameTab { tab_id: 4, name } if name == "w1"
+        ));
+    }
+
+    #[test]
+    fn rename_prompt_prefill_hides_the_current_name_in_privacy_mode() {
+        let (mut app, _) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        app.privacy = true;
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        assert_eq!(app.rename.as_ref().map(|p| p.text.as_str()), Some(""));
+        app.rename = None;
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Session));
+        assert_eq!(app.rename.as_ref().map(|p| p.text.as_str()), Some(""));
+
+        app.rename = None;
+        app.privacy = false;
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Session));
+        assert_eq!(
+            app.rename.as_ref().map(|p| p.text.as_str()),
+            Some("Workspace A")
+        );
+    }
+
+    #[test]
+    fn rename_prompt_clears_its_message_once_the_name_is_edited() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        draw_modal(&mut app, &ctx, vec![], true);
+        app.rename.as_mut().unwrap().text.clear();
+        draw_modal(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            true,
+        );
+        assert!(prompt_error(&app).is_some_and(|e| e.contains("cannot be empty")));
+
+        draw_modal(&mut app, &ctx, vec![egui::Event::Text("B".into())], true);
+        let prompt = app.rename.as_ref().expect("the prompt stays open");
+        assert_eq!(prompt.text, "B");
+        assert!(prompt.error.is_none(), "an edit clears the stale message");
+        assert!(actions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_prompt_limits_names_in_bytes_and_keeps_char_boundaries() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        draw_modal(&mut app, &ctx, vec![], true);
+        app.rename.as_mut().unwrap().text.clear();
+        // 22 CJK characters are 66 bytes: over the byte limit, under 64 characters.
+        let typed: Vec<egui::Event> = (0..22).map(|_| egui::Event::Text("工".into())).collect();
+        draw_modal(&mut app, &ctx, typed, true);
+        let prompt = app.rename.as_ref().expect("the prompt stays open");
+        assert_eq!(prompt.text.chars().count(), 21);
+        assert!(prompt.text.len() <= grid::MAX_DISPLAY_NAME_BYTES);
+        assert!(
+            prompt
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("too long"))
+        );
+
+        draw_modal(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            true,
+        );
+        assert!(matches!(
+            &actions.lock().unwrap()[0],
+            GuiAction::RenameTab { tab_id: 4, name } if name.chars().count() == 21
+        ));
+    }
+
+    #[test]
+    fn name_truncation_fits_the_byte_budget_on_char_boundaries() {
+        let mut text = "a工".to_owned();
+        assert!(!truncate_to_bytes(&mut text, 4));
+        // A 3-byte character does not fit in the 2 bytes left, so it is dropped.
+        assert!(truncate_to_bytes(&mut text, 2));
+        assert_eq!(text, "a");
+        let mut emoji = "x😀".to_owned();
+        assert!(truncate_to_bytes(&mut emoji, 3));
+        assert_eq!(emoji, "x");
+        let mut exact = "工".repeat(21);
+        assert!(!truncate_to_bytes(&mut exact, grid::MAX_DISPLAY_NAME_BYTES));
+        assert_eq!(exact.len(), 63);
+    }
+
+    #[test]
+    fn rename_prompt_composition_ends_when_the_field_loses_focus() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        let field = egui::Id::new("crewdesk-rename-name");
+        with_controls(&mut app, named_frame());
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        draw_modal(&mut app, &ctx, vec![], true);
+        app.rename.as_mut().unwrap().text = "Build".into();
+        // A pre-edit whose Commit, Disabled or empty pre-edit never arrived.
+        app.rename.as_mut().unwrap().composing = true;
+        ctx.memory_mut(|m| m.surrender_focus(field));
+        draw_modal(&mut app, &ctx, vec![], true);
+        assert!(
+            !app.rename.as_ref().unwrap().composing,
+            "losing focus ends the composition"
+        );
+
+        ctx.memory_mut(|m| m.request_focus(field));
+        draw_modal(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            true,
+        );
+        assert!(matches!(
+            &actions.lock().unwrap()[0],
+            GuiAction::RenameTab { tab_id: 4, name } if name == "Build"
+        ));
+
+        // A prompt opened later never inherits a composition from an earlier one.
+        app.rename = None;
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        assert!(!app.rename.as_ref().unwrap().composing);
+    }
+
+    #[test]
+    fn rename_prompt_stays_pending_until_the_answer_for_its_own_attempt() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        draw_modal(&mut app, &ctx, vec![], true);
+        app.rename.as_mut().unwrap().text = "Build".into();
+        draw_modal(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            true,
+        );
+        assert_eq!(actions.lock().unwrap().len(), 1);
+        assert!(app.rename.as_ref().is_some_and(|p| p.pending.is_some()));
+
+        // Enter while waiting must not send the same name again.
+        draw_modal(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            true,
+        );
+        assert_eq!(actions.lock().unwrap().len(), 1);
+
+        // An answer for another name is not this attempt's answer.
+        answer_rename(
+            &mut app,
+            grid::RenameTarget::Window,
+            4,
+            "Other",
+            RenameReply::Applied,
+        );
+        draw_modal(&mut app, &ctx, vec![], true);
+        assert!(app.rename.as_ref().is_some_and(|p| p.pending.is_some()));
+
+        answer_rename(
+            &mut app,
+            grid::RenameTarget::Window,
+            4,
+            "Build",
+            RenameReply::Applied,
+        );
+        draw_modal(&mut app, &ctx, vec![], true);
+        assert!(app.rename.is_none());
+        assert!(app.error.is_none());
+        assert!(app.terminal_focus, "focus returns to the terminal");
+    }
+
+    #[test]
+    fn rename_prompt_shows_a_daemon_rejection_inline_and_keeps_the_text() {
+        let (mut app, _) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        draw_modal(&mut app, &ctx, vec![], true);
+        app.rename.as_mut().unwrap().text = "Taken".into();
+        draw_modal(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            true,
+        );
+        answer_rename(
+            &mut app,
+            grid::RenameTarget::Window,
+            4,
+            "Taken",
+            RenameReply::Rejected(grid::GridError::InvalidRequest),
+        );
+        draw_modal(&mut app, &ctx, vec![], true);
+        let prompt = app
+            .rename
+            .as_ref()
+            .expect("a rejection keeps the prompt open");
+        assert!(prompt.pending.is_none());
+        assert_eq!(prompt.text, "Taken");
+        assert!(
+            prompt
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("already in use"))
+        );
+        assert!(app.error.is_none(), "the message stays in the prompt");
+        assert!(
+            ctx.memory(|m| m.has_focus(egui::Id::new("crewdesk-rename-name"))),
+            "focus returns to the field for a new name"
+        );
+    }
+
+    #[test]
+    fn rename_prompt_reports_uncertain_delivery_and_a_lost_connection_inline() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        app.rename.as_mut().unwrap().text = "Build".into();
+        app.submit_rename();
+        answer_rename(
+            &mut app,
+            grid::RenameTarget::Window,
+            4,
+            "Build",
+            RenameReply::Uncertain,
+        );
+        draw_modal(&mut app, &ctx, vec![], true);
+        assert!(app.rename.as_ref().is_some_and(|p| p.pending.is_none()));
+        assert!(prompt_error(&app).is_some_and(|e| e.contains("uncertain")));
+
+        // A deliberate retry sends again, and a dropped connection before the
+        // answer is reported rather than left pending.
+        app.submit_rename();
+        assert_eq!(actions.lock().unwrap().len(), 2);
+        app.state.connection = ConnectionState::Disconnected;
+        draw_modal(&mut app, &ctx, vec![], true);
+        assert!(app.rename.as_ref().is_some_and(|p| p.pending.is_none()));
+        assert!(prompt_error(&app).is_some_and(|e| e.contains("not confirmed")));
     }
 
     #[test]
