@@ -137,10 +137,42 @@ impl Drop for RestoredServer {
 #[test]
 fn doctor_reports_daemon_hazards_without_leaking_them_into_panes() {
     let server = RestoredServer::new(vec![]);
+    let invalid = server
+        .command()
+        .args(["doctor", "invalid"])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8(invalid.stderr)
+            .unwrap()
+            .contains("crewdesk-cli doctor")
+    );
     let doctor = server.run(&["doctor", "--json"]);
     let diagnostics = &doctor["result"];
     assert_eq!(diagnostics["pid"], server.child.as_ref().unwrap().id());
     assert_eq!(diagnostics["version"], env!("CARGO_PKG_VERSION"));
+    let output = server.command().arg("doctor").output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(&format!(
+        "Client {} / daemon {} (PID {})",
+        env!("CARGO_PKG_VERSION"),
+        diagnostics["version"].as_str().unwrap(),
+        diagnostics["pid"].as_u64().unwrap()
+    )));
+    assert!(text.contains(&format!(
+        "Daemon executable: {}",
+        diagnostics["executable"].as_str().unwrap()
+    )));
+    assert!(text.contains(&format!(
+        "Pane colors: {}",
+        diagnostics["pane_color_policy"].as_str().unwrap()
+    )));
+    assert!(text.contains(&format!(
+        "Chrome colors: {}",
+        diagnostics["chrome_color_policy"].as_str().unwrap()
+    )));
     assert!(diagnostics["started_at_unix_ms"].as_u64().unwrap() > 0);
     assert!(
         diagnostics["environment_hazards"]

@@ -3,7 +3,7 @@ use crate::api::{Reply, Request};
 use serde_json::{Value, json};
 
 pub const HELP: &str =
-    "crew doctor [--json]  Show daemon version, start time and color environment hazards";
+    "crewdesk-cli doctor [--json]  Show daemon version, start time and color environment hazards";
 
 pub fn snapshot() -> Value {
     let hazards: Vec<_> = ["NO_COLOR", "TERM", "CLICOLOR", "FORCE_COLOR"]
@@ -49,10 +49,13 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         println!(
             "Client {} / daemon {} (PID {})",
             env!("CARGO_PKG_VERSION"),
-            value["version"],
+            value["version"].as_str().unwrap_or("unavailable"),
             value["pid"]
         );
-        println!("Daemon executable: {}", value["executable"]);
+        println!(
+            "Daemon executable: {}",
+            value["executable"].as_str().unwrap_or("unavailable")
+        );
         println!(
             "Daemon start (Unix milliseconds): {}",
             value["started_at_unix_ms"]
@@ -61,8 +64,16 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             "Daemon environment hazards: {}",
             value["environment_hazards"]
         );
-        println!("Pane colors: {}", value["pane_color_policy"]);
-        println!("Chrome colors: {}", value["chrome_color_policy"]);
+        println!(
+            "Pane colors: {}",
+            value["pane_color_policy"].as_str().unwrap_or("unavailable")
+        );
+        println!(
+            "Chrome colors: {}",
+            value["chrome_color_policy"]
+                .as_str()
+                .unwrap_or("unavailable")
+        );
     } else {
         println!("{}", json!({"result": value}));
     }

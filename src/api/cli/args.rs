@@ -23,7 +23,7 @@ pub(super) fn check_count(
     if (min..=max).contains(&words.len()) {
         Ok(())
     } else {
-        Err(format!("usage: crew {usage}"))
+        Err(format!("usage: crewdesk-cli {usage}"))
     }
 }
 

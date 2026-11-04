@@ -37,6 +37,14 @@ fn help_and_missing_subcommand_return_help_text() {
 }
 
 #[test]
+fn missing_pane_id_reports_the_current_cli_executable() {
+    assert_eq!(
+        run(&["pane", "get"]),
+        Err("usage: crewdesk-cli pane get <id>".into())
+    );
+}
+
+#[test]
 fn help_flags_are_option_values_when_the_option_owns_them() {
     for value in ["-h", "--help"] {
         for group in ["workspace", "tab"] {
