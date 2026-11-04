@@ -554,12 +554,38 @@ pub struct GridBinding {
 pub enum GridControlAction {
     Core,
     ToggleToolbar,
-    SetToolbar { visible: bool },
-    Copy { page_up: bool },
-    Choose { windows_only: bool },
+    SetToolbar {
+        visible: bool,
+    },
+    Copy {
+        page_up: bool,
+    },
+    Choose {
+        windows_only: bool,
+    },
     ToggleSidebar,
     Detach,
-    Unavailable { reason: String },
+    /// GUI-local prompt prefilled with the current name; the result is sent as
+    /// [`GridAction::RenameTab`] (window) or [`GridAction::RenameWorkspace`] (session).
+    Rename {
+        target: RenameTarget,
+    },
+    /// GUI-local overlay listing the effective bindings already present in
+    /// [`GridControls::bindings`]; no daemon round trip.
+    ListKeys,
+    Unavailable {
+        reason: String,
+    },
+}
+
+/// What a configured rename command renames in the native client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenameTarget {
+    /// `rename-window`: the tab that contains the target pane.
+    Window,
+    /// `rename-session`: the workspace that contains the target pane.
+    Session,
 }
 
 impl GridControls {
@@ -655,6 +681,16 @@ pub enum GridAction {
     },
     SetCopyBuffer {
         text: String,
+    },
+    /// Rename a tab by stable ID; `name` must pass [`validate_display_name`].
+    RenameTab {
+        tab_id: u64,
+        name: String,
+    },
+    /// Rename a workspace by stable ID; `name` must pass [`validate_display_name`].
+    RenameWorkspace {
+        workspace_id: u64,
+        name: String,
     },
 }
 
@@ -843,6 +879,30 @@ fn bounded_string(value: &str) -> Result<(), GridError> {
     } else {
         Ok(())
     }
+}
+
+/// Maximum bytes of a user-entered tab or workspace name.
+pub const MAX_DISPLAY_NAME_BYTES: usize = 64;
+
+/// Validate a user-entered tab/workspace name sent in a rename action.
+/// Rejects empty or whitespace-only names, names over
+/// [`MAX_DISPLAY_NAME_BYTES`], leading/trailing whitespace, control characters
+/// and bidirectional override/isolate characters. Both the GUI (before sending)
+/// and the daemon (before mutating) call this; the daemon is authoritative.
+pub fn validate_display_name(name: &str) -> Result<(), GridError> {
+    if name.trim().is_empty() || name.trim() != name {
+        return Err(GridError::InvalidRequest);
+    }
+    if name.len() > MAX_DISPLAY_NAME_BYTES {
+        return Err(GridError::LimitExceeded);
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        return Err(GridError::InvalidRequest);
+    }
+    Ok(())
 }
 
 struct LimitedWriter {
@@ -2289,6 +2349,69 @@ mod tests {
                 cols,
             }],
             panes: vec![pane_from_screen(3, 1, 1, 1, parser.screen()).unwrap()],
+        }
+    }
+
+    #[test]
+    fn rename_and_list_keys_contract_wire_shape() {
+        let rename = GridControlAction::Rename {
+            target: RenameTarget::Session,
+        };
+        assert_eq!(
+            serde_json::to_value(&rename).unwrap(),
+            serde_json::json!({"type": "rename", "target": "session"})
+        );
+        assert_eq!(
+            serde_json::to_value(GridControlAction::ListKeys).unwrap(),
+            serde_json::json!({"type": "list_keys"})
+        );
+        let action = GridAction::RenameTab {
+            tab_id: 7,
+            name: "build".into(),
+        };
+        let value = serde_json::to_value(&action).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"type": "rename_tab", "tab_id": 7, "name": "build"})
+        );
+        assert_eq!(serde_json::from_value::<GridAction>(value).unwrap(), action);
+        assert_eq!(
+            serde_json::to_value(GridAction::RenameWorkspace {
+                workspace_id: 2,
+                name: "主工作區".into()
+            })
+            .unwrap(),
+            serde_json::json!({"type": "rename_workspace", "workspace_id": 2, "name": "主工作區"})
+        );
+    }
+
+    #[test]
+    fn display_names_are_trimmed_bounded_and_free_of_controls() {
+        assert_eq!(validate_display_name("build"), Ok(()));
+        assert_eq!(validate_display_name("主工作區 2"), Ok(()));
+        assert_eq!(
+            validate_display_name(&"a".repeat(MAX_DISPLAY_NAME_BYTES)),
+            Ok(())
+        );
+        assert_eq!(
+            validate_display_name(&"a".repeat(MAX_DISPLAY_NAME_BYTES + 1)),
+            Err(GridError::LimitExceeded)
+        );
+        for bad in [
+            "",
+            "   ",
+            " lead",
+            "trail ",
+            "a\u{7}b",
+            "a\nb",
+            "a\u{202e}b",
+            "a\u{2066}b",
+        ] {
+            assert_eq!(
+                validate_display_name(bad),
+                Err(GridError::InvalidRequest),
+                "{bad:?}"
+            );
         }
     }
 

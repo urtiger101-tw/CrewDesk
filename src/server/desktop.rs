@@ -32,6 +32,7 @@ const CAPABILITIES: &[&str] = &[
     "resume",
     "quit_all",
     "controls",
+    "rename",
 ];
 const METADATA_ITEMS: usize = 256;
 const METADATA_BYTES: usize = 256;
@@ -502,6 +503,14 @@ struct Capture {
     controls: Option<GridControls>,
 }
 
+/// Next/previous pane that needs attention, in exactly the TUI's order: it reuses
+/// `commands::attention_items` and `commands::pick_attention`, so the ring scan from
+/// the active pane and the `Blocked`-before-`Done` ranking match `next-attention`.
+fn next_attention_target(origin: usize, backward: bool, state: &State) -> Option<usize> {
+    let items = crate::commands::attention_items(state);
+    crate::commands::pick_attention(&items, Some(origin), backward).map(|(pane, _)| pane)
+}
+
 /// Resolve only configured commands. Native presentation never receives their text.
 fn control_action(line: &str) -> (GridControlAction, bool, Option<crate::commands::Cmd>) {
     use crate::commands::{self, Cmd};
@@ -541,7 +550,33 @@ fn control_action(line: &str) -> (GridControlAction, bool, Option<crate::command
         | Cmd::SwapPane { .. }
         | Cmd::MoveWindow { .. }
         | Cmd::PasteBuffer
-        | Cmd::KillPane => GridControlAction::Core,
+        | Cmd::KillPane
+        | Cmd::KillWindow { target: None }
+        | Cmd::NextAttention { .. }
+        | Cmd::SourceFile(_)
+        | Cmd::SwitchClient { .. } => GridControlAction::Core,
+        // The native client owns the prompt: it prefills the tab/workspace name and
+        // sends a validated `RenameTab`/`RenameWorkspace` back. An inline name in the
+        // configured binding is therefore not applied here.
+        Cmd::RenameWindow(_) => GridControlAction::Rename {
+            target: RenameTarget::Window,
+        },
+        Cmd::RenameSession(_) => GridControlAction::Rename {
+            target: RenameTarget::Session,
+        },
+        // GUI-local overlay over `GridControls::bindings`; no daemon round trip.
+        Cmd::ListKeys => GridControlAction::ListKeys,
+        // Only the invoking tab is addressable by stable ID; publishing a named
+        // `-t SESSION:IDX` target as Core would fail only after the user confirmed.
+        Cmd::KillWindow { target: Some(_) } => GridControlAction::Unavailable {
+            reason: "kill-window with an explicit target is unavailable in CrewDesk".into(),
+        },
+        Cmd::CommandPrompt => GridControlAction::Unavailable {
+            reason: "CrewDesk does not accept arbitrary commands".into(),
+        },
+        Cmd::ResumePane => GridControlAction::Unavailable {
+            reason: "Use the Recent sidebar to resume a session".into(),
+        },
         Cmd::CopyMode { page_up } => GridControlAction::Copy { page_up: *page_up },
         Cmd::ChooseTree => GridControlAction::Choose {
             windows_only: false,
@@ -560,7 +595,9 @@ fn control_action(line: &str) -> (GridControlAction, bool, Option<crate::command
             reason: "This configured command is unavailable in CrewDesk".into(),
         },
     };
-    confirmation |= matches!(command, Cmd::KillPane);
+    // Killing a whole tab always asks first, and so does kill-pane; the binding's
+    // own `confirm-before` wrapper is folded into `confirmation` above.
+    confirmation |= matches!(command, Cmd::KillPane | Cmd::KillWindow { .. });
     (action, confirmation, Some(command))
 }
 
@@ -987,6 +1024,47 @@ fn reply(
     }
 }
 
+/// Point this native viewer at `workspace` with the `select_workspace` message policy:
+/// shared-view re-pointing, `last_used`, the viewer's own workspace and the native
+/// invalidation. `switch-client` deliberately does not use it (invoking viewer only).
+fn select_workspace(state: &mut State, id: u64, workspace: usize) -> Result<usize, GridError> {
+    let si = state
+        .sessions
+        .iter()
+        .position(|session| session.id == workspace)
+        .ok_or(GridError::StaleTarget)?;
+    let previous = state
+        .target_session(None)
+        .ok()
+        .map(|si| state.sessions[si].id);
+    let previous_name = previous.and_then(|previous| {
+        state
+            .sessions
+            .iter()
+            .find(|session| session.id == previous)
+            .map(|session| session.name.clone())
+    });
+    let selected_name = state.sessions[si].name.clone();
+    // Match workspace focus policy without switch_session's implicit resize.
+    for client in state.clients.values_mut() {
+        if Some(client.session.as_str()) == previous_name.as_deref() {
+            client.session = selected_name.clone();
+            client.frame.invalidate();
+        }
+    }
+    state.sessions[si].last_used = Instant::now();
+    state
+        .desktop
+        .clients
+        .get_mut(&id)
+        .ok_or(GridError::StaleTarget)?
+        .workspace = workspace;
+    if let Some(previous) = previous {
+        state.desktop.shared_workspace_changed(previous, workspace);
+    }
+    Ok(si)
+}
+
 fn validate_target(state: &State, client: u64, target: &GridTarget) -> Result<usize, GridError> {
     if target.daemon_epoch != state.events.epoch() {
         return Err(GridError::WrongEpoch);
@@ -1064,6 +1142,7 @@ fn capability(message: &GridClientMessage) -> &'static str {
             GridAction::Layout { .. } => "layout",
             GridAction::SetAutoFocus { .. } => "autofocus",
             GridAction::InvokeControl { .. } | GridAction::SetCopyBuffer { .. } => "controls",
+            GridAction::RenameTab { .. } | GridAction::RenameWorkspace { .. } => "rename",
         },
         GridClientMessage::Resume { .. } => "resume",
         GridClientMessage::QuitAll { .. } => "quit_all",
@@ -1380,35 +1459,7 @@ fn action(
                 return Err(GridError::StaleTarget);
             }
             let workspace = usize::try_from(workspace_id).map_err(|_| GridError::StaleTarget)?;
-            let si = state
-                .sessions
-                .iter()
-                .position(|s| s.id == workspace)
-                .ok_or(GridError::StaleTarget)?;
-            let previous = state
-                .target_session(None)
-                .ok()
-                .map(|si| state.sessions[si].id);
-            let previous_name = previous.and_then(|previous| {
-                state
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == previous)
-                    .map(|s| s.name.clone())
-            });
-            let selected_name = state.sessions[si].name.clone();
-            // Match workspace focus policy without switch_session's implicit resize.
-            for client in state.clients.values_mut() {
-                if Some(client.session.as_str()) == previous_name.as_deref() {
-                    client.session = selected_name.clone();
-                    client.frame.invalidate();
-                }
-            }
-            state.sessions[si].last_used = Instant::now();
-            state.desktop.clients.get_mut(&id).unwrap().workspace = workspace;
-            if let Some(previous) = previous {
-                state.desktop.shared_workspace_changed(previous, workspace);
-            }
+            select_workspace(&mut state, id, workspace)?;
         }
         GridClientMessage::ResizeViewport {
             daemon_epoch,
@@ -1612,6 +1663,91 @@ fn action(
                     }
                     state.buffer = Some(text);
                 }
+                GridAction::RenameTab { tab_id, name } => {
+                    grid::validate_display_name(&name)?;
+                    if crate::workspace::reserved_name(&name, 't') {
+                        return Err(GridError::InvalidRequest);
+                    }
+                    let tab = usize::try_from(tab_id).map_err(|_| GridError::StaleTarget)?;
+                    let workspace = state.desktop.clients[&id].workspace;
+                    let si = state
+                        .sessions
+                        .iter()
+                        .position(|session| session.id == workspace)
+                        .ok_or(GridError::StaleTarget)?;
+                    let wi = state.sessions[si]
+                        .windows
+                        .iter()
+                        .position(|window| window.id == tab)
+                        .ok_or(GridError::StaleTarget)?;
+                    // Same fields and event as the JSON `tab rename` API so names,
+                    // auto-naming flags, persistence and event consumers agree.
+                    if state.sessions[si]
+                        .windows
+                        .iter()
+                        .enumerate()
+                        .any(|(index, window)| index != wi && window.name == name)
+                    {
+                        return Err(GridError::InvalidRequest);
+                    }
+                    let window = &mut state.sessions[si].windows[wi];
+                    window.name = name.clone();
+                    window.manual_name = true;
+                    let active = window.active;
+                    state.events.record(
+                        "tab.renamed",
+                        None,
+                        serde_json::json!({
+                            "tab_id": crate::workspace::tab_id_str(tab),
+                            "name": name,
+                        }),
+                    );
+                    // A tab name feeds the pane title in the layout, so republish the
+                    // frame metadata (and the controls fingerprint) like any rename.
+                    state.relayout_pane(active);
+                    target_pane = Some(active as u64);
+                }
+                GridAction::RenameWorkspace { workspace_id, name } => {
+                    grid::validate_display_name(&name)?;
+                    if crate::workspace::reserved_name(&name, 'w') {
+                        return Err(GridError::InvalidRequest);
+                    }
+                    let workspace =
+                        usize::try_from(workspace_id).map_err(|_| GridError::StaleTarget)?;
+                    let si = state
+                        .sessions
+                        .iter()
+                        .position(|session| session.id == workspace)
+                        .ok_or(GridError::StaleTarget)?;
+                    if workspace != state.desktop.clients[&id].workspace {
+                        return Err(GridError::StaleTarget);
+                    }
+                    if state
+                        .sessions
+                        .iter()
+                        .enumerate()
+                        .any(|(index, session)| index != si && session.name == name)
+                    {
+                        return Err(GridError::InvalidRequest);
+                    }
+                    let old = std::mem::replace(&mut state.sessions[si].name, name.clone());
+                    // Every attached client re-points by name, exactly as the API does.
+                    for client in state.clients.values_mut().filter(|c| c.session == old) {
+                        client.session = name.clone();
+                        client.frame.invalidate();
+                    }
+                    let active = state.active_pane(si);
+                    state.events.record(
+                        "workspace.renamed",
+                        None,
+                        serde_json::json!({
+                            "workspace_id": crate::workspace::workspace_id_str(workspace),
+                            "name": name,
+                        }),
+                    );
+                    state.relayout_pane(active);
+                    target_pane = Some(active as u64);
+                }
                 GridAction::InvokeControl { input_seq, .. } => {
                     use crate::commands::Cmd;
                     use crate::layout::{Dir, Move};
@@ -1625,6 +1761,9 @@ fn action(
                         .input
                         .accept(input_seq)?;
                     let mut selected = pane;
+                    // A confirmed kill-window may close the last pane of the whole
+                    // daemon; the reply then carries no target pane.
+                    let mut no_target = false;
                     match command {
                         Cmd::SplitWindow {
                             horizontal,
@@ -1783,12 +1922,143 @@ fn action(
                                 return Err(GridError::StaleTarget);
                             }
                         }
+                        Cmd::KillWindow { target } => {
+                            // `,&` is always confirmed (see control_action). Only the
+                            // target pane's own tab is reachable: an explicit
+                            // `-t SESSION:IDX` in a configured binding is not a
+                            // stable-ID request, so it is refused instead of resolved
+                            // by name.
+                            if target.is_some() {
+                                return Err(GridError::InvalidRequest);
+                            }
+                            let workspace = state.desktop.clients[&id].workspace;
+                            // A pane that already exited is not a reason to stop half
+                            // way: kill every remaining pane and fail only when the tab
+                            // had nothing left to kill.
+                            let mut killed = 0usize;
+                            for victim in state.sessions[si].windows[wi].panes() {
+                                if state.kill_pane(victim) {
+                                    killed += 1;
+                                }
+                            }
+                            if killed == 0 {
+                                return Err(GridError::StaleTarget);
+                            }
+                            // The tab is gone. Re-anchor on the same workspace, or move
+                            // this viewer to the most recently used one when the
+                            // workspace closed with its last tab.
+                            match state
+                                .sessions
+                                .iter()
+                                .position(|session| session.id == workspace)
+                            {
+                                Some(remaining) => selected = state.active_pane(remaining),
+                                None => {
+                                    let next = state
+                                        .sessions
+                                        .iter()
+                                        .enumerate()
+                                        .max_by_key(|(_, session)| (session.last_used, session.id))
+                                        .map(|(index, _)| index);
+                                    match next {
+                                        Some(index) => {
+                                            let workspace = state.sessions[index].id;
+                                            selected = state.active_pane(index);
+                                            state.desktop.clients.get_mut(&id).unwrap().workspace =
+                                                workspace;
+                                        }
+                                        // Nothing is left to show; the reply carries no
+                                        // pane and the next capture resyncs the viewer.
+                                        None => no_target = true,
+                                    }
+                                }
+                            }
+                        }
+                        Cmd::NextAttention { backward } => {
+                            selected = next_attention_target(pane, backward, &state)
+                                .ok_or(GridError::StaleTarget)?;
+                            let (target_si, target_wi) =
+                                state.locate(selected).ok_or(GridError::StaleTarget)?;
+                            let target_workspace = state.sessions[target_si].id;
+                            let target = &state.sessions[target_si];
+                            let changes = target.active != target_wi
+                                || target.windows[target_wi].active != selected
+                                || target.windows[target_wi].zoomed;
+                            // Same sharing rules as `autofocus_jump`: this viewer
+                            // always resets its prior pane and pending edge; other
+                            // native viewers follow only a shared view change.
+                            let affected: Vec<_> = state
+                                .desktop
+                                .autofocus_viewers(&state.sessions)
+                                .into_iter()
+                                .filter(|viewer| {
+                                    viewer.id == native_viewer_id(id)
+                                        || (changes && viewer.session == target_workspace)
+                                })
+                                .collect();
+                            state.desktop.note_shared_jump(
+                                &affected,
+                                selected,
+                                false,
+                                Instant::now(),
+                            );
+                            state.sessions[target_si].windows[target_wi].zoomed = false;
+                            if !state.focus_pane(selected) {
+                                return Err(GridError::StaleTarget);
+                            }
+                            state.desktop.clients.get_mut(&id).unwrap().workspace =
+                                target_workspace;
+                        }
+                        Cmd::SourceFile(path) => {
+                            // The private daemon config, or one explicitly named file; a
+                            // configured binding is server-owned, and an explicit path
+                            // is validated against the protected original-Crew roots
+                            // inside `reload_config`.
+                            if state.reload_config(path.as_deref()).is_err() {
+                                // A failing config `commands` list can leave the new
+                                // bindings applied before the error: republish so native
+                                // viewers never keep stale controls or prefix.
+                                state.mark_dirty();
+                                state.desktop.invalidate();
+                                return Err(GridError::InvalidRequest);
+                            }
+                            // Bindings, prefix and labels may all have changed: the frame
+                            // and the Controls model are republished below.
+                            selected = state.active_pane(si);
+                        }
+                        Cmd::SwitchClient { next } => {
+                            // Maps onto the client's own workspace selection: only the
+                            // invoking viewer moves.
+                            let current_workspace = state.desktop.clients[&id].workspace;
+                            if let Some(current) = state
+                                .sessions
+                                .iter()
+                                .position(|session| session.id == current_workspace)
+                            {
+                                let count = state.sessions.len();
+                                if count > 1 {
+                                    let index = if next {
+                                        (current + 1) % count
+                                    } else {
+                                        (current + count - 1) % count
+                                    };
+                                    // Only this viewer's own workspace changes: unlike the
+                                    // `select_workspace` message it neither repoints shared
+                                    // TUI/native views nor touches the MRU order.
+                                    state.desktop.clients.get_mut(&id).unwrap().workspace =
+                                        state.sessions[index].id;
+                                    selected = state.active_pane(index);
+                                }
+                            }
+                        }
                         _ => return Err(GridError::InvalidRequest),
                     }
-                    if selected != pane {
+                    if !no_target && selected != pane {
                         state.desktop.clients.get_mut(&id).unwrap().focus.prior = Some(pane);
                     }
-                    target_pane = Some(selected as u64);
+                    if !no_target {
+                        target_pane = Some(selected as u64);
+                    }
                 }
             }
         }
@@ -2486,6 +2756,8 @@ mod tests {
             }
         );
         assert!(model.buttons[9].confirmation);
+        // Only the two documented refusals remain unavailable: the prefix bindings
+        // named in docs/team/crewdesk/compat/brief.md are native now.
         let unsupported: std::collections::BTreeSet<_> = model
             .bindings
             .iter()
@@ -2497,13 +2769,45 @@ mod tests {
             })
             .map(|binding| binding.key.as_str())
             .collect();
+        assert_eq!(unsupported, [":", "R"].into_iter().collect());
+        let renamed: std::collections::BTreeMap<_, _> = model
+            .bindings
+            .iter()
+            .filter_map(|binding| match binding.control.action {
+                GridControlAction::Rename { target } => Some((binding.key.as_str(), target)),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            unsupported,
-            [
-                "Tab", "BTab", "a", "(", ")", "&", ":", ",", "$", "r", "R", "?"
-            ]
-            .into_iter()
-            .collect()
+            renamed,
+            [(',', RenameTarget::Window), ('$', RenameTarget::Session)]
+                .into_iter()
+                .map(|(key, target)| {
+                    let key = match key {
+                        ',' => ",",
+                        _ => "$",
+                    };
+                    (key, target)
+                })
+                .collect::<std::collections::BTreeMap<&str, _>>()
+        );
+        for key in ["Tab", "BTab", "a", "(", ")", "&", "r"] {
+            let binding = model
+                .bindings
+                .iter()
+                .find(|binding| binding.key == key)
+                .unwrap_or_else(|| panic!("missing binding {key}"));
+            assert_eq!(binding.control.action, GridControlAction::Core, "{key}");
+        }
+        assert_eq!(
+            model
+                .bindings
+                .iter()
+                .find(|binding| binding.key == "?")
+                .unwrap()
+                .control
+                .action,
+            GridControlAction::ListKeys
         );
         state.desktop.view_revision = 999;
         assert_eq!(controls(&state).unwrap().0.revision, model.revision);
@@ -2516,13 +2820,19 @@ mod tests {
         state.cfg.theme.preset = "aurora".into();
         state.bindings = state.cfg.bindings().0;
         let aurora = controls(&state).unwrap().0;
-        for key in ["n", "b"] {
-            assert!(aurora.bindings.iter().any(|binding| binding.key == key
-                && matches!(
-                    binding.control.action,
-                    GridControlAction::Unavailable { .. }
-                )));
-        }
+        // Aurora binds n to the now-native next-attention; b stays unsupported.
+        assert!(
+            aurora
+                .bindings
+                .iter()
+                .any(|binding| binding.key == "n"
+                    && binding.control.action == GridControlAction::Core)
+        );
+        assert!(aurora.bindings.iter().any(|binding| binding.key == "b"
+            && matches!(
+                binding.control.action,
+                GridControlAction::Unavailable { .. }
+            )));
         for key in ["N", "B"] {
             assert!(aurora.bindings.iter().any(|binding| binding.key == key
                 && !matches!(
@@ -3143,5 +3453,734 @@ mod tests {
         closed.store(true, Ordering::Release);
         hub.invalidate();
         assert!(hub.clients.is_empty());
+    }
+
+    /// The complete default-binding mapping table the GUI overlay renders. Every
+    /// entry is asserted by equality, so a silently broadened `Core` cannot pass.
+    fn expected_control(key: &str) -> GridControlAction {
+        match key {
+            "," => GridControlAction::Rename {
+                target: RenameTarget::Window,
+            },
+            "$" => GridControlAction::Rename {
+                target: RenameTarget::Session,
+            },
+            "?" => GridControlAction::ListKeys,
+            ":" => GridControlAction::Unavailable {
+                reason: "CrewDesk does not accept arbitrary commands".into(),
+            },
+            "R" => GridControlAction::Unavailable {
+                reason: "Use the Recent sidebar to resume a session".into(),
+            },
+            "[" => GridControlAction::Copy { page_up: false },
+            "PageUp" => GridControlAction::Copy { page_up: true },
+            "s" | "g" => GridControlAction::Choose {
+                windows_only: false,
+            },
+            "w" => GridControlAction::Choose { windows_only: true },
+            "b" => GridControlAction::ToggleSidebar,
+            "d" => GridControlAction::Detach,
+            _ => GridControlAction::Core,
+        }
+    }
+
+    #[test]
+    fn default_prefix_bindings_map_to_their_native_actions() {
+        for (key, line) in crate::commands::DEFAULT_BINDINGS {
+            let (action, confirmation, command) = control_action(line);
+            assert_eq!(action, expected_control(key), "action for {key:?}");
+            // Only the two confirm-before bindings and the always-confirmed
+            // kill-window ask first; everything new asks for nothing.
+            assert_eq!(
+                confirmation,
+                matches!(*key, "x" | "&"),
+                "confirmation for {key:?}"
+            );
+            assert!(command.is_some(), "parse of {line:?} must be kept");
+        }
+        // The brief's two refusals keep their exact reasons.
+        assert_eq!(
+            control_action("command-prompt").0,
+            GridControlAction::Unavailable {
+                reason: "CrewDesk does not accept arbitrary commands".into()
+            }
+        );
+        assert_eq!(
+            control_action("resume-pane").0,
+            GridControlAction::Unavailable {
+                reason: "Use the Recent sidebar to resume a session".into()
+            }
+        );
+        // rename-window/-session and list-keys are GUI-local, never Core.
+        assert_eq!(
+            control_action("rename-window").0,
+            GridControlAction::Rename {
+                target: RenameTarget::Window
+            }
+        );
+        assert_eq!(
+            control_action("rename-session").0,
+            GridControlAction::Rename {
+                target: RenameTarget::Session
+            }
+        );
+        assert_eq!(control_action("list-keys").0, GridControlAction::ListKeys);
+        // kill-window requires confirmation with or without its own wrapper.
+        for line in ["kill-window", "confirm-before kill-window"] {
+            let (action, confirmed, _) = control_action(line);
+            assert_eq!(action, GridControlAction::Core, "{line}");
+            assert!(confirmed, "{line} must be confirmed");
+        }
+        // The new Core bindings ask for no confirmation at all.
+        for (key, line) in [
+            ("Tab", "next-attention"),
+            ("BTab", "next-attention -p"),
+            ("a", "next-attention"),
+            ("(", "switch-client -p"),
+            (")", "switch-client -n"),
+            ("r", "source-file"),
+        ] {
+            let (action, confirmed, _) = control_action(line);
+            assert_eq!(action, GridControlAction::Core, "{key}");
+            assert!(!confirmed, "{key} needs no confirmation");
+        }
+        // An unknown configured command stays unavailable and keeps no command.
+        let (unknown, confirmed, command) = control_action("definitely-not-a-command");
+        assert_eq!(
+            unknown,
+            GridControlAction::Unavailable {
+                reason: "Configured command is invalid".into()
+            }
+        );
+        assert!(!confirmed);
+        assert!(command.is_none());
+    }
+
+    /// Renames: explicit capability, the protocol's own validation, stable-ID scoping
+    /// and a mutation shape identical to the JSON `tab rename` / `workspace rename`.
+    #[test]
+    fn rename_actions_validate_names_and_resolve_stable_ids() {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        state.desktop.clients.insert(1, subscription(&["rename"]));
+        let epoch = state.events.epoch().to_owned();
+        let shared = Arc::new(Mutex::new(state));
+        let rename_tab = |tab_id: u64, name: &str| GridClientMessage::Action {
+            request_id: 1,
+            daemon_epoch: epoch.clone(),
+            action: GridAction::RenameTab {
+                tab_id,
+                name: name.into(),
+            },
+        };
+        let rename_ws = |workspace_id: u64, name: &str| GridClientMessage::Action {
+            request_id: 1,
+            daemon_epoch: epoch.clone(),
+            action: GridAction::RenameWorkspace {
+                workspace_id,
+                name: name.into(),
+            },
+        };
+        let view = |shared: &Shared| shared.lock().unwrap().desktop.view_revision;
+
+        // The capability gate is explicit; renames never ride on "controls".
+        shared
+            .lock()
+            .unwrap()
+            .desktop
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .capabilities
+            .clear();
+        assert_eq!(
+            action(&shared, 1, rename_tab(1, "build")),
+            Err(GridError::UnsupportedCapability)
+        );
+        assert_eq!(
+            action(&shared, 1, rename_ws(1, "build")),
+            Err(GridError::UnsupportedCapability)
+        );
+        shared
+            .lock()
+            .unwrap()
+            .desktop
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .capabilities
+            .push("rename".into());
+
+        // The daemon re-checks with the protocol validator before any mutation.
+        for (name, error) in [
+            ("", GridError::InvalidRequest),
+            ("  pad", GridError::InvalidRequest),
+            ("pad ", GridError::InvalidRequest),
+            ("   ", GridError::InvalidRequest),
+            ("pad\tname", GridError::InvalidRequest),
+            ("\u{202e}evil", GridError::InvalidRequest),
+            ("\u{2066}isolate", GridError::InvalidRequest),
+            (
+                "0123456789012345678901234567890123456789012345678901234567890123x",
+                GridError::LimitExceeded,
+            ),
+        ] {
+            assert_eq!(
+                action(&shared, 1, rename_tab(1, name)),
+                Err(error),
+                "tab name {name:?}"
+            );
+            assert_eq!(
+                action(&shared, 1, rename_ws(1, name)),
+                Err(error),
+                "workspace name {name:?}"
+            );
+        }
+        // Same reserved names as the JSON `tab rename` / `workspace rename` API: an
+        // ID-shaped name would be resolved as another object's stable ID.
+        for name in ["t1", "t42", "name:x"] {
+            assert_eq!(
+                action(&shared, 1, rename_tab(1, name)),
+                Err(GridError::InvalidRequest),
+                "reserved tab name {name:?}"
+            );
+        }
+        for name in ["w1", "w42", "name:x"] {
+            assert_eq!(
+                action(&shared, 1, rename_ws(1, name)),
+                Err(GridError::InvalidRequest),
+                "reserved workspace name {name:?}"
+            );
+        }
+        {
+            let state = shared.lock().unwrap();
+            assert_eq!(state.sessions[0].windows[0].name, "w");
+            assert_eq!(state.sessions[0].name, "private");
+        }
+
+        // Unknown stable IDs are StaleTarget, never a silent fallback by name.
+        assert_eq!(
+            action(&shared, 1, rename_tab(999, "build")),
+            Err(GridError::StaleTarget)
+        );
+        assert_eq!(
+            action(&shared, 1, rename_ws(999, "build")),
+            Err(GridError::StaleTarget)
+        );
+        // Another workspace's tab or workspace is out of this client's scope.
+        {
+            let mut state = shared.lock().unwrap();
+            let mut other = super::super::test_session("elsewhere", 40, 11, 42);
+            other.id = 5;
+            other.windows[0].id = 6;
+            state.sessions.push(other);
+        }
+        assert_eq!(
+            action(&shared, 1, rename_tab(6, "build")),
+            Err(GridError::StaleTarget)
+        );
+        assert_eq!(
+            action(&shared, 1, rename_ws(5, "build")),
+            Err(GridError::StaleTarget)
+        );
+
+        // A valid tab rename sets the API's fields and republishes the metadata.
+        let before = view(&shared);
+        let GridServerMessage::Reply(response) =
+            action(&shared, 1, rename_tab(1, "build")).unwrap()
+        else {
+            panic!("expected reply");
+        };
+        assert_eq!(response.status, DeliveryStatus::Delivered);
+        assert_eq!(
+            response.pane_id,
+            Some(9),
+            "the renamed tab's active pane is reported"
+        );
+        assert!(view(&shared) > before, "metadata must be republished");
+        {
+            let state = shared.lock().unwrap();
+            let window = &state.sessions[0].windows[0];
+            assert_eq!(window.name, "build");
+            assert!(window.manual_name, "a manual rename stops auto-naming");
+            assert_eq!(state.sessions[0].name, "private");
+            assert!(state.dirty);
+        }
+
+        // A valid workspace rename re-points attached clients and keeps stable IDs.
+        let GridServerMessage::Reply(response) =
+            action(&shared, 1, rename_ws(1, "renamed")).unwrap()
+        else {
+            panic!("expected reply");
+        };
+        assert_eq!(response.workspace_id, Some(1));
+        {
+            let state = shared.lock().unwrap();
+            assert_eq!(state.sessions[0].name, "renamed");
+            assert_eq!(state.sessions[0].id, 1, "the stable ID survives");
+            assert_eq!(state.sessions[0].windows[0].name, "build");
+            assert_eq!(state.sessions[0].windows[0].id, 1);
+        }
+
+        // Duplicate names stay refused, exactly as the JSON API refuses them.
+        {
+            let mut state = shared.lock().unwrap();
+            let mut second = crate::server::model::Window {
+                id: 77,
+                name: "second".into(),
+                manual_name: true,
+                layout: crate::layout::Node::Leaf(55),
+                active: 55,
+                zoomed: false,
+                layout_preset: None,
+            };
+            second.name = "second".into();
+            state.sessions[0].windows.push(second);
+        }
+        assert_eq!(
+            action(&shared, 1, rename_tab(77, "build")),
+            Err(GridError::InvalidRequest)
+        );
+        assert_eq!(
+            action(&shared, 1, rename_tab(1, "second")),
+            Err(GridError::InvalidRequest)
+        );
+        // Renaming to the current name is a no-op, not a duplicate error.
+        assert!(action(&shared, 1, rename_ws(1, "renamed")).is_ok());
+        assert!(action(&shared, 1, rename_tab(1, "build")).is_ok());
+    }
+
+    #[test]
+    fn kill_window_control_requires_confirmation_and_closes_the_whole_tab() {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        let size = state.panes[&9].parser.screen().size();
+        state.desktop.pane_changed(9, size, false, false);
+        let version = state.desktop.panes[&9];
+        let mut client = subscription(&["controls"]);
+        client.acknowledged.insert(9, version);
+        state.desktop.clients.insert(1, client);
+        let epoch = state.events.epoch().to_owned();
+        let model = controls(&state).unwrap().0;
+        let binding = model
+            .bindings
+            .iter()
+            .find(|binding| binding.key == "&")
+            .expect("the kill-window binding is published");
+        assert_eq!(
+            binding.control.action,
+            GridControlAction::Core,
+            "kill-window is a Core action"
+        );
+        assert!(
+            binding.control.confirmation,
+            "kill-window is always confirmed"
+        );
+        let id = binding.control.id.clone();
+        let revision = model.revision;
+        let shared = Arc::new(Mutex::new(state));
+        let invoke = |confirmed, input_seq| GridClientMessage::Action {
+            request_id: input_seq,
+            daemon_epoch: epoch.clone(),
+            action: GridAction::InvokeControl {
+                revision,
+                id: id.clone(),
+                pane_id: 9,
+                confirmed,
+                input_seq,
+            },
+        };
+        // Unconfirmed is refused before a single pane is touched.
+        assert_eq!(
+            action(&shared, 1, invoke(false, 1)),
+            Err(GridError::InvalidRequest)
+        );
+        assert_eq!(shared.lock().unwrap().panes.len(), 3);
+        // Confirmed: every pane of the target tab closes, not only the active one.
+        let response = action(&shared, 1, invoke(true, 2)).unwrap();
+        assert!(matches!(
+            response,
+            GridServerMessage::Reply(GridReply {
+                status: DeliveryStatus::Delivered,
+                ..
+            })
+        ));
+        let state = shared.lock().unwrap();
+        assert!(state.panes.is_empty(), "the whole tab's panes are gone");
+        assert!(
+            state.sessions.is_empty(),
+            "closing the last tab closes its workspace"
+        );
+        assert!(state.dirty);
+    }
+
+    fn report_attention(state: &mut super::super::State, panes: &[(usize, crate::api::Status)]) {
+        for (pane, status) in panes {
+            let info = state.panes.get_mut(pane).unwrap();
+            info.agent = Some(crate::api::AgentInfo {
+                instance: 1,
+                source: "test".into(),
+                agent: "test".into(),
+                state: *status,
+                message: None,
+                seq: None,
+                name: None,
+                resume: vec![],
+            });
+            info.attention = *status == crate::api::Status::Blocked;
+        }
+    }
+
+    #[test]
+    fn next_attention_prefers_blocked_over_done_in_both_directions() {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        // Pane 9 is active; the tab order around it is [9, 3, 7].
+        report_attention(
+            &mut state,
+            &[
+                (9, crate::api::Status::Idle),
+                (3, crate::api::Status::Done),
+                (7, crate::api::Status::Blocked),
+            ],
+        );
+        assert_eq!(next_attention_target(9, false, &state), Some(7));
+        assert_eq!(next_attention_target(9, true, &state), Some(7));
+        // Blocked outranks Done regardless of distance or direction, as in the TUI.
+        report_attention(
+            &mut state,
+            &[
+                (9, crate::api::Status::Idle),
+                (3, crate::api::Status::Blocked),
+                (7, crate::api::Status::Done),
+            ],
+        );
+        assert_eq!(next_attention_target(9, false, &state), Some(3));
+        assert_eq!(next_attention_target(9, true, &state), Some(3));
+        // With only Done left, Done is the next stop in both directions.
+        report_attention(&mut state, &[(3, crate::api::Status::Idle)]);
+        assert_eq!(next_attention_target(9, false, &state), Some(7));
+        assert_eq!(next_attention_target(9, true, &state), Some(7));
+        // The origin is never returned; a quiet daemon has no target.
+        report_attention(&mut state, &[(7, crate::api::Status::Idle)]);
+        assert_eq!(next_attention_target(9, false, &state), None);
+        assert_eq!(next_attention_target(9, true, &state), None);
+        // An unknown origin has no ring position and still yields the first
+        // attention pane in list order, exactly like `pick_attention(None)`.
+        report_attention(&mut state, &[(3, crate::api::Status::Blocked)]);
+        assert_eq!(next_attention_target(12345, false, &state), Some(3));
+        assert_eq!(next_attention_target(12345, true, &state), Some(3));
+    }
+
+    #[test]
+    fn next_attention_control_moves_focus_inside_the_invoking_workspace() {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        state.sessions[0].windows[0].zoomed = true;
+        let size = state.panes[&9].parser.screen().size();
+        state.desktop.pane_changed(9, size, false, false);
+        let version = state.desktop.panes[&9];
+        let mut client = subscription(&["controls"]);
+        client.acknowledged.insert(9, version);
+        state.desktop.clients.insert(1, client);
+        report_attention(
+            &mut state,
+            &[
+                (3, crate::api::Status::Done),
+                (7, crate::api::Status::Blocked),
+            ],
+        );
+        let epoch = state.events.epoch().to_owned();
+        let model = controls(&state).unwrap().0;
+        let revision = model.revision;
+        let id = model
+            .bindings
+            .iter()
+            .find(|binding| binding.key == "BTab")
+            .expect("next-attention -p is published")
+            .control
+            .id
+            .clone();
+        let shared = Arc::new(Mutex::new(state));
+        let response = action(
+            &shared,
+            1,
+            GridClientMessage::Action {
+                request_id: 1,
+                daemon_epoch: epoch,
+                action: GridAction::InvokeControl {
+                    revision,
+                    id,
+                    pane_id: 9,
+                    confirmed: false,
+                    input_seq: 1,
+                },
+            },
+        )
+        .unwrap();
+        let GridServerMessage::Reply(response) = response else {
+            panic!("expected reply");
+        };
+        assert_eq!(response.workspace_id, Some(1));
+        assert_eq!(response.pane_id, Some(7), "the Blocked pane wins");
+        let state = shared.lock().unwrap();
+        assert_eq!(state.sessions[0].windows[0].active, 7);
+        assert!(
+            !state.sessions[0].windows[0].zoomed,
+            "an attention jump unzooms"
+        );
+        assert_eq!(state.desktop.clients[&1].workspace, 1);
+        assert_eq!(state.desktop.clients[&1].focus.prior, Some(9));
+        assert!(
+            !state
+                .desktop
+                .clients
+                .get(&1)
+                .unwrap()
+                .focus
+                .queue
+                .iter()
+                .any(|edge| edge.pane == 7),
+            "the answered edge is consumed, as after any shared jump"
+        );
+    }
+
+    #[test]
+    fn source_file_control_reloads_the_config_and_forces_a_controls_publish() {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        let size = state.panes[&9].parser.screen().size();
+        state.desktop.pane_changed(9, size, false, false);
+        let version = state.desktop.panes[&9];
+        let mut client = subscription(&["controls"]);
+        client.acknowledged.insert(9, version);
+        state.desktop.clients.insert(1, client);
+        // One explicit, absolute temporary profile: the control must never fall back
+        // to this machine's real config, so no `config_path()` is ever consulted.
+        let path = std::env::temp_dir().join(format!(
+            "crewdesk-source-file-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            "prefix = 'C-a'\ntoolbar = false\n[bind]\n'z' = 'next-layout'\n",
+        )
+        .unwrap();
+        assert!(path.is_absolute());
+        // `commands::tokenize` treats `\` as an escape even inside quotes, so the
+        // binding line has to be built with the crate's own quoting helper. A
+        // hand-quoted Windows path would arrive mangled and silently load defaults.
+        let line = format!(
+            "source-file {}",
+            crate::commands::quote(&path.to_string_lossy())
+        );
+        let parsed = crate::commands::parse(&line).unwrap();
+        assert!(
+            matches!(&parsed, crate::commands::Cmd::SourceFile(Some(target)) if target == &path.to_string_lossy()),
+            "the configured line must carry the exact path: {line}"
+        );
+        let published = controls(&state).unwrap().0;
+        assert_eq!(published.prefix, "C-b", "nothing has been reloaded yet");
+        let view_before = state.desktop.view_revision;
+        let epoch = state.events.epoch().to_owned();
+        let shared = Arc::new(Mutex::new(state));
+        // A configured `source-file <path>` names one explicit profile file.
+        shared.lock().unwrap().bindings.insert("r".into(), line);
+        let (revision, source_id) = {
+            let state = shared.lock().unwrap();
+            let model = controls(&state).unwrap().0;
+            assert_eq!(model.prefix, "C-b", "nothing has been reloaded yet");
+            let id = model
+                .bindings
+                .iter()
+                .find(|binding| binding.key == "r")
+                .expect("the source-file binding is published")
+                .control
+                .id
+                .clone();
+            (model.revision, id)
+        };
+        let response = action(
+            &shared,
+            1,
+            GridClientMessage::Action {
+                request_id: 1,
+                daemon_epoch: epoch,
+                action: GridAction::InvokeControl {
+                    revision,
+                    id: source_id,
+                    pane_id: 9,
+                    confirmed: false,
+                    input_seq: 1,
+                },
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            response,
+            GridServerMessage::Reply(GridReply {
+                status: DeliveryStatus::Delivered,
+                ..
+            })
+        ));
+        let state = shared.lock().unwrap();
+        // `reload_config` applied the file, and the frame was republished.
+        assert_eq!(state.cfg.prefix, "C-a");
+        assert!(!state.cfg.toolbar);
+        assert_eq!(state.bindings, state.cfg.bindings().0);
+        assert_eq!(
+            state.bindings.get("z").map(String::as_str),
+            Some("next-layout")
+        );
+        let republished = controls(&state).unwrap().0;
+        assert_eq!(
+            republished.prefix, "C-a",
+            "the controls carry the new prefix"
+        );
+        assert_ne!(republished.revision, revision);
+        assert!(!republished.toolbar_visible);
+        assert!(state.desktop.view_revision > view_before);
+        assert!(state.dirty);
+        assert_eq!(state.panes.len(), 3, "a reload spawns and kills nothing");
+        assert_eq!(state.sessions.len(), 1);
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn switch_client_controls_are_core_and_wrap_between_workspaces() {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        let size = state.panes[&9].parser.screen().size();
+        state.desktop.pane_changed(9, size, false, false);
+        let version = state.desktop.panes[&9];
+        let mut client = subscription(&["controls"]);
+        client.acknowledged.insert(9, version);
+        state.desktop.clients.insert(1, client);
+        // Two workspaces, the minimum `switch-client` needs. The second one takes over
+        // the mock's real pane 7 so the wrap can go through the full message path.
+        state.sessions[0].windows[0].layout =
+            crate::layout::Preset::EvenVertical.build(&[9, 3]).unwrap();
+        let mut other = super::super::test_session("second", 40, 11, 7);
+        other.id = 2;
+        other.windows[0].id = 2;
+        state.sessions.push(other);
+        let size = state.panes[&7].parser.screen().size();
+        state.desktop.pane_changed(7, size, false, false);
+        let version7 = state.desktop.panes[&7];
+        state
+            .desktop
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .acknowledged
+            .insert(7, version7);
+        // A second native viewer parked on the most recently used workspace (the
+        // shared view the `select_workspace` message would repoint) must never be
+        // dragged along when the invoker switches away from it.
+        state.sessions[1].last_used = Instant::now() + std::time::Duration::from_secs(60);
+        let mut bystander = subscription(&["controls"]);
+        bystander.acknowledged.insert(7, version7);
+        bystander.workspace = 2;
+        state.desktop.clients.insert(2, bystander);
+        let bystander_workspace = state.desktop.clients[&2].workspace;
+        let model = controls(&state).unwrap().0;
+        for key in ["(", ")"] {
+            let binding = model
+                .bindings
+                .iter()
+                .find(|binding| binding.key == key)
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert_eq!(binding.control.action, GridControlAction::Core);
+            assert!(!binding.control.confirmation);
+        }
+        let revision = model.revision;
+        let next = model
+            .bindings
+            .iter()
+            .find(|binding| binding.key == ")")
+            .unwrap()
+            .control
+            .id
+            .clone();
+        let previous = model
+            .bindings
+            .iter()
+            .find(|binding| binding.key == "(")
+            .unwrap()
+            .control
+            .id
+            .clone();
+        assert_ne!(previous, next, "the two directions are distinct controls");
+        let epoch = state.events.epoch().to_owned();
+        let shared = Arc::new(Mutex::new(state));
+        let invoke = |id: &str, input_seq| GridClientMessage::Action {
+            request_id: input_seq,
+            daemon_epoch: epoch.clone(),
+            action: GridAction::InvokeControl {
+                revision,
+                id: id.into(),
+                pane_id: 9,
+                confirmed: false,
+                input_seq,
+            },
+        };
+        // `)` moves forward to the next workspace and repoints the invoking viewer.
+        action(&shared, 1, invoke(&next, 1)).unwrap();
+        {
+            let state = shared.lock().unwrap();
+            assert_eq!(
+                state.desktop.clients[&1].workspace, 2,
+                "switch-client repoints the invoking viewer"
+            );
+            assert_eq!(state.sessions[1].windows[0].active, 7);
+            assert_eq!(state.sessions[0].name, "private");
+            assert_eq!(state.sessions[1].name, "second");
+        }
+        // The viewer now looks at workspace 2, so its old pane 9 is out of scope:
+        // switch-client never acts on a pane of a workspace it left.
+        let revision = controls(&shared.lock().unwrap()).unwrap().0.revision;
+        let stale = GridClientMessage::Action {
+            request_id: 2,
+            daemon_epoch: epoch.clone(),
+            action: GridAction::InvokeControl {
+                revision,
+                id: next.clone(),
+                pane_id: 9,
+                confirmed: false,
+                input_seq: 2,
+            },
+        };
+        assert_eq!(action(&shared, 1, stale), Err(GridError::StaleTarget));
+        assert_eq!(shared.lock().unwrap().desktop.clients[&1].workspace, 2);
+        // `(` from workspace 2 wraps back to the first workspace through the real
+        // control path, invoked on the viewer's pane in workspace 2.
+        let revision = controls(&shared.lock().unwrap()).unwrap().0.revision;
+        let wrap = GridClientMessage::Action {
+            request_id: 3,
+            daemon_epoch: epoch.clone(),
+            action: GridAction::InvokeControl {
+                revision,
+                id: previous.clone(),
+                pane_id: 7,
+                confirmed: false,
+                input_seq: 3,
+            },
+        };
+        action(&shared, 1, wrap).unwrap();
+        {
+            let state = shared.lock().unwrap();
+            assert_eq!(
+                state.desktop.clients[&1].workspace, 1,
+                "switch-client -p wraps to the previous workspace"
+            );
+            assert_eq!(
+                state.desktop.clients[&2].workspace, bystander_workspace,
+                "only the invoking viewer moves"
+            );
+            assert!(
+                state.sessions[1].windows[0].panes().contains(&7),
+                "no pane was moved or closed"
+            );
+            assert_eq!(state.panes.len(), 3, "switching never spawns or kills");
+        }
     }
 }
