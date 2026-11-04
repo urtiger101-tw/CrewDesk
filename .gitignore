@@ -1,3 +1,6 @@
 target/
 __pycache__/
 *.py[cod]
+
+# sigma 的開發用 worktree（本地工作區，不進版控）
+.sigma-work/
