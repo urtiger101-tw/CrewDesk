@@ -139,13 +139,19 @@ fn id_shaped(raw: &str, prefix: char) -> bool {
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Names a selector would resolve as something else: `t<digits>` / `w<digits>` are
+/// read as stable IDs before names, and `name:` is the explicit-name prefix. Shared
+/// by the JSON API and the native rename actions so both reject the same names.
+pub(crate) fn reserved_name(raw: &str, prefix: char) -> bool {
+    id_shaped(raw, prefix) || raw.starts_with("name:")
+}
+
 fn valid_name(raw: &str, prefix: char) -> Result<(), ApiError> {
     if raw.trim().is_empty()
         || raw != raw.trim()
         || raw.chars().count() > 80
         || raw.chars().any(char::is_control)
-        || id_shaped(raw, prefix)
-        || raw.starts_with("name:")
+        || reserved_name(raw, prefix)
     {
         return Err(ApiError::invalid(
             "name must be 1..80 characters without surrounding whitespace or controls; ID-shaped names and the name: prefix are reserved",
