@@ -1064,6 +1064,7 @@ fn capability(message: &GridClientMessage) -> &'static str {
             GridAction::Layout { .. } => "layout",
             GridAction::SetAutoFocus { .. } => "autofocus",
             GridAction::InvokeControl { .. } | GridAction::SetCopyBuffer { .. } => "controls",
+            GridAction::RenameTab { .. } | GridAction::RenameWorkspace { .. } => "rename",
         },
         GridClientMessage::Resume { .. } => "resume",
         GridClientMessage::QuitAll { .. } => "quit_all",
@@ -1611,6 +1612,11 @@ fn action(
                         return Err(GridError::LimitExceeded);
                     }
                     state.buffer = Some(text);
+                }
+                // CONTRACT PLACEHOLDER (feat/prefix-compat): server owner implements
+                // validated renames; see docs/team/crewdesk/compat/brief.md.
+                GridAction::RenameTab { .. } | GridAction::RenameWorkspace { .. } => {
+                    return Err(GridError::InvalidRequest);
                 }
                 GridAction::InvokeControl { input_seq, .. } => {
                     use crate::commands::Cmd;

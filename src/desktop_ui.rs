@@ -901,6 +901,11 @@ impl Desktop {
                     }
                 }
             }
+            // CONTRACT PLACEHOLDER (feat/prefix-compat): UI owner implements the
+            // rename prompt and key-list overlay; see docs/team/crewdesk/compat/brief.md.
+            grid::GridControlAction::Rename { .. } | grid::GridControlAction::ListKeys => {
+                self.error = Some("This action is not available yet".into())
+            }
             grid::GridControlAction::Unavailable { reason } => self.error = Some(reason.clone()),
         }
         if !self.chooser && !self.sidebar_overlay {
