@@ -1001,6 +1001,18 @@ impl State {
         true
     }
 
+    /// Remove an orphan: a layout leaf whose pane is no longer in `panes`. There is no
+    /// process left to close, so `kill_pane` refuses it, yet the leaf still has to leave
+    /// its tab. Returns false for a live pane or for a pid that is in no layout.
+    pub(crate) fn remove_orphan_leaf(&mut self, pid: usize) -> bool {
+        if self.panes.contains_key(&pid) || self.locate(pid).is_none() {
+            return false;
+        }
+        self.desktop.pane_removed(pid);
+        self.pane_exited(pid);
+        true
+    }
+
     pub fn relayout(&mut self, si: usize) {
         let s = &self.sessions[si];
         let mut all = vec![];

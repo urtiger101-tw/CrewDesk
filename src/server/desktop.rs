@@ -1933,11 +1933,15 @@ fn action(
                             }
                             let workspace = state.desktop.clients[&id].workspace;
                             // A pane that already exited is not a reason to stop half
-                            // way: kill every remaining pane and fail only when the tab
-                            // had nothing left to kill.
+                            // way: remove every leaf of the tab. A live pane is closed; an
+                            // orphan leaf (its pane is already gone from `panes`) is only
+                            // unlinked, since there is no process to kill. Both count as
+                            // removed, so the tab always leaves the layout completely.
+                            // The invoking pane is live (validate_target), so `killed` is
+                            // never 0 here; the StaleTarget guard stays as a backstop.
                             let mut killed = 0usize;
                             for victim in state.sessions[si].windows[wi].panes() {
-                                if state.kill_pane(victim) {
+                                if state.kill_pane(victim) || state.remove_orphan_leaf(victim) {
                                     killed += 1;
                                 }
                             }
@@ -1975,39 +1979,45 @@ fn action(
                             }
                         }
                         Cmd::NextAttention { backward } => {
-                            selected = next_attention_target(pane, backward, &state)
-                                .ok_or(GridError::StaleTarget)?;
-                            let (target_si, target_wi) =
-                                state.locate(selected).ok_or(GridError::StaleTarget)?;
-                            let target_workspace = state.sessions[target_si].id;
-                            let target = &state.sessions[target_si];
-                            let changes = target.active != target_wi
-                                || target.windows[target_wi].active != selected
-                                || target.windows[target_wi].zoomed;
-                            // Same sharing rules as `autofocus_jump`: this viewer
-                            // always resets its prior pane and pending edge; other
-                            // native viewers follow only a shared view change.
-                            let affected: Vec<_> = state
-                                .desktop
-                                .autofocus_viewers(&state.sessions)
-                                .into_iter()
-                                .filter(|viewer| {
-                                    viewer.id == native_viewer_id(id)
-                                        || (changes && viewer.session == target_workspace)
-                                })
-                                .collect();
-                            state.desktop.note_shared_jump(
-                                &affected,
-                                selected,
-                                false,
-                                Instant::now(),
-                            );
-                            state.sessions[target_si].windows[target_wi].zoomed = false;
-                            if !state.focus_pane(selected) {
-                                return Err(GridError::StaleTarget);
+                            // With nothing else waiting, the invoking pane stays selected and
+                            // focus, zoom and layout are untouched, as the TUI's
+                            // `next-attention` leaves focus alone. A stale origin never gets
+                            // here: the control gate has already located it, so an error
+                            // below means a real failure.
+                            if let Some(next) = next_attention_target(pane, backward, &state) {
+                                selected = next;
+                                let (target_si, target_wi) =
+                                    state.locate(selected).ok_or(GridError::StaleTarget)?;
+                                let target_workspace = state.sessions[target_si].id;
+                                let target = &state.sessions[target_si];
+                                let changes = target.active != target_wi
+                                    || target.windows[target_wi].active != selected
+                                    || target.windows[target_wi].zoomed;
+                                // Same sharing rules as `autofocus_jump`: this viewer
+                                // always resets its prior pane and pending edge; other
+                                // native viewers follow only a shared view change.
+                                let affected: Vec<_> = state
+                                    .desktop
+                                    .autofocus_viewers(&state.sessions)
+                                    .into_iter()
+                                    .filter(|viewer| {
+                                        viewer.id == native_viewer_id(id)
+                                            || (changes && viewer.session == target_workspace)
+                                    })
+                                    .collect();
+                                state.desktop.note_shared_jump(
+                                    &affected,
+                                    selected,
+                                    false,
+                                    Instant::now(),
+                                );
+                                state.sessions[target_si].windows[target_wi].zoomed = false;
+                                if !state.focus_pane(selected) {
+                                    return Err(GridError::StaleTarget);
+                                }
+                                state.desktop.clients.get_mut(&id).unwrap().workspace =
+                                    target_workspace;
                             }
-                            state.desktop.clients.get_mut(&id).unwrap().workspace =
-                                target_workspace;
                         }
                         Cmd::SourceFile(path) => {
                             // The private daemon config, or one explicitly named file; a
@@ -4182,5 +4192,400 @@ mod tests {
             );
             assert_eq!(state.panes.len(), 3, "switching never spawns or kills");
         }
+    }
+
+    /// `kill-window -t` names a tab by session and index, which stable IDs cannot address.
+    /// It stays Unavailable, and invoking it is refused before any pane is closed.
+    #[test]
+    fn kill_window_with_explicit_target_is_unavailable_and_kills_nothing() {
+        let (action_kind, confirmed, command) = control_action("kill-window -t private:0");
+        assert_eq!(
+            action_kind,
+            GridControlAction::Unavailable {
+                reason: "kill-window with an explicit target is unavailable in CrewDesk".into()
+            }
+        );
+        assert!(confirmed, "kill-window is always confirmed");
+        assert!(matches!(
+            command,
+            Some(crate::commands::Cmd::KillWindow { target: Some(_) })
+        ));
+        assert_eq!(control_action("kill-window").0, GridControlAction::Core);
+
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        let size = state.panes[&9].parser.screen().size();
+        state.desktop.pane_changed(9, size, false, false);
+        let version = state.desktop.panes[&9];
+        let mut client = subscription(&["controls"]);
+        client.acknowledged.insert(9, version);
+        state.desktop.clients.insert(1, client);
+        state
+            .bindings
+            .insert("Q".into(), "kill-window -t private:0".into());
+        let epoch = state.events.epoch().to_owned();
+        let model = controls(&state).unwrap().0;
+        let binding = model
+            .bindings
+            .iter()
+            .find(|binding| binding.key == "Q")
+            .expect("the explicit kill-window binding is published");
+        assert!(matches!(
+            binding.control.action,
+            GridControlAction::Unavailable { .. }
+        ));
+        let id = binding.control.id.clone();
+        let revision = model.revision;
+        let shared = Arc::new(Mutex::new(state));
+        for (input_seq, confirmed) in [(1, false), (2, true)] {
+            let message = GridClientMessage::Action {
+                request_id: input_seq,
+                daemon_epoch: epoch.clone(),
+                action: GridAction::InvokeControl {
+                    revision,
+                    id: id.clone(),
+                    pane_id: 9,
+                    confirmed,
+                    input_seq,
+                },
+            };
+            assert_eq!(
+                action(&shared, 1, message),
+                Err(GridError::InvalidRequest),
+                "confirmed={confirmed}"
+            );
+        }
+        let state = shared.lock().unwrap();
+        assert_eq!(state.panes.len(), 3, "no pane was closed");
+        assert_eq!(state.sessions.len(), 1, "no tab or workspace was closed");
+        assert_eq!(state.sessions[0].windows[0].panes().len(), 3);
+    }
+
+    /// A layout leaf whose pane is already gone from `panes` is an orphan. The orphan
+    /// must leave with the tab, or killing the live panes never finishes the tab.
+    #[test]
+    fn kill_window_removes_orphaned_leaves_with_the_live_tab() {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        // The orphan (3) sits first in layout order, before the live invoking pane (9).
+        state.sessions[0].windows[0].layout = crate::layout::Preset::EvenVertical
+            .build(&[3, 9, 7])
+            .unwrap();
+        let size = state.panes[&3].parser.screen().size();
+        state.desktop.pane_changed(3, size, false, false);
+        let orphan_version = state.desktop.panes[&3];
+        state.panes.remove(&3);
+        let size = state.panes[&9].parser.screen().size();
+        state.desktop.pane_changed(9, size, false, false);
+        let version = state.desktop.panes[&9];
+        let mut client = subscription(&["controls"]);
+        client.acknowledged.insert(9, version);
+        client.acknowledged.insert(3, orphan_version);
+        state.desktop.clients.insert(1, client);
+        let epoch = state.events.epoch().to_owned();
+        let model = controls(&state).unwrap().0;
+        let id = model
+            .bindings
+            .iter()
+            .find(|binding| binding.key == "&")
+            .expect("the kill-window binding is published")
+            .control
+            .id
+            .clone();
+        let revision = model.revision;
+        let shared = Arc::new(Mutex::new(state));
+        let response = action(
+            &shared,
+            1,
+            GridClientMessage::Action {
+                request_id: 1,
+                daemon_epoch: epoch,
+                action: GridAction::InvokeControl {
+                    revision,
+                    id,
+                    pane_id: 9,
+                    confirmed: true,
+                    input_seq: 1,
+                },
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            response,
+            GridServerMessage::Reply(GridReply {
+                status: DeliveryStatus::Delivered,
+                ..
+            })
+        ));
+        let state = shared.lock().unwrap();
+        assert!(state.panes.is_empty(), "both live panes are closed");
+        assert!(
+            state.sessions.is_empty(),
+            "the orphan leaf must not keep its tab or workspace alive"
+        );
+        assert!(
+            !state.desktop.panes.contains_key(&3),
+            "the orphan's grid state is dropped"
+        );
+        assert!(!state.desktop.clients[&1].acknowledged.contains_key(&3));
+    }
+
+    /// `next-attention` with nothing waiting is a successful no-op. The invoking pane
+    /// stays selected, and focus, zoom, workspace and layout are left as they were.
+    #[test]
+    fn next_attention_with_nothing_to_attend_keeps_the_pane_and_changes_no_state() {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        let size = state.panes[&9].parser.screen().size();
+        state.desktop.pane_changed(9, size, false, false);
+        let version = state.desktop.panes[&9];
+        let mut client = subscription(&["controls"]);
+        client.acknowledged.insert(9, version);
+        state.desktop.clients.insert(1, client);
+        // Every pane is idle, so there is no Blocked or Done pane to jump to.
+        report_attention(
+            &mut state,
+            &[
+                (9, crate::api::Status::Idle),
+                (3, crate::api::Status::Idle),
+                (7, crate::api::Status::Idle),
+            ],
+        );
+        let epoch = state.events.epoch().to_owned();
+        let model = controls(&state).unwrap().0;
+        let revision = model.revision;
+        let id = model
+            .bindings
+            .iter()
+            .find(|binding| binding.key == "Tab")
+            .expect("next-attention is published")
+            .control
+            .id
+            .clone();
+        let shared = Arc::new(Mutex::new(state));
+        let response = action(
+            &shared,
+            1,
+            GridClientMessage::Action {
+                request_id: 1,
+                daemon_epoch: epoch,
+                action: GridAction::InvokeControl {
+                    revision,
+                    id,
+                    pane_id: 9,
+                    confirmed: false,
+                    input_seq: 1,
+                },
+            },
+        )
+        .unwrap();
+        let GridServerMessage::Reply(response) = response else {
+            panic!("expected reply");
+        };
+        assert_eq!(response.status, DeliveryStatus::Delivered);
+        assert_eq!(
+            response.pane_id,
+            Some(9),
+            "the invoking pane stays selected"
+        );
+        assert_eq!(response.workspace_id, Some(1));
+        let state = shared.lock().unwrap();
+        let window = &state.sessions[0].windows[0];
+        assert_eq!(window.active, 9);
+        assert!(window.zoomed, "nothing jumped, so nothing unzoomed");
+        assert_eq!(window.panes(), vec![9, 3, 7]);
+        assert_eq!(state.desktop.clients[&1].focus.prior, None);
+        assert_eq!(state.desktop.clients[&1].workspace, 1);
+        // The shared post-action republish still runs (dirty and invalidate), as for
+        // every accepted control; the checks above are the selection and layout state.
+        assert_eq!(state.panes.len(), 3);
+    }
+
+    /// The no-op above must not mask staleness: a pane that has left its tab's layout is
+    /// still refused as StaleTarget, whether or not some other pane needs attention.
+    #[test]
+    fn next_attention_from_a_stale_pane_is_still_stale_target() {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        let size = state.panes[&9].parser.screen().size();
+        state.desktop.pane_changed(9, size, false, false);
+        let version = state.desktop.panes[&9];
+        let mut client = subscription(&["controls"]);
+        client.acknowledged.insert(9, version);
+        state.desktop.clients.insert(1, client);
+        // Pane 9 stays in `panes` but leaves the layout, so it is stale.
+        state.sessions[0].windows[0].layout =
+            crate::layout::Preset::EvenVertical.build(&[3, 7]).unwrap();
+        let epoch = state.events.epoch().to_owned();
+        let model = controls(&state).unwrap().0;
+        let revision = model.revision;
+        let id = model
+            .bindings
+            .iter()
+            .find(|binding| binding.key == "Tab")
+            .expect("next-attention is published")
+            .control
+            .id
+            .clone();
+        let shared = Arc::new(Mutex::new(state));
+        let invoke = |input_seq| GridClientMessage::Action {
+            request_id: input_seq,
+            daemon_epoch: epoch.clone(),
+            action: GridAction::InvokeControl {
+                revision,
+                id: id.clone(),
+                pane_id: 9,
+                confirmed: false,
+                input_seq,
+            },
+        };
+        // With a Blocked pane present and with nothing to attend, the stale origin errors.
+        report_attention(
+            &mut shared.lock().unwrap(),
+            &[(3, crate::api::Status::Blocked)],
+        );
+        assert_eq!(action(&shared, 1, invoke(1)), Err(GridError::StaleTarget));
+        report_attention(
+            &mut shared.lock().unwrap(),
+            &[(3, crate::api::Status::Idle)],
+        );
+        assert_eq!(action(&shared, 1, invoke(2)), Err(GridError::StaleTarget));
+        let state = shared.lock().unwrap();
+        assert_eq!(state.desktop.clients[&1].focus.prior, None);
+        assert_eq!(state.panes.len(), 3, "nothing was closed");
+    }
+
+    /// A failed `source-file` still republishes. The state is marked dirty, the desktop
+    /// view is invalidated, and the viewer gets InvalidRequest.
+    #[test]
+    fn source_file_failure_marks_dirty_invalidates_and_is_refused() {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        let size = state.panes[&9].parser.screen().size();
+        state.desktop.pane_changed(9, size, false, false);
+        let version = state.desktop.panes[&9];
+        let mut client = subscription(&["controls"]);
+        client.acknowledged.insert(9, version);
+        state.desktop.clients.insert(1, client);
+        // An absolute path that does not exist: `reload_config` fails before it applies
+        // anything.
+        let path = std::env::temp_dir().join(format!(
+            "crewdesk-missing-source-{}-{}.conf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(!path.exists());
+        let line = format!(
+            "source-file {}",
+            crate::commands::quote(&path.to_string_lossy())
+        );
+        state.bindings.insert("Q".into(), line);
+        state.dirty = false;
+        let prefix_before = state.cfg.prefix.clone();
+        let view_before = state.desktop.view_revision;
+        let epoch = state.events.epoch().to_owned();
+        let model = controls(&state).unwrap().0;
+        let revision = model.revision;
+        let id = model
+            .bindings
+            .iter()
+            .find(|binding| binding.key == "Q")
+            .expect("the source-file binding is published")
+            .control
+            .id
+            .clone();
+        let shared = Arc::new(Mutex::new(state));
+        let message = GridClientMessage::Action {
+            request_id: 1,
+            daemon_epoch: epoch,
+            action: GridAction::InvokeControl {
+                revision,
+                id,
+                pane_id: 9,
+                confirmed: false,
+                input_seq: 1,
+            },
+        };
+        assert_eq!(action(&shared, 1, message), Err(GridError::InvalidRequest));
+        let state = shared.lock().unwrap();
+        assert!(state.dirty, "the failed reload is marked dirty");
+        assert!(
+            state.desktop.view_revision > view_before,
+            "native viewers are republished"
+        );
+        assert_eq!(state.cfg.prefix, prefix_before, "nothing was applied");
+        assert_eq!(state.panes.len(), 3);
+    }
+
+    /// A TOML profile can apply its prefix before a failing `commands` entry reports the
+    /// error. The viewer must then receive the controls that were actually applied.
+    #[test]
+    fn source_file_partial_failure_republishes_the_applied_controls() {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        let size = state.panes[&9].parser.screen().size();
+        state.desktop.pane_changed(9, size, false, false);
+        let version = state.desktop.panes[&9];
+        let mut client = subscription(&["controls"]);
+        client.acknowledged.insert(9, version);
+        state.desktop.clients.insert(1, client);
+        let path = std::env::temp_dir().join(format!(
+            "crewdesk-partial-source-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            "prefix = 'C-a'\ncommands = ['definitely-not-a-command']\n",
+        )
+        .unwrap();
+        let line = format!(
+            "source-file {}",
+            crate::commands::quote(&path.to_string_lossy())
+        );
+        state.bindings.insert("E".into(), line);
+        assert_eq!(controls(&state).unwrap().0.prefix, "C-b");
+        let view_before = state.desktop.view_revision;
+        let epoch = state.events.epoch().to_owned();
+        let model = controls(&state).unwrap().0;
+        let revision = model.revision;
+        let id = model
+            .bindings
+            .iter()
+            .find(|binding| binding.key == "E")
+            .expect("the source-file binding is published")
+            .control
+            .id
+            .clone();
+        let shared = Arc::new(Mutex::new(state));
+        let message = GridClientMessage::Action {
+            request_id: 1,
+            daemon_epoch: epoch,
+            action: GridAction::InvokeControl {
+                revision,
+                id,
+                pane_id: 9,
+                confirmed: false,
+                input_seq: 1,
+            },
+        };
+        let result = action(&shared, 1, message);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(result, Err(GridError::InvalidRequest));
+        let state = shared.lock().unwrap();
+        assert_eq!(
+            state.cfg.prefix, "C-a",
+            "the profile's prefix is applied before the error"
+        );
+        assert!(state.dirty);
+        assert!(
+            state.desktop.view_revision > view_before,
+            "native viewers are republished"
+        );
+        assert_eq!(
+            controls(&state).unwrap().0.prefix,
+            "C-a",
+            "the republished controls carry the applied prefix"
+        );
     }
 }
