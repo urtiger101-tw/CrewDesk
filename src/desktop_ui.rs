@@ -88,6 +88,14 @@ pub enum GuiAction {
     },
     NewPane,
     NewTab,
+    RenameTab {
+        tab_id: u64,
+        name: String,
+    },
+    RenameWorkspace {
+        workspace_id: u64,
+        name: String,
+    },
     Layout {
         name: String,
     },
@@ -156,6 +164,20 @@ impl DesktopPreferences {
 
 type CopyCursor = (GridTarget, (u16, u16), Option<(u16, u16)>);
 
+/// GUI-local rename prompt. The name is display-only: it never becomes a
+/// command, path or launcher argument, and the daemon re-validates it.
+struct RenamePrompt {
+    target: grid::RenameTarget,
+    /// Stable tab or workspace ID resolved from the frame when the prompt opened.
+    id: u64,
+    text: String,
+    focus_needed: bool,
+    error: Option<String>,
+    /// An IME composition is in progress, so Enter selects a candidate instead
+    /// of submitting the name.
+    composing: bool,
+}
+
 struct Desktop {
     instance: Option<crate::desktop_lifecycle::PrimaryInstance>,
     backend: Box<dyn DesktopBackend>,
@@ -192,6 +214,13 @@ struct Desktop {
     chooser: bool,
     confirm_control: Option<(u64, grid::GridControl, GridTarget)>,
     confirm_focus_needed: bool,
+    rename: Option<RenamePrompt>,
+    list_keys: bool,
+    list_keys_scroll: f32,
+    list_keys_scroll_pending: bool,
+    /// The last overlay layout overflowed its scroll area, so the list
+    /// continues below the fold.
+    list_keys_overflow: bool,
     copy_cursor: Option<CopyCursor>,
     initialized_width: bool,
     native_size: Option<Vec2>,
@@ -199,6 +228,27 @@ struct Desktop {
     history: HashMap<u64, u32>,
     focus_after_pane: Option<u64>,
     focus_after_tab: Option<u64>,
+}
+
+/// Resolve the tab that contains `pane_id`. The pane's layout rect is
+/// authoritative; the active tab is the documented fallback, because the
+/// daemon publishes the active pane inside the active tab.
+fn tab_for_pane(frame: &GridFrame, pane_id: u64) -> Option<&grid::TabMeta> {
+    frame
+        .layouts
+        .iter()
+        .find(|rect| rect.pane_id == pane_id)
+        .and_then(|rect| frame.tabs.iter().find(|tab| tab.tab_id == rect.tab_id))
+        .or_else(|| {
+            (frame.active_pane == Some(pane_id))
+                .then(|| {
+                    frame
+                        .tabs
+                        .iter()
+                        .find(|tab| Some(tab.tab_id) == frame.active_tab)
+                })
+                .flatten()
+        })
 }
 
 fn label(lang: Lang, en: &'static str, zh: &'static str) -> &'static str {
@@ -748,6 +798,19 @@ impl Desktop {
             .unwrap_or(true)
     }
 
+    /// Any GUI-local surface that owns keyboard input. While one is open the
+    /// terminal receives nothing, so prefix sequences and IME cannot leak
+    /// through a prompt or overlay.
+    fn capture(&self) -> bool {
+        self.sidebar_overlay
+            || self.chooser
+            || self.palette_open
+            || self.confirm_control.is_some()
+            || self.confirm_quit
+            || self.rename.is_some()
+            || self.list_keys
+    }
+
     fn follow_active_terminal(&mut self, ctx: &egui::Context, previous: Option<(String, u64)>) {
         let Some((epoch, old_pane)) = previous else {
             return;
@@ -762,11 +825,7 @@ impl Desktop {
             && new_pane != old_pane
             && self.terminal_focus
             && self.composition.is_none()
-            && !self.sidebar_overlay
-            && !self.chooser
-            && !self.palette_open
-            && self.confirm_control.is_none()
-            && !self.confirm_quit
+            && !self.capture()
             && ctx.memory(|m| m.has_focus(egui::Id::new(("terminal", old_pane))))
         {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new(("terminal", new_pane))));
@@ -901,16 +960,414 @@ impl Desktop {
                     }
                 }
             }
-            // CONTRACT PLACEHOLDER (feat/prefix-compat): UI owner implements the
-            // rename prompt and key-list overlay; see docs/team/crewdesk/compat/brief.md.
-            grid::GridControlAction::Rename { .. } | grid::GridControlAction::ListKeys => {
-                self.error = Some("This action is not available yet".into())
+            grid::GridControlAction::Rename { target } => {
+                self.open_rename(&frame, pane_id, *target)
             }
+            grid::GridControlAction::ListKeys => self.open_list_keys(),
             grid::GridControlAction::Unavailable { reason } => self.error = Some(reason.clone()),
         }
-        if !self.chooser && !self.sidebar_overlay {
+        if !self.chooser && !self.sidebar_overlay && self.rename.is_none() && !self.list_keys {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new(("terminal", pane_id))));
             self.terminal_focus = true;
+        }
+    }
+
+    /// Resolve the prompt's stable target from the latest frame and prefill the
+    /// current name. A prompt is never opened for a target that is not visible.
+    fn open_rename(&mut self, frame: &GridFrame, pane_id: u64, target: grid::RenameTarget) {
+        let resolved = match target {
+            grid::RenameTarget::Window => {
+                tab_for_pane(frame, pane_id).map(|tab| (tab.tab_id, tab.title.clone()))
+            }
+            grid::RenameTarget::Session => tab_for_pane(frame, pane_id)
+                .and_then(|tab| {
+                    frame
+                        .workspaces
+                        .iter()
+                        .find(|workspace| workspace.workspace_id == tab.workspace_id)
+                })
+                .map(|workspace| (workspace.workspace_id, workspace.name.clone())),
+        };
+        let Some((id, name)) = resolved else {
+            self.error = Some(
+                label(
+                    self.language,
+                    "Rename unavailable: the target pane has no visible tab or workspace",
+                    "無法重新命名：目標窗格沒有可見的分頁或工作區",
+                )
+                .into(),
+            );
+            return;
+        };
+        self.chooser = false;
+        self.confirm_control = None;
+        self.list_keys = false;
+        self.rename = Some(RenamePrompt {
+            target,
+            id,
+            // Privacy mode masks tab and workspace names everywhere else, so the
+            // prompt must not reveal the current name in an editable field either.
+            text: if self.privacy { String::new() } else { name },
+            focus_needed: true,
+            error: None,
+            composing: false,
+        });
+        self.prefix_pending = false;
+        self.prefix_target = None;
+    }
+
+    fn close_rename(&mut self, ctx: &egui::Context) {
+        self.rename = None;
+        if let Some(pane_id) = self
+            .state
+            .frame
+            .as_ref()
+            .and_then(|frame| frame.active_pane)
+        {
+            ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(("terminal", pane_id))));
+            self.terminal_focus = true;
+        }
+    }
+
+    /// GUI-side check before sending; the daemon validates again and is
+    /// authoritative. Composition blocks submission so a candidate Enter never
+    /// commits a half-composed name.
+    fn submit_rename(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.rename.as_ref() else {
+            return;
+        };
+        if prompt.composing {
+            let message = label(
+                self.language,
+                "Finish composition before renaming",
+                "請先完成輸入再重新命名",
+            )
+            .to_owned();
+            self.rename.as_mut().unwrap().error = Some(message);
+            return;
+        }
+        let name = prompt.text.clone();
+        let reserved_prefix = match prompt.target {
+            grid::RenameTarget::Window => 't',
+            grid::RenameTarget::Session => 'w',
+        };
+        let action = if let Err(error) = grid::validate_display_name(&name) {
+            let message = rename_error(error, self.language);
+            self.rename.as_mut().unwrap().error = Some(message);
+            return;
+        } else if crate::workspace::reserved_name(&name, reserved_prefix) {
+            let message = label(
+                self.language,
+                "ID-shaped names (such as t1 or w1) and the name: prefix are reserved",
+                "形如 ID 的名稱（如 t1、w1）與 name: 前綴為保留字，不可使用",
+            )
+            .to_owned();
+            self.rename.as_mut().unwrap().error = Some(message);
+            return;
+        } else if self.rename_target_stale() {
+            let message = label(
+                self.language,
+                "Rename cancelled because its tab or workspace changed",
+                "分頁或工作區已變更，重新命名已取消",
+            )
+            .to_owned();
+            self.rename.as_mut().unwrap().error = Some(message);
+            return;
+        } else {
+            match prompt.target {
+                grid::RenameTarget::Window => GuiAction::RenameTab {
+                    tab_id: prompt.id,
+                    name,
+                },
+                grid::RenameTarget::Session => GuiAction::RenameWorkspace {
+                    workspace_id: prompt.id,
+                    name,
+                },
+            }
+        };
+        match self.backend.send(action) {
+            Ok(()) => {
+                self.rename = None;
+                self.close_rename(ctx);
+            }
+            Err(error) => {
+                if let Some(prompt) = self.rename.as_mut() {
+                    prompt.error = Some(error);
+                }
+            }
+        }
+    }
+
+    /// Populate the overlay from the last published controls; the bindings are
+    /// already the effective ones, so no daemon round trip is needed.
+    fn open_list_keys(&mut self) {
+        if self.state.controls.is_none() {
+            self.error = Some(
+                label(
+                    self.language,
+                    "Key list unavailable: no published bindings",
+                    "無法列出快捷鍵：尚未發佈任何綁定",
+                )
+                .into(),
+            );
+            return;
+        }
+        self.rename = None;
+        self.chooser = false;
+        self.confirm_control = None;
+        self.list_keys = true;
+        self.list_keys_scroll = 0.0;
+        self.list_keys_scroll_pending = true;
+        self.list_keys_overflow = false;
+        self.prefix_pending = false;
+        self.prefix_target = None;
+    }
+
+    fn close_list_keys(&mut self, ctx: &egui::Context) {
+        self.list_keys = false;
+        if let Some(pane_id) = self
+            .state
+            .frame
+            .as_ref()
+            .and_then(|frame| frame.active_pane)
+        {
+            ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(("terminal", pane_id))));
+            self.terminal_focus = true;
+        }
+    }
+
+    /// The prompt captured a stable tab/workspace ID when it opened. If that ID
+    /// disappears from the frame, the prompt must not be submitted against a
+    /// recycled target.
+    fn rename_target_stale(&self) -> bool {
+        let Some(prompt) = &self.rename else {
+            return false;
+        };
+        let Some(frame) = &self.state.frame else {
+            return true;
+        };
+        match prompt.target {
+            grid::RenameTarget::Window => !frame.tabs.iter().any(|tab| tab.tab_id == prompt.id),
+            grid::RenameTarget::Session => !frame
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.workspace_id == prompt.id),
+        }
+    }
+
+    fn dismiss_stale_rename(&mut self) {
+        if !self.rename_target_stale() {
+            return;
+        }
+        self.rename = None;
+        self.error = Some(
+            label(
+                self.language,
+                "Rename cancelled because its tab or workspace changed",
+                "分頁或工作區已變更，重新命名已取消",
+            )
+            .into(),
+        );
+    }
+
+    /// The rename prompt is a modal: it owns the keyboard, so the terminal
+    /// receives nothing while it is open.
+    fn rename_modal(&mut self, ctx: &egui::Context) {
+        let lang = self.language;
+        let Some(prompt) = self.rename.as_mut() else {
+            return;
+        };
+        let title = match prompt.target {
+            grid::RenameTarget::Window => label(lang, "Rename tab", "重新命名分頁"),
+            grid::RenameTarget::Session => label(lang, "Rename workspace", "重新命名工作區"),
+        };
+        let name_label = label(lang, "Name", "名稱");
+        let error = prompt.error.clone();
+        let mut submit = false;
+        let mut cancel = false;
+        let mut text = std::mem::take(&mut prompt.text);
+        let focus_needed = std::mem::replace(&mut prompt.focus_needed, false);
+        let (tokens, privacy) = (self.tokens(), self.privacy);
+        let response = egui::Modal::new(egui::Id::new("crewdesk-rename")).show(ctx, |ui| {
+            ui.set_width(320.0);
+            ui.label(egui::RichText::new(title).font(FontId::monospace(13.0)));
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .id(egui::Id::new("crewdesk-rename-name"))
+                    .hint_text(name_label)
+                    .font(FontId::monospace(12.5))
+                    .char_limit(grid::MAX_DISPLAY_NAME_BYTES)
+                    // Enter submits explicitly below so IME candidate selection
+                    // never commits a half-composed name.
+                    .return_key(None),
+            );
+            field.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, name_label)
+            });
+            if focus_needed {
+                field.request_focus();
+            }
+            if let Some(error) = &error {
+                ui.label(
+                    egui::RichText::new(error)
+                        .font(FontId::monospace(11.5))
+                        .color(tokens.accent),
+                );
+            } else if privacy {
+                ui.label(
+                    egui::RichText::new(label(
+                        lang,
+                        "Display names only; never a command",
+                        "僅為顯示名稱，不會成為命令",
+                    ))
+                    .font(FontId::monospace(11.0))
+                    .color(tokens.text2),
+                );
+            }
+            ui.horizontal(|ui| {
+                cancel = ui.button(label(lang, "Cancel", "取消")).clicked();
+                submit = ui.button(label(lang, "Rename", "重新命名")).clicked();
+            });
+        });
+        if let Some(prompt) = self.rename.as_mut() {
+            prompt.text = text;
+            let (composing, escaped, ime_active, entered) = ctx.input(|input| {
+                let mut composing = prompt.composing;
+                let mut ime_active = false;
+                let mut entered = false;
+                for event in &input.events {
+                    match event {
+                        egui::Event::Ime(egui::ImeEvent::Enabled) => {
+                            composing = false;
+                            ime_active = true;
+                        }
+                        egui::Event::Ime(egui::ImeEvent::Preedit(text)) => {
+                            composing = !text.is_empty();
+                            ime_active = true;
+                        }
+                        egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled) => {
+                            composing = false;
+                            ime_active = true;
+                        }
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if !modifiers.any() => entered = true,
+                        _ => {}
+                    }
+                }
+                (
+                    composing,
+                    input.key_pressed(egui::Key::Escape),
+                    ime_active,
+                    entered,
+                )
+            });
+            prompt.composing = composing;
+            if escaped || cancel || response.should_close() {
+                self.close_rename(ctx);
+                return;
+            }
+            // An IME candidate Enter must not rename; only a quiet Enter submits.
+            if entered && !ime_active && !composing {
+                submit = true;
+            }
+        }
+        if submit {
+            self.submit_rename(ctx);
+        }
+    }
+
+    /// Overlay listing the prefix and every published binding. Unavailable
+    /// operations are dimmed and carry the daemon's reason.
+    fn list_keys_overlay(&mut self, ctx: &egui::Context) {
+        let lang = self.language;
+        let Some(controls) = self.state.controls.clone() else {
+            self.list_keys = false;
+            return;
+        };
+        let tokens = self.tokens();
+        let mut close = false;
+        let prefix = controls.prefix.clone();
+        let rows: Vec<_> = controls
+            .bindings
+            .iter()
+            .map(|binding| binding_row(binding, lang))
+            .collect();
+        let mut scroll = self.list_keys_scroll;
+        let restore = self.list_keys_scroll_pending;
+        let response = egui::Modal::new(egui::Id::new("crewdesk-keys")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(
+                egui::RichText::new(format!("{} {prefix}", label(lang, "Prefix", "前綴鍵")))
+                    .font(FontId::monospace(13.0))
+                    .color(tokens.text),
+            );
+            ui.separator();
+            let mut area = egui::ScrollArea::vertical()
+                .id_salt("crewdesk-keys-scroll")
+                .max_height((ctx.content_rect().height() - 200.0).clamp(96.0, 420.0));
+            if restore {
+                // Only seed the offset when the overlay opens; afterwards the
+                // scroll area owns it so wheel and drag input keep working.
+                area = area.vertical_scroll_offset(scroll);
+            }
+            let area = area.show(ui, |ui| {
+                if rows.is_empty() {
+                    ui.label(
+                        egui::RichText::new(label(lang, "No bindings", "沒有綁定"))
+                            .font(FontId::monospace(12.0))
+                            .color(tokens.muted),
+                    );
+                }
+                for (key, title, reason) in &rows {
+                    let title = format!("[{key}] {title}");
+                    match reason {
+                        Some(reason) => {
+                            ui.label(
+                                egui::RichText::new(format!("{title} — {reason}"))
+                                    .font(FontId::monospace(12.0))
+                                    .color(tokens.muted)
+                                    .weak(),
+                            )
+                            .on_hover_text(format!("{prefix} {key} · {reason}"));
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new(title)
+                                    .font(FontId::monospace(12.0))
+                                    .color(tokens.text),
+                            )
+                            .on_hover_text(format!("{prefix} {key}"));
+                        }
+                    }
+                }
+            });
+            scroll = area.state.offset.y;
+            // Tell the user the list continues below instead of leaving a
+            // truncated, apparently complete key list.
+            self.list_keys_overflow = area.content_size.y > area.inner_rect.height() + 0.5;
+            if self.list_keys_overflow {
+                ui.label(
+                    egui::RichText::new(label(
+                        lang,
+                        "Scroll for more bindings",
+                        "捲動以查看更多快捷鍵",
+                    ))
+                    .font(FontId::monospace(11.0))
+                    .color(tokens.muted),
+                );
+            }
+            if ui.button(label(lang, "Close", "關閉")).clicked() {
+                close = true;
+            }
+        });
+        self.list_keys_scroll = scroll;
+        self.list_keys_scroll_pending = false;
+        if close || response.should_close() {
+            self.close_list_keys(ctx);
         }
     }
 
@@ -1276,11 +1733,7 @@ impl Desktop {
                 )
             };
             if self.state.connection == ConnectionState::Connected
-                && !self.sidebar_overlay
-                && !self.chooser
-                && !self.palette_open
-                && self.confirm_control.is_none()
-                && !self.confirm_quit
+                && !self.capture()
                 && self.composition.is_none()
             {
                 for event in ctx.input(|i| i.events.clone()) {
@@ -1421,11 +1874,7 @@ impl Desktop {
             if (!app_mouse || self.local_drag.as_ref() == Some(&target))
                 && self.app_drag.is_none()
                 && self.composition.is_none()
-                && !self.sidebar_overlay
-                && !self.chooser
-                && !self.palette_open
-                && self.confirm_control.is_none()
-                && !self.confirm_quit
+                && !self.capture()
                 && (response.clicked() || response.drag_started())
             {
                 response.request_focus();
@@ -1455,11 +1904,7 @@ impl Desktop {
             if (!app_mouse || self.local_drag.as_ref() == Some(&target))
                 && self.app_drag.is_none()
                 && self.composition.is_none()
-                && !self.sidebar_overlay
-                && !self.chooser
-                && !self.palette_open
-                && self.confirm_control.is_none()
-                && !self.confirm_quit
+                && !self.capture()
                 && response.dragged()
                 && let (Some(pos), Some(selection)) =
                     (response.interact_pointer_pos(), self.selection.as_mut())
@@ -1699,11 +2144,7 @@ impl Desktop {
         }
         if self.terminal_focus
             && active_has_focus
-            && !self.sidebar_overlay
-            && !self.chooser
-            && !self.palette_open
-            && self.confirm_control.is_none()
-            && !self.confirm_quit
+            && !self.capture()
             && self.state.connection == ConnectionState::Connected
             && let Some(target) = input_target
         {
@@ -1776,6 +2217,11 @@ impl Desktop {
             })
             .collect();
         for event in events {
+            // A prompt or overlay opened during this frame owns the rest of the
+            // keyboard input; nothing else may reach the terminal.
+            if self.rename.is_some() || self.list_keys {
+                break;
+            }
             if self.copy_cursor.is_some() && matches!(event, egui::Event::Ime(_)) {
                 continue;
             }
@@ -2117,6 +2563,39 @@ fn control_title(control: &grid::GridControl, lang: Lang) -> String {
     format!("[{}] {}", control.key, name)
 }
 
+/// Localized message for a rejected display name. The daemon re-checks the
+/// same contract, so this only avoids a pointless round trip.
+fn rename_error(error: grid::GridError, lang: Lang) -> String {
+    match error {
+        grid::GridError::LimitExceeded => format!(
+            "{} {} bytes)",
+            label(lang, "Name is too long (max", "名稱過長（上限"),
+            grid::MAX_DISPLAY_NAME_BYTES
+        ),
+        _ => label(
+            lang,
+            "Names cannot be empty, start or end with a space, or contain control characters",
+            "名稱不可為空、不可首尾空白，也不可含控制字元",
+        )
+        .into(),
+    }
+}
+
+/// One row of the key-list overlay: the binding key, its localized label and,
+/// for unsupported operations, the reason the daemon reported.
+fn binding_row(binding: &grid::GridBinding, lang: Lang) -> (String, String, Option<String>) {
+    let name = if lang == Lang::ZhTw {
+        &binding.control.label_zh_tw
+    } else {
+        &binding.control.label
+    };
+    let reason = match &binding.control.action {
+        grid::GridControlAction::Unavailable { reason } => Some(reason.clone()),
+        _ => None,
+    };
+    (binding.key.clone(), name.clone(), reason)
+}
+
 fn function_number(key: egui::Key) -> Option<usize> {
     use egui::Key::*;
     Some(match key {
@@ -2332,6 +2811,7 @@ impl eframe::App for Desktop {
             });
             self.state = state;
             self.follow_active_terminal(ctx, previous);
+            self.dismiss_stale_rename();
         }
         if self.state.frame.as_ref().is_none_or(|frame| {
             self.app_drag.as_ref().is_some_and(|(target, _)| {
@@ -2415,12 +2895,16 @@ impl eframe::App for Desktop {
         }
         self.apply_theme(ctx);
         let lang = self.language;
+        // The palette may still open over the narrow-width sidebar overlay, as
+        // before; every other capturing surface blocks it.
         if self.composition.is_none()
             && !self.prefix_pending
             && !self.chooser
             && !self.palette_open
             && self.confirm_control.is_none()
             && !self.confirm_quit
+            && self.rename.is_none()
+            && !self.list_keys
             && ctx.input(|input| {
                 input.events.iter().any(|event| {
                     matches!(event,
@@ -2684,6 +3168,12 @@ impl eframe::App for Desktop {
             })
         {
             self.ime_suppressed = false;
+        }
+        if self.rename.is_some() {
+            self.rename_modal(ctx);
+        }
+        if self.list_keys {
+            self.list_keys_overlay(ctx);
         }
         if self.palette_open {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2987,6 +3477,11 @@ pub fn run(
                 chooser: false,
                 confirm_control: None,
                 confirm_focus_needed: false,
+                rename: None,
+                list_keys: false,
+                list_keys_scroll: 0.0,
+                list_keys_scroll_pending: false,
+                list_keys_overflow: false,
                 copy_cursor: None,
                 initialized_width: preferences.is_some(),
                 native_size: None,
@@ -3605,6 +4100,11 @@ mod tests {
                 chooser: false,
                 confirm_control: None,
                 confirm_focus_needed: false,
+                rename: None,
+                list_keys: false,
+                list_keys_scroll: 0.0,
+                list_keys_scroll_pending: false,
+                list_keys_overflow: false,
                 copy_cursor: None,
                 initialized_width: true,
                 native_size: None,
@@ -3863,6 +4363,11 @@ mod tests {
             chooser: false,
             confirm_control: None,
             confirm_focus_needed: false,
+            rename: None,
+            list_keys: false,
+            list_keys_scroll: 0.0,
+            list_keys_scroll_pending: false,
+            list_keys_overflow: false,
             copy_cursor: None,
             initialized_width: true,
             native_size: None,
@@ -4039,5 +4544,522 @@ mod tests {
         frame.panes[0].grid_epoch = 3;
         frame.daemon_epoch = "replacement".into();
         assert!(!composition_target_valid(&frame, &target));
+    }
+
+    /// A frame with one workspace, one tab and the test pane from
+    /// [`controls_frame`], so rename prompts can resolve a stable target.
+    fn named_frame() -> GridFrame {
+        let mut frame = controls_frame();
+        frame.workspaces = vec![grid::WorkspaceMeta {
+            workspace_id: 11,
+            name: "Workspace A".into(),
+        }];
+        frame.tabs = vec![grid::TabMeta {
+            tab_id: 4,
+            workspace_id: 11,
+            title: "Tab A".into(),
+        }];
+        frame.active_workspace = Some(11);
+        frame.active_tab = Some(4);
+        frame.layouts = vec![grid::PaneRect {
+            pane_id: 7,
+            tab_id: 4,
+            row: 0,
+            col: 0,
+            rows: 1,
+            cols: 1,
+        }];
+        frame
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Draw the modal only; this keeps the assertions focused on prompt and
+    /// overlay behaviour instead of the whole window chrome.
+    fn draw_modal(app: &mut Desktop, ctx: &egui::Context, events: Vec<egui::Event>, rename: bool) {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            if rename {
+                app.rename_modal(ctx);
+            } else {
+                app.list_keys_overlay(ctx);
+            }
+        });
+    }
+
+    fn rename_control(target: grid::RenameTarget) -> grid::GridControl {
+        control(
+            "binding:rename",
+            ",",
+            grid::GridControlAction::Rename { target },
+            false,
+        )
+    }
+
+    /// Minimal published controls model so `activate_control` reaches the
+    /// rename/list-keys arms instead of returning early.
+    fn with_controls(app: &mut Desktop, frame: GridFrame) -> GridFrame {
+        app.state.frame = Some(Arc::new(frame.clone()));
+        app.state.connection = ConnectionState::Connected;
+        app.state.controls = Some(Arc::new(grid::GridControls {
+            revision: 3,
+            toolbar_visible: true,
+            toolbar_fkeys: true,
+            prefix: "C-b".into(),
+            buttons: vec![],
+            bindings: vec![grid::GridBinding {
+                key: ",".into(),
+                control: rename_control(grid::RenameTarget::Window),
+            }],
+        }));
+        frame
+    }
+
+    #[test]
+    fn rename_prompt_prefills_the_resolved_target_and_submits_a_valid_name() {
+        let (mut app, actions) = app();
+        let frame = named_frame();
+        let ctx = egui::Context::default();
+        app.state.frame = Some(Arc::new(frame.clone()));
+        app.state.connection = ConnectionState::Connected;
+        app.state.controls = Some(Arc::new(grid::GridControls {
+            revision: 3,
+            toolbar_visible: true,
+            toolbar_fkeys: true,
+            prefix: "C-b".into(),
+            buttons: vec![],
+            bindings: vec![grid::GridBinding {
+                key: ",".into(),
+                control: rename_control(grid::RenameTarget::Window),
+            }],
+        }));
+
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        let prompt = app.rename.as_ref().expect("prompt opens");
+        assert_eq!(prompt.target, grid::RenameTarget::Window);
+        assert_eq!(prompt.id, 4, "resolved from the pane's layout rect");
+        assert_eq!(prompt.text, "Tab A");
+        assert!(prompt.focus_needed);
+        assert!(actions.lock().unwrap().is_empty());
+
+        draw_modal(&mut app, &ctx, vec![], true);
+        assert!(
+            ctx.memory(|m| m.has_focus(egui::Id::new("crewdesk-rename-name"))),
+            "the prompt owns the keyboard"
+        );
+
+        app.rename.as_mut().unwrap().text = "Build".into();
+        draw_modal(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            true,
+        );
+        assert!(app.rename.is_none());
+        assert!(matches!(
+            &actions.lock().unwrap()[0],
+            GuiAction::RenameTab { tab_id: 4, name } if name == "Build"
+        ));
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn rename_prompt_targets_the_workspace_of_the_active_tab_for_sessions() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Session));
+        let prompt = app.rename.as_ref().expect("prompt opens");
+        assert_eq!(prompt.target, grid::RenameTarget::Session);
+        assert_eq!(prompt.id, 11);
+        assert_eq!(prompt.text, "Workspace A");
+
+        app.rename.as_mut().unwrap().text = "主工作區".into();
+        draw_modal(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            true,
+        );
+        assert!(matches!(
+            &actions.lock().unwrap()[0],
+            GuiAction::RenameWorkspace { workspace_id: 11, name } if name == "主工作區"
+        ));
+    }
+
+    #[test]
+    fn rename_prompt_rejects_invalid_names_inline_and_keeps_the_prompt_open() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+
+        for (bad, expect) in [
+            (String::new(), "cannot be empty"),
+            (" padded".to_owned(), "cannot be empty"),
+            ("x".repeat(grid::MAX_DISPLAY_NAME_BYTES + 1), "too long"),
+            ("bad\ttab".to_owned(), "cannot be empty"),
+        ] {
+            app.rename.as_mut().unwrap().text = bad;
+            draw_modal(
+                &mut app,
+                &ctx,
+                vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+                true,
+            );
+            let prompt = app.rename.as_ref().expect("invalid input keeps the prompt");
+            assert!(
+                prompt
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(expect)),
+                "unexpected message for {expect}"
+            );
+        }
+        assert!(actions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_prompt_closes_on_escape_and_cancel_without_sending() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        draw_modal(&mut app, &ctx, vec![], true);
+        draw_modal(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+            true,
+        );
+        assert!(app.rename.is_none());
+        assert!(actions.lock().unwrap().is_empty());
+
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        app.close_rename(&ctx);
+        assert!(app.rename.is_none());
+        assert!(actions.lock().unwrap().is_empty());
+        assert!(!app.capture());
+    }
+
+    #[test]
+    fn rename_prompt_blocks_submission_while_composition_is_active() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        draw_modal(&mut app, &ctx, vec![], true);
+        app.rename.as_mut().unwrap().text = "工作".into();
+
+        // Candidate selection: Enter together with an IME commit must not rename.
+        draw_modal(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+                egui::Event::Ime(egui::ImeEvent::Commit("工作".into())),
+            ],
+            true,
+        );
+        assert!(app.rename.is_some());
+        assert!(actions.lock().unwrap().is_empty());
+
+        // A live pre-edit is also enough to refuse the name.
+        app.rename.as_mut().unwrap().composing = true;
+        app.submit_rename(&ctx);
+        assert!(app.rename.is_some());
+        assert!(actions.lock().unwrap().is_empty());
+
+        // Once composition settles, the explicit submit succeeds.
+        app.rename.as_mut().unwrap().composing = false;
+        app.submit_rename(&ctx);
+        assert!(app.rename.is_none());
+        assert!(matches!(
+            &actions.lock().unwrap()[0],
+            GuiAction::RenameTab { tab_id: 4, name } if name == "工作"
+        ));
+    }
+
+    #[test]
+    fn rename_prompt_refuses_a_pane_without_a_visible_tab() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        let mut frame = named_frame();
+        frame.layouts.clear();
+        frame.tabs.clear();
+        frame.workspaces.clear();
+        frame.active_tab = None;
+        with_controls(&mut app, frame);
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        assert!(app.rename.is_none());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("no visible tab"))
+        );
+        assert!(actions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_prompt_uses_the_pane_layout_then_falls_back_to_the_active_tab() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        // No layout rects: the prompt must still resolve the active tab for the
+        // active pane instead of failing outright.
+        let mut frame = named_frame();
+        frame.layouts.clear();
+        with_controls(&mut app, frame);
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        let prompt = app.rename.as_ref().expect("active-tab fallback");
+        assert_eq!(prompt.id, 4);
+        assert_eq!(prompt.text, "Tab A");
+        app.rename.as_mut().unwrap().text = "Fallback".into();
+        draw_modal(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            true,
+        );
+        assert!(matches!(
+            &actions.lock().unwrap()[0],
+            GuiAction::RenameTab { tab_id: 4, name } if name == "Fallback"
+        ));
+
+        // Without a layout rect and without an active tab there is nothing to
+        // rename, so the prompt refuses instead of guessing.
+        let mut frame = named_frame();
+        frame.layouts.clear();
+        frame.active_tab = None;
+        with_controls(&mut app, frame);
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        assert!(app.rename.is_none());
+    }
+
+    #[test]
+    fn key_list_overlay_shows_prefix_and_bindings_and_closes_on_escape() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        app.state.frame = Some(Arc::new(named_frame()));
+        app.state.connection = ConnectionState::Connected;
+        app.state.controls = Some(Arc::new(grid::GridControls {
+            revision: 5,
+            toolbar_visible: true,
+            toolbar_fkeys: true,
+            prefix: "C-b".into(),
+            buttons: vec![],
+            bindings: vec![
+                grid::GridBinding {
+                    key: ",".into(),
+                    control: control(
+                        "rename-window",
+                        ",",
+                        grid::GridControlAction::Rename {
+                            target: grid::RenameTarget::Window,
+                        },
+                        false,
+                    ),
+                },
+                grid::GridBinding {
+                    key: "R".into(),
+                    control: control(
+                        "resume-pane",
+                        "R",
+                        grid::GridControlAction::Unavailable {
+                            reason: "Use the Recent sidebar to resume a session".into(),
+                        },
+                        false,
+                    ),
+                },
+            ],
+        }));
+        app.activate_control(
+            &ctx,
+            &control("list-keys", "?", grid::GridControlAction::ListKeys, false),
+        );
+        assert!(app.list_keys);
+        assert_eq!(app.list_keys_scroll, 0.0);
+        assert!(app.capture());
+        let rows: Vec<_> = app
+            .state
+            .controls
+            .as_ref()
+            .unwrap()
+            .bindings
+            .iter()
+            .map(|binding| binding_row(binding, Lang::En))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, ",");
+        assert_eq!(rows[0].1, "rename-window");
+        assert!(rows[0].2.is_none());
+        assert_eq!(rows[1].0, "R");
+        assert_eq!(
+            rows[1].2.as_deref(),
+            Some("Use the Recent sidebar to resume a session")
+        );
+        // zh-TW uses the localized label, not the English one.
+        assert_eq!(
+            binding_row(
+                &grid::GridBinding {
+                    key: "R".into(),
+                    control: control(
+                        "resume-pane",
+                        "R",
+                        grid::GridControlAction::Unavailable { reason: "x".into() },
+                        false,
+                    ),
+                },
+                Lang::ZhTw,
+            )
+            .1,
+            "resume-pane"
+        );
+        assert_eq!(
+            control_title(
+                &control(
+                    "resume-pane",
+                    "R",
+                    grid::GridControlAction::Unavailable { reason: "x".into() },
+                    false,
+                ),
+                Lang::En,
+            ),
+            "[R] resume-pane"
+        );
+
+        draw_modal(&mut app, &ctx, vec![], false);
+        assert!(app.list_keys, "the overlay stays open until dismissed");
+        draw_modal(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(!app.list_keys);
+        assert!(!app.capture());
+        assert!(actions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn key_list_overlay_reports_overflow_so_long_lists_stay_reachable() {
+        let (mut app, _) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        let raw = |events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            events,
+            ..Default::default()
+        };
+
+        // A short list fits, so no overflow hint is painted.
+        app.open_list_keys();
+        assert!(app.list_keys);
+        assert!(!app.list_keys_overflow);
+        let _ = ctx.run(raw(vec![]), |ctx| app.list_keys_overlay(ctx));
+        assert!(!app.list_keys_overflow);
+        assert!(app.list_keys);
+
+        // A long list is laid out inside a ScrollArea and overflows it, so the
+        // overlay tells the user it scrolls instead of silently truncating.
+        let bindings: Vec<_> = (0..40)
+            .map(|index| grid::GridBinding {
+                key: format!("k{index}"),
+                control: control(
+                    &format!("binding:{index}"),
+                    &format!("k{index}"),
+                    grid::GridControlAction::Core,
+                    false,
+                ),
+            })
+            .collect();
+        Arc::make_mut(app.state.controls.as_mut().unwrap()).bindings = bindings;
+        app.open_list_keys();
+        assert!(!app.list_keys_overflow, "reset when the overlay opens");
+        let _ = ctx.run(raw(vec![]), |ctx| app.list_keys_overlay(ctx));
+        assert!(
+            app.list_keys_overflow,
+            "bindings exceed the scroll area height"
+        );
+        assert_eq!(app.list_keys_scroll, 0.0);
+        assert!(app.list_keys);
+    }
+
+    #[test]
+    fn rename_prompt_is_dismissed_when_its_tab_disappears() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        assert!(app.rename.is_some());
+        assert!(!app.rename_target_stale());
+
+        // A republished frame without the captured tab invalidates the prompt.
+        let mut frame = named_frame();
+        frame.tabs.clear();
+        frame.active_tab = None;
+        Arc::make_mut(app.state.frame.as_mut().unwrap()).tabs = frame.tabs;
+        assert!(app.rename_target_stale());
+        app.dismiss_stale_rename();
+        assert!(app.rename.is_none());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("changed"))
+        );
+
+        // Submitting against a vanished target never sends an action.
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        assert!(app.rename.is_none(), "no prompt for a missing target");
+        assert!(actions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn prompts_keep_terminal_keys_and_prefix_sequences_out() {
+        let (mut app, actions) = app();
+        let frame = named_frame();
+        let ctx = egui::Context::default();
+        app.state.frame = Some(Arc::new(frame.clone()));
+        app.state.connection = ConnectionState::Connected;
+        app.state.controls = Some(Arc::new(grid::GridControls {
+            revision: 3,
+            toolbar_visible: true,
+            toolbar_fkeys: true,
+            prefix: "C-b".into(),
+            buttons: vec![],
+            bindings: vec![grid::GridBinding {
+                key: ",".into(),
+                control: rename_control(grid::RenameTarget::Window),
+            }],
+        }));
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        assert!(app.rename.is_some());
+        let target = Desktop::target(&frame, &frame.panes[0]);
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Text("x".into()),
+                    key_event(egui::Key::A, egui::Modifiers::NONE),
+                ],
+                ..Default::default()
+            },
+            |ctx| app.input(ctx, &frame, target.clone(), true),
+        );
+        assert!(
+            actions.lock().unwrap().is_empty(),
+            "the modal owns the keyboard"
+        );
+        assert!(!app.prefix_pending);
     }
 }

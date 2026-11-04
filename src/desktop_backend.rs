@@ -545,6 +545,7 @@ impl Backend {
                     "composition",
                     "new_pane",
                     "new_tab",
+                    "rename",
                     "layout",
                     "autofocus",
                     "resume",
@@ -654,6 +655,7 @@ impl DesktopBackend for Backend {
             GuiAction::History { .. } => "scroll",
             GuiAction::NewPane => "new_pane",
             GuiAction::NewTab => "new_tab",
+            GuiAction::RenameTab { .. } | GuiAction::RenameWorkspace { .. } => "rename",
             GuiAction::Layout { .. } => "layout",
             GuiAction::ToggleAutofocus => "autofocus",
             GuiAction::Resume { .. } => "resume",
@@ -804,6 +806,36 @@ impl DesktopBackend for Backend {
                     workspace_id: frame.active_workspace.ok_or("No active workspace")?,
                 },
             },
+            GuiAction::RenameTab { tab_id, name } => {
+                if !frame.tabs.iter().any(|t| t.tab_id == tab_id) {
+                    return Err("Stale tab".into());
+                }
+                if grid::validate_display_name(&name).is_err() {
+                    return Err("Invalid tab name".into());
+                }
+                Message::Action {
+                    request_id: id,
+                    daemon_epoch: frame.daemon_epoch.clone(),
+                    action: GridAction::RenameTab { tab_id, name },
+                }
+            }
+            GuiAction::RenameWorkspace { workspace_id, name } => {
+                if !frame
+                    .workspaces
+                    .iter()
+                    .any(|w| w.workspace_id == workspace_id)
+                {
+                    return Err("Stale workspace".into());
+                }
+                if grid::validate_display_name(&name).is_err() {
+                    return Err("Invalid workspace name".into());
+                }
+                Message::Action {
+                    request_id: id,
+                    daemon_epoch: frame.daemon_epoch.clone(),
+                    action: GridAction::RenameWorkspace { workspace_id, name },
+                }
+            }
             GuiAction::Layout { name } => {
                 if name.len() > 256 {
                     return Err("Invalid layout".into());
@@ -1098,6 +1130,86 @@ mod tests {
         assert!(
             matches!(receiver.try_recv().unwrap(), Message::Action { action: GridAction::SetCopyBuffer { text }, .. } if text == "explicit selection")
         );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn rename_actions_map_to_stable_ids_validate_names_and_require_the_capability() {
+        let (handle, receiver) = handle(Arc::new(AtomicUsize::new(0)));
+        let parser = vt100::Parser::new(1, 1, 0);
+        {
+            let mut s = handle.shared.lock().unwrap();
+            s.state.connection = ConnectionState::Connected;
+            s.state.frame = Some(Arc::new(grid::GridFrame {
+                daemon_epoch: "rename-fixture".into(),
+                view_revision: 1,
+                viewport: grid::Viewport { cols: 1, rows: 1 },
+                workspaces: vec![grid::WorkspaceMeta {
+                    workspace_id: 11,
+                    name: "Workspace A".into(),
+                }],
+                tabs: vec![grid::TabMeta {
+                    tab_id: 4,
+                    workspace_id: 11,
+                    title: "Tab A".into(),
+                }],
+                pane_metadata: Vec::new(),
+                active_workspace: Some(11),
+                active_tab: Some(4),
+                active_pane: Some(9),
+                focus: grid::FocusState::default(),
+                layouts: Vec::new(),
+                panes: vec![grid::pane_from_screen(9, 1, 1, 1, parser.screen()).unwrap()],
+            }));
+        }
+        let mut backend = Backend {
+            outgoing: handle.shared.lock().unwrap().wake_writer.clone(),
+            shared: handle.shared.clone(),
+        };
+        let tab = |tab_id, name: &str| GuiAction::RenameTab {
+            tab_id,
+            name: name.into(),
+        };
+        let workspace = |workspace_id, name: &str| GuiAction::RenameWorkspace {
+            workspace_id,
+            name: name.into(),
+        };
+        // The daemon only negotiates capabilities the client advertised, so an
+        // unadvertised capability must fail locally instead of silently dropping.
+        assert!(backend.send(tab(4, "Build")).is_err());
+        handle
+            .shared
+            .lock()
+            .unwrap()
+            .capabilities
+            .push("rename".into());
+        assert!(backend.send(tab(99, "Build")).is_err());
+        assert!(backend.send(workspace(99, "Build")).is_err());
+        assert!(backend.send(tab(4, "  padded ")).is_err());
+        assert!(backend.send(tab(4, "")).is_err());
+        assert!(
+            backend
+                .send(tab(4, &"x".repeat(grid::MAX_DISPLAY_NAME_BYTES + 1)))
+                .is_err()
+        );
+        assert!(backend.send(workspace(11, "control\0char")).is_err());
+        assert!(receiver.try_recv().is_err());
+        backend.send(tab(4, "Build")).unwrap();
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Message::Action {
+                action: GridAction::RenameTab { tab_id: 4, name },
+                ..
+            } if name == "Build"
+        ));
+        backend.send(workspace(11, "主工作區")).unwrap();
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Message::Action {
+                action: GridAction::RenameWorkspace { workspace_id: 11, name },
+                ..
+            } if name == "主工作區"
+        ));
         assert!(receiver.try_recv().is_err());
     }
 
