@@ -4318,6 +4318,8 @@ mod tests {
             activity_source: crate::desktop_sessions::ActivitySource::Unknown,
             message_count: None,
             resume_unavailable: None,
+            generic_title: false,
+            activity_at: None,
             stale: false,
         };
         let (mut mouse_app, mouse_actions) = app();

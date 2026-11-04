@@ -2,7 +2,7 @@
 //! read-only WAL visibility is validated on the supported Windows build.
 use crate::{
     Agent, Budget, Completeness, Diagnostic, Entry, Profile, SourceStamp, discovery, make_key,
-    safe_title, valid_id,
+    safe_title, title::prompt_candidate, valid_id,
 };
 use rusqlite::{Connection, OpenFlags, limits::Limit};
 use std::{
@@ -235,7 +235,10 @@ pub fn read_database(
             key: make_key(Agent::OpenCode, store, &id),
             agent: Agent::OpenCode,
             profile,
-            title: safe_title(title.as_deref(), privacy),
+            title: safe_title(
+                title.as_deref().and_then(prompt_candidate).as_deref(),
+                privacy,
+            ),
             cwd: Some(cwd.into()),
             activity: Some(updated.to_string()),
             activity_epoch_ms: Some(updated),
@@ -258,4 +261,64 @@ pub fn read_database(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cancel, Clock, GENERIC_TITLE};
+
+    struct Fixed;
+    impl Clock for Fixed {
+        fn now_ms(&self) -> u64 {
+            0
+        }
+    }
+    impl Cancel for Fixed {
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn opencode_titles_drop_harness_markup_and_keep_real_text() {
+        let root =
+            std::env::temp_dir().join(format!("crewdesk-sqlite-title-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("synthetic.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL, title TEXT, \
+             version TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);\
+             INSERT INTO session VALUES ('ses_meta001', 'C:/synthetic', \
+             '<command-name>/clear</command-name>', '1.19.3', 1, 2);\
+             INSERT INTO session VALUES ('ses_tags002', 'C:/synthetic', \
+             'Fix <app-x>the parser</app-x>', '1.19.3', 1, 3);",
+        )
+        .unwrap();
+        drop(db);
+        let clock = Fixed;
+        let mut budget = Budget {
+            bytes_left: 1_048_576,
+            records_left: 4096,
+            line_limit: 65536,
+            deadline_ms: 250,
+            clock: &clock,
+            cancel: &clock,
+        };
+        let result = read_database(
+            &root,
+            &path,
+            Profile::OpenCode1193,
+            b"synthetic",
+            &mut budget,
+            false,
+            10,
+            Arc::new(|| false),
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        let mut titles: Vec<&str> = result.entries.iter().map(|e| e.title.as_str()).collect();
+        titles.sort_unstable();
+        assert_eq!(titles, [GENERIC_TITLE, "Fix the parser"]);
+    }
 }
