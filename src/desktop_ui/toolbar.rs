@@ -2,9 +2,153 @@
 
 use crate::desktop_protocol::{self as grid, GridTarget};
 use crate::i18n::Lang;
-use eframe::egui::{self, FontId, Stroke, Vec2};
+use eframe::egui::text::{LayoutJob, TextFormat};
+use eframe::egui::{self, Color32, FontId, Rect, Stroke, Vec2};
 
-use super::{ConnectionState, Desktop, GuiAction, control_title, label};
+use super::{
+    AgentRow, ConnectionState, Desktop, GuiAction, agent_status, control_title, label, theme_color,
+};
+
+/// Side of the painted split icon, in points.
+const SPLIT_ICON_SIZE: f32 = 14.0;
+/// Tab-strip width the attention badge takes, in points.
+const ATTENTION_BADGE_RESERVE: f32 = 44.0;
+const ATTENTION_BADGE_RADIUS: u8 = 9;
+
+/// The two split controls. The new pane goes to the right or below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitAxis {
+    /// `split-window -h`
+    Right,
+    /// `split-window -v`
+    Down,
+}
+
+/// Urgency rank for a tab glyph: Blocked, then Working, then Done. Idle and
+/// Unknown panes never raise a glyph.
+fn urgency(state: grid::PaneState) -> Option<u8> {
+    match state {
+        grid::PaneState::Blocked => Some(3),
+        grid::PaneState::Working => Some(2),
+        grid::PaneState::Done => Some(1),
+        grid::PaneState::Idle | grid::PaneState::Unknown => None,
+    }
+}
+
+/// The state a tab's glyph shows, or `None` when none of its panes is urgent.
+fn tab_glyph_state(states: impl IntoIterator<Item = grid::PaneState>) -> Option<grid::PaneState> {
+    states
+        .into_iter()
+        .filter_map(|state| urgency(state).map(|rank| (rank, state)))
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, state)| state)
+}
+
+/// Glyph state for the tab that owns the panes with `tab_id` in the published frame.
+fn tab_glyph_for(agents: &[AgentRow], tab_id: u64) -> Option<grid::PaneState> {
+    tab_glyph_state(
+        agents
+            .iter()
+            .filter(|agent| agent.tab_id == tab_id)
+            .map(|agent| agent.state),
+    )
+}
+
+/// Panes that count toward the attention badge: the Blocked-or-Done set that the
+/// next-attention control cycles through.
+fn needs_attention(state: grid::PaneState) -> bool {
+    matches!(state, grid::PaneState::Blocked | grid::PaneState::Done)
+}
+
+/// Localized state word, the same one the sidebar shows.
+fn state_word(state: grid::PaneState, lang: Lang) -> &'static str {
+    crate::semantic::Presentation::from(agent_status(state)).word(lang)
+}
+
+fn attention_summary(count: usize, lang: Lang) -> String {
+    match (lang, count) {
+        (Lang::ZhTw, _) => format!("畫面中 {count} 個窗格需要注意"),
+        (Lang::En, 1) => "1 pane in view needs attention".into(),
+        (Lang::En, _) => format!("{count} panes in view need attention"),
+    }
+}
+
+/// Owned copy of the badge text, built before any UI call so that it does not
+/// borrow the application state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AttentionBadge {
+    count: usize,
+    summary: String,
+    /// The summary, then one line per pane unless privacy mode is on.
+    tooltip: String,
+}
+
+impl AttentionBadge {
+    /// `None` when no pane in view needs attention, so the badge stays hidden.
+    fn from_agents(agents: &[AgentRow], privacy: bool, lang: Lang) -> Option<Self> {
+        let rows: Vec<&AgentRow> = agents
+            .iter()
+            .filter(|agent| needs_attention(agent.state))
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let summary = attention_summary(rows.len(), lang);
+        let tooltip = if privacy {
+            summary.clone()
+        } else {
+            let lines = rows.iter().map(|row| {
+                format!(
+                    "#{} {} · {}",
+                    row.pane_id,
+                    row.title,
+                    state_word(row.state, lang)
+                )
+            });
+            std::iter::once(summary.clone())
+                .chain(lines)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        Some(Self {
+            count: rows.len(),
+            summary,
+            tooltip,
+        })
+    }
+}
+
+/// The half of the icon box that the new pane takes.
+fn new_pane_half(icon: Rect, axis: SplitAxis) -> Rect {
+    let center = icon.center();
+    match axis {
+        SplitAxis::Right => Rect::from_min_max(egui::pos2(center.x, icon.top()), icon.max),
+        SplitAxis::Down => Rect::from_min_max(egui::pos2(icon.left(), center.y), icon.max),
+    }
+}
+
+/// Outline of the pane area with the new pane's half filled. Drawn with shapes,
+/// so it needs no icon font.
+fn paint_split_icon(painter: &egui::Painter, rect: Rect, axis: SplitAxis, color: Color32) {
+    let icon = Rect::from_center_size(rect.center(), Vec2::splat(SPLIT_ICON_SIZE));
+    painter.rect_stroke(
+        icon,
+        1.0,
+        Stroke::new(1.25, color),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_filled(new_pane_half(icon, axis).shrink(2.0), 1.0, color);
+}
+
+/// An ordinary button frame around the painted split icon. `name` is both the
+/// hover tooltip and the accessible label.
+fn split_icon_button(ui: &mut egui::Ui, axis: SplitAxis, name: &str) -> egui::Response {
+    let response = ui.add(egui::Button::new(""));
+    let color = ui.style().interact(&response).text_color();
+    paint_split_icon(ui.painter(), response.rect, axis, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    response.on_hover_text(name)
+}
 
 impl Desktop {
     pub(super) fn toolbar_shown(&self) -> bool {
@@ -254,66 +398,209 @@ impl Desktop {
 
     pub(super) fn tab_strip(&mut self, ctx: &egui::Context, lang: Lang) {
         let chrome_tokens = self.tokens();
-        egui::TopBottomPanel::top("tabs").exact_height(36.0).show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
-                let toggle = self.icon_button(ui, '\u{E700}', "☰", label(lang, "Sidebar", "側欄"));
-                self.sidebar_toggle_id = Some(toggle.id);
-                if toggle.clicked() {
-                    if ctx.content_rect().width() < 1100.0 { self.sidebar_overlay = !self.sidebar_overlay; }
-                    else { self.sidebar = !self.sidebar; self.initial_resize_pending = true; }
-                }
-                let reserve = if self.toolbar_shown() { 184.0 } else { 90.0 };
-                let tab_width = (ui.available_width() - reserve).max(60.0);
-                egui::ScrollArea::horizontal().id_salt("crewdesk-tabs-scroll").max_width(tab_width).max_height(30.0).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if let Some(frame) = self.state.frame.clone() {
-                            for tab in &frame.tabs {
-                                let active = frame.active_tab == Some(tab.tab_id);
-                                let title = if self.privacy { label(lang, "Tab", "分頁") } else { &tab.title };
-                                let tokens = self.tokens();
-                                let tab_text = egui::RichText::new(title)
-                                    .font(FontId::monospace(12.0))
-                                    .color(if active { tokens.text } else { tokens.text2 });
-                                let response = ui.add(
-                                    egui::Button::new(tab_text)
-                                        .fill(if active { tokens.bg3 } else { tokens.bg1 })
-                                        .stroke(Stroke::new(1.0, tokens.border)),
-                                );
-                                if active { ui.painter().hline(response.rect.x_range(), response.rect.bottom() - 1.0, Stroke::new(2.0, tokens.accent)); }
-                                if response.clicked() {
-                                    if self.composition.is_some() {
-                                        self.error = Some(label(lang, "Finish or cancel composition before switching tabs", "切換分頁前請完成或取消輸入").into());
-                                    } else {
-                                        self.send(GuiAction::SwitchTab { tab_id: tab.tab_id });
-                                        self.terminal_focus = true; self.focus_after_tab = Some(tab.tab_id);
+        let badge = AttentionBadge::from_agents(&self.state.agents, self.privacy, lang);
+        egui::TopBottomPanel::top("tabs")
+            .exact_height(36.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let toggle =
+                        self.icon_button(ui, '\u{E700}', "☰", label(lang, "Sidebar", "側欄"));
+                    self.sidebar_toggle_id = Some(toggle.id);
+                    if toggle.clicked() {
+                        if ctx.content_rect().width() < 1100.0 {
+                            self.sidebar_overlay = !self.sidebar_overlay;
+                        } else {
+                            self.sidebar = !self.sidebar;
+                            self.initial_resize_pending = true;
+                        }
+                    }
+                    let controls_reserve = if self.toolbar_shown() { 184.0 } else { 90.0 };
+                    let badge_reserve = badge.as_ref().map_or(0.0, |_| ATTENTION_BADGE_RESERVE);
+                    let reserve = controls_reserve + badge_reserve;
+                    let tab_width = (ui.available_width() - reserve).max(60.0);
+                    egui::ScrollArea::horizontal()
+                        .id_salt("crewdesk-tabs-scroll")
+                        .max_width(tab_width)
+                        .max_height(30.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(frame) = self.state.frame.clone() {
+                                    for tab in &frame.tabs {
+                                        self.tab_chip(
+                                            ui,
+                                            tab,
+                                            frame.active_tab == Some(tab.tab_id),
+                                            lang,
+                                        );
                                     }
                                 }
-                            }
-                        }
-                    });
+                            });
+                        });
+                    if let Some(badge) = &badge {
+                        self.attention_badge(ui, badge);
+                    }
+                    if self
+                        .icon_button(ui, '\u{E710}', "+", label(lang, "New tab", "新增分頁"))
+                        .clicked()
+                    {
+                        self.send(GuiAction::NewTab);
+                    }
+                    if self.toolbar_shown()
+                        && let Some(controls) = self.state.controls.clone()
+                    {
+                        self.toolbar_controls(ui, ctx, &controls, lang);
+                    }
+                    self.more_menu(ui, ctx);
                 });
-                if self.icon_button(ui, '\u{E710}', "+", label(lang, "New tab", "新增分頁")).clicked() {
-                    self.send(GuiAction::NewTab);
-                }
-                if self.toolbar_shown()
-                    && let Some(controls) = self.state.controls.clone()
-                {
-                        for (index, glyph, fallback) in [(2, '\u{E8A7}', "H"), (3, '\u{E8A7}', "V"), (4, '\u{E8A3}', "◻")] {
-                            if let Some(control) = controls.buttons.get(index) {
-                                let title = control_title(control, lang);
-                                if self.icon_button(ui, glyph, fallback, &title).clicked() { self.activate_control(ctx, control); }
-                            }
-                        }
-                }
-                self.more_menu(ui, ctx);
+                let bounds = ui.max_rect();
+                ui.painter().hline(
+                    bounds.x_range(),
+                    bounds.bottom() - 1.0,
+                    Stroke::new(1.0, chrome_tokens.border),
+                );
             });
-            let bounds = ui.max_rect();
-            ui.painter().hline(
-                bounds.x_range(),
-                bounds.bottom() - 1.0,
-                Stroke::new(1.0, chrome_tokens.border),
+    }
+
+    /// Glyph and color for a pane state, from the same theme the sidebar uses.
+    fn state_glyph(&self, state: grid::PaneState, default: Color32) -> (&'static str, Color32) {
+        let theme = if self.light {
+            &self.light_theme
+        } else {
+            &self.configured_theme
+        };
+        let (glyph, color, _) = theme.status(agent_status(state));
+        (glyph, theme_color(color, default))
+    }
+
+    /// One tab chip. It leads with the glyph of the tab's most urgent pane in view.
+    fn tab_chip(&mut self, ui: &mut egui::Ui, tab: &grid::TabMeta, active: bool, lang: Lang) {
+        let tokens = self.tokens();
+        let text_color = if active { tokens.text } else { tokens.text2 };
+        let title: &str = if self.privacy {
+            label(lang, "Tab", "分頁")
+        } else {
+            &tab.title
+        };
+        let urgent = tab_glyph_for(&self.state.agents, tab.tab_id);
+        let mut job = LayoutJob::default();
+        if let Some(state) = urgent {
+            let (glyph, color) = self.state_glyph(state, text_color);
+            job.append(
+                glyph,
+                0.0,
+                TextFormat {
+                    font_id: FontId::proportional(12.0),
+                    color,
+                    ..Default::default()
+                },
             );
+            job.append(
+                " ",
+                0.0,
+                TextFormat {
+                    font_id: FontId::monospace(12.0),
+                    color: text_color,
+                    ..Default::default()
+                },
+            );
+        }
+        job.append(
+            title,
+            0.0,
+            TextFormat {
+                font_id: FontId::monospace(12.0),
+                color: text_color,
+                ..Default::default()
+            },
+        );
+        let response = ui.add(
+            egui::Button::new(job)
+                .fill(if active { tokens.bg3 } else { tokens.bg1 })
+                .stroke(Stroke::new(1.0, tokens.border)),
+        );
+        let response = match urgent {
+            Some(state) => {
+                let word = state_word(state, lang);
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("{title}, {word}"),
+                    )
+                });
+                response.on_hover_text(word)
+            }
+            None => response,
+        };
+        if active {
+            ui.painter().hline(
+                response.rect.x_range(),
+                response.rect.bottom() - 1.0,
+                Stroke::new(2.0, tokens.accent),
+            );
+        }
+        if response.clicked() {
+            if self.composition.is_some() {
+                self.error = Some(
+                    label(
+                        lang,
+                        "Finish or cancel composition before switching tabs",
+                        "切換分頁前請完成或取消輸入",
+                    )
+                    .into(),
+                );
+            } else {
+                self.send(GuiAction::SwitchTab { tab_id: tab.tab_id });
+                self.terminal_focus = true;
+                self.focus_after_tab = Some(tab.tab_id);
+            }
+        }
+    }
+
+    /// Count of panes in view that need attention. It is display-only: the
+    /// protocol does not yet name the next-attention control to send.
+    fn attention_badge(&self, ui: &mut egui::Ui, badge: &AttentionBadge) {
+        let tokens = self.tokens();
+        let response = egui::Frame::new()
+            .fill(tokens.accent)
+            .corner_radius(egui::CornerRadius::same(ATTENTION_BADGE_RADIUS))
+            .inner_margin(egui::Margin::symmetric(7, 1))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(badge.count.to_string())
+                        .font(FontId::monospace(11.5))
+                        .color(tokens.bg0),
+                );
+            })
+            .response;
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, badge.summary.as_str())
         });
+        response.on_hover_text(badge.tooltip.as_str());
+    }
+
+    /// Split and zoom buttons of the published toolbar, addressed by position.
+    fn toolbar_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        controls: &grid::GridControls,
+        lang: Lang,
+    ) {
+        for (index, axis) in [(2, SplitAxis::Right), (3, SplitAxis::Down)] {
+            if let Some(control) = controls.buttons.get(index) {
+                let title = control_title(control, lang);
+                if split_icon_button(ui, axis, &title).clicked() {
+                    self.activate_control(ctx, control);
+                }
+            }
+        }
+        if let Some(control) = controls.buttons.get(4) {
+            let title = control_title(control, lang);
+            if self.icon_button(ui, '\u{E8A3}', "◻", &title).clicked() {
+                self.activate_control(ctx, control);
+            }
+        }
     }
 
     pub(super) fn status_bar(&mut self, ctx: &egui::Context, lang: Lang) {
@@ -400,5 +687,294 @@ impl Desktop {
                 Stroke::new(1.0, self.tokens().border),
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop_ui::{DesktopBackend, GuiState};
+    use grid::PaneState::{Blocked, Done, Idle, Unknown, Working};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn row(pane_id: u64, tab_id: u64, state: grid::PaneState, title: &str) -> AgentRow {
+        AgentRow {
+            pane_id,
+            title: title.into(),
+            state,
+            tab_id,
+        }
+    }
+
+    #[test]
+    fn attention_set_is_the_blocked_or_done_states_next_attention_cycles() {
+        assert!(needs_attention(Blocked));
+        assert!(needs_attention(Done));
+        for state in [Idle, Working, Unknown] {
+            assert!(!needs_attention(state), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn attention_badge_counts_panes_in_view_and_lists_them_outside_privacy() {
+        let agents = [
+            row(3, 1, Blocked, "Claude"),
+            row(5, 1, Working, "Build"),
+            row(7, 2, Done, "Codex"),
+            row(9, 2, Idle, "shell"),
+        ];
+        let badge = AttentionBadge::from_agents(&agents, false, Lang::En)
+            .expect("two panes need attention");
+        assert_eq!(badge.count, 2);
+        assert_eq!(badge.summary, "2 panes in view need attention");
+        assert!(badge.tooltip.starts_with(&badge.summary));
+        assert!(badge.tooltip.contains("#3 Claude · needs input"));
+        assert!(badge.tooltip.contains("#7 Codex · done"));
+        assert!(!badge.tooltip.contains("Build"));
+        assert!(!badge.tooltip.contains("shell"));
+    }
+
+    #[test]
+    fn attention_badge_in_privacy_mode_shows_only_the_count() {
+        let agents = [row(3, 1, Blocked, "Claude"), row(7, 2, Done, "Codex")];
+        let badge = AttentionBadge::from_agents(&agents, true, Lang::En).expect("badge");
+        assert_eq!(badge.count, 2);
+        assert_eq!(badge.tooltip, badge.summary);
+        assert!(!badge.tooltip.contains("Claude"));
+        assert!(!badge.tooltip.contains('#'));
+    }
+
+    #[test]
+    fn attention_badge_is_hidden_without_attention_and_localized_otherwise() {
+        let quiet = [row(1, 1, Working, "a"), row(2, 1, Idle, "b")];
+        assert!(AttentionBadge::from_agents(&quiet, false, Lang::En).is_none());
+        assert!(AttentionBadge::from_agents(&[], false, Lang::ZhTw).is_none());
+
+        let one = [row(4, 1, Done, "x")];
+        let en = AttentionBadge::from_agents(&one, false, Lang::En).expect("badge");
+        assert_eq!(en.summary, "1 pane in view needs attention");
+        let zh = AttentionBadge::from_agents(&one, false, Lang::ZhTw).expect("badge");
+        assert_eq!(zh.summary, "畫面中 1 個窗格需要注意");
+        assert!(zh.tooltip.contains("#4 x · 已完成"));
+    }
+
+    #[test]
+    fn tab_glyph_shows_the_most_urgent_state_and_nothing_for_quiet_tabs() {
+        assert_eq!(tab_glyph_state([Done, Working]), Some(Working));
+        assert_eq!(tab_glyph_state([Done, Blocked, Working]), Some(Blocked));
+        assert_eq!(tab_glyph_state([Done]), Some(Done));
+        assert_eq!(tab_glyph_state([Idle, Unknown]), None);
+        assert_eq!(tab_glyph_state(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn each_tab_glyph_reflects_only_the_panes_it_owns() {
+        let agents = [
+            row(1, 10, Idle, "a"),
+            row(2, 20, Done, "b"),
+            row(3, 20, Working, "c"),
+        ];
+        assert_eq!(tab_glyph_for(&agents, 10), None);
+        assert_eq!(tab_glyph_for(&agents, 20), Some(Working));
+        assert_eq!(tab_glyph_for(&agents, 30), None);
+    }
+
+    #[test]
+    fn split_icons_fill_the_half_the_new_pane_takes() {
+        let icon = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::splat(14.0));
+        let right = new_pane_half(icon, SplitAxis::Right);
+        assert_eq!((right.left(), right.right()), (7.0, 14.0));
+        assert_eq!((right.top(), right.bottom()), (0.0, 14.0));
+        let down = new_pane_half(icon, SplitAxis::Down);
+        assert_eq!((down.top(), down.bottom()), (7.0, 14.0));
+        assert_eq!((down.left(), down.right()), (0.0, 14.0));
+        assert_ne!(right, down);
+    }
+
+    /// Stands in for the daemon link; the accessibility test sends nothing.
+    struct SilentBackend;
+
+    impl DesktopBackend for SilentBackend {
+        fn poll(&mut self) -> Option<GuiState> {
+            None
+        }
+
+        fn send(&mut self, _action: GuiAction) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn control(index: usize, key: &str, en: &str, zh: &str) -> grid::GridControl {
+        grid::GridControl {
+            id: format!("toolbar:{index}"),
+            key: key.into(),
+            label: en.into(),
+            label_zh_tw: zh.into(),
+            action: grid::GridControlAction::Core,
+            confirmation: false,
+        }
+    }
+
+    /// One tab with a blocked pane and the five default toolbar buttons, so the
+    /// strip shows the badge, a tab glyph, both split icons and zoom.
+    fn strip_app(lang: Lang, privacy: bool) -> Desktop {
+        let theme = crate::theme::Theme::resolve(
+            &crate::theme::ThemeCfg::default(),
+            &crate::theme::ClientEnv::default(),
+        );
+        let frame = grid::GridFrame {
+            daemon_epoch: "synthetic".into(),
+            view_revision: 1,
+            viewport: grid::Viewport { cols: 1, rows: 1 },
+            workspaces: vec![grid::WorkspaceMeta {
+                workspace_id: 11,
+                name: "Workspace A".into(),
+            }],
+            tabs: vec![grid::TabMeta {
+                tab_id: 4,
+                workspace_id: 11,
+                title: "Tab A".into(),
+            }],
+            pane_metadata: vec![],
+            active_workspace: Some(11),
+            active_tab: Some(4),
+            active_pane: Some(7),
+            focus: grid::FocusState::default(),
+            layouts: vec![],
+            panes: vec![],
+        };
+        let controls = grid::GridControls {
+            revision: 1,
+            toolbar_visible: true,
+            toolbar_fkeys: true,
+            prefix: "C-b".into(),
+            buttons: vec![
+                control(0, "F1", "hide", "隱藏"),
+                control(1, "F2", "new", "新視窗"),
+                control(2, "F3", "split│", "左右分割"),
+                control(3, "F4", "split─", "上下分割"),
+                control(4, "F5", "zoom", "縮放"),
+            ],
+            bindings: vec![],
+        };
+        let state = GuiState {
+            frame: Some(Arc::new(frame)),
+            controls: Some(Arc::new(controls)),
+            connection: ConnectionState::Connected,
+            agents: vec![row(7, 4, Blocked, "Claude")],
+            ..Default::default()
+        };
+        Desktop {
+            instance: None,
+            backend: Box::new(SilentBackend),
+            state,
+            language: lang,
+            light: false,
+            applied_light: None,
+            icons_available: false,
+            palette_open: false,
+            palette_focus_needed: false,
+            palette_query: String::new(),
+            palette_previous_focus: None,
+            palette_previous_pane: None,
+            configured_theme: theme.clone(),
+            light_theme: theme,
+            sidebar: false,
+            sidebar_overlay: false,
+            sidebar_toggle_id: None,
+            split: 0.55,
+            sidebar_width: None,
+            search: String::new(),
+            privacy,
+            terminal_focus: false,
+            selection: None,
+            composition: None,
+            ime_suppressed: false,
+            app_drag: None,
+            local_drag: None,
+            error: None,
+            confirm_quit: false,
+            toolbar_visible: None,
+            prefix_pending: false,
+            prefix_target: None,
+            chooser: false,
+            confirm_control: None,
+            confirm_focus_needed: false,
+            rename: None,
+            list_keys: false,
+            list_keys_scroll: 0.0,
+            list_keys_scroll_pending: false,
+            list_keys_overflow: false,
+            copy_cursor: None,
+            initialized_width: true,
+            native_size: None,
+            initial_resize_pending: false,
+            history: HashMap::new(),
+            focus_after_pane: None,
+            focus_after_tab: None,
+        }
+    }
+
+    /// Accessible names (label, or value for label-role nodes) of everything the
+    /// tab strip draws in one frame.
+    fn drawn_names(app: &mut Desktop, lang: Lang) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                Vec2::new(900.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(raw, |ctx| app.tab_strip(ctx, lang));
+        let update = output
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is enabled for this context");
+        update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or(node.value()).map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn toolbar_buttons_badge_and_tab_have_accessible_names_in_both_languages() {
+        for lang in [Lang::En, Lang::ZhTw] {
+            let names = drawn_names(&mut strip_app(lang, false), lang);
+            let expected = [
+                label(lang, "Sidebar", "側欄").to_owned(),
+                label(lang, "New tab", "新增分頁").to_owned(),
+                format!("[F3] {}", label(lang, "split│", "左右分割")),
+                format!("[F4] {}", label(lang, "split─", "上下分割")),
+                format!("[F5] {}", label(lang, "zoom", "縮放")),
+                attention_summary(1, lang),
+                format!("Tab A, {}", state_word(Blocked, lang)),
+            ];
+            for name in expected {
+                assert!(
+                    names.contains(&name),
+                    "{lang:?}: missing {name:?} in {names:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn privacy_mode_keeps_titles_out_of_drawn_names() {
+        let names = drawn_names(&mut strip_app(Lang::En, true), Lang::En);
+        assert!(names.iter().any(|name| name == "Tab, needs input"));
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "1 pane in view needs attention")
+        );
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.contains("Tab A") && !name.contains("Claude"))
+        );
     }
 }

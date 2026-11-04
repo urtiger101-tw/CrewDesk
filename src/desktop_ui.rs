@@ -613,7 +613,7 @@ impl Desktop {
                 "傳送結果不確定，請確認名稱後再重新命名",
             )
             .to_owned(),
-            None if self.state.connection == ConnectionState::Connected => return,
+            None if connection_may_still_answer(self.state.connection) => return,
             None => label(
                 self.language,
                 "Rename not confirmed: the desktop connection changed",
@@ -731,7 +731,7 @@ impl Desktop {
                     .hint_text(name_label)
                     .font(FontId::monospace(12.5))
                     // No char_limit: the limit is in bytes and is enforced after
-                    // each edit by `truncate_to_bytes`.
+                    // each growing edit by `limit_edit_to_bytes`.
                     .interactive(!pending)
                     // Enter submits explicitly below so IME candidate selection
                     // never commits a half-composed name.
@@ -828,11 +828,14 @@ impl Desktop {
         // An IME candidate Enter must not rename; only a quiet Enter submits.
         let submit = clicked_submit || (entered && !ime_active && !composing);
         if prompt.text != before {
-            // Editing clears a stale message. The limit is applied only to edits,
-            // so an over-long existing name is still reported on submit. A
-            // composition in progress is left alone; its preedit is still changing.
+            // Editing clears a stale message. The limit only cuts growth, and only
+            // the inserted text, so an over-long existing name is still reported on
+            // submit. A composition in progress is left alone; its preedit is still
+            // changing.
             prompt.error = None;
-            if !composing && truncate_to_bytes(&mut prompt.text, grid::MAX_DISPLAY_NAME_BYTES) {
+            if !composing
+                && limit_edit_to_bytes(&before, &mut prompt.text, grid::MAX_DISPLAY_NAME_BYTES)
+            {
                 prompt.error = Some(rename_error(grid::GridError::LimitExceeded, lang));
             }
         }
@@ -1005,6 +1008,53 @@ fn truncate_to_bytes(text: &mut String, max_bytes: usize) -> bool {
     }
     text.truncate(end);
     true
+}
+
+/// Enforce the byte limit after one edit. Only growth is cut, and only the
+/// inserted text is shortened: the unchanged prefix and suffix keep their place,
+/// so a shrinking edit, or a name that was already over the limit, never loses
+/// its tail. Returns true when inserted text was removed.
+fn limit_edit_to_bytes(before: &str, after: &mut String, max_bytes: usize) -> bool {
+    if after.len() <= before.len() || after.len() <= max_bytes {
+        return false;
+    }
+    let prefix = common_prefix_bytes(before, after);
+    let suffix = common_suffix_bytes(&before[prefix..], &after[prefix..]);
+    let inserted_end = after.len() - suffix;
+    let room = max_bytes.saturating_sub(prefix + suffix);
+    let mut kept = after[prefix..inserted_end].to_owned();
+    let removed = truncate_to_bytes(&mut kept, room);
+    after.replace_range(prefix..inserted_end, &kept);
+    removed
+}
+
+/// Byte length of the longest shared leading run of characters.
+fn common_prefix_bytes(a: &str, b: &str) -> usize {
+    a.chars()
+        .zip(b.chars())
+        .take_while(|(x, y)| x == y)
+        .map(|(c, _)| c.len_utf8())
+        .sum()
+}
+
+/// Byte length of the longest shared trailing run of characters.
+fn common_suffix_bytes(a: &str, b: &str) -> usize {
+    a.chars()
+        .rev()
+        .zip(b.chars().rev())
+        .take_while(|(x, y)| x == y)
+        .map(|(c, _)| c.len_utf8())
+        .sum()
+}
+
+/// A rename answer can still arrive while the backend reports `Connecting`,
+/// because a resync keeps the same request in flight. Only a dropped connection
+/// can never answer.
+fn connection_may_still_answer(connection: ConnectionState) -> bool {
+    match connection {
+        ConnectionState::Connecting | ConnectionState::Connected => true,
+        ConnectionState::Disconnected | ConnectionState::Unavailable => false,
+    }
 }
 
 /// One row of the key-list overlay: the binding key, its localized label and,
@@ -3030,6 +3080,151 @@ mod tests {
         let mut exact = "工".repeat(21);
         assert!(!truncate_to_bytes(&mut exact, grid::MAX_DISPLAY_NAME_BYTES));
         assert_eq!(exact.len(), 63);
+    }
+
+    /// Byte budget used by the pure edit-limit tests below.
+    const LIMIT: usize = 64;
+
+    #[test]
+    fn edit_limit_never_cuts_a_shrinking_or_same_size_edit() {
+        // Backspace on a name that was already over the limit.
+        let before = "a".repeat(70);
+        let mut after = "a".repeat(69);
+        assert!(!limit_edit_to_bytes(&before, &mut after, LIMIT));
+        assert_eq!(after, "a".repeat(69));
+        // A same-size replacement keeps the tail too.
+        let mut replaced = "b".repeat(70);
+        assert!(!limit_edit_to_bytes(&before, &mut replaced, LIMIT));
+        assert_eq!(replaced, "b".repeat(70));
+    }
+
+    #[test]
+    fn edit_limit_cuts_the_inserted_text_and_keeps_the_tail() {
+        // Typing a CJK run into the middle: the 4 bytes of room keep one character.
+        let before = format!("{}{}", "a".repeat(40), "b".repeat(20));
+        let mut after = format!("{}{}{}", "a".repeat(40), "工".repeat(5), "b".repeat(20));
+        assert!(limit_edit_to_bytes(&before, &mut after, LIMIT));
+        assert_eq!(after, format!("{}工{}", "a".repeat(40), "b".repeat(20)));
+        assert_eq!(after.len(), 63);
+
+        // A paste over a selection in the middle keeps both ends.
+        let before = format!("xx{}yy", "a".repeat(60));
+        let mut after = format!("xx{}yy", "b".repeat(70));
+        assert!(limit_edit_to_bytes(&before, &mut after, LIMIT));
+        assert_eq!(after, format!("xx{}yy", "b".repeat(60)));
+    }
+
+    #[test]
+    fn edit_limit_drops_growth_past_an_existing_over_long_name_without_chopping_it() {
+        let before = "a".repeat(70);
+        let mut after = format!("{before}z");
+        assert!(limit_edit_to_bytes(&before, &mut after, LIMIT));
+        assert_eq!(after, before);
+
+        // A 63-byte name leaves one byte of room, too little for a 3-byte character.
+        let before = "a".repeat(63);
+        let mut after = format!("{before}工");
+        assert!(limit_edit_to_bytes(&before, &mut after, LIMIT));
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn edit_limit_leaves_edits_under_the_limit_alone() {
+        let mut after = "abc".to_owned();
+        assert!(!limit_edit_to_bytes("ab", &mut after, LIMIT));
+        assert_eq!(after, "abc");
+        let mut exact = "a".repeat(LIMIT);
+        assert!(!limit_edit_to_bytes(
+            &"a".repeat(LIMIT - 1),
+            &mut exact,
+            LIMIT
+        ));
+        assert_eq!(exact.len(), LIMIT);
+    }
+
+    #[test]
+    fn rename_prompt_backspace_on_an_over_long_name_does_not_chop_its_tail() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        draw_modal(&mut app, &ctx, vec![], true);
+        // A prefilled name over the byte limit, as an older build could have stored.
+        app.rename.as_mut().unwrap().text = "a".repeat(70);
+        draw_modal(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::Backspace, egui::Modifiers::NONE)],
+            true,
+        );
+        let prompt = app.rename.as_ref().expect("the prompt stays open");
+        assert_eq!(prompt.text, "a".repeat(69));
+        assert!(prompt.error.is_none(), "a shrinking edit reports nothing");
+        assert!(actions.lock().unwrap().is_empty());
+
+        // Submitting still reports the over-long name instead of sending a cut one.
+        app.submit_rename();
+        assert!(actions.lock().unwrap().is_empty());
+        assert!(prompt_error(&app).is_some_and(|e| e.contains("too long")));
+    }
+
+    #[test]
+    fn rename_prompt_waits_through_a_resync_until_its_own_answer_arrives() {
+        let (mut app, actions) = app();
+        let ctx = egui::Context::default();
+        with_controls(&mut app, named_frame());
+        app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+        draw_modal(&mut app, &ctx, vec![], true);
+        app.rename.as_mut().unwrap().text = "Build".into();
+        app.submit_rename();
+        assert_eq!(actions.lock().unwrap().len(), 1);
+
+        // A resync reports Connecting while the reply can still arrive.
+        app.state.connection = ConnectionState::Connecting;
+        draw_modal(&mut app, &ctx, vec![], true);
+        assert!(app.rename.as_ref().is_some_and(|p| p.pending.is_some()));
+        assert!(prompt_error(&app).is_none());
+
+        answer_rename(
+            &mut app,
+            grid::RenameTarget::Window,
+            4,
+            "Build",
+            RenameReply::Applied,
+        );
+        draw_modal(&mut app, &ctx, vec![], true);
+        assert!(
+            app.rename.is_none(),
+            "the matching answer closes the prompt"
+        );
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn rename_prompt_fails_only_when_the_connection_can_no_longer_answer() {
+        for (connection, still_pending) in [
+            (ConnectionState::Connecting, true),
+            (ConnectionState::Connected, true),
+            (ConnectionState::Disconnected, false),
+            (ConnectionState::Unavailable, false),
+        ] {
+            let (mut app, _) = app();
+            let ctx = egui::Context::default();
+            with_controls(&mut app, named_frame());
+            app.activate_control(&ctx, &rename_control(grid::RenameTarget::Window));
+            draw_modal(&mut app, &ctx, vec![], true);
+            app.rename.as_mut().unwrap().text = "Build".into();
+            app.submit_rename();
+            app.state.connection = connection;
+            draw_modal(&mut app, &ctx, vec![], true);
+            let prompt = app.rename.as_ref().expect("the prompt stays open");
+            assert_eq!(prompt.pending.is_some(), still_pending, "{connection:?}");
+            assert_eq!(
+                prompt_error(&app).is_some_and(|e| e.contains("not confirmed")),
+                !still_pending,
+                "{connection:?}"
+            );
+        }
     }
 
     #[test]
