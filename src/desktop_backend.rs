@@ -66,6 +66,10 @@ impl Shared {
         let reply = match (reply.status, reply.error) {
             (grid::DeliveryStatus::Delivered, None) => RenameReply::Applied,
             (grid::DeliveryStatus::Rejected, Some(error)) => RenameReply::Rejected(error),
+            // A rejection without a code still means the name did not change.
+            (grid::DeliveryStatus::Rejected, None) => {
+                RenameReply::Rejected(grid::GridError::InvalidRequest)
+            }
             _ => RenameReply::Uncertain,
         };
         self.state.rename_outcome = Some(RenameOutcome { attempt, reply });
@@ -421,7 +425,9 @@ fn reader(
                             break;
                         }
                     }
-                    {
+                    // The rename prompt shows its own answer inline; a second,
+                    // generic status-bar notice would only repeat it.
+                    if !rename_completed {
                         shared
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -1462,6 +1468,31 @@ mod tests {
                 .as_ref()
                 .map(|outcome| outcome.reply.clone()),
             Some(RenameReply::Uncertain)
+        );
+
+        // A rejection without an error code is still a rejection, not uncertain.
+        backend
+            .send(GuiAction::RenameTab {
+                tab_id: 4,
+                name: "Nope".into(),
+            })
+            .unwrap();
+        let fifth = request_of(&receiver);
+        assert!(handle.shared.lock().unwrap().finish_rename(&reply(
+            fifth,
+            grid::DeliveryStatus::Rejected,
+            None
+        )));
+        assert_eq!(
+            handle
+                .shared
+                .lock()
+                .unwrap()
+                .state
+                .rename_outcome
+                .as_ref()
+                .map(|outcome| outcome.reply.clone()),
+            Some(RenameReply::Rejected(grid::GridError::InvalidRequest))
         );
     }
 }
