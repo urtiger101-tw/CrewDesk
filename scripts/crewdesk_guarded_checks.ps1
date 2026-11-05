@@ -146,7 +146,10 @@ $evidence = (Resolve-Path -LiteralPath $EvidenceRoot).ProviderPath
 $exe = (Resolve-Path -LiteralPath $OriginalExe).ProviderPath
 $separator = [IO.Path]::DirectorySeparatorChar
 $protectedExeRoot = (Resolve-Path -LiteralPath 'D:/Crew/target/releases').ProviderPath.TrimEnd($separator) + $separator
-if (-not $exe.StartsWith($protectedExeRoot, [StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($exe) -ine 'crew.exe') { throw 'OriginalExe must be the verified original crew.exe in D:/Crew/target/releases.' }
+# The live daemon may run from either a release directory or the per-user install; the hash pin and doctor identity still apply.
+$installedExe = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData, [Environment+SpecialFolderOption]::DoNotVerify)) 'Programs/Crew/crew.exe'))
+$isProtectedPath = $exe.StartsWith($protectedExeRoot, [StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($exe, $installedExe, [StringComparison]::OrdinalIgnoreCase)
+if (-not $isProtectedPath -or [IO.Path]::GetFileName($exe) -ine 'crew.exe') { throw 'OriginalExe must be the verified original crew.exe in D:/Crew/target/releases or the per-user install.' }
 if ($OriginalExeSha256 -notmatch '^[0-9a-fA-F]{64}$' -or (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ine $OriginalExeSha256) { throw 'Original executable hash mismatch.' }
 $osProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
 if (-not $osProfile -or -not [IO.Path]::IsPathFullyQualified($osProfile) -or -not [IO.Directory]::Exists($osProfile)) { throw 'Windows profile folder is unavailable.' }
