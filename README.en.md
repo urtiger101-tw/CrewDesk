@@ -6,6 +6,8 @@ CrewDesk is a Windows-first native desktop workspace designed for coding agent t
 
 ---
 
+> Product principles: Build tools for humans first, with AI agents as flexible collaborators. See [docs/principles.md](docs/principles.md).
+
 ## Current Status Note
 
 Based on the 2026-11-03 W1 milestone verification record:

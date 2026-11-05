@@ -6,6 +6,8 @@ CrewDesk 是專為 AI 協作代理團隊打造的 Windows 優先原生桌面工�
 
 ---
 
+> 產品原則：先為人打造工具，AI agent 為彈性協作者。詳見 [docs/principles.md](docs/principles.md)。
+
 ## 現行開發狀態（Current Status Note）
 
 依據 2026-11-03 W1 里程碑驗證紀錄：
