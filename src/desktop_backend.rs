@@ -1,7 +1,8 @@
 //! Private native-grid client. All socket operations run on worker threads.
 use crate::desktop_protocol::{self as grid, GridAction, GridClientMessage as Message};
 use crate::desktop_ui::{
-    AgentRow, ConnectionState, DesktopBackend, GuiAction, GuiState, RecentRow, SessionIndexState,
+    AgentRow, ConnectionState, DesktopBackend, GuiAction, GuiState, RecentRow, RenameAttempt,
+    RenameOutcome, RenameReply, SessionIndexState,
 };
 use crate::proto::{ClientMsg, Command, ServerMsg};
 use interprocess::local_socket::Stream;
@@ -38,6 +39,9 @@ struct Shared {
     wake_writer: mpsc::SyncSender<Message>,
     session_generation: u64,
     resume_requests: BTreeMap<u64, String>,
+    /// The latest rename request and its ID. Only its reply is recorded; a reply
+    /// to a request that a newer rename superseded is dropped.
+    rename_request: Option<(u64, RenameAttempt)>,
 }
 
 impl Shared {
@@ -49,6 +53,27 @@ impl Shared {
             return false;
         };
         self.state.pending_resumes.remove(&key)
+    }
+
+    /// Publish the answer for the latest rename request, matched by request ID.
+    fn finish_rename(&mut self, reply: &grid::GridReply) -> bool {
+        let Some((_, attempt)) = self
+            .rename_request
+            .take_if(|(request_id, _)| *request_id == reply.request_id)
+        else {
+            return false;
+        };
+        let reply = match (reply.status, reply.error) {
+            (grid::DeliveryStatus::Delivered, None) => RenameReply::Applied,
+            (grid::DeliveryStatus::Rejected, Some(error)) => RenameReply::Rejected(error),
+            // A rejection without a code still means the name did not change.
+            (grid::DeliveryStatus::Rejected, None) => {
+                RenameReply::Rejected(grid::GridError::InvalidRequest)
+            }
+            _ => RenameReply::Uncertain,
+        };
+        self.state.rename_outcome = Some(RenameOutcome { attempt, reply });
+        true
     }
 }
 
@@ -373,11 +398,11 @@ fn reader(
                 }
             },
             grid::GridServerMessage::Reply(reply) => {
-                let resume_completed = {
+                let (resume_completed, rename_completed) = {
                     let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    s.finish_resume(&reply)
+                    (s.finish_resume(&reply), s.finish_rename(&reply))
                 };
-                if resume_completed {
+                if resume_completed || rename_completed {
                     wake(&shared);
                 }
                 if reply.status != grid::DeliveryStatus::Delivered {
@@ -400,7 +425,9 @@ fn reader(
                             break;
                         }
                     }
-                    {
+                    // The rename prompt shows its own answer inline; a second,
+                    // generic status-bar notice would only repeat it.
+                    if !rename_completed {
                         shared
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -507,6 +534,7 @@ impl Backend {
             wake_writer: outgoing.clone(),
             session_generation: 0,
             resume_requests: BTreeMap::new(),
+            rename_request: None,
         }));
         let worker_shared = shared.clone();
         let writer = outgoing.clone();
@@ -671,6 +699,19 @@ impl DesktopBackend for Backend {
                     .panes
                     .iter()
                     .any(|p| p.pane_id == target.pane_id && p.grid_epoch == target.grid_epoch)
+        };
+        let rename = match &action {
+            GuiAction::RenameTab { tab_id, name } => Some(RenameAttempt {
+                target: grid::RenameTarget::Window,
+                id: *tab_id,
+                name: name.clone(),
+            }),
+            GuiAction::RenameWorkspace { workspace_id, name } => Some(RenameAttempt {
+                target: grid::RenameTarget::Session,
+                id: *workspace_id,
+                name: name.clone(),
+            }),
+            _ => None,
         };
         let id = request_id(&mut s)?;
         let message = match action {
@@ -928,6 +969,12 @@ impl DesktopBackend for Backend {
         self.outgoing
             .try_send(message)
             .map_err(|_| "Desktop action queue unavailable".to_owned())?;
+        if let Some(attempt) = rename {
+            // Replies are correlated by request ID. Clearing the published answer
+            // here keeps an earlier attempt's answer from settling this one.
+            s.rename_request = Some((id, attempt));
+            s.state.rename_outcome = None;
+        }
         if let Some(key) = resume_key {
             s.state.pending_resumes.insert(key.clone());
             s.resume_requests.insert(id, key);
@@ -979,6 +1026,7 @@ mod tests {
             wake_writer: sender,
             session_generation: 0,
             resume_requests: BTreeMap::new(),
+            rename_request: None,
         }));
         (SessionsHandle { shared }, receiver)
     }
@@ -994,6 +1042,8 @@ mod tests {
                 activity_source: crate::desktop_sessions::ActivitySource::Unknown,
                 message_count: None,
                 resume_unavailable: None,
+                generic_title: false,
+                activity_at: None,
                 stale: false,
             },
         }
@@ -1133,34 +1183,39 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
+    /// One workspace with one tab (4) and its pane, so rename actions resolve.
+    fn rename_frame() -> grid::GridFrame {
+        let parser = vt100::Parser::new(1, 1, 0);
+        grid::GridFrame {
+            daemon_epoch: "rename-fixture".into(),
+            view_revision: 1,
+            viewport: grid::Viewport { cols: 1, rows: 1 },
+            workspaces: vec![grid::WorkspaceMeta {
+                workspace_id: 11,
+                name: "Workspace A".into(),
+            }],
+            tabs: vec![grid::TabMeta {
+                tab_id: 4,
+                workspace_id: 11,
+                title: "Tab A".into(),
+            }],
+            pane_metadata: Vec::new(),
+            active_workspace: Some(11),
+            active_tab: Some(4),
+            active_pane: Some(9),
+            focus: grid::FocusState::default(),
+            layouts: Vec::new(),
+            panes: vec![grid::pane_from_screen(9, 1, 1, 1, parser.screen()).unwrap()],
+        }
+    }
+
     #[test]
     fn rename_actions_map_to_stable_ids_validate_names_and_require_the_capability() {
         let (handle, receiver) = handle(Arc::new(AtomicUsize::new(0)));
-        let parser = vt100::Parser::new(1, 1, 0);
         {
             let mut s = handle.shared.lock().unwrap();
             s.state.connection = ConnectionState::Connected;
-            s.state.frame = Some(Arc::new(grid::GridFrame {
-                daemon_epoch: "rename-fixture".into(),
-                view_revision: 1,
-                viewport: grid::Viewport { cols: 1, rows: 1 },
-                workspaces: vec![grid::WorkspaceMeta {
-                    workspace_id: 11,
-                    name: "Workspace A".into(),
-                }],
-                tabs: vec![grid::TabMeta {
-                    tab_id: 4,
-                    workspace_id: 11,
-                    title: "Tab A".into(),
-                }],
-                pane_metadata: Vec::new(),
-                active_workspace: Some(11),
-                active_tab: Some(4),
-                active_pane: Some(9),
-                focus: grid::FocusState::default(),
-                layouts: Vec::new(),
-                panes: vec![grid::pane_from_screen(9, 1, 1, 1, parser.screen()).unwrap()],
-            }));
+            s.state.frame = Some(Arc::new(rename_frame()));
         }
         let mut backend = Backend {
             outgoing: handle.shared.lock().unwrap().wake_writer.clone(),
@@ -1281,5 +1336,163 @@ mod tests {
             receiver.try_recv().unwrap(),
             Message::Resume { .. }
         ));
+    }
+
+    #[test]
+    fn rename_answers_are_matched_by_request_id_and_only_the_latest_attempt_settles() {
+        let (handle, receiver) = handle(Arc::new(AtomicUsize::new(0)));
+        {
+            let mut s = handle.shared.lock().unwrap();
+            s.state.connection = ConnectionState::Connected;
+            s.capabilities.push("rename".into());
+            s.state.frame = Some(Arc::new(rename_frame()));
+        }
+        let mut backend = Backend {
+            outgoing: handle.shared.lock().unwrap().wake_writer.clone(),
+            shared: handle.shared.clone(),
+        };
+        let attempt = |name: &str| RenameAttempt {
+            target: grid::RenameTarget::Window,
+            id: 4,
+            name: name.into(),
+        };
+        let reply = |request_id, status, error| grid::GridReply {
+            request_id,
+            view_revision: 1,
+            workspace_id: Some(11),
+            pane_id: None,
+            status,
+            error,
+        };
+        let request_of = |receiver: &mpsc::Receiver<Message>| match receiver.try_recv().unwrap() {
+            Message::Action {
+                request_id,
+                action: GridAction::RenameTab { .. },
+                ..
+            } => request_id,
+            _ => panic!("expected a rename action"),
+        };
+        let rejected = grid::DeliveryStatus::Rejected;
+        let invalid = Some(grid::GridError::InvalidRequest);
+
+        backend
+            .send(GuiAction::RenameTab {
+                tab_id: 4,
+                name: "Taken".into(),
+            })
+            .unwrap();
+        let first = request_of(&receiver);
+        backend
+            .send(GuiAction::RenameTab {
+                tab_id: 4,
+                name: "Build".into(),
+            })
+            .unwrap();
+        let second = request_of(&receiver);
+
+        // The first attempt was superseded, so its answer cannot settle the second.
+        assert!(
+            !handle
+                .shared
+                .lock()
+                .unwrap()
+                .finish_rename(&reply(first, rejected, invalid))
+        );
+        assert!(handle.shared.lock().unwrap().state.rename_outcome.is_none());
+
+        // The latest attempt's answer is published once, against that attempt.
+        assert!(
+            handle
+                .shared
+                .lock()
+                .unwrap()
+                .finish_rename(&reply(second, rejected, invalid))
+        );
+        assert!(!handle.shared.lock().unwrap().finish_rename(&reply(
+            second,
+            grid::DeliveryStatus::Delivered,
+            None
+        )));
+        wake(&handle.shared);
+        let state = backend.poll().unwrap();
+        assert_eq!(
+            state.rename_outcome,
+            Some(RenameOutcome {
+                attempt: attempt("Build"),
+                reply: RenameReply::Rejected(grid::GridError::InvalidRequest),
+            })
+        );
+
+        // Sending again clears the published answer before the new one arrives.
+        backend
+            .send(GuiAction::RenameTab {
+                tab_id: 4,
+                name: "Build".into(),
+            })
+            .unwrap();
+        assert!(handle.shared.lock().unwrap().state.rename_outcome.is_none());
+        let third = request_of(&receiver);
+        assert!(handle.shared.lock().unwrap().finish_rename(&reply(
+            third,
+            grid::DeliveryStatus::Delivered,
+            None
+        )));
+        assert_eq!(
+            handle.shared.lock().unwrap().state.rename_outcome,
+            Some(RenameOutcome {
+                attempt: attempt("Build"),
+                reply: RenameReply::Applied,
+            })
+        );
+
+        // An ambiguous delivery is reported as uncertain, never as applied.
+        backend
+            .send(GuiAction::RenameTab {
+                tab_id: 4,
+                name: "Maybe".into(),
+            })
+            .unwrap();
+        let fourth = request_of(&receiver);
+        assert!(handle.shared.lock().unwrap().finish_rename(&reply(
+            fourth,
+            grid::DeliveryStatus::DeliveryUncertain,
+            None
+        )));
+        assert_eq!(
+            handle
+                .shared
+                .lock()
+                .unwrap()
+                .state
+                .rename_outcome
+                .as_ref()
+                .map(|outcome| outcome.reply.clone()),
+            Some(RenameReply::Uncertain)
+        );
+
+        // A rejection without an error code is still a rejection, not uncertain.
+        backend
+            .send(GuiAction::RenameTab {
+                tab_id: 4,
+                name: "Nope".into(),
+            })
+            .unwrap();
+        let fifth = request_of(&receiver);
+        assert!(handle.shared.lock().unwrap().finish_rename(&reply(
+            fifth,
+            grid::DeliveryStatus::Rejected,
+            None
+        )));
+        assert_eq!(
+            handle
+                .shared
+                .lock()
+                .unwrap()
+                .state
+                .rename_outcome
+                .as_ref()
+                .map(|outcome| outcome.reply.clone()),
+            Some(RenameReply::Rejected(grid::GridError::InvalidRequest))
+        );
     }
 }

@@ -2,6 +2,8 @@
 pub mod discovery;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+#[cfg(test)]
+mod tests;
 mod title;
 
 use serde_json::Value;
@@ -12,8 +14,9 @@ use std::{
     path::{Path, PathBuf},
     time::SystemTime,
 };
+use title::prompt_candidate;
 
-pub use title::{GENERIC_TITLE, safe_title};
+pub use title::{GENERIC_TITLE, GENERIC_TITLE_EN, GENERIC_TITLE_ZH, safe_title};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Agent {
@@ -83,6 +86,13 @@ pub struct Entry {
     activity_epoch_ms: Option<i64>,
     id: String,
     source: Option<SourceStamp>,
+}
+
+impl Entry {
+    /// Last record timestamp (or store `time_updated`) as UTC Unix epoch milliseconds.
+    pub fn activity_epoch_ms(&self) -> Option<i64> {
+        self.activity_epoch_ms
+    }
 }
 
 #[derive(Clone)]
@@ -545,10 +555,12 @@ pub fn index_jsonl(
     parsed
 }
 
+/// The first real prompt text in a message: harness metadata blocks are skipped,
+/// and a mixed array yields its first non-metadata text block.
 fn text_content(content: Option<&Value>, kind: &str) -> Option<String> {
     let content = content?;
     if let Some(text) = content.as_str() {
-        return Some(text.to_owned());
+        return prompt_candidate(text);
     }
     let blocks = content.as_array()?;
     if blocks.is_empty()
@@ -558,7 +570,9 @@ fn text_content(content: Option<&Value>, kind: &str) -> Option<String> {
     {
         return None;
     }
-    blocks.first()?.get("text")?.as_str().map(str::to_owned)
+    blocks
+        .iter()
+        .find_map(|b| prompt_candidate(b.get("text")?.as_str()?))
 }
 
 /// Caller supplies evidence from trusted executable resolution and source revalidation.
@@ -671,7 +685,9 @@ pub fn sort_entries(entries: &mut [Entry]) {
     });
 }
 
-// Unsupported timezone or malformed timestamp is unknown rather than guessed.
+/// RFC 3339 instant as UTC epoch milliseconds. Accepts `Z` or a `±HH:MM` offset and
+/// optional fractional seconds (digits beyond milliseconds are truncated). A missing
+/// offset, malformed field or impossible date is unknown rather than guessed.
 fn utc_millis(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() < 20
@@ -680,28 +696,21 @@ fn utc_millis(s: &str) -> Option<i64> {
         || b[10] != b'T'
         || b[13] != b':'
         || b[16] != b':'
-        || *b.last()? != b'Z'
     {
         return None;
     }
-    let n = |range: std::ops::Range<usize>| -> Option<i64> {
-        let bytes = b.get(range)?;
-        if !bytes.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        std::str::from_utf8(bytes).ok()?.parse().ok()
-    };
+    let n = |range: std::ops::Range<usize>| b.get(range).and_then(decimal);
     let year = n(0..4)?;
     let month = n(5..7)?;
     let day = n(8..10)?;
     let hour = n(11..13)?;
     let minute = n(14..16)?;
     let second = n(17..19)?;
-    if !(1..=12).contains(&month) || day < 1 || hour > 23 || minute > 59 || second > 59 {
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = [
+    let month_days = [
         31,
         if leap { 29 } else { 28 },
         31,
@@ -715,31 +724,56 @@ fn utc_millis(s: &str) -> Option<i64> {
         30,
         31,
     ];
-    if day > days[(month - 1) as usize] {
+    if !(1..=month_days[(month - 1) as usize]).contains(&day) {
         return None;
     }
-    let fraction = if b.len() == 20 {
-        0
-    } else {
-        if b.get(19) != Some(&b'.') || b.len() > 24 {
+    let mut pos = 19;
+    let mut millis = 0;
+    if b.get(pos) == Some(&b'.') {
+        let start = pos + 1;
+        pos = start;
+        while b.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+        let digits = &b[start..pos];
+        if digits.is_empty() {
             return None;
         }
-        let digits = &b[20..b.len() - 1];
-        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-            return None;
+        let kept = digits.len().min(3);
+        millis = decimal(&digits[..kept])? * 10_i64.pow((3 - kept) as u32);
+    }
+    let offset_minutes = match &b[pos..] {
+        [b'Z'] => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let hours = decimal(&[*h1, *h2])?;
+            let minutes = decimal(&[*m1, *m2])?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let total = hours * 60 + minutes;
+            if *sign == b'-' { -total } else { total }
         }
-        let value: i64 = std::str::from_utf8(digits).ok()?.parse().ok()?;
-        value * 10_i64.pow((3 - digits.len()) as u32)
+        _ => return None,
     };
-    let y = year - if month <= 2 { 1 } else { 0 };
+    let days = days_from_civil(year, month, day);
+    let local_ms = (days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000 + millis;
+    Some(local_ms - offset_minutes * 60_000)
+}
+
+fn decimal(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+/// Days since 1970-01-01 in the proleptic Gregorian calendar (H. Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
-    let mp = month + if month > 2 { -3 } else { 9 };
+    let mp = (month + 9) % 12;
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(
-        (((era * 146097 + doe - 719468) * 24 + hour) * 60 + minute) * 60_000
-            + second * 1000
-            + fraction,
-    )
+    era * 146_097 + doe - 719_468
 }

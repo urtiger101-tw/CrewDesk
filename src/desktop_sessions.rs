@@ -206,11 +206,16 @@ pub struct SessionRow {
     pub agent: String,
     pub project: String,
     pub activity: String,
+    /// UTC Unix epoch milliseconds of `activity`; `None` when the timestamp is unknown.
+    pub activity_at: Option<i64>,
     pub activity_source: ActivitySource,
     pub message_count: Option<u64>,
     /// A candidate is revalidated at activation; this is not agent readiness.
     pub resume_unavailable: Option<SafeReason>,
     pub stale: bool,
+    /// `title` is the bilingual generic fallback (or the privacy placeholder); show
+    /// the localized generic label instead.
+    pub generic_title: bool,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActivitySource {
@@ -339,6 +344,7 @@ impl SessionService {
                 SessionRow {
                     stale: self.seen.get(&id) != Some(&self.generation),
                     id,
+                    generic_title: privacy || entry.title == core::GENERIC_TITLE,
                     title: if privacy {
                         core::GENERIC_TITLE.into()
                     } else {
@@ -358,6 +364,7 @@ impl SessionService {
                         )
                     },
                     activity: entry.activity.clone().unwrap_or_default(),
+                    activity_at: entry.activity_epoch_ms(),
                     activity_source: if entry.activity.is_none() {
                         ActivitySource::Unknown
                     } else if entry.agent == Agent::OpenCode {
@@ -726,6 +733,65 @@ pub fn prepare_default(key: &str) -> Result<NativeResumePlan, SafeReason> {
         }
     }
     Err(SafeReason::Stale)
+}
+
+const MINUTE_MS: i64 = 60_000;
+const HOUR_MS: i64 = 60 * MINUTE_MS;
+const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// Short relative label for an activity instant. Minutes and hours use elapsed time.
+/// Day-level labels and the older calendar date use UTC day boundaries, because this
+/// pure function has no local timezone. Future instants read as "just now".
+pub fn relative_activity(at_ms: i64, now_ms: i64, zh: bool) -> String {
+    let elapsed = now_ms.saturating_sub(at_ms);
+    if elapsed < MINUTE_MS {
+        return String::from(if zh { "剛剛" } else { "just now" });
+    }
+    if elapsed < HOUR_MS {
+        let minutes = elapsed / MINUTE_MS;
+        return if zh {
+            format!("{minutes} 分鐘前")
+        } else {
+            format!("{minutes} min ago")
+        };
+    }
+    if elapsed < DAY_MS {
+        let hours = elapsed / HOUR_MS;
+        return if zh {
+            format!("{hours} 小時前")
+        } else {
+            format!("{hours} h ago")
+        };
+    }
+    let days = now_ms.div_euclid(DAY_MS) - at_ms.div_euclid(DAY_MS);
+    match days {
+        1 => String::from(if zh { "昨天" } else { "yesterday" }),
+        2..=6 => {
+            if zh {
+                format!("{days} 天前")
+            } else {
+                format!("{days} days ago")
+            }
+        }
+        _ => {
+            let (year, month, day) = civil_from_days(at_ms.div_euclid(DAY_MS));
+            format!("{year:04}-{month:02}-{day:02}")
+        }
+    }
+}
+
+/// Inverse of days-from-civil (H. Hinnant's algorithm): days since 1970-01-01 to (year, month, day).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
 }
 
 fn agent_label(agent: Agent) -> &'static str {
@@ -1666,6 +1732,133 @@ mod tests {
         assert_eq!(
             service.prepare_resume(&"0".repeat(64), &clock, &Stop).err(),
             Some(SafeReason::Stale)
+        );
+    }
+
+    #[test]
+    fn relative_activity_boundaries_read_in_both_languages() {
+        // 1970-01-11 12:00 UTC, so every day-level case below stays on a known date.
+        let now = 10 * DAY_MS + 12 * HOUR_MS;
+        let cases = [
+            (now, "just now", "剛剛"),
+            (now - (MINUTE_MS - 1), "just now", "剛剛"),
+            (now - MINUTE_MS, "1 min ago", "1 分鐘前"),
+            (now - (HOUR_MS - 1), "59 min ago", "59 分鐘前"),
+            (now - HOUR_MS, "1 h ago", "1 小時前"),
+            (now - (DAY_MS - 1), "23 h ago", "23 小時前"),
+            (now - DAY_MS, "yesterday", "昨天"),
+            (now - 2 * DAY_MS, "2 days ago", "2 天前"),
+            (now - 6 * DAY_MS, "6 days ago", "6 天前"),
+            (now - 7 * DAY_MS, "1970-01-04", "1970-01-04"),
+            (now + HOUR_MS, "just now", "剛剛"),
+            (now + 30 * DAY_MS, "just now", "剛剛"),
+        ];
+        for (at, english, chinese) in cases {
+            assert_eq!(relative_activity(at, now, false), english, "at={at}");
+            assert_eq!(relative_activity(at, now, true), chinese, "at={at}");
+        }
+    }
+
+    #[test]
+    fn relative_activity_calendar_dates_cover_epoch_leap_day_and_negative_days() {
+        // Reference instants checked against `date -u`.
+        let cases = [
+            (0, 7 * DAY_MS, "1970-01-01"),
+            (-DAY_MS, 6 * DAY_MS, "1969-12-31"),
+            (
+                1_709_208_000_000,
+                1_709_208_000_000 + 30 * DAY_MS,
+                "2024-02-29",
+            ),
+            (
+                1_793_750_543_781,
+                1_793_750_543_781 + 7 * DAY_MS,
+                "2026-11-04",
+            ),
+        ];
+        for (at, now, date) in cases {
+            assert_eq!(relative_activity(at, now, false), date, "at={at}");
+            assert_eq!(relative_activity(at, now, true), date, "at={at}");
+        }
+    }
+
+    fn claude_file(
+        store: &Path,
+        id: &str,
+        cwd: &Path,
+        timestamp: &str,
+        content: serde_json::Value,
+    ) {
+        let row = serde_json::json!({
+            "type": "user", "sessionId": id, "cwd": cwd, "timestamp": timestamp,
+            "message": {"role": "user", "content": content},
+        });
+        fs::write(store.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
+    }
+
+    #[test]
+    fn snapshot_flags_generic_titles_and_carries_activity_instants() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        let real_id = "00000000-0000-4000-8000-000000000031";
+        let meta_id = "00000000-0000-4000-8000-000000000032";
+        let odd_id = "00000000-0000-4000-8000-000000000033";
+        claude_file(
+            &store,
+            real_id,
+            &cwd,
+            "2026-01-01T08:00:00+08:00",
+            serde_json::json!("Port the lexer"),
+        );
+        claude_file(
+            &store,
+            meta_id,
+            &cwd,
+            "2026-01-01T00:00:00Z",
+            serde_json::json!("<command-name>/clear</command-name>"),
+        );
+        claude_file(
+            &store,
+            odd_id,
+            &cwd,
+            "2026-02-30T00:00:00Z",
+            serde_json::json!("Odd date prompt"),
+        );
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store)], &f);
+        let snapshot = finish(&mut service, &clock);
+        assert_eq!(snapshot.rows.len(), 3);
+
+        let real = snapshot
+            .rows
+            .iter()
+            .find(|r| r.title == "Port the lexer")
+            .unwrap();
+        assert!(!real.generic_title);
+        assert_eq!(real.activity, "2026-01-01T08:00:00+08:00");
+        assert_eq!(real.activity_at, Some(1_767_225_600_000));
+
+        let generic: Vec<_> = snapshot.rows.iter().filter(|r| r.generic_title).collect();
+        assert_eq!(generic.len(), 1);
+        assert_eq!(generic[0].title, core::GENERIC_TITLE);
+        assert_eq!(generic[0].activity_at, Some(1_767_225_600_000));
+
+        let odd = snapshot
+            .rows
+            .iter()
+            .find(|r| r.title == "Odd date prompt")
+            .unwrap();
+        assert_eq!(odd.activity.as_str(), "2026-02-30T00:00:00Z");
+        assert_eq!(odd.activity_at, None);
+
+        let private = service.snapshot(true);
+        assert_eq!(private.rows.len(), 3);
+        assert!(
+            private
+                .rows
+                .iter()
+                .all(|r| r.generic_title && r.title == core::GENERIC_TITLE)
         );
     }
 }
