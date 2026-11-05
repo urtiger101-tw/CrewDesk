@@ -8,45 +8,236 @@ use unicode_width::UnicodeWidthStr;
 
 const DEFAULT_SETTLE_MS: u64 = 2000;
 const MAX_SETTLE_MS: u64 = 10_000;
-const OBSERVE_MS: u64 = 1000;
+const OBSERVE_MS: u64 = 2000;
+/// Rows above the cursor searched for the composer marker of a soft-wrapped paste.
+const MAX_WRAP_ROWS: u16 = 40;
+/// Leading characters of the pasted text that must be echoed after the marker.
+const ECHO_PREFIX_CHARS: usize = 8;
+const COMPOSER_MARKERS: [char; 2] = ['›', '❯'];
+const BOX_BORDERS: [char; 3] = ['│', '┃', '║'];
+const PASTE_PLACEHOLDER: &str = "[Pasted";
+const KNOWN_COMPOSER_HINTS: [&str; 2] = [
+    "Ask Codex to do anything",
+    "Find and fix a bug in @filename",
+];
 
 #[derive(Debug)]
 struct Composer {
-    row: u16,
-    marker: char,
+    /// Display column of the first cell after `marker` and its following space.
+    input_col: u16,
+    /// Full reassembled text or a newly observed placeholder agrees with the
+    /// cursor. Legacy display-only recognition leaves this false.
+    exact: bool,
 }
 
-/// Only exact, single-row Codex/Claude-style composers with the cursor after the pasted text.
+/// A composer row: optional box border and padding, a marker, one space, then content.
+/// Returns the display column where input starts and the content after the marker.
+fn parse_composer_row(line: &str) -> Option<(u16, &str)> {
+    let start = line.trim_start_matches(|c: char| c == ' ' || BOX_BORDERS.contains(&c));
+    let marker = start.chars().next()?;
+    if !COMPOSER_MARKERS.contains(&marker) {
+        return None;
+    }
+    let after = &start[marker.len_utf8()..];
+    let content = after.strip_prefix(' ').unwrap_or(after);
+    let prefix_width = UnicodeWidthStr::width(&line[..line.len() - start.len()]);
+    let marker_width = UnicodeWidthStr::width(&start[..marker.len_utf8()]);
+    let input_col = prefix_width + marker_width + 1;
+    let content = content.trim_end_matches(|c: char| c == ' ' || BOX_BORDERS.contains(&c));
+    Some((u16::try_from(input_col).ok()?, content))
+}
+
+fn echo_prefix(text: &str) -> String {
+    text.trim_start()
+        .chars()
+        .take_while(|c| *c != '\n')
+        .take(ECHO_PREFIX_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+/// Codex/Claude/Sigma-style composers holding the pasted text before Enter. The text may be
+/// soft-wrapped below the marker row, framed by a box border, or collapsed to a paste
+/// placeholder; the cursor must sit after the input start, on or below the marker row.
 /// This is a display heuristic; it cannot prove that an agent accepted or executed anything.
 fn composer_before(screen: &str, cursor: (u16, u16), text: &str) -> Option<Composer> {
-    if text.trim().is_empty() || text.chars().any(char::is_control) {
+    if text.trim().is_empty()
+        || text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
         return None;
     }
-    let line = screen.lines().nth(cursor.0 as usize)?.trim_end();
-    let marker = line.chars().next()?;
-    if !matches!(marker, '›' | '❯') || line != format!("{marker} {text}") {
+    let prefix = echo_prefix(text);
+    let rows: Vec<&str> = screen.lines().collect();
+    let lowest = cursor.0.saturating_sub(MAX_WRAP_ROWS);
+    for row in (lowest..=cursor.0).rev() {
+        let Some((input_col, content)) = rows
+            .get(usize::from(row))
+            .and_then(|l| parse_composer_row(l))
+        else {
+            continue;
+        };
+        let echoed = !prefix.is_empty() && content.starts_with(prefix.as_str());
+        if !echoed && !content.starts_with(PASTE_PLACEHOLDER) {
+            return None;
+        }
+        if row == cursor.0 && cursor.1 <= input_col {
+            return None;
+        }
+        return Some(Composer {
+            input_col,
+            exact: row == cursor.0
+                && content == text
+                && usize::from(cursor.1) == usize::from(input_col) + text.width(),
+        });
+    }
+    None
+}
+
+/// Strip display indentation/borders while retaining the content's cell origin.
+fn continuation_content(line: &str) -> Option<(u16, &str)> {
+    let start = line.trim_start_matches(|c: char| c == ' ' || BOX_BORDERS.contains(&c));
+    let col = u16::try_from(line[..line.len() - start.len()].width()).ok()?;
+    Some((
+        col,
+        start.trim_end_matches(|c: char| c == ' ' || BOX_BORDERS.contains(&c)),
+    ))
+}
+
+fn composer_had_placeholder(screen: &str, cursor: (u16, u16)) -> bool {
+    screen
+        .lines()
+        .take(usize::from(cursor.0) + 1)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .take(usize::from(MAX_WRAP_ROWS) + 1)
+        .find_map(parse_composer_row)
+        .is_some_and(|(_, content)| content.contains(PASTE_PLACEHOLDER))
+}
+
+/// A single collapsed-paste token, with no adjacent text or second token.
+fn single_paste_placeholder(content: &str) -> bool {
+    content
+        .strip_prefix("[Pasted ")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains(['[', ']']))
+}
+
+/// Authorize Enter from complete visible input, never just the short echo prefix.
+fn composer_for_enter(
+    screen: &str,
+    cursor: (u16, u16),
+    text: &str,
+    had_placeholder: bool,
+) -> Option<Composer> {
+    if text.trim().is_empty()
+        || text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
         return None;
     }
-    if usize::from(cursor.1) != UnicodeWidthStr::width(line) {
+    let rows: Vec<&str> = screen.lines().collect();
+    let cursor_row = usize::from(cursor.0);
+    let current = *rows.get(cursor_row)?;
+    let (marker_row, (input_col, first)) = (cursor.0.saturating_sub(MAX_WRAP_ROWS)..=cursor.0)
+        .rev()
+        .find_map(|row| {
+            parse_composer_row(rows[usize::from(row)]).map(|content| (usize::from(row), content))
+        })?;
+    let (last_col, last) = if marker_row == cursor_row {
+        (input_col, first)
+    } else {
+        continuation_content(current)?
+    };
+    if usize::from(cursor.1) != usize::from(last_col) + last.width() {
         return None;
     }
-    Some(Composer {
-        row: cursor.0,
-        marker,
+    if single_paste_placeholder(first) {
+        return (!had_placeholder && marker_row == cursor_row).then_some(Composer {
+            input_col,
+            exact: true,
+        });
+    }
+    if marker_row == cursor_row {
+        return (first == text).then_some(Composer {
+            input_col,
+            exact: true,
+        });
+    }
+    let mut displayed = vec![first];
+    for row in &rows[marker_row + 1..=cursor_row] {
+        displayed.push(continuation_content(row)?.1);
+    }
+    rows_spell_text(&displayed, text).then_some(Composer {
+        input_col,
+        exact: true,
     })
 }
 
-fn composer_cleared(screen: &str, cursor: (u16, u16), before: &Composer) -> bool {
-    if cursor.0 != before.row {
-        return false;
+/// Each row must match verbatim and in order. Whitespace may be skipped only between rows,
+/// where wrapping can drop it, so `rm` + `-rf` never matches the different text `rm -r f`.
+fn rows_spell_text(rows: &[&str], text: &str) -> bool {
+    let mut rest = text.trim_start();
+    for row in rows {
+        let Some(after) = rest.strip_prefix(row) else {
+            return false;
+        };
+        rest = after.trim_start();
     }
-    let Some(line) = screen.lines().nth(before.row as usize) else {
+    rest.is_empty()
+}
+
+/// After Enter the cursor rests at the input start of an empty composer. The composer may have
+/// moved rows and may show a placeholder hint after the cursor, but never the pasted prefix.
+fn composer_cleared(screen: &str, cursor: (u16, u16), before: &Composer, text: &str) -> bool {
+    let Some(line) = screen.lines().nth(usize::from(cursor.0)) else {
         return false;
     };
-    let line = line.trim_end();
-    let empty = line == before.marker.to_string()
-        || (before.marker == '›' && line == "› Ask Codex to do anything");
-    empty && cursor.1 == 2
+    let Some((input_col, content)) = parse_composer_row(line) else {
+        return false;
+    };
+    let prefix = echo_prefix(text);
+    input_col == before.input_col
+        && cursor.1 == input_col
+        && !content.starts_with(PASTE_PLACEHOLDER)
+        && (prefix.is_empty() || !content.starts_with(prefix.as_str()))
+        && (content.is_empty() || KNOWN_COMPOSER_HINTS.contains(&content))
+}
+
+/// A right border can also be draft text. Confirm only a visibly empty,
+/// unboxed row; boxed/placeholder composers remain unconfirmed.
+fn empty_composer_row(line: &str) -> bool {
+    let mut chars = line.trim_matches(' ').chars();
+    chars
+        .next()
+        .is_some_and(|marker| COMPOSER_MARKERS.contains(&marker))
+        && chars.all(|c| c == ' ')
+}
+
+/// Known Codex hint literals are separate from an empty row; unknown hints do
+/// not confirm delivery, and boxed borders cannot be mistaken for empty input.
+fn known_hint_composer_row(line: &str, cursor_col: u16) -> bool {
+    let start = line.trim_start_matches(' ');
+    if !start
+        .chars()
+        .next()
+        .is_some_and(|marker| COMPOSER_MARKERS.contains(&marker))
+    {
+        return false;
+    }
+    parse_composer_row(line).is_some_and(|(col, _)| {
+        let content = start
+            .chars()
+            .next()
+            .and_then(|marker| start[marker.len_utf8()..].strip_prefix(' '));
+        cursor_col == col
+            && content
+                .is_some_and(|value| KNOWN_COMPOSER_HINTS.contains(&value.trim_end_matches(' ')))
+    })
 }
 
 fn capture(st: &mut State, pane: usize) -> Result<(String, (u16, u16)), ApiError> {
@@ -71,13 +262,25 @@ pub(super) fn submit_checked(
     if settle_ms > MAX_SETTLE_MS {
         return Err(ApiError::invalid("settle_ms must be in 0..=10000"));
     }
-    let (agent_instance, paste) = {
+    let (agent_instance, detected_agent, had_placeholder, paste) = {
         let mut st = lock(shared);
         ensure_pane(&st, pane)?;
+        if text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+            || (!st.panes[&pane].parser.screen().bracketed_paste() && text.contains(['\n', '\t']))
+        {
+            return Err(ApiError::invalid(
+                "submit requires plain text; multiline/tab input requires bracketed paste",
+            ));
+        }
         let instance = st.panes[&pane].agent.as_ref().map(|a| a.instance);
+        let detected = st.panes[&pane].detected_agent.clone();
+        let (screen, cursor) = capture(&mut st, pane)?;
+        let had_placeholder = composer_had_placeholder(&screen, cursor);
         let receipt = st.paste_checked(pane, text);
         st.mark_dirty();
-        (instance, receipt)
+        (instance, detected, had_placeholder, receipt)
     };
     if paste
         .and_then(|receipt| receipt.wait_timeout(Duration::from_secs(2)))
@@ -91,12 +294,33 @@ pub(super) fn submit_checked(
         let Some(p) = st.panes.get(&pane) else {
             return result("unconfirmed", "pasted", "pane_closed_before_enter");
         };
-        if agent_instance.is_some() && p.agent.as_ref().map(|a| a.instance) != agent_instance {
+        if p.agent.as_ref().map(|a| a.instance) != agent_instance
+            || p.detected_agent != detected_agent
+        {
             return result("unconfirmed", "pasted", "agent_changed_before_enter");
         }
-        let before = capture(&mut st, pane)
-            .ok()
-            .and_then(|(screen, cursor)| composer_before(&screen, cursor, text));
+        let (before, composer_row) = match capture(&mut st, pane) {
+            Ok((screen, cursor)) => (
+                composer_for_enter(&screen, cursor, text, had_placeholder),
+                composer_before(&screen, cursor, text).is_some()
+                    || screen
+                        .lines()
+                        .nth(usize::from(cursor.0))
+                        .and_then(parse_composer_row)
+                        .is_some(),
+            ),
+            Err(_) => return result("unconfirmed", "pasted", "target_screen_unavailable"),
+        };
+        let p = &st.panes[&pane];
+        if (composer_row
+            || before.is_some()
+            || p.parser.screen().bracketed_paste()
+            || agent_instance.is_some()
+            || detected_agent.is_some())
+            && !before.as_ref().is_some_and(|composer| composer.exact)
+        {
+            return result("unconfirmed", "pasted", "composer_target_not_confirmed");
+        }
         let receipt = st.write_pane_checked(pane, b"\r");
         st.mark_dirty();
         (before, receipt)
@@ -107,7 +331,7 @@ pub(super) fn submit_checked(
     {
         return result("unconfirmed", "enter_attempted", "enter_write_failed");
     }
-    let Some(before) = before else {
+    let Some(before) = before.filter(|composer| composer.exact) else {
         return result(
             "unconfirmed",
             "enter_attempted",
@@ -121,7 +345,9 @@ pub(super) fn submit_checked(
             let Some(p) = st.panes.get(&pane) else {
                 return result("unconfirmed", "enter_attempted", "pane_closed_after_enter");
             };
-            if agent_instance.is_some() && p.agent.as_ref().map(|a| a.instance) != agent_instance {
+            if p.agent.as_ref().map(|a| a.instance) != agent_instance
+                || p.detected_agent != detected_agent
+            {
                 return result(
                     "unconfirmed",
                     "enter_attempted",
@@ -129,7 +355,13 @@ pub(super) fn submit_checked(
                 );
             }
             if let Ok((screen, cursor)) = capture(&mut st, pane)
-                && composer_cleared(&screen, cursor, &before)
+                && composer_cleared(&screen, cursor, &before, text)
+                && screen
+                    .lines()
+                    .nth(usize::from(cursor.0))
+                    .is_some_and(|line| {
+                        empty_composer_row(line) || known_hint_composer_row(line, cursor.1)
+                    })
             {
                 return result(
                     "submitted",
@@ -155,21 +387,334 @@ mod tests {
     use super::*;
 
     #[test]
-    fn composer_clear_requires_exact_pre_and_post_cursor_row() {
+    fn fix1_submit_wrapped_mock_sends_one_enter_and_observes_known_hint() {
+        let (mut state, _, _) = crate::server::mock_pane_state();
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pane = state.panes.get_mut(&9).unwrap();
+        pane.parser.process("\x1b[?2004h\x1b[2J\x1b[H› ".as_bytes());
+        pane.writer = crate::server::input_writer::QueuedWriter::new(Box::new(RecordingWriter {
+            inner: Box::new(std::io::sink()),
+            bytes: bytes.clone(),
+        }))
+        .unwrap();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+        let text = format!("{}complete!", "handoff ".repeat(34));
+        let paste = format!("\x1b[200~{text}\x1b[201~");
+        let worker_shared = shared.clone();
+        let prompt = text.clone();
+        let worker = std::thread::spawn(move || {
+            submit_checked(&worker_shared, 9, &prompt, Some(500)).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while bytes.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "paste not observed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let mut state = lock(&shared);
+            let parser = &mut state.panes.get_mut(&9).unwrap().parser;
+            parser.process(format!("\x1b[2J\x1b[H› {text}").as_bytes());
+            assert!(parser.screen().cursor_position().0 > 0, "prompt must wrap");
+        }
+        while bytes.lock().unwrap().len() == paste.len() {
+            assert!(Instant::now() < deadline, "Enter not observed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        lock(&shared)
+            .panes
+            .get_mut(&9)
+            .unwrap()
+            .parser
+            .process("\x1b[2J\x1b[H› Ask Codex to do anything\x1b[1;3H".as_bytes());
+        let Reply::Json(reply) = worker.join().unwrap() else {
+            panic!("expected JSON")
+        };
+        assert_eq!(reply["status"], "submitted", "{reply}");
+        assert_eq!(reply["stage"], "enter_attempted");
+        assert_eq!(*bytes.lock().unwrap(), format!("{paste}\r").as_bytes());
+    }
+
+    #[test]
+    fn fix1_submit_full_wrapped_multiline_and_boxed_input_authorizes_enter() {
+        for (screen, cursor, text) in [
+            (
+                "history\n› Read docs/design/concepts/\n  brief.md and do exactly\n  what it says\n",
+                (3, 14),
+                "Read docs/design/concepts/brief.md and do exactly what it says",
+            ),
+            ("❯ hello\n  next\n", (1, 6), "hello\nnext"),
+            (
+                "│ › Read docs/design │\n│   /concepts/brief.md │\n",
+                (1, 22),
+                "Read docs/design/concepts/brief.md",
+            ),
+            ("› fix 中文\n  then test\n", (1, 11), "fix 中文\nthen test"),
+            // A row boundary can hide a dropped space or split a word; the display
+            // cannot tell these apart, and both are consistent with the pasted text.
+            ("› rm -r\n  f\n", (1, 3), "rm -r f"),
+            ("› rm -r\n  f\n", (1, 3), "rm -rf"),
+        ] {
+            assert!(
+                composer_for_enter(screen, cursor, text, false).is_some_and(|c| c.exact),
+                "{screen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fix1_submit_reassembled_mismatch_and_wrong_cursor_stay_refused() {
+        for (screen, cursor, text) in [
+            ("› rm -rf\n", (0, 8), "rm -r f"),
+            // Same characters once whitespace is ignored, but a different command.
+            ("› rm\n  -rf\n", (1, 5), "rm -r f"),
+            ("› hellonext\n", (0, 11), "hello\nnext"),
+            ("› 12345678other\n", (0, 15), "12345678wanted"),
+            (
+                "› hello\npermission: press Enter to approve\n",
+                (1, 34),
+                "hello",
+            ),
+            ("› hello\n  different\n", (1, 11), "hello\nnext"),
+            ("› hello\n  next\n", (1, 5), "hello\nnext"),
+            ("› hello\n  next\n", (1, 7), "hello\nnext"),
+            ("› hello\n❯ approve\n", (1, 9), "hello\napprove"),
+            ("› different draft\n", (0, 17), "wanted draft"),
+        ] {
+            assert!(
+                composer_for_enter(screen, cursor, text, false).is_none(),
+                "{screen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fix1_submit_placeholder_requires_pre_paste_transition_and_end_cursor() {
+        let placeholder = "› [Pasted Content 1520 chars]\n";
+        let end = 2 + "[Pasted Content 1520 chars]".width() as u16;
+        assert!(!composer_had_placeholder("history\n› \n", (1, 2)));
+        assert!(composer_had_placeholder(placeholder, (0, end)));
+        assert!(composer_for_enter(placeholder, (0, end), "a long prompt", false).is_some());
+        assert!(composer_for_enter(placeholder, (0, end), "a long prompt", true).is_none());
+        assert!(composer_for_enter(placeholder, (0, end - 1), "a long prompt", false).is_none());
+        for content in [
+            "[Pasted text #1] [Pasted text #2]",
+            "prefix [Pasted text #1]",
+            "[Pasted text #1] trailing",
+        ] {
+            let screen = format!("› {content}\n");
+            assert!(
+                composer_for_enter(
+                    &screen,
+                    (0, 2 + content.width() as u16),
+                    "a long prompt",
+                    false
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn fix1_submit_known_unboxed_hint_is_distinct_from_empty_input() {
+        let before = composer_for_enter("› hello\n", (0, 7), "hello", false).unwrap();
+        for hint in KNOWN_COMPOSER_HINTS {
+            let line = format!("› {hint}");
+            assert!(!empty_composer_row(&line));
+            assert!(known_hint_composer_row(&line, 2));
+            assert!(composer_cleared(
+                &format!("{line}\n"),
+                (0, 2),
+                &before,
+                "hello"
+            ));
+            assert!(!known_hint_composer_row(&line, 3));
+            assert!(!known_hint_composer_row(&format!("│ {line} │"), 4));
+        }
+        assert!(!known_hint_composer_row("› An unknown rotating hint", 2));
+        assert!(!known_hint_composer_row("› │", 2));
+    }
+
+    #[test]
+    fn guarded_submit_rejects_unbracketed_linebreaks_before_paste() {
+        use std::sync::atomic::Ordering;
+        let (state, bytes, _) = crate::server::mock_pane_state();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+        for text in [
+            "first\nsecond",
+            "first\rsecond",
+            "first\tsecond",
+            "hello\x07",
+        ] {
+            assert!(submit_checked(&shared, 9, text, Some(0)).is_err());
+            assert_eq!(bytes.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn guarded_submit_rejects_ambiguous_composer_without_enter() {
+        use std::sync::atomic::Ordering;
+        let (mut state, bytes, _) = crate::server::mock_pane_state();
+        state
+            .panes
+            .get_mut(&9)
+            .unwrap()
+            .parser
+            .process(b"\x1b[?2004h\x1b[2J\x1b[H\xe2\x80\xba 12345678other");
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+        let Reply::Json(reply) = submit_checked(&shared, 9, "12345678wanted", Some(0)).unwrap()
+        else {
+            panic!("expected JSON")
+        };
+        assert_eq!(reply["status"], "unconfirmed");
+        assert_eq!(reply["stage"], "pasted");
+        assert_eq!(reply["evidence"], "composer_target_not_confirmed");
+        assert_eq!(
+            bytes.load(Ordering::SeqCst),
+            b"\x1b[200~12345678wanted\x1b[201~".len()
+        );
+    }
+
+    #[test]
+    fn guarded_submit_cancels_enter_when_unreported_target_gains_an_agent() {
+        use std::sync::atomic::Ordering;
+        let (state, bytes, _) = crate::server::mock_pane_state();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+        let worker_shared = shared.clone();
+        let worker = std::thread::spawn(move || {
+            submit_checked(&worker_shared, 9, "hello", Some(300)).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while bytes.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        lock(&shared).panes.get_mut(&9).unwrap().agent = Some(crate::api::AgentInfo {
+            instance: 2,
+            source: "test".into(),
+            agent: "codex".into(),
+            state: crate::api::Status::Working,
+            message: None,
+            seq: None,
+            name: None,
+            resume: vec![],
+        });
+        let Reply::Json(reply) = worker.join().unwrap() else {
+            panic!("expected JSON")
+        };
+        assert_eq!(reply["evidence"], "agent_changed_before_enter");
+        assert_eq!(reply["stage"], "pasted");
+        assert_eq!(bytes.load(Ordering::SeqCst), b"hello".len());
+    }
+
+    #[test]
+    fn submit_evidence_rejects_different_drafts_and_unrelated_prompt_rows() {
+        assert!(empty_composer_row("› "));
+        assert!(!empty_composer_row("› │"));
+        assert!(!empty_composer_row("│ › │"));
+        assert!(!empty_composer_row("› Ask Codex to do anything"));
+        let before = composer_before("› hello\n", (0, 7), "hello").unwrap();
+        assert!(before.exact);
+        assert!(!composer_cleared("› goodbye\n", (0, 2), &before, "hello"));
+        for (screen, cursor, text) in [
+            ("› 12345678other\n", (0, 15), "12345678wanted"),
+            ("› [Pasted Content 20 chars]\n", (0, 26), "hello"),
+            (
+                "› hello\npermission: press Enter to approve\n",
+                (1, 7),
+                "hello",
+            ),
+            ("› hello\n  next\n", (1, 6), "hello\nnext"),
+        ] {
+            assert!(!composer_before(screen, cursor, text).is_some_and(|c| c.exact));
+        }
+    }
+
+    #[test]
+    fn composer_clear_requires_pasted_echo_then_empty_input_start() {
         let before = composer_before("old message\n› hello\n", (1, 7), "hello").unwrap();
-        assert!(composer_cleared("old message\n›\n", (1, 2), &before));
+        assert!(composer_cleared(
+            "old message\n›\n",
+            (1, 2),
+            &before,
+            "hello"
+        ));
         assert!(composer_cleared(
             "old message\n› Ask Codex to do anything\n",
             (1, 2),
-            &before
+            &before,
+            "hello"
         ));
-        assert!(!composer_cleared("old message\n› hello\n", (1, 7), &before));
-        assert!(!composer_cleared("›\nold message\n", (0, 2), &before));
+        // Rotating placeholder hints and a composer that moved down are still cleared.
+        assert!(composer_cleared(
+            "old\n• Working (1s)\n› Find and fix a bug in @filename\n",
+            (2, 2),
+            &before,
+            "hello"
+        ));
+        // Swallowed Enter: text remains and the cursor stays after it.
+        assert!(!composer_cleared(
+            "old message\n› hello\n",
+            (1, 7),
+            &before,
+            "hello"
+        ));
+        assert!(!composer_cleared(
+            "old message\n› hello\n",
+            (1, 2),
+            &before,
+            "hello"
+        ));
+        // Cursor not at the input start, or not on a composer row.
+        assert!(!composer_cleared(
+            "old message\n›\n",
+            (1, 5),
+            &before,
+            "hello"
+        ));
+        assert!(!composer_cleared(
+            "old message\n›\n",
+            (0, 2),
+            &before,
+            "hello"
+        ));
+
         assert!(composer_before("› drafthello\n", (0, 12), "hello").is_none());
-        assert!(composer_before("› hello\n", (0, 7), "hello\nnext").is_none());
         assert!(composer_before("historical hello\n›\n", (1, 2), "hello").is_none());
+        assert!(composer_before("› hello\n", (0, 2), "hello").is_none());
+        assert!(composer_before("› hello\n", (0, 7), "hello\x07").is_none());
+        assert!(composer_before("› hello\n", (0, 7), "hello\nnext").is_some());
     }
-    fn fixture(swallow: bool) {
+
+    #[test]
+    fn composer_recognizes_wrapped_boxed_and_placeholder_pastes() {
+        let text = "Read docs/design/concepts/brief.md and do exactly what it says";
+        let wrapped =
+            "history\n› Read docs/design/concepts/\n  brief.md and do exactly\n  what it says\n";
+        let codex = composer_before(wrapped, (3, 14), text).unwrap();
+        assert!(composer_cleared(
+            "history\n• Working (3s)\n\n› Ask Codex to do anything\n",
+            (3, 2),
+            &codex,
+            text
+        ));
+
+        let boxed = "╭──────╮\n│ › Read docs/design │\n│   /concepts/brief.md │\n╰──────╯\n";
+        let sigma = composer_before(boxed, (2, 22), text).unwrap();
+        assert_eq!(sigma.input_col, 4);
+        assert!(composer_cleared(
+            "╭──╮\n│ ›          │\n╰──╯\n",
+            (1, 4),
+            &sigma,
+            text
+        ));
+        assert!(!composer_cleared(boxed, (1, 4), &sigma, text));
+
+        let placeholder = "› [Pasted Content 1520 chars]\n";
+        assert!(composer_before(placeholder, (0, 29), text).is_some());
+        let pasted = composer_before(placeholder, (0, 29), text).unwrap();
+        assert!(!composer_cleared(placeholder, (0, 2), &pasted, text));
+    }
+    fn fixture(swallow: bool, wrapped: bool) {
         use std::io::{Read, Write};
         crossterm::terminal::enable_raw_mode().unwrap();
         #[cfg(windows)]
@@ -209,7 +754,11 @@ mod tests {
             } else if byte[0] == b'\r' {
                 count += 1;
                 if !swallow {
-                    write!(out, "\r\x1b[2K› ").unwrap();
+                    if wrapped {
+                        write!(out, "\x1b[2J\x1b[H› ").unwrap();
+                    } else {
+                        write!(out, "\r\x1b[2K› ").unwrap();
+                    }
                 }
                 let cursor = if swallow { 8 } else { 3 };
                 write!(out, "\x1b[2;1HENTERS={count}\x1b[1;{cursor}H").unwrap();
@@ -222,13 +771,19 @@ mod tests {
     #[test]
     #[ignore = "subprocess PTY fixture"]
     fn fixture_clear() {
-        fixture(false);
+        fixture(false, false);
     }
 
     #[test]
     #[ignore = "subprocess PTY fixture"]
     fn fixture_swallow() {
-        fixture(true);
+        fixture(true, false);
+    }
+
+    #[test]
+    #[ignore = "subprocess PTY fixture"]
+    fn fixture_wrapped() {
+        fixture(false, true);
     }
 
     struct RecordingWriter {
@@ -312,6 +867,27 @@ mod tests {
             assert!(!screen.contains("ENTERS=2"), "{screen}");
             let _ = st.panes.get_mut(&pane).unwrap().child.kill();
         }
+    }
+
+    #[test]
+    fn bracketed_wrapped_prompt_gets_one_enter_and_reports_submitted() {
+        let (shared, pane, bytes) = spawn_fixture("fixture_wrapped");
+        let text = format!("{}complete", "handoff ".repeat(34));
+        assert_eq!(text.len(), 280);
+        let Reply::Json(reply) = submit_checked(&shared, pane, &text, Some(250)).unwrap() else {
+            panic!("expected JSON")
+        };
+        assert_eq!(reply["status"], "submitted", "{reply}");
+        assert_eq!(reply["stage"], "enter_attempted");
+        assert_eq!(
+            *bytes.lock().unwrap(),
+            format!("\x1b[200~{text}\x1b[201~\r").as_bytes()
+        );
+        let mut st = lock(&shared);
+        let screen = read_text(&mut st, pane, ReadSource::Visible, None).unwrap();
+        assert!(screen.contains("ENTERS=1"), "{screen}");
+        assert!(!screen.contains("ENTERS=2"), "{screen}");
+        let _ = st.panes.get_mut(&pane).unwrap().child.kill();
     }
 
     struct FailOnWrite {

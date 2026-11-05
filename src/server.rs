@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 mod arrangements;
+#[cfg(test)]
+pub(crate) use arrangements::tests::mock_pane_state;
 pub(crate) mod autofocus;
 pub(crate) mod chrome;
 pub(crate) mod desktop;
