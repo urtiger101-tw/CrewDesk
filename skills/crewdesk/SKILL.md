@@ -74,6 +74,23 @@ crewdesk-cli agent read reviewer --source recent --lines 120
 - To wait only for a question, use `crewdesk-cli agent wait reviewer --until blocked --timeout 120000`.
 - `unknown` does not mean the work is complete. `idle` or `done` does not guarantee that the agent handled your prompt. Treat the output as evidence (證據).
 
+### Checked `pane submit` results
+
+Use `crewdesk-cli pane submit pN "prompt"` for a checked paste followed by one Enter.
+Its JSON result has three fields:
+
+| Field | Meaning |
+|---|---|
+| `status` | `submitted` means the composer visibly cleared or showed an exact known hint after Enter. This is a display heuristic, not proof of agent acceptance or execution. `unconfirmed` means delivery could not be confirmed. |
+| `stage` | `paste_attempted`: the paste write was attempted and may be incomplete. `pasted`: the paste write completed with **no Enter sent**; in a recognized composer the text awaits submission, but the receipt alone cannot prove its current display (check `evidence` for a closed/changed pane). `enter_attempted`: one Enter was sent/attempted; delivery may be uncertain. |
+| `evidence` | The concrete observation or refusal, such as `composer_cleared_display_heuristic`, `composer_target_not_confirmed`, `agent_changed_before_enter`, or a write failure. Read it together with `status` and `stage`. |
+
+**Never retry `unconfirmed` automatically.** First run
+`crewdesk-cli pane read pN --source visible --lines 80` and inspect the actual target.
+In particular, `stage=pasted` requires checking the text left awaiting a decision; `stage=enter_attempted`
+means a resend can submit twice. Do not paste the same prompt or press Enter again
+until the current pane content and the human's authorization justify that action.
+
 ## 6. Read output
 
 - `--source visible`: the current screen.
@@ -98,6 +115,22 @@ crewdesk-cli agent read reviewer --source recent --lines 120
 | `session_not_found` | There is no session. Report to the user. Do not create one yourself |
 | `server_not_running` | No server is running (API commands print this JSON and exit 1). Report to the user. Do not start a server yourself |
 | exit 2 | Command syntax error. Fix it using the table above |
+
+## Hand-off from the GUI
+
+- Each terminal header shows its stable `pN` ID, agent name and current state.
+  Right-click the header and choose **Copy pane ID** or **Copy CLI read command**
+  (`crewdesk-cli pane read p1 --lines 80`). Give that exact target to the receiving agent.
+- Read first, then verify the target with `crewdesk-cli pane get p1`. Use
+  `crewdesk-cli pane list` for the same panes/statuses counted in the current GUI view
+  (filter by the visible pane IDs); `crewdesk-cli agent list` lists reported/detected
+  agents across workspaces. JSON `status` values `blocked` and `done` need attention.
+  A reported lifecycle state is also available at `agent.state`; prefer the effective
+  top-level `status`, which includes output-derived transitions.
+- A blocked header's **Go to pane** only changes focus. CrewDesk does not infer
+  permission from the screen or approve a prompt. Read the actual prompt and obtain
+  the human's decision before sending any input. A stale/disconnected GUI is not
+  current agent-state evidence.
 
 ## 9. Safety
 

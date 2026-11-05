@@ -6,7 +6,7 @@ use crate::desktop_protocol::{
     self as grid, GridColor, GridFrame, GridTarget, KeyModifiers, TerminalKey,
 };
 use crate::i18n::Lang;
-use eframe::egui::{self, Color32, FontId, Vec2};
+use eframe::egui::{self, Color32, FontId};
 
 mod panes;
 mod sidebar;
@@ -260,7 +260,6 @@ struct Desktop {
     list_keys_overflow: bool,
     copy_cursor: Option<CopyCursor>,
     initialized_width: bool,
-    native_size: Option<Vec2>,
     initial_resize_pending: bool,
     history: HashMap<u64, u32>,
     focus_after_pane: Option<u64>,
@@ -1313,7 +1312,6 @@ impl eframe::App for Desktop {
         let overlay_rect = ctx.available_rect();
         self.central_panel(ctx);
         self.sidebar_overlay_modal(ctx, lang, width, mode, overlay_rect);
-        self.native_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
         if self.ime_suppressed
             && ctx.input(|i| {
                 i.events
@@ -1638,7 +1636,6 @@ pub fn run(
                 list_keys_overflow: false,
                 copy_cursor: None,
                 initialized_width: preferences.is_some(),
-                native_size: None,
                 initial_resize_pending: true,
                 history: HashMap::new(),
                 focus_after_pane: None,
@@ -1651,6 +1648,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::Vec2;
     use eframe::egui::{Pos2, Rect};
 
     fn control(
@@ -1669,7 +1667,7 @@ mod tests {
         }
     }
 
-    fn controls_frame() -> GridFrame {
+    pub(super) fn controls_frame() -> GridFrame {
         GridFrame {
             daemon_epoch: "synthetic".into(),
             view_revision: 1,
@@ -1717,6 +1715,7 @@ mod tests {
         let binding = control("binding:F2", "F2", grid::GridControlAction::Core, false);
         app.state.frame = Some(Arc::new(frame.clone()));
         app.state.controls = Some(Arc::new(grid::GridControls {
+            next_attention: None,
             revision: 4,
             toolbar_visible: true,
             toolbar_fkeys: false,
@@ -1798,6 +1797,7 @@ mod tests {
         let frame = controls_frame();
         app.state.frame = Some(Arc::new(frame.clone()));
         app.state.controls = Some(Arc::new(grid::GridControls {
+            next_attention: None,
             revision: 4,
             toolbar_visible: true,
             toolbar_fkeys: false,
@@ -1892,6 +1892,7 @@ mod tests {
         let ctx = egui::Context::default();
         app.state.frame = Some(Arc::new(frame.clone()));
         app.state.controls = Some(Arc::new(grid::GridControls {
+            next_attention: None,
             revision: 9,
             toolbar_visible: true,
             toolbar_fkeys: true,
@@ -2008,6 +2009,7 @@ mod tests {
         app.state.frame = Some(Arc::new(frame));
         app.state.connection = ConnectionState::Connected;
         app.state.controls = Some(Arc::new(grid::GridControls {
+            next_attention: None,
             revision: 9,
             toolbar_visible: true,
             toolbar_fkeys: true,
@@ -2155,7 +2157,7 @@ mod tests {
         }
     }
 
-    fn app() -> (Desktop, Arc<std::sync::Mutex<Vec<GuiAction>>>) {
+    pub(super) fn app() -> (Desktop, Arc<std::sync::Mutex<Vec<GuiAction>>>) {
         let actions = Arc::new(std::sync::Mutex::new(Vec::new()));
         let theme = crate::theme::Theme::resolve(
             &crate::theme::ThemeCfg::default(),
@@ -2205,7 +2207,6 @@ mod tests {
                 list_keys_overflow: false,
                 copy_cursor: None,
                 initialized_width: true,
-                native_size: None,
                 initial_resize_pending: false,
                 history: HashMap::new(),
                 focus_after_pane: None,
@@ -2470,7 +2471,6 @@ mod tests {
             list_keys_overflow: false,
             copy_cursor: None,
             initialized_width: true,
-            native_size: None,
             initial_resize_pending: false,
             history: HashMap::new(),
             focus_after_pane: None,
@@ -2623,6 +2623,7 @@ mod tests {
             name: "Workspace A".into(),
         }];
         frame.tabs = vec![grid::TabMeta {
+            state: None,
             tab_id: 4,
             workspace_id: 11,
             title: "Tab A".into(),
@@ -2682,6 +2683,7 @@ mod tests {
         app.state.frame = Some(Arc::new(frame.clone()));
         app.state.connection = ConnectionState::Connected;
         app.state.controls = Some(Arc::new(grid::GridControls {
+            next_attention: None,
             revision: 3,
             toolbar_visible: true,
             toolbar_fkeys: true,
@@ -2703,6 +2705,7 @@ mod tests {
         app.state.frame = Some(Arc::new(frame.clone()));
         app.state.connection = ConnectionState::Connected;
         app.state.controls = Some(Arc::new(grid::GridControls {
+            next_attention: None,
             revision: 3,
             toolbar_visible: true,
             toolbar_fkeys: true,
@@ -3390,6 +3393,7 @@ mod tests {
         app.state.frame = Some(Arc::new(named_frame()));
         app.state.connection = ConnectionState::Connected;
         app.state.controls = Some(Arc::new(grid::GridControls {
+            next_attention: None,
             revision: 5,
             toolbar_visible: true,
             toolbar_fkeys: true,
@@ -3569,6 +3573,7 @@ mod tests {
         app.state.frame = Some(Arc::new(frame.clone()));
         app.state.connection = ConnectionState::Connected;
         app.state.controls = Some(Arc::new(grid::GridControls {
+            next_attention: None,
             revision: 3,
             toolbar_visible: true,
             toolbar_fkeys: true,

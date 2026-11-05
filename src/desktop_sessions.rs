@@ -744,6 +744,11 @@ const DAY_MS: i64 = 24 * HOUR_MS;
 /// pure function has no local timezone. Future instants read as "just now".
 pub fn relative_activity(at_ms: i64, now_ms: i64, zh: bool) -> String {
     let elapsed = now_ms.saturating_sub(at_ms);
+    activity_label(elapsed, at_ms, now_ms, zh)
+}
+
+/// Elapsed time is UTC; calendar values may use the local timezone for dates.
+fn activity_label(elapsed: i64, at_ms: i64, now_ms: i64, zh: bool) -> String {
     if elapsed < MINUTE_MS {
         return String::from(if zh { "剛剛" } else { "just now" });
     }
@@ -778,6 +783,73 @@ pub fn relative_activity(at_ms: i64, now_ms: i64, zh: bool) -> String {
             format!("{year:04}-{month:02}-{day:02}")
         }
     }
+}
+
+/// Convert an epoch instant for local calendar display; keep elapsed durations UTC.
+fn local_calendar_ms(at_ms: i64) -> Option<i64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::System::Time::{
+            FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+        };
+        let ticks =
+            u64::try_from(at_ms.checked_add(11_644_473_600_000)?.checked_mul(10_000)?).ok()?;
+        let utc = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut local = FILETIME::default();
+        let mut utc_system = SYSTEMTIME::default();
+        let mut local_system = SYSTEMTIME::default();
+        // Both pointers reference live, initialized values for the duration of the call.
+        if unsafe { FileTimeToSystemTime(&utc, &mut utc_system) } == 0
+            || unsafe {
+                SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_system, &mut local_system)
+            } == 0
+            || unsafe { SystemTimeToFileTime(&local_system, &mut local) } == 0
+        {
+            return None;
+        }
+        let ticks = (u64::from(local.dwHighDateTime) << 32) | u64::from(local.dwLowDateTime);
+        i64::try_from(ticks / 10_000)
+            .ok()?
+            .checked_sub(11_644_473_600_000)
+    }
+    #[cfg(unix)]
+    {
+        let seconds = libc::time_t::try_from(at_ms.div_euclid(1000)).ok()?;
+        let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // localtime_r initializes the output on success and retains no pointers.
+        if unsafe { libc::localtime_r(&seconds, local.as_mut_ptr()) }.is_null() {
+            return None;
+        }
+        let local = unsafe { local.assume_init() };
+        at_ms.checked_add(local.tm_gmtoff.checked_mul(1000)?)
+    }
+}
+
+pub fn relative_activity_local(at_ms: i64, now_ms: i64, zh: bool) -> String {
+    let elapsed = now_ms.saturating_sub(at_ms);
+    if elapsed < DAY_MS {
+        return relative_activity(at_ms, now_ms, zh);
+    }
+    match (local_calendar_ms(at_ms), local_calendar_ms(now_ms)) {
+        (Some(at), Some(now)) => activity_label(elapsed, at, now, zh),
+        _ => relative_activity(at_ms, now_ms, zh),
+    }
+}
+
+pub fn local_activity_timestamp(at_ms: i64) -> Option<String> {
+    let local = local_calendar_ms(at_ms)?;
+    let (year, month, day) = civil_from_days(local.div_euclid(DAY_MS));
+    let seconds = local.rem_euclid(DAY_MS) / 1000;
+    Some(format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    ))
 }
 
 /// Inverse of days-from-civil (H. Hinnant's algorithm): days since 1970-01-01 to (year, month, day).
@@ -1732,6 +1804,54 @@ mod tests {
         assert_eq!(
             service.prepare_resume(&"0".repeat(64), &clock, &Stop).err(),
             Some(SafeReason::Stale)
+        );
+    }
+
+    #[test]
+    fn fix1_activity_dst_calendar_does_not_recompute_utc_elapsed() {
+        let at_utc = 10 * DAY_MS + HOUR_MS / 2;
+        for hours in [24, 25] {
+            let now_utc = at_utc + hours * HOUR_MS;
+            // An autumn transition changes UTC-4 to UTC-5; local difference is
+            // one hour shorter. The elapsed threshold must still use UTC.
+            let at_local = at_utc - 4 * HOUR_MS;
+            let now_local = now_utc - 5 * HOUR_MS;
+            assert_eq!(
+                activity_label(now_utc - at_utc, at_local, now_local, false),
+                "yesterday"
+            );
+            assert_eq!(
+                activity_label(now_utc - at_utc, at_local, now_local, true),
+                "昨天"
+            );
+        }
+        assert_eq!(
+            activity_label(
+                23 * HOUR_MS,
+                at_utc - 4 * HOUR_MS,
+                at_utc + 18 * HOUR_MS,
+                false
+            ),
+            "23 h ago"
+        );
+    }
+
+    #[test]
+    fn local_activity_calendar_uses_the_converted_instant_and_preserves_elapsed_time() {
+        let at = 1_793_750_543_781;
+        let formatted = local_activity_timestamp(at).expect("local timezone available");
+        assert_eq!(formatted.len(), 19);
+        assert_eq!(
+            relative_activity_local(at, at + 3 * MINUTE_MS, false),
+            "3 min ago"
+        );
+        assert_eq!(
+            relative_activity_local(at, at + 3 * MINUTE_MS, true),
+            "3 分鐘前"
+        );
+        assert_eq!(
+            relative_activity_local(at, at + 30 * DAY_MS, false),
+            formatted[..10]
         );
     }
 

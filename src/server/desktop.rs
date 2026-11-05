@@ -543,6 +543,7 @@ fn control_action(line: &str) -> (GridControlAction, bool, Option<crate::command
         | Cmd::NextWindow
         | Cmd::PrevWindow
         | Cmd::SelectWindow(_)
+        | Cmd::NextAttention { .. }
         | Cmd::SelectLayout(_)
         | Cmd::NextLayout
         | Cmd::ToggleAutoFocus
@@ -552,7 +553,6 @@ fn control_action(line: &str) -> (GridControlAction, bool, Option<crate::command
         | Cmd::PasteBuffer
         | Cmd::KillPane
         | Cmd::KillWindow { target: None }
-        | Cmd::NextAttention { .. }
         | Cmd::SourceFile(_)
         | Cmd::SwitchClient { .. } => GridControlAction::Core,
         // The native client owns the prompt: it prefills the tab/workspace name and
@@ -611,6 +611,7 @@ fn controls(
     let english = crate::render::toolbar_items(&state.cfg, crate::i18n::Lang::En, ascii);
     let chinese = crate::render::toolbar_items(&state.cfg, crate::i18n::Lang::ZhTw, ascii);
     let mut model = GridControls {
+        next_attention: None,
         revision: 1,
         toolbar_visible: state.cfg.toolbar,
         toolbar_fkeys: state.cfg.toolbar_fkeys,
@@ -626,6 +627,12 @@ fn controls(
         fingerprint.update((en.command.len() as u64).to_le_bytes());
         fingerprint.update(en.command.as_bytes());
         if let Some(command) = command {
+            if matches!(
+                command,
+                crate::commands::Cmd::NextAttention { backward: false }
+            ) {
+                model.next_attention.get_or_insert_with(|| id.clone());
+            }
             commands.insert(id.clone(), command);
         }
         model.buttons.push(GridControl {
@@ -643,6 +650,12 @@ fn controls(
         fingerprint.update((line.len() as u64).to_le_bytes());
         fingerprint.update(line.as_bytes());
         if let Some(command) = command {
+            if matches!(
+                command,
+                crate::commands::Cmd::NextAttention { backward: false }
+            ) {
+                model.next_attention.get_or_insert_with(|| id.clone());
+            }
             commands.insert(id.clone(), command);
         }
         model.bindings.push(GridBinding {
@@ -769,6 +782,27 @@ fn capture(shared: &Shared, id: u64) -> Result<Capture, GridError> {
             autofocus: autofocus_enabled && !source.auto_focus_disabled,
         });
     }
+    let tab_states: BTreeMap<usize, Option<PaneState>> = state
+        .sessions
+        .iter()
+        .flat_map(|session| session.windows.iter())
+        .map(|window| {
+            let state = window
+                .panes()
+                .iter()
+                .filter_map(|id| state.panes.get(id))
+                .map(|pane| crate::semantic::pane(pane, &state.cfg).status)
+                .filter_map(|status| match status {
+                    crate::api::Status::Blocked => Some((3, PaneState::Blocked)),
+                    crate::api::Status::Working => Some((2, PaneState::Working)),
+                    crate::api::Status::Done => Some((1, PaneState::Done)),
+                    crate::api::Status::Idle | crate::api::Status::Unknown => None,
+                })
+                .max_by_key(|(rank, _)| *rank)
+                .map(|(_, state)| state);
+            (window.id, state)
+        })
+        .collect();
     let State {
         desktop,
         sessions,
@@ -863,10 +897,12 @@ fn capture(shared: &Shared, id: u64) -> Result<Capture, GridError> {
             tabs: sessions
                 .iter()
                 .flat_map(|s| {
+                    let tab_states = &tab_states;
                     s.windows.iter().map(move |w| TabMeta {
                         tab_id: w.id as u64,
                         workspace_id: s.id as u64,
                         title: bounded_metadata(&w.name),
+                        state: tab_states.get(&w.id).copied().flatten(),
                     })
                 })
                 .collect(),
@@ -2807,7 +2843,7 @@ mod tests {
                 .iter()
                 .find(|binding| binding.key == key)
                 .unwrap_or_else(|| panic!("missing binding {key}"));
-            assert_eq!(binding.control.action, GridControlAction::Core, "{key}");
+            assert_eq!(binding.control.action, expected_control(key), "{key}");
         }
         assert_eq!(
             model
@@ -3551,7 +3587,7 @@ mod tests {
             ("r", "source-file"),
         ] {
             let (action, confirmed, _) = control_action(line);
-            assert_eq!(action, GridControlAction::Core, "{key}");
+            assert_eq!(action, expected_control(key), "{key}");
             assert!(!confirmed, "{key} needs no confirmation");
         }
         // An unknown configured command stays unavailable and keeps no command.
@@ -3837,6 +3873,70 @@ mod tests {
             });
             info.attention = *status == crate::api::Status::Blocked;
         }
+    }
+
+    #[test]
+    fn next_status_capture_includes_hidden_tab_states_and_cli_attention() {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        state.sessions[0].windows[0].layout =
+            crate::layout::Preset::EvenVertical.build(&[9, 3]).unwrap();
+        state.sessions[0].windows.push(crate::server::Window {
+            id: 2,
+            name: "hidden".into(),
+            manual_name: true,
+            layout: crate::layout::Node::Leaf(7),
+            active: 7,
+            zoomed: false,
+            layout_preset: None,
+        });
+        report_attention(
+            &mut state,
+            &[
+                (3, crate::api::Status::Blocked),
+                (7, crate::api::Status::Done),
+            ],
+        );
+        state.desktop.clients.insert(1, subscription(&["controls"]));
+        let shared = Arc::new(Mutex::new(state));
+        let capture = capture(&shared, 1).unwrap();
+        assert_eq!(
+            capture.frame.pane_metadata.len(),
+            1,
+            "zoomed transcript stays bounded"
+        );
+        assert_eq!(
+            capture
+                .frame
+                .tabs
+                .iter()
+                .find(|t| t.tab_id == 1)
+                .unwrap()
+                .state,
+            Some(PaneState::Blocked)
+        );
+        assert_eq!(
+            capture
+                .frame
+                .tabs
+                .iter()
+                .find(|t| t.tab_id == 2)
+                .unwrap()
+                .state,
+            Some(PaneState::Done)
+        );
+        let model = capture.controls.unwrap();
+        let id = model
+            .next_attention
+            .as_deref()
+            .expect("configured next-attention");
+        assert_eq!(model.control(id).unwrap().action, GridControlAction::Core);
+        assert!(!model.control(id).unwrap().confirmation);
+        let state = shared.lock().unwrap();
+        assert_eq!(
+            crate::api::pane_json(&state, 3).unwrap()["status"],
+            "blocked"
+        );
+        assert_eq!(crate::api::pane_json(&state, 7).unwrap()["status"], "done");
     }
 
     #[test]

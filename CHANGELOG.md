@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- CrewDesk UX: bound recent-conversation rows with privacy-aware full-text hover,
+  clean agent harness titles, localize generic titles, show relative activity and
+  local timestamps, and replace source-health banners with a compact badge.
+  Split toolbar icons have distinct shapes and accessible names. Native pane
+  headers expose agent/state/pane IDs and clipboard handoff commands; blocked
+  notices navigate to the pane without sending an approval or command. The bottom
+  bar shows connection, workspace and explicitly in-view pane/attention counts.
+  Tab state summaries include inactive and zoom-hidden agents; attention badges
+  invoke the configured native NextAttention control. No CPU estimate is displayed.
+  Native visual acceptance and final guarded gates remain pending.
+
+- CrewDesk: serve the remaining default prefix bindings natively. `,`/`$` open a
+  GUI rename prompt for the tab/workspace (display names only, at most 64 UTF-8
+  bytes; ID-shaped names such as `t1`/`w1` and the `name:` prefix are reserved),
+  `?` lists the prefix and effective bindings, `&` kills the tab after
+  confirmation, `Tab`/`a`/`BTab` jump to the next/previous pane needing
+  attention, `(`/`)` switch only the invoking viewer's workspace, and `r`
+  reloads the private daemon config and republishes the controls. `:`, `R` and
+  `kill-window -t TARGET` remain Unavailable with a stated reason.
+
 - Add opt-in edge-triggered auto-focus with off/blocked/on modes, configurable
   idle/dwell/scope guards, per-pane opt-out and stale occupant/generation checks.
   Shared-session focus changes also guard every other client whose view changes.

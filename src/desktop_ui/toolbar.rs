@@ -437,7 +437,7 @@ impl Desktop {
                             });
                         });
                     if let Some(badge) = &badge {
-                        self.attention_badge(ui, badge);
+                        self.attention_badge(ui, ctx, badge);
                     }
                     if self
                         .icon_button(ui, '\u{E710}', "+", label(lang, "New tab", "新增分頁"))
@@ -481,7 +481,9 @@ impl Desktop {
         } else {
             &tab.title
         };
-        let urgent = tab_glyph_for(&self.state.agents, tab.tab_id);
+        let urgent = tab
+            .state
+            .or_else(|| tab_glyph_for(&self.state.agents, tab.tab_id));
         let mut job = LayoutJob::default();
         if let Some(state) = urgent {
             let (glyph, color) = self.state_glyph(state, text_color);
@@ -557,26 +559,41 @@ impl Desktop {
         }
     }
 
-    /// Count of panes in view that need attention. It is display-only: the
-    /// protocol does not yet name the next-attention control to send.
-    fn attention_badge(&self, ui: &mut egui::Ui, badge: &AttentionBadge) {
+    /// Use the daemon's configured control, preserving its scope and guards.
+    fn attention_badge(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, badge: &AttentionBadge) {
         let tokens = self.tokens();
-        let response = egui::Frame::new()
-            .fill(tokens.accent)
-            .corner_radius(egui::CornerRadius::same(ATTENTION_BADGE_RADIUS))
-            .inner_margin(egui::Margin::symmetric(7, 1))
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(badge.count.to_string())
-                        .font(FontId::monospace(11.5))
-                        .color(tokens.bg0),
-                );
-            })
-            .response;
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, badge.summary.as_str())
+        let control = self.state.controls.as_ref().and_then(|controls| {
+            controls
+                .next_attention
+                .as_deref()
+                .and_then(|id| controls.control(id))
+                .cloned()
         });
-        response.on_hover_text(badge.tooltip.as_str());
+        let response = ui.add_enabled(
+            control.is_some() && self.state.connection == ConnectionState::Connected,
+            egui::Button::new(
+                egui::RichText::new(badge.count.to_string())
+                    .font(FontId::monospace(11.5))
+                    .color(tokens.bg0),
+            )
+            .fill(tokens.accent)
+            .corner_radius(egui::CornerRadius::same(ATTENTION_BADGE_RADIUS)),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                control.is_some(),
+                badge.summary.as_str(),
+            )
+        });
+        if response.clicked()
+            && let Some(control) = control
+        {
+            self.activate_control(ctx, &control);
+        }
+        response
+            .on_hover_text(badge.tooltip.as_str())
+            .on_disabled_hover_text(badge.tooltip.as_str());
     }
 
     /// Split and zoom buttons of the published toolbar, addressed by position.
@@ -621,6 +638,35 @@ impl Desktop {
                         .font(FontId::monospace(11.0))
                         .color(self.tokens().text2),
                 );
+                if let Some(frame) = &self.state.frame {
+                    let workspace = if self.privacy {
+                        label(lang, "Workspace", "工作區")
+                    } else {
+                        frame
+                            .workspaces
+                            .iter()
+                            .find(|w| Some(w.workspace_id) == frame.active_workspace)
+                            .map_or(label(lang, "No workspace", "無工作區"), |w| {
+                                w.name.as_str()
+                            })
+                    };
+                    ui.separator();
+                    ui.label(workspace);
+                    ui.separator();
+                    ui.label(match lang {
+                        Lang::En => format!("{} panes in view", frame.layouts.len()),
+                        Lang::ZhTw => format!("畫面中 {} 個窗格", frame.layouts.len()),
+                    });
+                    ui.separator();
+                    ui.label(attention_summary(
+                        self.state
+                            .agents
+                            .iter()
+                            .filter(|a| needs_attention(a.state))
+                            .count(),
+                        lang,
+                    ));
+                }
                 if !self.prefix_pending
                     && self.copy_cursor.is_none()
                     && ui.available_width() > 360.0
@@ -832,6 +878,7 @@ mod tests {
                 name: "Workspace A".into(),
             }],
             tabs: vec![grid::TabMeta {
+                state: None,
                 tab_id: 4,
                 workspace_id: 11,
                 title: "Tab A".into(),
@@ -845,6 +892,7 @@ mod tests {
             panes: vec![],
         };
         let controls = grid::GridControls {
+            next_attention: None,
             revision: 1,
             toolbar_visible: true,
             toolbar_fkeys: true,
@@ -908,7 +956,6 @@ mod tests {
             list_keys_overflow: false,
             copy_cursor: None,
             initialized_width: true,
-            native_size: None,
             initial_resize_pending: false,
             history: HashMap::new(),
             focus_after_pane: None,
@@ -938,6 +985,36 @@ mod tests {
             .iter()
             .filter_map(|(_, node)| node.label().or(node.value()).map(str::to_owned))
             .collect()
+    }
+
+    #[test]
+    fn tab_status_summary_survives_without_visible_agents() {
+        let mut app = strip_app(Lang::En, false);
+        app.state.agents.clear();
+        Arc::make_mut(app.state.frame.as_mut().unwrap()).tabs[0].state = Some(Blocked);
+        let names = drawn_names(&mut app, Lang::En);
+        assert!(names.iter().any(|name| name == "Tab A, needs input"));
+    }
+
+    #[test]
+    fn status_bar_exposes_workspace_counts_and_hides_private_name() {
+        for lang in [Lang::En, Lang::ZhTw] {
+            for privacy in [false, true] {
+                let mut app = strip_app(lang, privacy);
+                let ctx = egui::Context::default();
+                ctx.enable_accesskit();
+                let output = ctx.run(egui::RawInput::default(), |ctx| app.status_bar(ctx, lang));
+                let update = output.platform_output.accesskit_update.unwrap();
+                let names: Vec<_> = update
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, node)| node.label().or(node.value()))
+                    .collect();
+                assert!(names.contains(&attention_summary(1, lang).as_str()));
+                assert!(names.contains(&label(lang, "Connected", "已連線")));
+                assert_eq!(names.contains(&"Workspace A"), !privacy);
+            }
+        }
     }
 
     #[test]

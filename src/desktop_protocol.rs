@@ -336,6 +336,9 @@ pub struct TabMeta {
     pub tab_id: u64,
     pub workspace_id: u64,
     pub title: String,
+    /// Highest-urgency state across the tab, including hidden/zoomed panes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<PaneState>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,6 +528,9 @@ pub enum PointerKind {
 /// Configured controls expose display metadata and local semantics, never command text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GridControls {
+    /// Optional ID of an existing configured forward-attention Core control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attention: Option<String>,
     pub revision: u64,
     pub toolbar_visible: bool,
     pub toolbar_fkeys: bool,
@@ -641,6 +647,13 @@ impl GridControls {
             if binding.key != binding.control.key || !keys.insert(&binding.key) {
                 return Err(GridError::InvalidRequest);
             }
+        }
+        if let Some(id) = &self.next_attention
+            && self
+                .control(id)
+                .is_none_or(|control| control.action != GridControlAction::Core)
+        {
+            return Err(GridError::InvalidRequest);
         }
         Ok(())
     }
@@ -2331,6 +2344,7 @@ mod tests {
                 name: "合成工作區".into(),
             }],
             tabs: vec![TabMeta {
+                state: None,
                 tab_id: 2,
                 workspace_id: 1,
                 title: "synthetic tab".into(),
@@ -2350,6 +2364,29 @@ mod tests {
             }],
             panes: vec![pane_from_screen(3, 1, 1, 1, parser.screen()).unwrap()],
         }
+    }
+
+    #[test]
+    fn status_metadata_is_additive_and_attention_control_must_exist() {
+        let mut tab: TabMeta =
+            serde_json::from_value(serde_json::json!({"tab_id":2,"workspace_id":1,"title":"old"}))
+                .unwrap();
+        assert_eq!(tab.state, None);
+        tab.state = Some(PaneState::Blocked);
+        assert_eq!(serde_json::to_value(tab).unwrap()["state"], "blocked");
+        let mut model: GridControls = serde_json::from_value(serde_json::json!({
+            "revision":1,"toolbar_visible":true,"toolbar_fkeys":false,"prefix":"C-b",
+            "buttons":[],"bindings":[{"key":"a","control":{"id":"binding:0","key":"a","label":"a","label_zh_tw":"a","action":{"type":"core"},"confirmation":false}}]
+        })).unwrap();
+        assert_eq!(model.next_attention, None);
+        model.next_attention = Some("missing".into());
+        assert_eq!(model.validate(), Err(GridError::InvalidRequest));
+        model.next_attention = Some("binding:0".into());
+        assert_eq!(model.validate(), Ok(()));
+        assert_eq!(
+            serde_json::to_value(&model).unwrap()["bindings"][0]["control"]["action"]["type"],
+            "core"
+        );
     }
 
     #[test]
@@ -3131,6 +3168,7 @@ mod tests {
     #[test]
     fn configured_controls_are_bounded_unique_and_roundtrip_without_commands() {
         let mut model = GridControls {
+            next_attention: None,
             revision: 1,
             toolbar_visible: true,
             toolbar_fkeys: false,

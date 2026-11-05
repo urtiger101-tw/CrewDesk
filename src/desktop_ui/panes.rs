@@ -3,7 +3,11 @@
 use crate::desktop_protocol::{self as grid, GridFrame, GridTarget, KeyModifiers, TerminalKey};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
-use super::{ConnectionState, Desktop, GuiAction, Selection, grid_color, label, modifiers};
+use super::{
+    ConnectionState, Desktop, GuiAction, Selection, agent_status, grid_color, label, modifiers,
+};
+
+const PANE_HEADER_HEIGHT: f32 = 46.0;
 
 fn app_mouse_enabled(mode: grid::MouseProtocol, shift: bool) -> bool {
     mode != grid::MouseProtocol::None && !shift
@@ -153,7 +157,7 @@ impl Desktop {
         ui.painter().rect_filled(surface, 0.0, canvas);
         let ppp = ctx.pixels_per_point().max(0.01);
         let inner = surface.shrink(8.0);
-        let area = Rect::from_min_max(
+        let mut area = Rect::from_min_max(
             Pos2::new(
                 (inner.left() * ppp).ceil() / ppp,
                 (inner.top() * ppp).ceil() / ppp,
@@ -172,57 +176,242 @@ impl Desktop {
                 i.viewport().focused.unwrap_or(false) && !i.viewport().minimized.unwrap_or(false),
             )
         });
-        if foreground
-            && self.state.connection == ConnectionState::Connected
-            && native_size.is_some()
-            && (self.initial_resize_pending
-                || native_size
-                    .zip(self.native_size)
-                    .is_some_and(|(now, old)| now != old))
-        {
-            let cols = (area.width() / cell_w).floor().clamp(1.0, 512.0) as u16;
-            let rows = (area.height() / cell_h).floor().clamp(1.0, 256.0) as u16;
-            match self.backend.send(GuiAction::Resize { cols, rows }) {
-                Ok(()) => self.initial_resize_pending = false,
-                Err(error) => self.error = Some(error),
-            }
-        }
         let layouts: Vec<_> = frame
             .layouts
             .iter()
             .filter(|p| Some(p.tab_id) == frame.active_tab)
             .collect();
-        let compact = layouts.len() > 1 && (area.width() < 646.0 || area.height() < 446.0);
+        let depths = pane_header_depths(&layouts);
+        let compact = compact_panes(area.size(), &depths, cell_h);
         if compact {
-            ui.painter().text(
-                area.left_top(),
+            let marker = Rect::from_min_max(
+                area.min,
+                Pos2::new(area.right(), (area.top() + 20.0).min(area.bottom())),
+            );
+            ui.painter().with_clip_rect(marker).text(
+                marker.left_top(),
                 egui::Align2::LEFT_TOP,
                 format!("[{}]", label(self.language, "Compact view", "精簡檢視")),
                 FontId::monospace(11.5),
                 text,
             );
+            area.min.y = marker.bottom();
         }
+        let header_rows = if compact {
+            1
+        } else {
+            depths.iter().copied().max().unwrap_or(1)
+        };
+        let cols = (area.width() / cell_w).floor().clamp(1.0, 512.0) as u16;
+        let rows = ((area.height() - header_rows as f32 * PANE_HEADER_HEIGHT) / cell_h)
+            .floor()
+            .clamp(1.0, 256.0) as u16;
+        // Central area can change when a sidebar or status bar changes even if the
+        // native window does not. Deduplicate while a resize frame is in flight.
+        let resize_id = egui::Id::new("terminal-viewport-request");
+        let resize_request = (
+            frame.daemon_epoch.clone(),
+            frame.active_workspace,
+            cols,
+            rows,
+        );
+        if frame.viewport.cols == cols && frame.viewport.rows == rows {
+            ctx.data_mut(|data| data.remove::<(String, Option<u64>, u16, u16)>(resize_id));
+        }
+        let previous = ctx.data(|data| data.get_temp::<(String, Option<u64>, u16, u16)>(resize_id));
+        if foreground
+            && self.state.connection == ConnectionState::Connected
+            && native_size.is_some()
+            && (self.initial_resize_pending
+                || frame.viewport.cols != cols
+                || frame.viewport.rows != rows)
+            && (self.initial_resize_pending || previous.as_ref() != Some(&resize_request))
+        {
+            let result = self.backend.send(GuiAction::Resize { cols, rows });
+            self.initial_resize_pending = false;
+            ctx.data_mut(|data| data.insert_temp(resize_id, resize_request));
+            if let Err(error) = result {
+                self.error = Some(error);
+            }
+        }
+        let min_col = layouts.iter().map(|p| p.col).min().unwrap_or(0);
+        let min_row = layouts.iter().map(|p| p.row).min().unwrap_or(0);
         let mut caret = None;
         let mut input_target = None;
-        for layout in layouts {
+        let mut restore_composition_focus = None;
+        for (layout, depth) in layouts.into_iter().zip(depths) {
             if compact && Some(layout.pane_id) != frame.active_pane {
                 continue;
             }
             let Some(pane) = frame.panes.iter().find(|p| p.pane_id == layout.pane_id) else {
                 continue;
             };
-            let pane_area = if compact {
+            let slot = if compact {
                 area
             } else {
-                Rect::from_min_size(
-                    area.min + Vec2::new(layout.col as f32 * cell_w, layout.row as f32 * cell_h),
-                    Vec2::new(layout.cols as f32 * cell_w, layout.rows as f32 * cell_h),
-                )
-                .intersect(area)
+                pane_slot(area, layout, min_col, min_row, depth, cell_w, cell_h)
             };
-            if !pane_area.is_positive() {
+            let header = Rect::from_min_max(
+                slot.min,
+                Pos2::new(
+                    slot.right(),
+                    (slot.top() + PANE_HEADER_HEIGHT).min(slot.bottom()),
+                ),
+            );
+            let pane_area = Rect::from_min_max(Pos2::new(slot.left(), header.bottom()), slot.max);
+            if !header.is_positive() || !pane_area.is_positive() {
                 continue;
             }
+            let metadata = frame
+                .pane_metadata
+                .iter()
+                .find(|m| m.pane_id == pane.pane_id);
+            let state = metadata.map_or(grid::PaneState::Unknown, |m| m.state);
+            let presentation = crate::semantic::Presentation::from(agent_status(state));
+            let name = if self.privacy {
+                label(self.language, "Agent", "代理")
+            } else {
+                metadata.and_then(|m| m.agent.as_deref()).unwrap_or(label(
+                    self.language,
+                    "Pane",
+                    "窗格",
+                ))
+            };
+            let tokens = self.tokens();
+            let blocked = state == grid::PaneState::Blocked;
+            let warning = label(
+                self.language,
+                "Go to pane only changes focus. No approval or command is sent.",
+                "前往窗格只切換焦點，不會代您核准或執行命令。",
+            );
+            ui.painter()
+                .rect_filled(header, 0.0, if blocked { tokens.bg3 } else { tokens.bg1 });
+            if blocked {
+                ui.painter().rect_stroke(
+                    header,
+                    0.0,
+                    Stroke::new(2.0, ui.visuals().warn_fg_color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let header_response = ui.interact(
+                header,
+                egui::Id::new(("pane-header", pane.pane_id)),
+                Sense::CLICK,
+            );
+            let title = format!(
+                "{} {}  p{}  {}",
+                presentation.glyph(false),
+                name,
+                pane.pane_id,
+                presentation.word(self.language)
+            );
+            header_response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &title));
+            let title_rect = Rect::from_min_max(
+                header.min,
+                Pos2::new(
+                    if blocked && header.width() > 180.0 {
+                        header.right() - 110.0
+                    } else {
+                        header.right()
+                    },
+                    (header.top() + 28.0).min(header.bottom()),
+                ),
+            );
+            ui.painter()
+                .with_clip_rect(title_rect.shrink2(Vec2::new(5.0, 0.0)))
+                .text(
+                    title_rect.left_center() + Vec2::new(6.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    &title,
+                    FontId::proportional(13.0),
+                    if blocked {
+                        ui.visuals().warn_fg_color
+                    } else {
+                        tokens.text
+                    },
+                );
+            if blocked {
+                ui.painter()
+                    .with_clip_rect(header.shrink2(Vec2::new(5.0, 0.0)))
+                    .text(
+                        Pos2::new(header.left() + 6.0, header.top() + 29.0),
+                        egui::Align2::LEFT_TOP,
+                        warning,
+                        FontId::proportional(11.5),
+                        tokens.text,
+                    );
+            }
+            let mut go_button_rect = None;
+            if blocked && header.width() > 180.0 {
+                let button_rect = Rect::from_min_max(
+                    Pos2::new(header.right() - 108.0, header.top()),
+                    Pos2::new(header.right(), (header.top() + 28.0).min(header.bottom())),
+                );
+                go_button_rect = Some(button_rect);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(button_rect), |ui| {
+                    let button = ui
+                        .button(label(self.language, "Go to pane", "前往窗格"))
+                        .on_hover_text(warning);
+                    if button.gained_focus()
+                        && let Some((target, _)) = &self.composition
+                    {
+                        restore_composition_focus = Some(target.pane_id);
+                    }
+                    if button.clicked() {
+                        self.go_to_pane(pane.pane_id);
+                    }
+                });
+            }
+            if header_response.clicked()
+                && !header_response
+                    .interact_pointer_pos()
+                    .is_some_and(|pos| go_button_rect.is_some_and(|rect| rect.contains(pos)))
+            {
+                self.go_to_pane(pane.pane_id);
+                if let Some((target, _)) = &self.composition {
+                    restore_composition_focus = Some(target.pane_id);
+                }
+            }
+            let header_response = if blocked {
+                header_response.on_hover_text(warning)
+            } else {
+                header_response
+            };
+            header_response.context_menu(|ui| {
+                if ui
+                    .button(label(self.language, "Copy pane ID", "複製窗格 ID"))
+                    .clicked()
+                {
+                    ctx.copy_text(format!("p{}", pane.pane_id));
+                    ui.close();
+                }
+                if ui
+                    .button(label(
+                        self.language,
+                        "Copy CLI read command",
+                        "複製 CLI 讀取命令",
+                    ))
+                    .clicked()
+                {
+                    ctx.copy_text(format!(
+                        "crewdesk-cli pane read p{} --lines 80",
+                        pane.pane_id
+                    ));
+                    ui.close();
+                }
+                if blocked {
+                    ui.label(warning);
+                    if ui
+                        .button(label(self.language, "Go to pane", "前往窗格"))
+                        .clicked()
+                    {
+                        self.go_to_pane(pane.pane_id);
+                        ui.close();
+                    }
+                }
+            });
             let response = ui.interact(
                 pane_area,
                 egui::Id::new(("terminal", pane.pane_id)),
@@ -693,6 +882,11 @@ impl Desktop {
                 );
             }
         }
+        // Terminal interaction can surrender focus for an outside click. Restore
+        // an IME target only after all pane interactions have seen that click.
+        if let Some(pane_id) = restore_composition_focus {
+            ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(("terminal", pane_id))));
+        }
         let focus_target = self
             .composition
             .as_ref()
@@ -1084,6 +1278,76 @@ impl Desktop {
             .frame(egui::Frame::NONE.fill(self.tokens().bg0))
             .show(ctx, |ui| self.terminal(ui, ctx));
     }
+
+    fn go_to_pane(&mut self, pane_id: u64) {
+        if self.composition.is_some() {
+            self.error = Some(
+                label(
+                    self.language,
+                    "Finish or cancel composition before switching panes",
+                    "切換窗格前請完成或取消輸入",
+                )
+                .into(),
+            );
+            return;
+        }
+        self.send(GuiAction::FocusPane { pane_id });
+        self.terminal_focus = true;
+        self.focus_after_pane = Some(pane_id);
+    }
+}
+
+// A split tree can have several rows of panes. Reserve one header per row
+// along the longest overlapping vertical path, without changing terminal cell sizes.
+fn compact_panes(size: Vec2, depths: &[usize], cell_h: f32) -> bool {
+    depths.len() > 1
+        && (size.x < 646.0
+            || size.y < 446.0
+            || size.y
+                < depths.iter().copied().max().unwrap_or(1) as f32 * (PANE_HEADER_HEIGHT + cell_h))
+}
+
+fn pane_header_depths(layouts: &[&grid::PaneRect]) -> Vec<usize> {
+    let mut depths = vec![1; layouts.len()];
+    let mut indices: Vec<usize> = (0..layouts.len()).collect();
+    indices.sort_by_key(|&i| layouts[i].row);
+    for &i in &indices {
+        let pane = layouts[i];
+        for &j in &indices {
+            let above = layouts[j];
+            if u32::from(above.row) + u32::from(above.rows) <= u32::from(pane.row)
+                && u32::from(above.col) < u32::from(pane.col) + u32::from(pane.cols)
+                && u32::from(pane.col) < u32::from(above.col) + u32::from(above.cols)
+            {
+                depths[i] = depths[i].max(depths[j] + 1);
+            }
+        }
+    }
+    depths
+}
+
+fn pane_slot(
+    area: Rect,
+    pane: &grid::PaneRect,
+    min_col: u16,
+    min_row: u16,
+    depth: usize,
+    cell_w: f32,
+    cell_h: f32,
+) -> Rect {
+    Rect::from_min_size(
+        area.min
+            + Vec2::new(
+                pane.col.saturating_sub(min_col) as f32 * cell_w,
+                pane.row.saturating_sub(min_row) as f32 * cell_h
+                    + (depth - 1) as f32 * PANE_HEADER_HEIGHT,
+            ),
+        Vec2::new(
+            pane.cols as f32 * cell_w,
+            pane.rows as f32 * cell_h + PANE_HEADER_HEIGHT,
+        ),
+    )
+    .intersect(area)
 }
 
 fn accent_text(accent: Color32) -> Color32 {
@@ -1230,6 +1494,268 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_marker_is_not_covered_by_the_pane_header() {
+        let (mut app, _) = super::super::tests::app();
+        let mut frame = super::super::tests::controls_frame();
+        frame.layouts = vec![
+            grid::PaneRect {
+                pane_id: 7,
+                tab_id: 1,
+                row: 0,
+                col: 0,
+                rows: 10,
+                cols: 20,
+            },
+            grid::PaneRect {
+                pane_id: 8,
+                tab_id: 1,
+                row: 0,
+                col: 20,
+                rows: 10,
+                cols: 20,
+            },
+        ];
+        app.state.frame = Some(std::sync::Arc::new(frame));
+        let ctx = egui::Context::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 400.0))),
+                ..Default::default()
+            },
+            |ctx| app.central_panel(ctx),
+        );
+        let (index, marker) = output
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(i, shape)| {
+                if let egui::Shape::Text(text) = &shape.shape
+                    && text.galley.job.text.contains("Compact view")
+                {
+                    Some((i, shape))
+                } else {
+                    None
+                }
+            })
+            .expect("compact marker was painted");
+        assert!(
+            output.shapes[index + 1..].iter().all(|shape| {
+                if let egui::Shape::Rect(rect) = &shape.shape {
+                    !rect
+                        .rect
+                        .intersect(shape.clip_rect)
+                        .intersect(marker.clip_rect)
+                        .is_positive()
+                } else {
+                    true
+                }
+            }),
+            "a later rectangle covers the compact marker"
+        );
+    }
+
+    #[test]
+    fn pane_header_click_focuses_and_preserves_ime_guard() {
+        let (mut app, actions) = super::super::tests::app();
+        app.state.connection = ConnectionState::Connected;
+        let mut frame = super::super::tests::controls_frame();
+        frame.layouts = vec![grid::PaneRect {
+            pane_id: 7,
+            tab_id: 1,
+            row: 0,
+            col: 0,
+            rows: 10,
+            cols: 80,
+        }];
+        app.state.frame = Some(std::sync::Arc::new(frame));
+        let ctx = egui::Context::default();
+        let draw = |app: &mut Desktop, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.central_panel(ctx),
+            );
+        };
+        draw(&mut app, vec![]);
+        let pos = Pos2::new(30.0, 20.0);
+        let click = |app: &mut Desktop| {
+            for pressed in [true, false] {
+                draw(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut app);
+        assert!(matches!(
+            actions.lock().unwrap().as_slice(),
+            [GuiAction::FocusPane { pane_id: 7 }]
+        ));
+        assert!(app.terminal_focus);
+        assert_eq!(app.focus_after_pane, Some(7));
+        app.focus_after_pane = None;
+        let target = Desktop::target(
+            app.state.frame.as_ref().unwrap(),
+            &app.state.frame.as_ref().unwrap().panes[0],
+        );
+        app.composition = Some((target, "輸入".into()));
+        let terminal_id = egui::Id::new(("terminal", 7_u64));
+        ctx.memory_mut(|memory| memory.request_focus(terminal_id));
+        click(&mut app);
+        assert_eq!(actions.lock().unwrap().len(), 1);
+        assert!(app.composition.is_some());
+        assert!(ctx.memory(|memory| memory.has_focus(terminal_id)));
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("composition"))
+        );
+    }
+
+    #[test]
+    fn failed_resize_is_not_retried_until_size_changes() {
+        struct FailingResize(std::sync::Arc<std::sync::Mutex<Vec<(u16, u16)>>>);
+        impl super::super::DesktopBackend for FailingResize {
+            fn poll(&mut self) -> Option<super::super::GuiState> {
+                None
+            }
+            fn send(&mut self, action: GuiAction) -> Result<(), String> {
+                if let GuiAction::Resize { cols, rows } = action {
+                    self.0.lock().unwrap().push((cols, rows));
+                    Err("resize failed".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let (mut app, _) = super::super::tests::app();
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.backend = Box::new(FailingResize(attempts.clone()));
+        app.state.connection = ConnectionState::Connected;
+        app.state.frame = Some(std::sync::Arc::new(super::super::tests::controls_frame()));
+        app.initial_resize_pending = true;
+        let ctx = egui::Context::default();
+        for width in [1000.0, 1000.0, 900.0] {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0));
+            let mut raw = egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            let viewport = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            viewport.inner_rect = Some(rect);
+            viewport.focused = Some(true);
+            let _ = ctx.run(raw, |ctx| app.central_panel(ctx));
+        }
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_ne!(attempts[0], attempts[1]);
+        assert_eq!(app.error.as_deref(), Some("resize failed"));
+    }
+
+    #[test]
+    fn pane_header_budget_keeps_eight_stacked_panes_in_compact_mode() {
+        assert!(compact_panes(
+            Vec2::new(700.0, 500.0),
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            22.0
+        ));
+        assert!(!compact_panes(
+            Vec2::new(700.0, 600.0),
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            22.0
+        ));
+    }
+
+    #[test]
+    fn pane_header_go_button_only_focuses_and_restores_terminal_keyboard_target() {
+        let (mut app, actions) = super::super::tests::app();
+        app.state.connection = ConnectionState::Connected;
+        let mut frame = super::super::tests::controls_frame();
+        frame.pane_metadata.push(grid::PaneMeta {
+            pane_id: 7,
+            title: "private title".into(),
+            agent: Some("codex".into()),
+            state: grid::PaneState::Blocked,
+            autofocus: false,
+        });
+        frame.layouts = vec![grid::PaneRect {
+            pane_id: 7,
+            tab_id: 1,
+            row: 0,
+            col: 0,
+            rows: 10,
+            cols: 80,
+        }];
+        app.state.frame = Some(std::sync::Arc::new(frame));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let draw = |app: &mut Desktop, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.central_panel(ctx),
+            )
+        };
+        let output = draw(&mut app, vec![]);
+        let update = output.platform_output.accesskit_update.unwrap();
+        let button = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Go to pane"))
+            .expect("blocked action visible")
+            .1
+            .bounds()
+            .unwrap();
+        let pos = Pos2::new(
+            ((button.x0 + button.x1) / 2.0) as f32,
+            ((button.y0 + button.y1) / 2.0) as f32,
+        );
+        for pressed in [true, false] {
+            draw(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(matches!(
+            actions.lock().unwrap().as_slice(),
+            [GuiAction::FocusPane { pane_id: 7 }]
+        ));
+        assert!(app.terminal_focus);
+        assert_eq!(app.focus_after_pane, Some(7));
+        app.composition = Some((
+            Desktop::target(
+                app.state.frame.as_ref().unwrap(),
+                &app.state.frame.as_ref().unwrap().panes[0],
+            ),
+            "輸入".into(),
+        ));
+        app.go_to_pane(7);
+        assert_eq!(actions.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn cursor_lead_and_accent_ink_cover_wide_chinese_and_low_contrast_accent() {
         let row = grid::GridRow {
             row: 0,
@@ -1284,6 +1810,74 @@ mod tests {
                 assert!(pixels >= 1.0);
             }
         }
+    }
+
+    #[test]
+    fn pane_headers_keep_grid_origins_and_stacked_content_in_the_central_area() {
+        let rect = |pane_id, row, col, rows, cols| grid::PaneRect {
+            pane_id,
+            tab_id: 1,
+            row,
+            col,
+            rows,
+            cols,
+        };
+        // Stale TUI coordinates have a sidebar and top toolbar offset. The
+        // native viewport starts at zero after resize; neither may create a gap.
+        let left = rect(1, 2, 30, 10, 40);
+        let right_top = rect(2, 2, 70, 5, 40);
+        let right_bottom = rect(3, 7, 70, 5, 40);
+        let layouts = [&left, &right_top, &right_bottom];
+        let depths = pane_header_depths(&layouts);
+        assert_eq!(depths, [1, 1, 2]);
+        let area = Rect::from_min_size(Pos2::new(600.0, 100.0), Vec2::new(800.0, 312.0));
+        let slots: Vec<_> = layouts
+            .iter()
+            .zip(depths)
+            .map(|(p, depth)| pane_slot(area, p, 30, 2, depth, 10.0, 22.0))
+            .collect();
+        assert_eq!(slots[0].left(), area.left());
+        assert_eq!(slots[0].top(), area.top());
+        assert_eq!(slots[1].bottom(), slots[2].top());
+        assert!(slots.iter().all(|slot| area.contains_rect(*slot)));
+        for (slot, pane) in slots.iter().zip(layouts) {
+            assert_eq!(slot.height() - PANE_HEADER_HEIGHT, pane.rows as f32 * 22.0);
+            assert_eq!(slot.width(), pane.cols as f32 * 10.0);
+        }
+    }
+
+    #[test]
+    fn pane_header_depth_counts_parallel_panes_once() {
+        let layouts = [
+            grid::PaneRect {
+                pane_id: 1,
+                tab_id: 1,
+                row: 0,
+                col: 0,
+                rows: 5,
+                cols: 20,
+            },
+            grid::PaneRect {
+                pane_id: 2,
+                tab_id: 1,
+                row: 0,
+                col: 20,
+                rows: 5,
+                cols: 20,
+            },
+            grid::PaneRect {
+                pane_id: 3,
+                tab_id: 1,
+                row: 5,
+                col: 0,
+                rows: 5,
+                cols: 40,
+            },
+        ];
+        assert_eq!(
+            pane_header_depths(&layouts.iter().collect::<Vec<_>>()),
+            [1, 1, 2]
+        );
     }
 
     #[test]

@@ -1111,6 +1111,7 @@ mod tests {
                 panes: vec![grid::pane_from_screen(9, 1, 1, 1, parser.screen()).unwrap()],
             }));
             s.state.controls = Some(Arc::new(grid::GridControls {
+                next_attention: None,
                 revision: 42,
                 toolbar_visible: true,
                 toolbar_fkeys: true,
@@ -1165,6 +1166,26 @@ mod tests {
                 grid::GridControlAction::Copy { page_up: false };
         }
         assert!(backend.send(invoke(42, 9, true)).is_err());
+        {
+            let mut s = handle.shared.lock().unwrap();
+            let control = &mut Arc::make_mut(s.state.controls.as_mut().unwrap()).buttons[0];
+            control.action = grid::GridControlAction::Core;
+            control.confirmation = false;
+            Arc::make_mut(s.state.controls.as_mut().unwrap()).next_attention =
+                Some("fixture-control".into());
+        }
+        backend.send(invoke(42, 9, false)).unwrap();
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Message::Action {
+                action: GridAction::InvokeControl {
+                    input_seq: 2,
+                    confirmed: false,
+                    ..
+                },
+                ..
+            }
+        ));
         assert!(
             backend
                 .send(GuiAction::SetCopyBuffer {
@@ -1195,6 +1216,7 @@ mod tests {
                 name: "Workspace A".into(),
             }],
             tabs: vec![grid::TabMeta {
+                state: None,
                 tab_id: 4,
                 workspace_id: 11,
                 title: "Tab A".into(),

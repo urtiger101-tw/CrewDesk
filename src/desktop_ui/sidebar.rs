@@ -74,7 +74,9 @@ fn join_parts(parts: [&str; 3]) -> String {
 /// otherwise the stored timestamp text is shown unchanged.
 fn recent_details(row: &RecentRow, now_ms: i64, lang: Lang) -> String {
     let activity = match row.activity_at {
-        Some(at) => crate::desktop_sessions::relative_activity(at, now_ms, lang == Lang::ZhTw),
+        Some(at) => {
+            crate::desktop_sessions::relative_activity_local(at, now_ms, lang == Lang::ZhTw)
+        }
         None => row.activity.clone(),
     };
     join_parts([row.agent.as_str(), row.project.as_str(), activity.as_str()])
@@ -91,7 +93,13 @@ fn recent_tooltip(row: &RecentRow, title: &str) -> String {
     if raw.is_empty() {
         title.to_owned()
     } else {
-        format!("{title}\n{raw}")
+        let local = row
+            .activity_at
+            .and_then(crate::desktop_sessions::local_activity_timestamp);
+        match local {
+            Some(local) => format!("{title}\n{local} (local / 本機時間)\n{raw}"),
+            None => format!("{title}\n{raw}"),
+        }
     }
 }
 
@@ -825,7 +833,6 @@ mod tests {
             list_keys_overflow: false,
             copy_cursor: None,
             initialized_width: true,
-            native_size: None,
             initial_resize_pending: false,
             history: std::collections::HashMap::new(),
             focus_after_pane: None,
