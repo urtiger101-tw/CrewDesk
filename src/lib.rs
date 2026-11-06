@@ -24,13 +24,15 @@ mod collab;
 mod commands;
 mod config;
 mod copy;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "desktop-core")]
 mod desktop_backend;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "bevy-desktop")]
+mod desktop_bevy;
+#[cfg(feature = "desktop-core")]
 mod desktop_index_worker;
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(all(windows, feature = "desktop-core"))]
 pub mod desktop_lifecycle;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "desktop-core")]
 pub mod desktop_model;
 pub mod desktop_protocol;
 #[cfg(test)]
@@ -40,6 +42,8 @@ pub mod desktop_sessions;
 mod desktop_slint;
 #[cfg(test)]
 mod desktop_snapshot_budget;
+#[cfg(feature = "desktop-core")]
+mod desktop_view;
 mod doctor;
 mod events;
 mod i18n;
@@ -68,12 +72,13 @@ mod worktree;
 use i18n::tr;
 use proto::Command;
 
-/// Open the Slint desktop shell. On Windows `instance` is the single-instance guard;
-/// a second launch raises this window through it.
-#[cfg(feature = "desktop")]
-pub fn desktop_run(
-    #[cfg(windows)] mut instance: desktop_lifecycle::PrimaryInstance,
-) -> anyhow::Result<()> {
+/// Profile, daemon backend and session index shared by every desktop shell.
+#[cfg(feature = "desktop-core")]
+fn desktop_prepare() -> anyhow::Result<(
+    desktop_backend::Backend,
+    desktop_index_worker::IndexWorker,
+    bool,
+)> {
     let paths = brand::paths()?;
     std::fs::create_dir_all(&paths.home)?;
     config::ensure_desktop_profile(&paths.config)?;
@@ -81,6 +86,16 @@ pub fn desktop_run(
     let index = desktop_index_worker::IndexWorker::start(backend.sessions_handle());
     backend.set_session_refresh_callback(index.refresh_callback());
     let zh = i18n::Lang::detect() == Some(i18n::Lang::ZhTw);
+    Ok((backend, index, zh))
+}
+
+/// Open the Slint desktop shell. On Windows `instance` is the single-instance guard;
+/// a second launch raises this window through it.
+#[cfg(feature = "desktop")]
+pub fn desktop_run(
+    #[cfg(windows)] mut instance: desktop_lifecycle::PrimaryInstance,
+) -> anyhow::Result<()> {
+    let (backend, index, zh) = desktop_prepare()?;
     let shell = desktop_slint::Shell::new(Box::new(backend), zh)
         .map_err(|error| anyhow::anyhow!("could not open the native desktop: {error}"))?;
     #[cfg(windows)]
@@ -97,6 +112,28 @@ pub fn desktop_run(
     let result = shell
         .run()
         .map_err(|error| anyhow::anyhow!("could not open the native desktop: {error}"));
+    drop(index);
+    result
+}
+
+/// Open the Bevy desktop shell (`crewdesk-bevy`). Same daemon, protocol, profile and
+/// single-instance guard as the Slint shell; only the renderer differs.
+#[cfg(feature = "bevy-desktop")]
+pub fn desktop_bevy_run(
+    #[cfg(windows)] instance: desktop_lifecycle::PrimaryInstance,
+) -> anyhow::Result<()> {
+    let (backend, index, zh) = desktop_prepare()?;
+    let options = desktop_bevy::Options {
+        zh,
+        #[cfg(windows)]
+        bounds: Some(desktop_lifecycle::initial_window_bounds()?),
+        #[cfg(not(windows))]
+        bounds: None,
+    };
+    #[cfg(windows)]
+    let result = desktop_bevy::run(Box::new(backend), options, instance);
+    #[cfg(not(windows))]
+    let result = desktop_bevy::run(Box::new(backend), options);
     drop(index);
     result
 }

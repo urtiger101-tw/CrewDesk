@@ -35,11 +35,11 @@ everything else there (daemon authority, `crewdesk-grid` 1.0 framing, isolation)
 | Rust (src/desktop_slint/) | Role |
 |---|---|
 | `mod.rs` | `Shell`: window, fonts, repaint wake-up, activation hook |
-| `app.rs` | controller: intents -> `GuiAction` against the current frame (unit tested with a fake backend) |
+| `app.rs` | re-exports the shared controller (`src/desktop_view/controller.rs`, also used by the Bevy shell) plus the Slint key adapter |
 | `bridge.rs` | `GuiState` -> `AppState` models |
 | `wiring.rs` | `AppLogic` callback registration |
-| `grid.rs` | cell rows -> styled runs (wide cells kept on the grid) |
-| `palette.rs` | xterm 256-colour mapping |
+| `grid.rs` | re-exports `desktop_view::grid`: cell rows -> styled runs (wide cells kept on the grid) |
+| `palette.rs` | shared xterm 256-colour mapping (`desktop_view::palette`) + Slint colour |
 | `input.rs` | Slint key events -> `TerminalKey` chords |
 | `snapshot.rs` | headless software-renderer test of the whole shell |
 

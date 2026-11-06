@@ -17,12 +17,23 @@ vt100 = { path = "vendor/vt100" }
 
 [features]
 default = ["desktop"]
-desktop = ["dep:slint", "dep:slint-build"]
+# Daemon backend, session index and lifecycle shared by every desktop shell.
+desktop-core = []
+desktop = ["desktop-core", "dep:slint", "dep:slint-build"]
+# Optional Bevy shell (`crewdesk-bevy`). Not in the default build.
+bevy-desktop = ["desktop-core", "dep:bevy"]
+# Adds the OpenGL ES backend (software GL / VMs without Vulkan, DX12 or Metal).
+bevy-gles = ["bevy-desktop", "dep:bevy_render"]
 
 [[bin]]
 name = "crewdesk"
 path = "src/desktop_main.rs"
 required-features = ["desktop"]
+
+[[bin]]
+name = "crewdesk-bevy"
+path = "src/desktop_bevy_main.rs"
+required-features = ["bevy-desktop"]
 
 [[bin]]
 name = "crewdesk-cli"
@@ -48,6 +59,11 @@ vt100 = "0.16.2"
 crewdesk-sessions = { path = "crates/crewdesk-sessions" }
 # Desktop shell. Software and FemtoVG renderers; no bundled fonts (system fonts only).
 slint = { version = "=1.18.1", optional = true, default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility"] }
+
+# Bevy shell: UI + text + winit only; no audio, gamepad (udev), 3D or scenes.
+# Linux uses X11 (wayland-sys needs libwayland headers at build time).
+bevy = { version = "=0.19.1", optional = true, default-features = false, features = ["default_app", "std", "bevy_winit", "default_font", "multi_threaded", "x11", "ui_api", "ui_bevy_render", "system_font_discovery"] }
+bevy_render = { version = "=0.19.1", optional = true, default-features = false, features = ["gles"] }
 
 [build-dependencies]
 slint-build = { version = "=1.18.1", optional = true }

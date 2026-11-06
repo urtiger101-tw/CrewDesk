@@ -19,7 +19,7 @@ CrewDesk 是專為 AI 協作代理團隊打造的 Windows 優先原生桌面工�
 ## 核心架構特點
 
 ### 1. Windows 優先原生 GUI 與架構解耦
-CrewDesk GUI 採用純 Rust 打造（基於 [Slint](https://slint.dev) 1.18.1，圓角玻璃與金屬漸層介面，模組化 `.slint` 檔案位於 `ui/`），絕非 Web、Electron 或 Tauri 封裝應用：
+CrewDesk GUI 採用純 Rust 打造（基於 [Slint](https://slint.dev) 1.18.1，圓角玻璃與金屬漸層介面，模組化 `.slint` 檔案位於 `ui/`；另有選用的 Bevy 0.19 版 `crewdesk-bevy`，以 `cargo run --features bevy-desktop --bin crewdesk-bevy` 執行，見 [docs/design/bevy-shell.md](docs/design/bevy-shell.md)），絕非 Web、Electron 或 Tauri 封裝應用：
 - **職責分離**：後台守護行程（Authoritative Daemon）全權負責 ConPTY 終端管理、VT100 虛擬終端解析、代理進程偵測、版面佈局（Layout）與狀態維護；原生 GUI 僅作為獨立呈現前端，負責像素投影、字型排版、本機文字選取與工作階段瀏覽，絕不二次解析 PTY。
 - **不可阻斷通信**：GUI 與後台透過嚴格定義的 `crewdesk-grid` 1.0 長度前綴 JSON 協定通訊（預設訊框上限 1 MiB，原子化 Begin/Chunk/End 事務交換），終端機與側邊欄資料異步推送，僅在內容變更或使用者操作時要求重繪；幀率與閒置 CPU 需另外實測。
 

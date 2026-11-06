@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Desktop: add an optional Bevy 0.19.1 shell, `crewdesk-bevy` (feature
+  `bevy-desktop`, src/desktop_bevy/), with the same glass and brushed-metal look,
+  driving the same daemon through the unchanged crewdesk-grid backend. The Slint
+  `crewdesk` stays the default. The toolkit-neutral controller, run coalescing and
+  palette move to src/desktop_view/ and both shells share them. See
+  docs/design/bevy-shell.md.
+
 - Crew CAR P0-P2 (docs/design/crew-car.md): the daemon now hosts an agent
   registry with heartbeats, a durable task store with exclusive leases, claim /
   accept / progress / complete / fail, independent review, human pause / take
