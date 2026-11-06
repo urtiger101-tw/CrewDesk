@@ -20,27 +20,26 @@ mod brand;
 mod bridge;
 mod client;
 mod clipboard;
+mod collab;
 mod commands;
 mod config;
 mod copy;
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(feature = "desktop")]
 mod desktop_backend;
-#[cfg(all(windows, feature = "desktop"))]
-mod desktop_glyphs;
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(feature = "desktop")]
 mod desktop_index_worker;
 #[cfg(all(windows, feature = "desktop"))]
 pub mod desktop_lifecycle;
+#[cfg(feature = "desktop")]
+pub mod desktop_model;
 pub mod desktop_protocol;
 #[cfg(test)]
 mod desktop_reflow_tests;
 pub mod desktop_sessions;
+#[cfg(feature = "desktop")]
+mod desktop_slint;
 #[cfg(test)]
 mod desktop_snapshot_budget;
-#[cfg(all(windows, feature = "desktop"))]
-mod desktop_style;
-#[cfg(all(windows, feature = "desktop"))]
-pub mod desktop_ui;
 mod doctor;
 mod events;
 mod i18n;
@@ -69,22 +68,37 @@ mod worktree;
 use i18n::tr;
 use proto::Command;
 
-#[cfg(all(windows, feature = "desktop"))]
-pub fn desktop_run(instance: desktop_lifecycle::PrimaryInstance) -> anyhow::Result<()> {
+/// Open the Slint desktop shell. On Windows `instance` is the single-instance guard;
+/// a second launch raises this window through it.
+#[cfg(feature = "desktop")]
+pub fn desktop_run(
+    #[cfg(windows)] mut instance: desktop_lifecycle::PrimaryInstance,
+) -> anyhow::Result<()> {
     let paths = brand::paths()?;
     std::fs::create_dir_all(&paths.home)?;
     config::ensure_desktop_profile(&paths.config)?;
-    let theme = config::Config::load()?.theme;
     let mut backend = desktop_backend::Backend::new()?;
     let index = desktop_index_worker::IndexWorker::start(backend.sessions_handle());
     backend.set_session_refresh_callback(index.refresh_callback());
-    desktop_ui::run(
-        Box::new(backend),
-        paths.home.join("desktop.ron"),
-        theme,
-        instance,
-    )
-    .map_err(|error| anyhow::anyhow!("could not open the native desktop: {error}"))
+    let zh = i18n::Lang::detect() == Some(i18n::Lang::ZhTw);
+    let shell = desktop_slint::Shell::new(Box::new(backend), zh)
+        .map_err(|error| anyhow::anyhow!("could not open the native desktop: {error}"))?;
+    #[cfg(windows)]
+    {
+        let (position, size) = desktop_lifecycle::initial_window_bounds()?;
+        shell
+            .window()
+            .set_position(slint::LogicalPosition::new(position[0], position[1]));
+        shell
+            .window()
+            .set_size(slint::LogicalSize::new(size[0], size[1]));
+        instance.start(shell.activator())?;
+    }
+    let result = shell
+        .run()
+        .map_err(|error| anyhow::anyhow!("could not open the native desktop: {error}"));
+    drop(index);
+    result
 }
 
 fn flag(args: &[String], f: &str) -> Option<String> {
@@ -277,17 +291,18 @@ pub fn run() {
                 Err(help) if help == api::cli::HELP => {
                     println!("{}", tr(lang, "cli.api_help"));
                     println!(
-                        "\n{}\n{}\n{}\n{}\n{}",
+                        "\n{}\n{}\n{}\n{}\n{}\n{}",
                         workspace::HELP,
                         worktree::HELP,
                         bridge::HELP,
                         metadata::HELP,
-                        inbox::cli::HELP
+                        inbox::cli::HELP,
+                        collab::cli::HELP
                     );
                     Ok(())
                 }
                 Err(usage) => {
-                    if matches!(g, "peer" | "msg") {
+                    if matches!(g, "peer" | "msg" | "collab" | "task") {
                         eprintln!(
                             "{}",
                             serde_json::json!({"error":api::ApiError::invalid(usage)})

@@ -38,6 +38,7 @@ pub(crate) struct RuntimePaths {
     pub state: PathBuf,
     pub plugin_home: PathBuf,
     pub inbox: PathBuf,
+    pub collab: PathBuf,
     pub machines: PathBuf,
     pub log: Option<PathBuf>,
     #[cfg(windows)]
@@ -164,6 +165,10 @@ impl RuntimePaths {
             "INBOX_STORE",
             home.join("inbox").join(format!("{socket}.json")),
         )?;
+        let collab = product_path(
+            "COLLAB_STORE",
+            home.join("collab").join(format!("{socket}.json")),
+        )?;
         #[cfg(windows)]
         let clipboard = validated_path(&home.join("clipboard"), "CrewDesk clipboard", protected)?;
         Ok(Self {
@@ -173,6 +178,7 @@ impl RuntimePaths {
             machines,
             state,
             inbox,
+            collab,
             #[cfg(windows)]
             clipboard,
             protected: protected.to_vec(),

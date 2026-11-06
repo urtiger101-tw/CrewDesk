@@ -1,0 +1,40 @@
+import { Theme } from "../theme.slint";
+import { AppState, AppLogic } from "../models.slint";
+
+// Rounded tabs; the active tab is a metal-accent capsule.
+export component TabStrip inherits Rectangle {
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        for tab in AppState.tabs: Rectangle {
+            y: (parent.height - self.height) / 2;
+            height: 28px;
+            min-width: label.preferred-width + 30px;
+            border-radius: 14px;
+            background: tab.active ? Theme.metal-accent : (touch.has-hover ? Theme.glass-fill-strong : Theme.glass-fill);
+            border-width: 1px;
+            border-color: tab.active ? Theme.accent : Theme.glass-edge-soft;
+            animate background { duration: 120ms; }
+            Rectangle {
+                x: 10px;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.state-color(tab.state);
+            }
+            label := Text {
+                x: 22px;
+                text: tab.title;
+                color: tab.active ? Theme.text-on-metal : Theme.text;
+                font-family: Theme.ui-font;
+                font-size: Theme.ui-size;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            touch := TouchArea {
+                clicked => { AppLogic.switch-tab(tab.tab-id); }
+                double-clicked => { AppLogic.begin-rename(tab.tab-id); }
+            }
+        }
+    }
+}

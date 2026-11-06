@@ -183,7 +183,7 @@ impl Default for Config {
 }
 
 /// Initialize only the new desktop profile; an existing user configuration wins.
-#[cfg(any(all(windows, feature = "desktop"), test))]
+#[cfg(any(feature = "desktop", test))]
 pub(crate) fn ensure_desktop_profile(path: &std::path::Path) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {

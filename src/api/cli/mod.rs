@@ -26,6 +26,8 @@ pub const API_COMMANDS: &[&str] = &[
     "events",
     "peer",
     "msg",
+    "collab",
+    "task",
 ];
 
 /// Sentinel error returned for every help request (`pane --help`, `pane` alone, ...). The
@@ -53,6 +55,7 @@ pub fn parse(args: &[String], current: Option<usize>) -> Result<Request, String>
         "worktree" => crate::worktree::parse(sub, rest),
         "events" => crate::events::parse(sub, rest),
         "peer" | "msg" => crate::inbox::cli::parse(group, sub, rest, current),
+        "collab" | "task" => crate::collab::cli::parse(group, sub, rest, current),
         "pane" => pane_cmds::dispatch(sub, rest, current),
         "agent" => agent_cmds::dispatch(sub, rest),
         "api" => api(sub, rest),

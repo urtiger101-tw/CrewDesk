@@ -1,9 +1,9 @@
 //! Private native-grid client. All socket operations run on worker threads.
-use crate::desktop_protocol::{self as grid, GridAction, GridClientMessage as Message};
-use crate::desktop_ui::{
+use crate::desktop_model::{
     AgentRow, ConnectionState, DesktopBackend, GuiAction, GuiState, RecentRow, RenameAttempt,
     RenameOutcome, RenameReply, SessionIndexState,
 };
+use crate::desktop_protocol::{self as grid, GridAction, GridClientMessage as Message};
 use crate::proto::{ClientMsg, Command, ServerMsg};
 use interprocess::local_socket::Stream;
 use std::collections::BTreeMap;

@@ -19,7 +19,7 @@ Based on the 2026-11-03 W1 milestone verification record:
 ## Core Architecture
 
 ### 1. Windows-First Native GUI with Architectural Decoupling
-The CrewDesk GUI is built with pure Rust (powered by `eframe` / `egui` 0.33.3 and the `wgpu` 27.0.1 DirectX 12/Vulkan backend), rather than a Web, Electron, or Tauri wrapper:
+The CrewDesk GUI is built with pure Rust (powered by [Slint](https://slint.dev) 1.18.1 with a rounded glass and brushed-metal design, modular `.slint` files under `ui/`), rather than a Web, Electron, or Tauri wrapper:
 - **Separation of Concerns**: The authoritative daemon owns ConPTY process management, VT100 terminal parsing, agent detection, pane layouts, and global state. The native GUI acts purely as a client presentation front-end, handling pixel projection, font shaping, local text selection, and session navigation. The GUI never parses a second PTY.
 - **Nonblocking Communication**: The GUI communicates with the daemon via the strongly typed `crewdesk-grid` 1.0 length-prefixed JSON protocol (maximum frame size 1 MiB, atomic Begin/Chunk/End transaction lifecycle). Updates are delivered asynchronously; the GUI repaints on changed state or user input. Frame rate and idle CPU acceptance are measured separately.
 

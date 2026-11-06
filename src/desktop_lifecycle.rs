@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
 /// Initial client bounds are constrained to the work area of the monitor under
-/// the pointer. Eframe's saved placement, if present, is restored separately.
+/// the pointer.
 pub fn initial_window_bounds() -> io::Result<([f32; 2], [f32; 2])> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::{
@@ -231,7 +231,8 @@ impl Instance {
     }
 }
 impl PrimaryInstance {
-    pub fn start(&mut self, ctx: eframe::egui::Context) -> io::Result<()> {
+    /// Watch for activation requests from later launches and call `activate` for each.
+    pub fn start(&mut self, activate: Arc<dyn Fn() + Send + Sync>) -> io::Result<()> {
         let event = Arc::clone(&self.event);
         let stop = Arc::clone(&self.stop);
         let failed = Arc::clone(&self.failed);
@@ -245,16 +246,10 @@ impl PrimaryInstance {
                         match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } {
                             WAIT_OBJECT_0 => break,
                             n if n == WAIT_OBJECT_0 + 1 => {
-                                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(
-                                    false,
-                                ));
-                                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
-                                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
-                                ctx.request_repaint();
+                                activate();
                             }
                             _ => {
                                 failed.store(true, Ordering::Release);
-                                ctx.request_repaint();
                                 break;
                             }
                         }

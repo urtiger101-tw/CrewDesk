@@ -1,0 +1,30 @@
+import { Theme } from "../theme.slint";
+import { AppState, AppLogic, Strings } from "../models.slint";
+import { SectionTitle } from "section-title.slint";
+import { MetalButton } from "metal-button.slint";
+
+// Recent agent sessions that can be resumed into a new tab.
+export component RecentList inherits VerticalLayout {
+    spacing: 6px;
+    HorizontalLayout {
+        SectionTitle { text: Strings.t(AppState.zh, "RECENT SESSIONS", "最近工作階段"); horizontal-stretch: 1; vertical-alignment: center; }
+        MetalButton { text: "↻"; width: 28px; height: 22px; clicked => { AppLogic.refresh-sessions(); } }
+    }
+    for item in AppState.recent: Rectangle {
+        height: 40px;
+        border-radius: Theme.radius-md;
+        background: touch.has-hover ? Theme.glass-fill-strong : Theme.glass-fill;
+        opacity: item.pending ? 0.55 : 1.0;
+        VerticalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            alignment: center;
+            Text { text: item.title; color: Theme.text; font-size: 12px; overflow: elide; }
+            Text { text: item.detail; color: Theme.text-muted; font-size: 10px; overflow: elide; }
+        }
+        touch := TouchArea {
+            enabled: !item.pending;
+            clicked => { AppLogic.resume(item.id, true); }
+        }
+    }
+}

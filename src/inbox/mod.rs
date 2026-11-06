@@ -198,6 +198,11 @@ pub(crate) fn handle(shared: &Shared, req: Request) -> ApiResult {
             ));
         }
         if let Request::Send { caller, message } = &req {
+            if message.from == crate::collab::schema::SYSTEM_SENDER {
+                return Err(ApiError::invalid(
+                    "sender name is reserved for the CrewDesk scheduler",
+                ));
+            }
             let caller =
                 caller.ok_or_else(|| ApiError::invalid("send requires CREWDESK_PANE_ID"))?;
             let name = st
@@ -226,6 +231,38 @@ pub(crate) fn handle(shared: &Shared, req: Request) -> ApiResult {
         lock(shared).events.record(kind, None, data);
     }
     Ok(Reply::Json(value))
+}
+
+/// Scheduler delivery of a task offer. Same store, same dedup: a repeated key with the
+/// same content returns the original message instead of a second one.
+pub(crate) fn deliver_system(key: &str, to: &str, summary: String) -> Result<String, ApiError> {
+    deliver_to(&store_path()?, key, to, summary)
+}
+
+pub(crate) fn deliver_to(
+    path: &std::path::Path,
+    key: &str,
+    to: &str,
+    summary: String,
+) -> Result<String, ApiError> {
+    let req = Request::Send {
+        caller: None,
+        message: Submission {
+            key: key.into(),
+            from: crate::collab::schema::SYSTEM_SENDER.into(),
+            to: to.into(),
+            kind: Kind::Handoff,
+            reply_to: None,
+            summary,
+            artifacts: Vec::new(),
+        },
+    };
+    validate(&req)?;
+    let (value, _) = store::execute(path, &req, &[to.to_string()])?;
+    value["message"]["id"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| ApiError::new("internal", "inbox reply has no message id"))
 }
 
 fn store_path() -> Result<std::path::PathBuf, ApiError> {

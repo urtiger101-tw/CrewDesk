@@ -20,9 +20,11 @@ fn main() {
     }
     #[cfg(not(windows))]
     {
-        eprintln!(
-            "The CrewDesk desktop is currently supported on Windows. Use crewdesk-cli on this platform."
-        );
-        std::process::exit(1);
+        // Slint is portable; non-Windows builds open the same shell without the
+        // Windows single-instance guard.
+        if let Err(error) = crew::desktop_run() {
+            eprintln!("crewdesk: {error}");
+            std::process::exit(1);
+        }
     }
 }

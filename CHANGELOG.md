@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Crew CAR P0-P2 (docs/design/crew-car.md): the daemon now hosts an agent
+  registry with heartbeats, a durable task store with exclusive leases, claim /
+  accept / progress / complete / fail, independent review, human pause / take
+  over / reassign / cancel, restart recovery (`recovery_required`), key-based
+  dedup and a local-rule scheduler that offers work through the Inbox (sender
+  `crewdesk`) via Codex / Claude / Generic adapters. New `crewdesk-cli collab ...`
+  and `task ...` commands and JSON-lines methods. No key injection; Luna stays out
+  of the daemon.
+
+- Desktop: replace eframe/egui/wgpu with a modular Slint 1.18.1 shell (ui/*.slint,
+  src/desktop_slint/) using rounded glass panels and brushed-metal chrome over the
+  unchanged crewdesk-grid backend. Palette, prefix bindings, toolbar controls and
+  local copy mode are not ported yet (see docs/design/slint-shell.md).
+
 - CrewDesk UX: bound recent-conversation rows with privacy-aware full-text hover,
   clean agent harness titles, localize generic titles, show relative activity and
   local timestamps, and replace source-health banners with a compact badge.

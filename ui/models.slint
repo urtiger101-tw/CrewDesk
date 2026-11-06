@@ -1,0 +1,108 @@
+// Data the Rust host pushes in (AppState) and the actions it handles (AppLogic).
+export struct RunVm {
+    row: int,
+    col: int,
+    cols: int,
+    text: string,
+    fg: color,
+    bg: color,
+    has-bg: bool,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+export struct PaneVm {
+    pane-id: int,
+    // Cell geometry inside the viewport.
+    row: int,
+    col: int,
+    rows: int,
+    cols: int,
+    title: string,
+    state: string,
+    focused: bool,
+    autofocus: bool,
+    cursor-row: int,
+    cursor-col: int,
+    cursor-visible: bool,
+    runs: [RunVm],
+}
+
+export struct TabVm {
+    tab-id: int,
+    title: string,
+    state: string,
+    active: bool,
+}
+
+export struct WorkspaceVm {
+    workspace-id: int,
+    name: string,
+    active: bool,
+}
+
+export struct AgentVm {
+    pane-id: int,
+    tab-id: int,
+    title: string,
+    state: string,
+}
+
+export struct RecentVm {
+    id: string,
+    title: string,
+    detail: string,
+    pending: bool,
+}
+
+export global AppState {
+    in property <[PaneVm]> panes;
+    in property <[TabVm]> tabs;
+    in property <[WorkspaceVm]> workspaces;
+    in property <[AgentVm]> agents;
+    in property <[RecentVm]> recent;
+    in property <int> viewport-cols: 80;
+    in property <int> viewport-rows: 24;
+    in property <string> connection: "connecting";
+    in property <string> autofocus: "off";
+    in property <string> notice;
+    in property <bool> zh: false;
+    in-out property <bool> sidebar-open: true;
+    in-out property <bool> confirm-quit: false;
+    in-out property <bool> about-open: false;
+    in-out property <bool> rename-open: false;
+    in-out property <string> rename-text;
+    in property <string> rename-error;
+    // Measured by the UI so the host can size the daemon viewport.
+    in-out property <length> cell-width: 8.4px;
+    in-out property <length> cell-height: 18px;
+}
+
+export global AppLogic {
+    // Terminal input
+    callback key(/* text */ string, /* ctrl */ bool, /* alt */ bool, /* shift */ bool, /* repeat */ bool) -> bool;
+    callback text-commit(string);
+    callback pointer(/* pane */ int, /* row */ int, /* col */ int, /* button */ string, /* kind */ string);
+    callback scroll(/* pane */ int, /* lines */ int);
+    callback viewport-changed(/* cols */ int, /* rows */ int);
+    // Navigation and chrome
+    callback focus-pane(int);
+    callback switch-tab(int);
+    callback new-pane();
+    callback new-tab();
+    callback toggle-autofocus();
+    callback layout(string);
+    callback resume(string, bool);
+    callback refresh-sessions();
+    callback begin-rename(int);
+    callback submit-rename();
+    callback quit-all();
+    callback toggle-language();
+}
+
+export global Strings {
+    public pure function t(zh: bool, en: string, zh-text: string) -> string {
+        return zh ? zh-text : en;
+    }
+}

@@ -1,0 +1,32 @@
+import { Theme } from "../theme.slint";
+import { AppState, AppLogic, Strings } from "../models.slint";
+import { PaneFrame } from "pane-frame.slint";
+
+// Places the daemon's pane rectangles proportionally inside the available area and
+// reports the cell viewport that fits, so the daemon keeps owning layout.
+export component WorkspaceView inherits Rectangle {
+    property <length> sx: root.width / max(1, AppState.viewport-cols);
+    property <length> sy: root.height / max(1, AppState.viewport-rows);
+    property <int> fit-cols: max(20, ((root.width - 16px) / AppState.cell-width).floor());
+    property <int> fit-rows: max(5, ((root.height - 36px) / AppState.cell-height).floor());
+    changed fit-cols => { AppLogic.viewport-changed(root.fit-cols, root.fit-rows); }
+    changed fit-rows => { AppLogic.viewport-changed(root.fit-cols, root.fit-rows); }
+    init => { AppLogic.viewport-changed(root.fit-cols, root.fit-rows); }
+
+    for pane in AppState.panes: PaneFrame {
+        x: pane.col * root.sx + 3px;
+        y: pane.row * root.sy + 3px;
+        width: max(40px, pane.cols * root.sx - 6px);
+        height: max(40px, pane.rows * root.sy - 6px);
+        pane: pane;
+    }
+    if AppState.panes.length == 0: Text {
+        text: AppState.connection == "connected"
+            ? Strings.t(AppState.zh, "No panes in this tab", "此分頁沒有窗格")
+            : Strings.t(AppState.zh, "Connecting to the CrewDesk daemon…", "正在連線 CrewDesk 常駐程式…");
+        color: Theme.text-muted;
+        font-size: 15px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}

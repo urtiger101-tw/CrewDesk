@@ -22,6 +22,8 @@ W1 safety foundation precedes daemon test execution: no user PowerShell profiles
 
 ## 2. Stack decision and dependency gate
 
+> Superseded (Crew CAR P0-P2 change): the desktop now uses Slint; see [slint-shell.md](slint-shell.md).
+
 Select eframe/egui =0.33.3 with native wgpu backend and a small custom immutable-grid widget. Use egui Fonts plus runtime Windows system CJK fallback first. Do not add egui_term/alacritty, a second emulator or a custom winit widget toolkit. Existing vt1000.16.2 stays daemon authority. Rationale and current primary sources/license comparison: [architecture ADR](inputs/architecture.md).
 
 Actual pinned Rust is1.96.1; preserve rust-toolchain.toml and use it on both hosts. eframe0.33.3's declared MSRV1.88 is compatible; resolution/build remains NOT_RUN until Claude accepts this spec. Let eframe select its compatible wgpu27/winit0.30 family, pin/record Cargo.lock exactly; add direct pins only if necessary to reproduce approved behavior. eframe/egui/wgpu are MIT OR Apache-2.0; winit Apache-2.0. No Node/WebView.

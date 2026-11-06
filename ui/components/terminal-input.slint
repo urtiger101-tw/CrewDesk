@@ -1,0 +1,38 @@
+import { AppState, AppLogic } from "../models.slint";
+
+// Keyboard path for the focused pane. Special keys and Ctrl/Alt chords are forwarded
+// before any child sees them; printable text and IME commits land in a hidden TextInput
+// so platform IME composition (e.g. Zhuyin, Pinyin, Japanese) works natively.
+export component TerminalInput inherits FocusScope {
+    forward-focus: ime;
+    property <bool> modal: AppState.rename-open || AppState.confirm-quit || AppState.about-open;
+    changed modal => {
+        if !self.modal {
+            ime.focus();
+        }
+    }
+    capture-key-pressed(event) => {
+        if self.modal {
+            return reject;
+        }
+        if AppLogic.key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.repeat) {
+            return accept;
+        }
+        reject
+    }
+    ime := TextInput {
+        x: 0;
+        y: 0;
+        width: 1px;
+        height: 1px;
+        opacity: 0;
+        single-line: true;
+        edited => {
+            if self.text != "" {
+                AppLogic.text-commit(self.text);
+                self.text = "";
+            }
+        }
+    }
+    @children
+}
