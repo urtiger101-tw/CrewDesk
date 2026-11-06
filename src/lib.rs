@@ -20,6 +20,7 @@ mod brand;
 mod bridge;
 mod client;
 mod clipboard;
+mod collab;
 mod commands;
 mod config;
 mod copy;
@@ -277,17 +278,18 @@ pub fn run() {
                 Err(help) if help == api::cli::HELP => {
                     println!("{}", tr(lang, "cli.api_help"));
                     println!(
-                        "\n{}\n{}\n{}\n{}\n{}",
+                        "\n{}\n{}\n{}\n{}\n{}\n{}",
                         workspace::HELP,
                         worktree::HELP,
                         bridge::HELP,
                         metadata::HELP,
-                        inbox::cli::HELP
+                        inbox::cli::HELP,
+                        collab::cli::HELP
                     );
                     Ok(())
                 }
                 Err(usage) => {
-                    if matches!(g, "peer" | "msg") {
+                    if matches!(g, "peer" | "msg" | "collab" | "task") {
                         eprintln!(
                             "{}",
                             serde_json::json!({"error":api::ApiError::invalid(usage)})

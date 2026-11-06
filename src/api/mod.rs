@@ -102,6 +102,7 @@ pub enum Request {
     Worktree(crate::worktree::Request),
     Events(crate::events::Request),
     Inbox(crate::inbox::Request),
+    Collab(crate::collab::Request),
     Metadata(Box<crate::metadata::Request>),
     ApiSnapshot,
     /// Internal federation view: resource IDs and daemon identity share one lock.
@@ -418,6 +419,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
         Request::Worktree(req) => crate::worktree::handle(shared, req),
         Request::Events(req) => crate::events::handle(shared, req),
         Request::Inbox(req) => crate::inbox::handle(shared, req),
+        Request::Collab(req) => crate::collab::handle(shared, req),
         Request::Metadata(req) => crate::metadata::handle(shared, *req),
         Request::ServerDoctor => Ok(Reply::Json(lock(shared).diagnostics.clone())),
         Request::FederationSnapshot => {

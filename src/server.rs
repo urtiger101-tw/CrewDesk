@@ -2217,6 +2217,7 @@ pub fn run() -> Result<()> {
     std::thread::spawn(move || {
         let mut ever_had_session = false;
         let mut last_tick = Instant::now();
+        let mut last_collab = Instant::now();
         let mut last_saved: Option<String> = None;
         loop {
             let _ = rx.recv_timeout(Duration::from_millis(500));
@@ -2224,6 +2225,10 @@ pub fn run() -> Result<()> {
             while rx.try_recv().is_ok() {}
             if last_tick.elapsed() > Duration::from_millis(500) {
                 crate::agent_detection::refresh(&sh);
+            }
+            if last_collab.elapsed() > Duration::from_secs(2) {
+                last_collab = Instant::now();
+                crate::collab::tick(&sh);
             }
             let mut st = crate::api::lock(&sh);
             let tick = last_tick.elapsed() > Duration::from_millis(500);
