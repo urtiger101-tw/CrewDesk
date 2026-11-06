@@ -1,0 +1,47 @@
+import { Theme } from "../theme.slint";
+import { AppState, Strings } from "../models.slint";
+import { GlassPanel } from "glass.slint";
+import { StatusChip } from "status-chip.slint";
+
+// Bottom glass strip: daemon connection, AutoFocus mode, agent counts and notices.
+export component StatusBar inherits GlassPanel {
+    height: 30px;
+    radius: Theme.radius-md;
+    property <int> blocked: 0;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        StatusChip {
+            y: (parent.height - self.height) / 2;
+            state: AppState.connection == "connected" ? "done" : (AppState.connection == "connecting" ? "working" : "blocked");
+            label: AppState.connection;
+        }
+        StatusChip {
+            y: (parent.height - self.height) / 2;
+            state: AppState.autofocus == "off" ? "idle" : "working";
+            label: Strings.t(AppState.zh, "AutoFocus ", "自動焦點 ") + AppState.autofocus;
+        }
+        Text {
+            text: Strings.t(AppState.zh, "Agents: ", "代理：") + AppState.agents.length;
+            color: Theme.text-muted;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        Text {
+            text: AppState.notice;
+            color: Theme.blocked;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            horizontal-alignment: right;
+        }
+        Text {
+            text: "Built with Slint";
+            color: Theme.text-muted.with-alpha(0.7);
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+}

@@ -1,0 +1,61 @@
+import { Theme } from "../theme.slint";
+import { PaneVm, AppState, AppLogic } from "../models.slint";
+
+// Cell grid renderer. Runs are already coalesced by the host; each run sits at its cell origin.
+export component TerminalView inherits Rectangle {
+    in property <PaneVm> pane;
+    property <length> cw: AppState.cell-width;
+    property <length> ch: AppState.cell-height;
+    clip: true;
+    for run in root.pane.runs: Rectangle {
+        x: run.col * root.cw;
+        y: run.row * root.ch;
+        width: run.cols * root.cw;
+        height: root.ch;
+        background: run.has-bg ? run.bg : transparent;
+        Text {
+            x: 0;
+            text: run.text;
+            color: run.fg;
+            font-family: Theme.mono-font;
+            font-size: Theme.mono-size;
+            font-weight: run.bold ? 700 : 400;
+            font-italic: run.italic;
+            vertical-alignment: center;
+        }
+        if run.underline: Rectangle {
+            y: parent.height - 2px;
+            height: 1px;
+            background: run.fg;
+        }
+    }
+    if root.pane.cursor-visible && root.pane.focused: Rectangle {
+        x: min(root.pane.cursor-col, root.pane.cols - 1) * root.cw;
+        y: root.pane.cursor-row * root.ch;
+        width: root.cw;
+        height: root.ch;
+        border-radius: 2px;
+        background: Theme.accent.with-alpha(0.55);
+        border-width: 1px;
+        border-color: Theme.accent;
+    }
+    TouchArea {
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                AppLogic.focus-pane(root.pane.pane-id);
+            }
+            if ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.up {
+                AppLogic.pointer(
+                    root.pane.pane-id,
+                    (self.mouse-y / root.ch).floor(),
+                    (self.mouse-x / root.cw).floor(),
+                    ev.button == PointerEventButton.left ? "left" : (ev.button == PointerEventButton.right ? "right" : "middle"),
+                    ev.kind == PointerEventKind.down ? "press" : "release");
+            }
+        }
+        scroll-event(ev) => {
+            AppLogic.scroll(root.pane.pane-id, ev.delta-y > 0 ? 3 : -3);
+            accept
+        }
+    }
+}

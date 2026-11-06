@@ -51,7 +51,7 @@ def main():
         raise SystemExit(f'tree entries not in metadata: {sorted(wanted - known)}')
     if len(known) != len(packages):
         raise SystemExit('tree name/version is ambiguous between package sources')
-    if not {('eframe', '0.33.3'), ('wgpu', '27.0.1'), ('rusqlite', '0.41.1'), ('vt100', '0.16.2')} <= wanted:
+    if not {('slint', '1.18.1'), ('rusqlite', '0.41.1'), ('vt100', '0.16.2')} <= wanted:
         raise SystemExit('tree does not contain the requested GUI/session/vt100 roots')
     args.notices.mkdir(parents=True, exist_ok=True)
     if any(args.notices.iterdir()):
@@ -80,8 +80,6 @@ def main():
             candidates = [x for x in root.iterdir() if x.is_file() and re.match(r'(?i)^(license|licence|copying|notice)([._-].*)?$', x.name)]
             if p.get('license_file'):
                 candidates.append(root / p['license_file'])
-            if p['name'] == 'epaint_default_fonts':
-                candidates.extend((root / 'fonts' / n) for n in ['Hack-Regular.txt', 'OFL.txt', 'UFL.txt', 'emoji-icon-font-mit-license.txt'])
             files = [include(x) for x in sorted(set(candidates)) if x.is_file()]
             for item in upstream.get(f'{p["name"]}@{p["version"]}', []):
                 source = args.upstream_sources.parent / item['file']
@@ -104,9 +102,8 @@ def main():
         if actual.lower() != entry['sha256'].lower():
             raise SystemExit(f'runtime hash mismatch: {entry["name"]}')
         runtime.append({'name': entry['name'], 'sha256': actual, 'notices': [runtime_notice['notice']]})
-    fonts_root = Path(next(p['manifest_path'] for p in packages if p['name'] == 'epaint_default_fonts')).parent / 'fonts'
-    fonts = [{'name': n, 'source_path': str(fonts_root / n).replace('\\', '/'), 'sha256': sha(fonts_root / n)}
-             for n in ['Hack-Regular.ttf', 'NotoEmoji-Regular.ttf', 'Ubuntu-Light.ttf', 'emoji-icon-font.ttf']]
+    # The Slint shell uses system fonts; no font files are bundled into the binary.
+    fonts = []
     sqlite = Path(next(p['manifest_path'] for p in packages if p['name'] == 'libsqlite3-sys')).parent / 'sqlite3' / 'sqlite3.c'
     missing = [f'{p["name"]}@{p["version"]}' for p in records if p['tree_member'] and not p['notice_files'] and p['source'] is not None]
     report = {'status': 'STATIC_EVIDENCE_ONLY_REVIEW_REQUIRED',
@@ -129,9 +126,9 @@ def main():
         if p['tree_member']:
             names = ', '.join(x['notice'] for x in p['notice_files']) or 'NO LOCAL NOTICE FOUND'
             lines.append(f'{p["name"]} {p["version"]} | {p["license"]} | {names}')
-    lines.extend(['', 'Embedded fonts: Hack-Regular, NotoEmoji-Regular, Ubuntu-Light and emoji-icon-font.',
-                  'See the corresponding epaint_default_fonts license entries above.',
-                  'System-installed Windows fallback fonts are not included.',
+    lines.extend(['', 'Embedded fonts: none. The Slint desktop shell renders with system-installed fonts.',
+                  'GUI toolkit: Slint, used under the Slint Royalty-free Desktop, Mobile, and Web',
+                  'Applications License 2.0; the About dialog shows the required AboutSlint attribution.',
                   '', f'ConPTY/OpenConsole: {runtime_info["package"]} {runtime_info["version"]}',
                   f'Source: {runtime_info["source"]}', f'Package SHA-256: {runtime_info["package_sha256"]}',
                   f'License: {runtime_notice["notice"]}',

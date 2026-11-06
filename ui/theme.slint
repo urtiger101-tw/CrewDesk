@@ -1,0 +1,52 @@
+// CrewDesk visual language: dark workspace, frosted glass panels, brushed-metal chrome.
+export global Theme {
+    // Surfaces
+    out property <color> backdrop-top: #0b1018;
+    out property <color> backdrop-bottom: #151c28;
+    out property <brush> backdrop: @linear-gradient(160deg, #0a0f17 0%, #121a27 55%, #1a2232 100%);
+    out property <color> glass-fill: #ffffff10;
+    out property <color> glass-fill-strong: #ffffff1a;
+    out property <color> glass-edge: #ffffff2e;
+    out property <color> glass-edge-soft: #ffffff14;
+    out property <brush> glass-sheen: @linear-gradient(180deg, #ffffff1f 0%, #ffffff05 38%, #00000000 100%);
+    out property <color> terminal-bg: #0d131dE6;
+    out property <color> terminal-fg: #d7dde8;
+    // Brushed metal
+    out property <brush> metal: @linear-gradient(180deg, #d9dee6 0%, #9aa3b0 46%, #7b8493 52%, #b9c0ca 100%);
+    out property <brush> metal-dark: @linear-gradient(180deg, #4a5262 0%, #2b313c 48%, #232832 52%, #3a4150 100%);
+    out property <brush> metal-hover: @linear-gradient(180deg, #5a6476 0%, #353d4b 48%, #2c323e 52%, #485164 100%);
+    out property <brush> metal-accent: @linear-gradient(180deg, #8fd3ff 0%, #3d8fd1 48%, #2f78b8 52%, #6bb8f0 100%);
+    out property <color> metal-edge: #ffffff40;
+    // Text
+    out property <color> text: #e8edf5;
+    out property <color> text-muted: #9aa6b8;
+    out property <color> text-on-metal: #121722;
+    out property <color> accent: #6cc4ff;
+    // Agent states
+    out property <color> working: #6cc4ff;
+    out property <color> blocked: #ffb45c;
+    out property <color> done: #7ee2a8;
+    out property <color> idle: #8b95a7;
+    out property <color> unknown: #5d6677;
+    out property <color> danger: #ff6b7a;
+    // Geometry
+    out property <length> radius-sm: 6px;
+    out property <length> radius-md: 10px;
+    out property <length> radius-lg: 16px;
+    out property <length> gap: 8px;
+    // Type
+    // One family name each (Slint does not parse CSS lists); the host picks per platform.
+    // CJK glyphs come from the system font fallback.
+    in-out property <string> ui-font: "Segoe UI";
+    in-out property <string> mono-font: "Consolas";
+    out property <length> ui-size: 13px;
+    out property <length> mono-size: 14px;
+
+    public pure function state-color(state: string) -> color {
+        if state == "working" { return Theme.working; }
+        if state == "blocked" { return Theme.blocked; }
+        if state == "done" { return Theme.done; }
+        if state == "idle" { return Theme.idle; }
+        return Theme.unknown;
+    }
+}

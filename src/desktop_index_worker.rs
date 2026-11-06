@@ -1,7 +1,7 @@
 //! One cancellable metadata worker; unchanged visible rows never wake the GUI.
 use crate::desktop_backend::{SessionEntry, SessionsHandle};
+use crate::desktop_model::SessionIndexState;
 use crate::desktop_sessions::{RefreshRequest, SessionConfig, SessionService, SystemClock};
-use crate::desktop_ui::SessionIndexState;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
