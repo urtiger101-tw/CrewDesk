@@ -1,0 +1,127 @@
+{
+  "task_id": "crewdesk-luna-high-control",
+  "base_sha": "7c0a79e279633e5bbf6f202b6a2880bfc24cc883",
+  "observed_at": "2026-11-07T07:27:52.2978895Z",
+  "result": "PASS",
+  "actor_instance": "lead",
+  "author": "p6 sigma",
+  "integration": "lead",
+  "source_files": [
+    {
+      "path": "src/automation/decision/mod.rs",
+      "sha256": "e7c1dffb5c13bb79c5a66a69db30ecbd7b2671d628aa37da84bc71ec0a3ae3db"
+    },
+    {
+      "path": "src/automation/decision/types.rs",
+      "sha256": "8237e7829e61f0ff7069c76437cf99d9402a1a91caa9484d49a45c50f7b6f6b0"
+    },
+    {
+      "path": "src/automation/decision/tests.rs",
+      "sha256": "40f1d5ce316ff39b42964a7080fa4d17ac2b6d1df58d34b70e46ce3f7f8157a6"
+    },
+    {
+      "path": "src/automation/decision_cli.rs",
+      "sha256": "656b5d86c84238a5fc7d7d78546b6c56dc619f3f61cf12915eb1a9f29ed56121"
+    },
+    {
+      "path": "src/automation/mod.rs",
+      "sha256": "8b7ee5e3b70f22ab5837454de9397f4d17b9b841eb02def10b4b51f107a0bd96"
+    },
+    {
+      "path": "src/automation/orchestrator.rs",
+      "sha256": "26daa7b9886f6c6913b04feb02c81130217eff419505e915c7218db5ab585e98"
+    },
+    {
+      "path": "src/automation/router.rs",
+      "sha256": "3cd8eb67e3b9b329735aeeb2be9fea596f9214446dadbfd3502453cba53cf489"
+    },
+    {
+      "path": "src/automation/orchestrator/planner.rs",
+      "sha256": "dd6e8e4492819b27afa38f300f11aa389a7959ee8ee7f2d9e58ab5ecc6681878"
+    },
+    {
+      "path": "src/automation/orchestrator/planner/tests.rs",
+      "sha256": "905a1c0fe94e50f86d00e8faa3427939fe3b5c0ecf4286f0979399926c85954a"
+    },
+    {
+      "path": "scripts/luna-responses-adapter.mjs",
+      "sha256": "1a9fcdc27894f441aad2ea7c06d4222dda36d2087dad38a51631399d53b3d510"
+    },
+    {
+      "path": "scripts/luna-responses-adapter.test.mjs",
+      "sha256": "0e3402d18743d7ef0db6fe1a9b20d11272014137b044b9899cd92f98ac62d7df"
+    }
+  ],
+  "checks": [
+    {
+      "failed": 0,
+      "passed": 35,
+      "skipped": 0,
+      "result": "PASS",
+      "source_scope": "unchanged final JavaScript",
+      "name": "adapter-offline",
+      "evidence": "target/verification/luna-high/integration/command-1.stdout.log"
+    },
+    {
+      "ignored": 5,
+      "final_candidate_full_rerun": false,
+      "evidence": "target/verification/luna-high/final-gates-fixed/command-3.stdout.log",
+      "passed": 888,
+      "name": "workspace-full-serial",
+      "binaries": 22,
+      "failed": 0,
+      "result": "PASS",
+      "source_scope": "preceding candidate before final Rust preflight and config path fixes"
+    },
+    {
+      "failed": 0,
+      "passed": 19,
+      "evidence": "target/verification/luna-high/review-fixes/command-2.stdout.log",
+      "result": "PASS",
+      "source_scope": "final Rust",
+      "name": "planner-regression-after-review-fixes",
+      "ignored": 0
+    },
+    {
+      "result": "PASS",
+      "source_scope": "final Rust and JavaScript",
+      "evidence": "target/verification/luna-high/review-fixes/receipt.json",
+      "name": "final-clippy-build-fmt-cli-integration"
+    },
+    {
+      "result": "PASS",
+      "source_scope": "documented local proposal and preview",
+      "evidence": "target/verification/luna-high/doc-walkthrough/receipt.json",
+      "name": "offline-document-walkthrough"
+    }
+  ],
+  "reviews": [
+    {
+      "result": "APPROVE",
+      "unresolved": 0,
+      "actor": "GPT-6.1 Terra xhigh",
+      "scope": "JavaScript"
+    },
+    {
+      "result": "APPROVE",
+      "unresolved": 0,
+      "actor": "GPT-6.1 Terra xhigh",
+      "scope": "Rust"
+    }
+  ],
+  "acceptance": {
+    "human": "PASS",
+    "control": "PASS",
+    "agent": "PASS_OFFLINE"
+  },
+  "not_run": [
+    "live OpenAI/Luna API and paid inference",
+    "hosted CI",
+    "Linux runtime",
+    "GUI human acceptance",
+    "installation/deployment/service restart"
+  ],
+  "merge_target": "main",
+  "original_crew": "guardian identity stable; no owned survivors",
+  "notes": "Full serial result belongs to preceding candidate; affected checks were rerun after final fixes. API fixtures do not prove live inference or actual independent worker implementation."
+}

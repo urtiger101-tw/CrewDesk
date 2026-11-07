@@ -2,6 +2,8 @@
 
 可選的 [Luna Decision 決策層](docs/team/automation/luna-decision.md) 提供模型與 effort 路由、skill 選擇、檢索、記憶建議與上下文壓縮。`crewdesk-cli decision` 預設使用本機規則，無 Node、Luna 或 API key 也能運作；排程器可透過 `router.luna` 明確啟用。
 
+[GPT-6 Luna high 中控與工作提案](docs/team/automation/luna-high-control.md) 說明固定 Responses 控制模型、六種決策，以及 `orchestrator propose` 從自然語言建立待檢查 Plan 的流程；附有[離線 Windows fixture](docs/team/automation/luna-high-proposal.windows.json)。提案不會執行 worker。
+
 CrewDesk 是專為 AI 協作代理團隊打造的 Windows 優先原生桌面工作區（Native Rust Desktop Workspace）。本專案源自 [Crew](https://github.com/urtiger101-tw/Crew) 專案，保留完整的 Git 歷史演進與 [MIT 授權條款](LICENSE)。CrewDesk 作為全新的原生桌面客戶端，專注於提供高效能、低延遲、強型別隔離與多代理（Multi-Agent）協同環境。
 
 [English Documentation](README.en.md)

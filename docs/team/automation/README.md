@@ -2,6 +2,8 @@
 
 新增 [Luna Decision 使用說明](luna-decision.md)：六種 JSON 決策預設離線，Luna 未安裝或不可用時可由內建規則接手；`router.luna` 可選擇啟用模型與 effort 路由。它與 `router.command` 互斥，排程器的預算與 `--execute` 授權仍照常檢查。
 
+[GPT-6 Luna high 中控與工作提案](luna-high-control.md) 涵蓋 Responses adapter、來源欄位、帳戶 header，以及 `orchestrator propose REQUEST.json --config CONTROLLER.json --out PLAN.json`；見 [controller 設定](luna-high.windows.json)與[只提案／預覽的離線 Windows fixture](luna-high-proposal.windows.json)。
+
 Orchestrator 與 Workflow Engine 是前景 CLI，不依賴 Crew daemon。以 `cargo build --locked` 建置後使用 `target/debug/crewdesk-cli.exe`；安裝中的舊 binary 不會自動取得此功能。
 
 ## 排程與路由
@@ -43,7 +45,7 @@ stderr 可輸出診斷。原生 CLI 若輸出文字或不同 usage 格式，須�
 
 中斷時如果存在 running 任務或 stale lock，CLI 會停止，要求先查驗原程序及工作樹。確認所有子程序結束、核對實際輸出與帳單後，才能備份並人工更正該任務狀態／成本及移除 stale lock。不得直接刪除 state 後重跑可能已產生副作用的工作。程序逾時會嘗試終止 adapter 的子程序樹，仍應查驗 adapter 在外部服務已提交的工作。
 
-自動分工依據明確的 task DAG、capability 與 priority；此版本不會從自然語言需求自行產生子任務。支援可觀察、可恢復的前景排程，不是常駐系統服務。
+執行依據明確的 task DAG、capability 與 priority；[自然語言工作提案](luna-high-control.md#自然語言產生工作計畫)可先產生待檢查 Plan，仍須另外 `run --execute` 才派工。這是可觀察、可恢復的前景排程，不是常駐系統服務。
 
 ## PR → Review → CI
 

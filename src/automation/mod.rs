@@ -7,6 +7,7 @@ pub mod router;
 pub mod workflow;
 
 pub const HELP: &str = "\
+crewdesk-cli orchestrator propose REQUEST.json --out PLAN.json [--config CONTROLLER.json]
 crewdesk-cli orchestrator plan FILE
 crewdesk-cli orchestrator run FILE --execute
 crewdesk-cli orchestrator status FILE
@@ -17,6 +18,9 @@ crewdesk-cli workflow advance FILE [--execute] [--allow-ci]
 crewdesk-cli workflow run FILE [--execute] [--allow-ci] [--poll-ms N] [--timeout-ms N]
 
 Plans are explicit JSON files. Execution, GitHub writes and hosted CI are opt-in.
+propose writes one validated plan from a request and never executes it; review the file,
+then run it separately with --execute.
 See docs/team/automation/README.md for adapters, budgets, state and recovery.
 Decision commands work offline by default; Luna is optional. See docs/team/automation/luna-decision.md.
+Task decomposition and the gpt-6-luna high controller: docs/team/automation/luna-high-control.md.
 ";
