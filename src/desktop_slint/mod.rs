@@ -4,12 +4,20 @@
 //! (callbacks), `grid` (cell runs), `palette`, `input` (key mapping).
 mod app;
 mod bridge;
+mod caret;
+mod geometry;
 mod grid;
+#[cfg(test)]
+mod icons;
 mod input;
 mod palette;
 #[cfg(test)]
 mod snapshot;
+#[cfg(test)]
+mod test_support;
 mod ui;
+#[cfg(test)]
+mod ui_tests;
 mod wiring;
 
 use crate::desktop_model::DesktopBackend;
@@ -34,8 +42,17 @@ fn apply_fonts(ui: &ui::MainWindow, zh: bool) {
     } else {
         ("Noto Sans", "DejaVu Sans Mono")
     };
+    // Chrome icons are non-ASCII codepoints that the UI and mono families do not cover.
+    let icons = if cfg!(windows) {
+        "Segoe UI Symbol"
+    } else if cfg!(target_os = "macos") {
+        "Apple Symbols"
+    } else {
+        "Symbola"
+    };
     theme.set_ui_font(sans.into());
     theme.set_mono_font(mono.into());
+    theme.set_icon_font(icons.into());
 }
 
 #[cfg(windows)]
@@ -50,6 +67,20 @@ pub struct Shell {
 thread_local! {
     /// The controller lives on the UI thread; repaint wake-ups find it here.
     static APP: RefCell<Option<Rc<RefCell<app::App>>>> = const { RefCell::new(None) };
+}
+
+/// Seed the controller with the metrics the UI already resolved. The probe's `changed`
+/// handler runs during component creation, before the callbacks are connected, so the
+/// initial cell size and pane area have to be read back once.
+fn sync_metrics(ui: &ui::MainWindow, app: &Rc<RefCell<app::App>>) {
+    let g = ui.global::<ui::AppState>();
+    let (cell_w, cell_h) = (g.get_cell_width(), g.get_cell_height());
+    let (area_w, area_h) = (g.get_area_width(), g.get_area_height());
+    let mut app = app.borrow_mut();
+    app.cell_changed(cell_w, cell_h);
+    if area_w > 0.0 && area_h > 0.0 {
+        app.area_changed(area_w, area_h);
+    }
 }
 
 fn refresh(ui: &ui::MainWindow, slot: &RefCell<Option<Rc<RefCell<app::App>>>>) {
@@ -79,6 +110,7 @@ impl Shell {
         APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
         wiring::connect(&ui, &app);
         app.borrow_mut().poll();
+        sync_metrics(&ui, &app);
         bridge::apply(&ui, &app.borrow());
         Ok(Self { ui, app })
     }

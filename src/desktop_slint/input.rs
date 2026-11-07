@@ -75,7 +75,8 @@ pub fn map(event: &KeyEvent<'_>) -> Option<(TerminalKey, KeyModifiers)> {
     None
 }
 
-fn is_private_use(c: char) -> bool {
+/// Slint encodes keys that have no character (arrows, F-keys, …) as private-use chars.
+pub fn is_private_use(c: char) -> bool {
     ('\u{e000}'..='\u{f8ff}').contains(&c)
 }
 

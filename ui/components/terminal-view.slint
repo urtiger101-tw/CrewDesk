@@ -29,20 +29,37 @@ export component TerminalView inherits Rectangle {
             background: run.fg;
         }
     }
-    if root.pane.cursor-visible && root.pane.focused: Rectangle {
+    // Caret. The host decides which variant to draw from the PTY cursor and the blink
+    // phase, so a hidden DECTCEM cursor is never painted and an unfocused pane stays steady.
+    if root.pane.caret == "solid": Rectangle {
+        x: min(root.pane.cursor-col, root.pane.cols - 1) * root.cw;
+        y: root.pane.cursor-row * root.ch;
+        width: 2px;
+        height: root.ch;
+        background: Theme.accent;
+    }
+    if root.pane.caret == "off": Rectangle {
+        x: min(root.pane.cursor-col, root.pane.cols - 1) * root.cw;
+        y: root.pane.cursor-row * root.ch;
+        width: 2px;
+        height: root.ch;
+        background: Theme.accent.with-alpha(0.25);
+    }
+    if root.pane.caret == "unfocused": Rectangle {
         x: min(root.pane.cursor-col, root.pane.cols - 1) * root.cw;
         y: root.pane.cursor-row * root.ch;
         width: root.cw;
         height: root.ch;
-        border-radius: 2px;
-        background: Theme.accent.with-alpha(0.55);
         border-width: 1px;
-        border-color: Theme.accent;
+        border-color: Theme.accent.with-alpha(0.45);
     }
     TouchArea {
         pointer-event(ev) => {
             if ev.kind == PointerEventKind.down {
                 AppLogic.focus-pane(root.pane.pane-id);
+                // Clicking the terminal must hand the keyboard back to it.
+                AppState.focus-epoch += 1;
+                AppLogic.caret-wake();
             }
             if ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.up {
                 AppLogic.pointer(

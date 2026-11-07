@@ -1,5 +1,6 @@
 //! Toolkit-neutral controller: turns UI intents into backend actions against the
 //! current frame. Slint callbacks call these methods; tests drive them directly.
+use super::caret::Blink;
 use super::input::{self, KeyEvent};
 use crate::desktop_model::{DesktopBackend, GuiAction, GuiState, RenameReply};
 use crate::desktop_protocol::{GridTarget, MouseProtocol, PaneGrid, PointerButton, PointerKind};
@@ -14,6 +15,14 @@ pub struct App {
     history: HashMap<u64, u32>,
     pub rename_tab: Option<u64>,
     pub rename_error: String,
+    /// Measured size of one terminal cell in logical pixels, from the UI probe.
+    pub cell: Option<(f32, f32)>,
+    /// Pixel area available to the panes, i.e. the window minus the shell chrome.
+    pub area: Option<(f32, f32)>,
+    /// Caret blink phase; it only runs while a pane holds the keyboard.
+    pub blink: Blink,
+    /// A modal dialog is open, so the terminal does not own the keyboard.
+    pub modal: bool,
 }
 
 impl App {
@@ -27,6 +36,10 @@ impl App {
             history: HashMap::new(),
             rename_tab: None,
             rename_error: String::new(),
+            cell: None,
+            area: None,
+            blink: Blink::default(),
+            modal: false,
         }
     }
 
@@ -48,7 +61,36 @@ impl App {
                 RenameReply::Uncertain => self.rename_error = "uncertain".into(),
             }
         }
+        // A new frame can change the layout, so re-derive the viewport before painting.
+        self.refit_if_needed();
+        // Focus can arrive or leave with a frame; keep the caret phase in step.
+        self.sync_caret();
         true
+    }
+
+    /// Whether a pane holds the keyboard, which is what makes the caret blink. A modal
+    /// dialog owns the keyboard while it is open, so the caret stops then.
+    fn focused(&self) -> bool {
+        let Some(frame) = self.state.frame.as_ref() else {
+            return false;
+        };
+        !self.modal && frame.active_pane.is_some()
+    }
+
+    /// One caret blink tick from the UI timer. Returns true when a repaint is needed.
+    pub fn caret_tick(&mut self) -> bool {
+        self.blink.tick()
+    }
+
+    /// Restart the caret's "on" phase after a keystroke or a click.
+    pub fn wake_caret(&mut self) -> bool {
+        self.blink.restart()
+    }
+
+    /// Start or stop the blink to match the current focus.
+    pub fn sync_caret(&mut self) -> bool {
+        let focused = self.focused();
+        self.blink.set_running(focused)
     }
 
     pub fn send(&mut self, action: GuiAction) {
@@ -90,11 +132,28 @@ impl App {
             modifiers,
             repeat,
         });
+        self.wake_caret();
         true
     }
 
     /// Committed text from the IME field. Multi-line or long text is treated as a paste.
     pub fn text(&mut self, text: &str) {
+        // The view's fallback path forwards whatever key arrives while focus is elsewhere,
+        // and Slint encodes special keys as private-use characters. Those are key
+        // identities, not text, so encode them as the key instead of pasting them.
+        let single = {
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Some(c),
+                _ => None,
+            }
+        };
+        if let Some(c) = single
+            && (c.is_control() || input::is_private_use(c))
+        {
+            self.key(text, false, false, false, false);
+            return;
+        }
         let Some(target) = self.active() else { return };
         let text = text.to_string();
         let paste = text.contains(['\n', '\r']) || text.chars().count() > 32;
@@ -103,6 +162,7 @@ impl App {
         } else {
             GuiAction::TextCommit { target, text }
         });
+        self.wake_caret();
     }
 
     pub fn pointer(&mut self, pane_id: u64, row: i32, col: i32, button: &str, kind: &str) {
@@ -180,6 +240,38 @@ impl App {
                 rows: size.1,
             });
         }
+    }
+
+    /// The measured cell size, from the UI's font probe.
+    pub fn cell_changed(&mut self, width: f32, height: f32) {
+        self.cell = Some((width.max(0.1), height.max(0.1)));
+        self.refit();
+    }
+
+    /// The pixel area the panes may use, from the workspace view.
+    pub fn area_changed(&mut self, width: f32, height: f32) {
+        self.area = Some((width.max(0.0), height.max(0.0)));
+        self.refit();
+    }
+
+    /// Size the PTY viewport from the layout and the real area, so the cell grid always fits
+    /// the pane bodies that are painted. Returns true when the viewport changed.
+    fn refit(&mut self) -> bool {
+        let (Some(area), Some(cell), Some(frame)) =
+            (self.area, self.cell, self.state.frame.clone())
+        else {
+            return false;
+        };
+        let (cols, rows) = super::bridge::viewport(&frame, area, cell);
+        let changed = self.viewport != Some((cols, rows));
+        self.viewport(i32::from(cols), i32::from(rows));
+        changed
+    }
+
+    /// Recompute the viewport after a new frame arrives, since a layout change alters how
+    /// much room the frames need.
+    pub fn refit_if_needed(&mut self) {
+        self.refit();
     }
 
     pub fn begin_rename(&mut self, tab_id: u64) -> Option<String> {
@@ -288,6 +380,31 @@ mod tests {
         assert!(
             sent.iter()
                 .any(|a| matches!(a, GuiAction::History { offset: 0, .. }))
+        );
+    }
+
+    /// The view's focus fallback forwards every key as text. A key identity (an arrow, an
+    /// F-key) must become the key, not bytes pasted into the PTY.
+    #[test]
+    fn fallback_text_encodes_key_identities_as_keys() {
+        let (mut app, sent) = app();
+        let up: String = char::from(slint::platform::Key::UpArrow).into();
+        app.text(&up);
+        app.text("\t");
+        app.text("注");
+        let sent = sent.lock().unwrap();
+        assert!(
+            matches!(&sent[0], GuiAction::Key { key, .. } if *key == crate::desktop_protocol::TerminalKey::Up),
+            "an arrow key must be forwarded as a key: {:?}",
+            sent[0]
+        );
+        assert!(
+            matches!(&sent[1], GuiAction::Key { key, .. } if *key == crate::desktop_protocol::TerminalKey::Tab),
+            "Tab must be forwarded as a key"
+        );
+        assert!(
+            matches!(&sent[2], GuiAction::TextCommit { text, .. } if text == "注"),
+            "composed text must still commit as text"
         );
     }
 

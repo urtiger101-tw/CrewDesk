@@ -1,5 +1,7 @@
 //! Push the controller state into the Slint `AppState` global.
 use super::app::App;
+use super::caret::{Caret, CaretCell, CaretState};
+use super::geometry;
 use super::grid;
 use super::palette;
 use super::ui::{AgentVm, AppState, MainWindow, PaneVm, RecentVm, RunVm, TabVm, WorkspaceVm};
@@ -37,12 +39,44 @@ fn run_vm(run: grid::Run) -> RunVm {
     }
 }
 
-/// Visible panes of the active tab, with their layout rectangle.
-pub fn panes(frame: &GridFrame) -> Vec<PaneVm> {
-    frame
+/// Visible panes of the active tab, with their layout rectangle and pixel box. The box comes
+/// from the same geometry as [`viewport`], so the grid the PTY was sized to always fits.
+fn caret_name(caret: Caret) -> &'static str {
+    match caret {
+        Caret::Hidden => "hidden",
+        Caret::Solid => "solid",
+        Caret::Off => "off",
+        Caret::Unfocused => "unfocused",
+    }
+}
+
+/// The caret a pane draws this instant, and the cell it sits in. A focused pane blinks; an
+/// unfocused one is steady. The cell is clamped to the pane's grid because vt100 allows the
+/// cursor one past the last column while a wrap is pending.
+pub fn caret(
+    pane: &crate::desktop_protocol::PaneGrid,
+    focused: bool,
+    on: bool,
+) -> (Caret, CaretCell) {
+    let state = CaretState {
+        row: pane.cursor.row,
+        col: pane.cursor.col,
+        visible: pane.cursor.visible,
+        focused,
+    };
+    (state.draw(on), state.cell(pane.rows, pane.cols))
+}
+
+pub fn panes(frame: &GridFrame, cell: (f32, f32), on: bool) -> Vec<PaneVm> {
+    let rects: Vec<_> = frame
         .layouts
         .iter()
         .filter(|rect| frame.active_tab.is_none_or(|t| rect.tab_id == t))
+        .copied()
+        .collect();
+    let lanes = geometry::lanes(&rects);
+    rects
+        .iter()
         .filter_map(|rect| {
             let pane = frame.panes.iter().find(|p| p.pane_id == rect.pane_id)?;
             let meta = frame
@@ -58,6 +92,9 @@ pub fn panes(frame: &GridFrame) -> Vec<PaneVm> {
                     _ => m.title.clone(),
                 },
             );
+            let (px, py, pw, ph) = geometry::pane_box(rect, lanes[&rect.pane_id], cell);
+            let focused = frame.active_pane == Some(rect.pane_id);
+            let (caret, cell) = caret(pane, focused, on);
             Some(PaneVm {
                 pane_id: rect.pane_id as i32,
                 row: i32::from(rect.row),
@@ -66,15 +103,31 @@ pub fn panes(frame: &GridFrame) -> Vec<PaneVm> {
                 cols: i32::from(rect.cols),
                 title: title.into(),
                 state: state_name(meta.map_or(PaneState::Unknown, |m| m.state)).into(),
-                focused: frame.active_pane == Some(rect.pane_id),
+                focused,
                 autofocus: meta.is_some_and(|m| m.autofocus),
-                cursor_row: i32::from(pane.cursor.row),
-                cursor_col: i32::from(pane.cursor.col),
+                cursor_row: i32::from(cell.row),
+                cursor_col: i32::from(cell.col),
                 cursor_visible: pane.cursor.visible,
+                caret: caret_name(caret).into(),
+                px,
+                py,
+                pw,
+                ph,
                 runs: model(grid::runs(pane).into_iter().map(run_vm).collect()),
             })
         })
         .collect()
+}
+
+/// The cell grid that fits the given pixel area for the current layout.
+pub fn viewport(frame: &GridFrame, area: (f32, f32), cell: (f32, f32)) -> (u16, u16) {
+    let rects: Vec<_> = frame
+        .layouts
+        .iter()
+        .filter(|rect| frame.active_tab.is_none_or(|t| rect.tab_id == t))
+        .copied()
+        .collect();
+    geometry::fit(area, cell, geometry::deepest(&rects))
 }
 
 fn connection(c: ConnectionState) -> &'static str {
@@ -159,5 +212,8 @@ pub fn apply(ui: &MainWindow, app: &App) {
             })
             .collect(),
     ));
-    g.set_panes(model(panes(frame)));
+    let cell = app.cell.unwrap_or((8.4, 18.0));
+    // A focused pane blinks on the tick; an unfocused shell draws steady carets.
+    g.set_caret_on(app.blink.on() && app.blink.running());
+    g.set_panes(model(panes(frame, cell, g.get_caret_on())));
 }

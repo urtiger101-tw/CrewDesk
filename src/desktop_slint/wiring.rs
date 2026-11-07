@@ -24,6 +24,19 @@ pub fn connect(ui: &MainWindow, app: &Rc<RefCell<App>>) {
     logic.on_scroll(move |pane, lines| a.borrow_mut().scroll(pane as u64, lines));
     let a = app.clone();
     logic.on_viewport_changed(move |cols, rows| a.borrow_mut().viewport(cols, rows));
+    // A cell or area change re-derives the viewport and repaints the pane boxes.
+    let (a, weak) = (app.clone(), ui.as_weak());
+    logic.on_cell_changed(move |width, height| {
+        let Some(ui) = weak.upgrade() else { return };
+        a.borrow_mut().cell_changed(width, height);
+        bridge::apply(&ui, &a.borrow());
+    });
+    let (a, weak) = (app.clone(), ui.as_weak());
+    logic.on_area_changed(move |width, height| {
+        let Some(ui) = weak.upgrade() else { return };
+        a.borrow_mut().area_changed(width, height);
+        bridge::apply(&ui, &a.borrow());
+    });
     let simple = |action: fn(i32) -> GuiAction| {
         let a = app.clone();
         move |id: i32| a.borrow_mut().send(action(id))
@@ -44,6 +57,21 @@ pub fn connect(ui: &MainWindow, app: &Rc<RefCell<App>>) {
             id: id.into(),
             new_tab,
         })
+    });
+    // Caret blink: the timer flips the phase and repaints; interaction restarts it.
+    let (a, weak) = (app.clone(), ui.as_weak());
+    logic.on_caret_tick(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        if a.borrow_mut().caret_tick() {
+            bridge::apply(&ui, &a.borrow());
+        }
+    });
+    let (a, weak) = (app.clone(), ui.as_weak());
+    logic.on_caret_wake(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        if a.borrow_mut().wake_caret() {
+            bridge::apply(&ui, &a.borrow());
+        }
     });
     let a = app.clone();
     logic.on_refresh_sessions(move || a.borrow_mut().send(GuiAction::RefreshSessions));

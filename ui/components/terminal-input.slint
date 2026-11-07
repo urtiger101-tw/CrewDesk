@@ -3,24 +3,62 @@ import { AppState, AppLogic } from "../models.slint";
 // Keyboard path for the focused pane. Special keys and Ctrl/Alt chords are forwarded
 // before any child sees them; printable text and IME commits land in a hidden TextInput
 // so platform IME composition (e.g. Zhuyin, Pinyin, Japanese) works natively.
+//
+// Printable text has no other route to the PTY, so this component must own the keyboard
+// for the whole life of the shell. A `forward-focus` hint only names a preferred element:
+// the scene can start out focused elsewhere (before the first layout pass) and a click can
+// move focus onto a button. Focus is therefore claimed at startup, on every terminal click
+// (`AppState.focus-epoch`) and whenever a dialog closes; a watchdog re-claims it while it
+// is missing; and `capture-key-pressed` forwards a key that arrives while focus is
+// elsewhere, so no keystroke is ever dropped.
 export component TerminalInput inherits FocusScope {
     forward-focus: ime;
     property <bool> modal: AppState.rename-open || AppState.confirm-quit || AppState.about-open;
+    property <bool> ime-focused <=> ime.has-focus;
+    changed ime-focused => { AppState.keyboard-focus = ime-focused; }
+    // Publish the startup state too, because `changed` only fires on a transition.
+    init => {
+        AppState.keyboard-focus = ime.has-focus;
+        // The scene may not have installed focus yet at construction time; claim it here too.
+        ime.focus();
+    }
+    // Re-claim after any terminal click, and whenever a dialog closes.
+    property <int> claim: AppState.focus-epoch;
+    changed claim => {
+        if !self.modal {
+            ime.focus();
+        }
+    }
     changed modal => {
         if !self.modal {
             ime.focus();
         }
     }
+    // The claim can be dropped again by the scene; retry while focus is missing.
+    watchdog := Timer {
+        interval: 16ms;
+        running: !root.modal && !root.ime-focused;
+        triggered => { ime.focus(); }
+    }
     capture-key-pressed(event) => {
+        // A modal dialog owns the keyboard while it is open.
         if self.modal {
             return reject;
         }
         if AppLogic.key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.repeat) {
             return accept;
         }
+        // Focus sits outside the hidden field (a click on a button), so Slint would drop
+        // this key. Deliver it directly; the terminal encoder rejects what is not text.
+        if !self.ime-focused && !event.modifiers.control && !event.modifiers.alt && event.text != "" {
+            AppLogic.text-commit(event.text);
+            return accept;
+        }
         reject
     }
     ime := TextInput {
+        // While a dialog is open the field must not accumulate or emit terminal text.
+        enabled: !root.modal;
         x: 0;
         y: 0;
         width: 1px;
