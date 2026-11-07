@@ -1,14 +1,16 @@
 # Agent 自動化
 
-Orchestrator 與 Workflow Engine 是前景 CLI，不依賴 Crew daemon。以 `cargo build --locked` 建置後使用 `target/debug/crew.exe`；安裝中的舊 binary 不會自動取得此功能。
+新增 [Luna Decision 使用說明](luna-decision.md)：六種 JSON 決策預設離線，Luna 未安裝或不可用時可由內建規則接手；`router.luna` 可選擇啟用模型與 effort 路由。它與 `router.command` 互斥，排程器的預算與 `--execute` 授權仍照常檢查。
+
+Orchestrator 與 Workflow Engine 是前景 CLI，不依賴 Crew daemon。以 `cargo build --locked` 建置後使用 `target/debug/crewdesk-cli.exe`；安裝中的舊 binary 不會自動取得此功能。
 
 ## 排程與路由
 
 ```powershell
 New-Item -ItemType Directory -Force target/verification/automation | Out-Null
-target/debug/crew.exe orchestrator plan docs/team/automation/example-orchestrator.windows.json
-target/debug/crew.exe orchestrator run docs/team/automation/example-orchestrator.windows.json --execute
-target/debug/crew.exe orchestrator status docs/team/automation/example-orchestrator.windows.json
+target/debug/crewdesk-cli.exe orchestrator plan docs/team/automation/example-orchestrator.windows.json
+target/debug/crewdesk-cli.exe orchestrator run docs/team/automation/example-orchestrator.windows.json --execute
+target/debug/crewdesk-cli.exe orchestrator status docs/team/automation/example-orchestrator.windows.json
 ```
 
 此範例使用本機 PowerShell 測試執行器與測試模型，沒有模型 API 呼叫。兩個 agent 按 `capability` 接任務；高 `priority` 先派，平手按 task ID，agent 按設定順序選擇。`depends_on` 全部成功後才可派工。每個 agent 同時一件，總數受 `max_parallel` 限制（1–64）。同一實體 cwd 下有重疊 `write_scopes` 的工作會序列化；失敗／預算不足會阻擋依賴者。

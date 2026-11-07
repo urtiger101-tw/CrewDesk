@@ -36,6 +36,7 @@ impl Fixture {
             router: RouterConfig {
                 command: vec![],
                 timeout_ms: 10000,
+                luna: None,
                 models: vec![Model {
                     id: "local-fixture".into(),
                     input_microusd_per_million: 1_000_000,
@@ -288,6 +289,59 @@ fn priority_decides_which_task_gets_a_limited_budget() {
     execute(&plan, &mut state, &plan.state_file).unwrap();
     assert_eq!(state.tasks["second"].status, Status::Succeeded);
     assert_eq!(state.tasks["first"].status, Status::Blocked);
+}
+
+#[test]
+fn luna_missing_adapter_keeps_tasks_running_with_persisted_effort_and_no_replay() {
+    let f = Fixture::new();
+    let mut plan = f.plan();
+    plan.router.luna = Some(super::super::decision::Config {
+        mode: super::super::decision::Mode::Auto,
+        command: vec!["crewdesk-missing-luna-adapter-fixture".into()],
+        timeout_ms: 1000,
+    });
+    #[cfg(windows)]
+    for agent in &mut plan.agents {
+        agent.command[4] = "& { param($effort) $request=[Console]::In.ReadToEnd()|ConvertFrom-Json; if ($request.effort -ne 'medium' -or $effort -ne $request.effort) { exit 19 }; [Console]::Out.Write('{\"usage\":{\"input_tokens\":2,\"output_tokens\":1},\"summary\":\"effort received\"}') }".into();
+        agent.command.push("{effort}".into());
+    }
+    let mut state = f.state(&plan);
+    execute(&plan, &mut state, &plan.state_file).unwrap();
+    assert!(
+        state
+            .tasks
+            .values()
+            .all(|entry| entry.status == Status::Succeeded),
+        "{:?}",
+        state.tasks
+    );
+    let persisted: State =
+        serde_json::from_slice(&std::fs::read(&plan.state_file).unwrap()).unwrap();
+    for task in persisted.tasks.values() {
+        let route = task.route.as_ref().unwrap();
+        assert_eq!(route.model, "local-fixture");
+        assert_eq!(route.source.as_deref(), Some("rules"));
+        assert!(route.fallback_reason.is_some());
+        assert!(route.effort.is_some());
+    }
+    let before = std::fs::read(&plan.state_file).unwrap();
+    execute(&plan, &mut state, &plan.state_file).unwrap();
+    assert_eq!(before, std::fs::read(&plan.state_file).unwrap());
+}
+
+#[test]
+fn luna_plan_does_not_launch_its_configured_adapter() {
+    let f = Fixture::new();
+    let mut plan = f.plan();
+    plan.router.luna = Some(super::super::decision::Config {
+        mode: super::super::decision::Mode::Auto,
+        command: vec!["crewdesk-missing-luna-adapter-fixture".into()],
+        timeout_ms: 1000,
+    });
+    let path = f.0.join("plan.json");
+    std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    run(&["plan".into(), path.to_string_lossy().into_owned()]).unwrap();
+    assert!(!plan.state_file.exists());
 }
 
 #[test]

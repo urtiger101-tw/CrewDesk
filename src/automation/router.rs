@@ -28,6 +28,9 @@ pub struct RouterConfig {
     pub models: Vec<Model>,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    /// Optional advisory layer, exclusive with an explicit external router.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub luna: Option<super::decision::Config>,
 }
 
 fn default_timeout_ms() -> u64 {
@@ -39,6 +42,12 @@ fn default_timeout_ms() -> u64 {
 pub struct RouteDecision {
     pub model: String,
     pub estimated_microusd: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +75,13 @@ pub fn cost(model: &Model, usage: &Usage) -> Result<u64> {
 
 /// Validate configuration without executing its adapter or estimating a task.
 pub fn validate(config: &RouterConfig) -> Result<()> {
+    if let Some(luna) = &config.luna {
+        ensure!(
+            config.command.is_empty(),
+            "router.command and router.luna are mutually exclusive"
+        );
+        super::decision::validate(luna)?;
+    }
     ensure!(
         !config.models.is_empty(),
         "router requires configured models"
@@ -94,11 +110,60 @@ pub fn validate(config: &RouterConfig) -> Result<()> {
 /// Run a configured JSON router directly, or choose the cheapest configured
 /// model. Only exact model IDs from the configuration can be selected.
 pub fn route(config: &RouterConfig, request: &RouteRequest, cwd: &Path) -> Result<RouteDecision> {
+    route_task(config, request, &request.capability, cwd)
+}
+
+pub fn route_task(
+    config: &RouterConfig,
+    request: &RouteRequest,
+    task: &str,
+    cwd: &Path,
+) -> Result<RouteDecision> {
     validate(config)?;
     let usage = Usage {
         input_tokens: request.input_tokens,
         output_tokens: request.output_tokens,
     };
+
+    if let Some(luna) = &config.luna {
+        // Equal tiers retain cost-first local routing. Luna may advise among
+        // these same configured candidates; pricing always comes from the plan.
+        let mut priced = config
+            .models
+            .iter()
+            .map(|model| Ok((cost(model, &usage)?, model)))
+            .collect::<Result<Vec<_>>>()?;
+        priced.sort_by(|a, b| (a.0, &a.1.id).cmp(&(b.0, &b.1.id)));
+        let models: Vec<_> = priced
+            .iter()
+            .map(|(_, model)| {
+                serde_json::json!({
+                    "id": model.id, "tier": 1,
+                    "efforts": ["low", "medium", "high", "xhigh", "max"]
+                })
+            })
+            .collect();
+        let decision = super::decision::decide(
+            luna,
+            super::decision::Kind::Route,
+            serde_json::json!({"task": task, "models": models}),
+            cwd,
+        )?;
+        let model = decision.result["model"]
+            .as_str()
+            .context("decision route is missing its model")?;
+        let (estimate, _) = priced
+            .iter()
+            .find(|(_, candidate)| candidate.id == model)
+            .context("decision selected an unconfigured model")?;
+        return Ok(RouteDecision {
+            model: model.to_owned(),
+            estimated_microusd: *estimate,
+            effort: decision.result["effort"].as_str().map(str::to_owned),
+            source: Some(decision.source),
+            fallback_reason: decision.error,
+        });
+    }
 
     if config.command.is_empty() {
         let mut cheapest: Option<RouteDecision> = None;
@@ -106,6 +171,9 @@ pub fn route(config: &RouterConfig, request: &RouteRequest, cwd: &Path) -> Resul
             let candidate = RouteDecision {
                 model: model.id.clone(),
                 estimated_microusd: cost(model, &usage)?,
+                effort: None,
+                source: None,
+                fallback_reason: None,
             };
             if cheapest.as_ref().is_none_or(|current| {
                 (candidate.estimated_microusd, &candidate.model)
@@ -143,6 +211,9 @@ pub fn route(config: &RouterConfig, request: &RouteRequest, cwd: &Path) -> Resul
     Ok(RouteDecision {
         model: model.id.clone(),
         estimated_microusd: cost(model, &usage)?,
+        effort: None,
+        source: None,
+        fallback_reason: None,
     })
 }
 
@@ -172,6 +243,7 @@ mod tests {
             command: Vec::new(),
             models,
             timeout_ms: 30_000,
+            luna: None,
         }
     }
 
@@ -260,7 +332,10 @@ mod tests {
             route(&cfg, &request(), Path::new(".")).unwrap(),
             RouteDecision {
                 model: "alpha".into(),
-                estimated_microusd: 3
+                estimated_microusd: 3,
+                effort: None,
+                source: None,
+                fallback_reason: None,
             }
         );
     }
@@ -327,7 +402,10 @@ mod tests {
             route(&cfg, &request(), Path::new(".")).unwrap(),
             RouteDecision {
                 model: "known".into(),
-                estimated_microusd: 10
+                estimated_microusd: 10,
+                effort: None,
+                source: None,
+                fallback_reason: None,
             }
         );
     }
@@ -356,6 +434,37 @@ mod tests {
         assert!(
             error.to_string().contains("router command failed"),
             "{error:#}"
+        );
+    }
+
+    #[test]
+    fn luna_unavailable_preserves_cheapest_routing_and_reports_fallback() {
+        let mut cfg = config(vec![model("costly", 10, 10), model("cheap", 1, 1)]);
+        cfg.luna = Some(super::super::decision::Config {
+            mode: super::super::decision::Mode::Auto,
+            command: vec!["crewdesk-missing-luna-adapter-fixture".into()],
+            timeout_ms: 1000,
+        });
+        let decision = route_task(&cfg, &request(), "fix the router", Path::new(".")).unwrap();
+        assert_eq!(decision.model, "cheap");
+        assert_eq!(decision.estimated_microusd, 2);
+        assert_eq!(decision.source.as_deref(), Some("rules"));
+        assert!(decision.effort.is_some());
+        assert!(decision.fallback_reason.is_some());
+        cfg.luna.as_mut().unwrap().mode = super::super::decision::Mode::Luna;
+        assert!(route(&cfg, &request(), Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn explicit_router_and_luna_cannot_override_each_other() {
+        let mut cfg = config(vec![model("known", 1, 1)]);
+        cfg.command = external_command(r#"{"model":"known"}"#, 0);
+        cfg.luna = Some(super::super::decision::Config::default());
+        assert!(
+            validate(&cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("mutually exclusive")
         );
     }
 }

@@ -1,0 +1,410 @@
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Local,
+    Auto,
+    Luna,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub mode: Mode,
+    pub command: Vec<String>,
+    pub timeout_ms: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Local,
+            command: Vec::new(),
+            timeout_ms: 5000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Route,
+    Skills,
+    Retrieve,
+    MemoryRecall,
+    MemoryWrite,
+    Compress,
+}
+
+/// Advisory output. `memory_write` never persists a record; compression returns a proposal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Decision {
+    pub kind: Kind,
+    pub source: String,
+    pub result: Value,
+    pub confidence: Option<f64>,
+    pub reasons: Vec<String>,
+    pub cost: Option<Value>,
+    pub tokens: Option<Value>,
+    pub calls: u64,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+fn efforts() -> Vec<String> {
+    ["low", "medium", "high", "xhigh", "max"]
+        .map(str::to_owned)
+        .to_vec()
+}
+fn tier() -> u64 {
+    1
+}
+fn window() -> u64 {
+    200_000
+}
+fn limit() -> usize {
+    5
+}
+fn max_skills() -> usize {
+    3
+}
+fn budget() -> u64 {
+    4000
+}
+fn source() -> String {
+    "user".into()
+}
+fn memory_type() -> String {
+    "user".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Model {
+    pub id: String,
+    #[serde(default = "tier")]
+    pub tier: u64,
+    #[serde(default = "window")]
+    pub context_window: u64,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub local: bool,
+    #[serde(default = "efforts")]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub strengths: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    pub kind: String,
+    pub command: String,
+    #[serde(default)]
+    pub failed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RouteInput {
+    pub task: String,
+    pub models: Vec<Model>,
+    #[serde(default)]
+    pub steps: Vec<Step>,
+    #[serde(default)]
+    pub context_tokens: u64,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub local_only: bool,
+    #[serde(default)]
+    pub candidates: Option<Vec<String>>,
+}
+
+impl RouteInput {
+    pub fn eligible(&self) -> Vec<&Model> {
+        let mut models: Vec<_> = self
+            .models
+            .iter()
+            .filter(|m| {
+                self.candidates
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&m.id))
+                    && u128::from(m.context_window) * 5 >= u128::from(self.context_tokens) * 6
+                    && self.requires.iter().all(|cap| m.capabilities.contains(cap))
+                    && (!self.local_only || m.local)
+            })
+            .collect();
+        // Equal-tier callers may order models by cost; retain that order.
+        models.sort_by_key(|m| m.tier);
+        models
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Skill {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkillsInput {
+    pub task: String,
+    pub catalog: Vec<Skill>,
+    #[serde(default = "max_skills")]
+    pub max_skills: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Chunk {
+    pub id: String,
+    pub source: String,
+    pub text: String,
+    #[serde(default)]
+    pub start_line: Option<u64>,
+    #[serde(default)]
+    pub end_line: Option<u64>,
+    #[serde(default)]
+    pub score: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetrieveInput {
+    pub query: String,
+    pub candidates: Vec<Chunk>,
+    #[serde(default = "budget")]
+    pub budget_tokens: u64,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Memory {
+    pub id: String,
+    #[serde(default = "memory_type")]
+    pub r#type: String,
+    pub text: String,
+    #[serde(default)]
+    pub score: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecallInput {
+    pub query: String,
+    pub memories: Vec<Memory>,
+    #[serde(default = "limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WriteInput {
+    pub observation: String,
+    #[serde(default = "source")]
+    pub source: String,
+    #[serde(default)]
+    pub r#type: Option<String>,
+    #[serde(default)]
+    pub memories: Vec<Memory>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Segment {
+    pub id: String,
+    pub role: String,
+    pub text: String,
+    pub turn: u64,
+    #[serde(default)]
+    pub tokens: Option<u64>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompressInput {
+    pub window: u64,
+    pub segments: Vec<Segment>,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Input {
+    Route(RouteInput),
+    Skills(SkillsInput),
+    Retrieve(RetrieveInput),
+    Recall(RecallInput),
+    Write(WriteInput),
+    Compress(CompressInput),
+}
+
+fn unique<'a>(values: impl Iterator<Item = &'a str>, field: &str) -> Result<()> {
+    let mut seen = HashSet::new();
+    for value in values {
+        ensure!(
+            !value.trim().is_empty() && seen.insert(value),
+            "{field} must be nonempty and unique"
+        );
+    }
+    Ok(())
+}
+fn text(value: &str, field: &str) -> Result<()> {
+    ensure!(!value.trim().is_empty(), "{field} must not be empty");
+    Ok(())
+}
+pub fn valid_memory_type(value: &str) -> bool {
+    ["user", "feedback", "project", "reference"].contains(&value)
+}
+fn memories(values: &[Memory]) -> Result<()> {
+    unique(values.iter().map(|m| m.id.as_str()), "memory IDs")?;
+    for m in values {
+        text(&m.text, "memory text")?;
+        ensure!(valid_memory_type(&m.r#type), "unknown memory type");
+        ensure!(
+            m.score.is_none_or(|s| s.is_finite() && s >= 0.0),
+            "memory score must be finite and nonnegative"
+        );
+    }
+    Ok(())
+}
+
+impl Input {
+    /// This is the owning boundary: inward code receives only validated typed candidates.
+    pub fn parse(kind: Kind, value: Value) -> Result<Self> {
+        Ok(match kind {
+            Kind::Route => {
+                let i: RouteInput = serde_json::from_value(value)?;
+                text(&i.task, "task")?;
+                unique(i.models.iter().map(|m| m.id.as_str()), "model IDs")?;
+                for m in &i.models {
+                    ensure!(
+                        m.tier > 0 && m.context_window > 0,
+                        "model tier/window must be positive"
+                    );
+                    ensure!(
+                        !m.efforts.is_empty()
+                            && m.efforts.iter().all(|e| EFFORTS.contains(&e.as_str())),
+                        "model efforts must be known and nonempty"
+                    );
+                }
+                for s in &i.steps {
+                    ensure!(
+                        ["read", "edit", "verify", "exec", "tool"].contains(&s.kind.as_str()),
+                        "unknown step kind"
+                    );
+                }
+                if let Some(ids) = &i.candidates {
+                    unique(ids.iter().map(String::as_str), "candidate IDs")?;
+                    ensure!(
+                        ids.iter().all(|id| i.models.iter().any(|m| &m.id == id)),
+                        "unknown candidate model"
+                    );
+                }
+                ensure!(!i.eligible().is_empty(), "no eligible model");
+                Self::Route(i)
+            }
+            Kind::Skills => {
+                let i: SkillsInput = serde_json::from_value(value)?;
+                text(&i.task, "task")?;
+                ensure!(i.max_skills > 0, "maxSkills must be positive");
+                unique(i.catalog.iter().map(|s| s.name.as_str()), "skill names")?;
+                Self::Skills(i)
+            }
+            Kind::Retrieve => {
+                let i: RetrieveInput = serde_json::from_value(value)?;
+                text(&i.query, "query")?;
+                ensure!(i.budget_tokens > 0, "budgetTokens must be positive");
+                unique(i.candidates.iter().map(|c| c.id.as_str()), "chunk IDs")?;
+                for c in &i.candidates {
+                    text(&c.source, "chunk source")?;
+                    ensure!(
+                        matches!((c.start_line, c.end_line), (None, None))
+                            || matches!((c.start_line, c.end_line), (Some(a),Some(b)) if a > 0 && b >= a),
+                        "chunk line range must be positive and ordered"
+                    );
+                    ensure!(
+                        c.score.is_none_or(|s| s.is_finite() && s >= 0.0),
+                        "chunk score must be finite and nonnegative"
+                    );
+                }
+                Self::Retrieve(i)
+            }
+            Kind::MemoryRecall => {
+                let i: RecallInput = serde_json::from_value(value)?;
+                text(&i.query, "query")?;
+                ensure!(i.limit > 0, "limit must be positive");
+                memories(&i.memories)?;
+                Self::Recall(i)
+            }
+            Kind::MemoryWrite => {
+                let mut i: WriteInput = serde_json::from_value(value)?;
+                text(&i.observation, "observation")?;
+                ensure!(
+                    ["user", "agent", "tool"].contains(&i.source.as_str()),
+                    "unknown memory source"
+                );
+                ensure!(
+                    i.r#type.as_deref().is_none_or(valid_memory_type),
+                    "unknown memory type"
+                );
+                memories(&i.memories)?;
+                i.dry_run = true;
+                Self::Write(i)
+            }
+            Kind::Compress => {
+                let mut i: CompressInput = serde_json::from_value(value)?;
+                ensure!(i.window > 0, "window must be positive");
+                unique(i.segments.iter().map(|s| s.id.as_str()), "segment IDs")?;
+                let mut total = 0u64;
+                for s in &mut i.segments {
+                    ensure!(
+                        ["system", "user", "assistant", "tool"].contains(&s.role.as_str()),
+                        "unknown segment role"
+                    );
+                    let count = *s
+                        .tokens
+                        .get_or_insert_with(|| super::local::estimate_tokens(&s.text));
+                    total = total
+                        .checked_add(count)
+                        .ok_or_else(|| anyhow::anyhow!("segment token total overflow"))?;
+                }
+                Self::Compress(i)
+            }
+        })
+    }
+
+    pub fn value(&self) -> Result<Value> {
+        Ok(match self {
+            Self::Route(i) => serde_json::to_value(i)?,
+            Self::Skills(i) => serde_json::to_value(i)?,
+            Self::Retrieve(i) => serde_json::to_value(i)?,
+            Self::Recall(i) => serde_json::to_value(i)?,
+            Self::Write(i) => serde_json::to_value(i)?,
+            Self::Compress(i) => serde_json::to_value(i)?,
+        })
+    }
+}
