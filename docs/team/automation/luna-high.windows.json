@@ -4,5 +4,7 @@
     "node",
     "D:/CrewDesk/scripts/luna-responses-adapter.mjs"
   ],
-  "timeout_ms": 60000
+  "timeout_ms": 60000,
+  "controller_model": "gpt-6-luna",
+  "controller_effort": "high"
 }

@@ -41,7 +41,7 @@ process data, ambiguous kinds, or an exited process yield no hint. A successful
 sample can restore a hint. No external `ps`, PowerShell or WMI process is launched
 by the sampler.
 
-Recognized executable names are `claude`, `codex`, `opencode`, `gemini`, `grok`,
+Recognized executable names are `claude`, `codex`, `sigma`, `opencode`, `gemini`, `grok`,
 `copilot`, `cursor-agent` (kind `cursor`), `pi`, `omp`, `mastracode`, `kiro-cli`
 (kind `kiro`), `droid`, `hermes`, `kilo`, `kimi`, `amp`, `qwen`, `letta`, `maki`,
 `muse`, and `aider`. Windows matching is case-insensitive and accepts `.exe`.

@@ -1,6 +1,8 @@
 # CrewDesk CLI and isolation
 
-CrewDesk's CLI and daemon executable is `crewdesk-cli.exe` (`crewdesk-cli` on portable Unix builds). The planned native GUI is `crewdesk.exe`. The packaged `crew.exe` is a refusal-only compatibility guard: it prints the new CLI name and exits with code 2, without loading the library, using IPC or starting a daemon.
+CrewDesk's CLI and daemon executable is `crewdesk-cli.exe` (`crewdesk-cli` on portable Unix builds). The native GUI is `crewdesk.exe`: no arguments opens the desktop; arguments such as `doctor --json` or `pane list` use the same CLI implementation and endpoint as `crewdesk-cli.exe`, including redirected JSON output and exit codes. `crewdesk.exe` is a GUI-subsystem executable: when cmd.exe or PowerShell runs it directly at a console prompt, or assigns its output to a PowerShell variable, the shell does not wait for it and exit codes are unreliable. Scripts and agents should call `crewdesk-cli.exe`; when `crewdesk.exe` must be used, pipe or redirect its output (for example `| Out-String`) or use `Start-Process -Wait`. Keep the GUI, CLI and guard from the same build together. The packaged `crew.exe` is a refusal-only compatibility guard: it prints the new CLI name and exits with code 2, without loading the library, using IPC or starting a daemon.
+
+Use `crewdesk.exe doctor --json` and `crewdesk-cli.exe doctor --json` to compare `client_socket`, daemon `socket`, `pid` and `executable`; `client_executable` identifies the invoked entry point. This is diagnostic information, not an instruction to restart a running daemon or connect to the original Crew product.
 
 Use `crewdesk-cli --help`, `crewdesk-cli pane --help`, and [the CrewDesk pane skill](../skills/crewdesk/SKILL.md). Original Crew release/install material remains historical. CrewDesk does not upgrade, discover, migrate or control that installation.
 

@@ -129,6 +129,7 @@ fn kind(name: &str) -> Option<&'static str> {
     match name {
         "claude" => Some("claude"),
         "codex" => Some("codex"),
+        "sigma" => Some("sigma"),
         "opencode" => Some("opencode"),
         "gemini" => Some("gemini"),
         "grok" => Some("grok"),
@@ -501,6 +502,8 @@ mod tests {
     #[test]
     fn process_matching_does_not_use_printed_text_or_arbitrary_arguments() {
         assert_eq!(classify("/opt/codex", &[]), Some("codex"));
+        assert_eq!(classify("/opt/sigma", &[]), Some("sigma"));
+        assert_eq!(classify("/bin/echo", &args(&["echo", "sigma"])), None);
         assert_eq!(classify("/usr/bin/sleep", &args(&["codex", "50"])), None);
         assert_eq!(classify("/bin/echo", &args(&["echo", "codex"])), None);
         assert_eq!(
@@ -560,6 +563,36 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn windows_sigma_detection_prefers_parent_over_its_subagents() {
+        let process = |pid, parent, executable: &str| Process {
+            pid,
+            parent,
+            executable: executable.into(),
+            identity: Some(crate::process_tree::fixture(pid, pid as u64, executable)),
+        };
+        let tree = [
+            process(55868, 66516, "crew.exe"),
+            process(32964, 55868, "powershell.exe"),
+            process(58192, 32964, "SIGMA.EXE"),
+            process(60000, 58192, "sigma.exe"),
+            process(60001, 99999, "sigma.exe"),
+        ];
+        let detected = select_descendant(55868, &tree).unwrap();
+        assert_eq!(detected.agent, "sigma");
+        assert_eq!(detected.process_id, 58192);
+        assert_eq!(detected.executable, "SIGMA.EXE");
+        assert_eq!(detected.evidence, "windows-descendant-process");
+        assert!(select_descendant(66516, &tree).is_none());
+        // Mixed kinds keep the existing ambiguity rule: no hint rather than a guess.
+        let mixed = [
+            process(55868, 66516, "crew.exe"),
+            process(58192, 55868, "sigma.exe"),
+            process(58200, 58192, "codex.exe"),
+        ];
+        assert!(select_descendant(55868, &mixed).is_none());
     }
 
     #[test]

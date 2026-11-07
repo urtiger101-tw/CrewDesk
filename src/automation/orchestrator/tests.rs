@@ -299,6 +299,7 @@ fn luna_missing_adapter_keeps_tasks_running_with_persisted_effort_and_no_replay(
         mode: super::super::decision::Mode::Auto,
         command: vec!["crewdesk-missing-luna-adapter-fixture".into()],
         timeout_ms: 1000,
+        ..super::super::decision::Config::default()
     });
     #[cfg(windows)]
     for agent in &mut plan.agents {
@@ -337,6 +338,7 @@ fn luna_plan_does_not_launch_its_configured_adapter() {
         mode: super::super::decision::Mode::Auto,
         command: vec!["crewdesk-missing-luna-adapter-fixture".into()],
         timeout_ms: 1000,
+        ..super::super::decision::Config::default()
     });
     let path = f.0.join("plan.json");
     std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();

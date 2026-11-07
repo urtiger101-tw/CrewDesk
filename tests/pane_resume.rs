@@ -152,6 +152,15 @@ fn doctor_reports_daemon_hazards_without_leaking_them_into_panes() {
     let diagnostics = &doctor["result"];
     assert_eq!(diagnostics["pid"], server.child.as_ref().unwrap().id());
     assert_eq!(diagnostics["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(diagnostics["socket"], server.socket);
+    assert_eq!(diagnostics["client_socket"], server.socket);
+    assert_eq!(diagnostics["client_version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        diagnostics["client_executable"]
+            .as_str()
+            .unwrap()
+            .contains("crewdesk-cli")
+    );
     let output = server.command().arg("doctor").output().unwrap();
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
@@ -214,6 +223,90 @@ fn doctor_reports_daemon_hazards_without_leaking_them_into_panes() {
     assert!(colors["no_color"].is_null() || colors["no_color"] == "");
     assert_eq!(colors["term"], "xterm-256color");
     assert_eq!(colors["colorterm"], "truecolor");
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn desktop_executable_commands_share_cli_daemon_and_redirected_output() {
+    let server = RestoredServer::new(vec![]);
+    let cli_doctor = server.run(&["doctor", "--json"]);
+    let cli_environment = server.command();
+    let mut desktop = Command::new(env!("CARGO_BIN_EXE_crewdesk"));
+    for (name, value) in cli_environment.get_envs() {
+        if let Some(value) = value {
+            desktop.env(name, value);
+        } else {
+            desktop.env_remove(name);
+        }
+    }
+    let output = desktop.args(["doctor", "--json"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let gui_doctor: Value = serde_json::from_slice(&output.stdout).unwrap();
+    for field in ["pid", "executable", "socket", "client_socket", "version"] {
+        assert_eq!(
+            gui_doctor["result"][field], cli_doctor["result"][field],
+            "{field}"
+        );
+    }
+    assert!(
+        gui_doctor["result"]["client_executable"]
+            .as_str()
+            .unwrap()
+            .ends_with("crewdesk.exe")
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_crewdesk"))
+        .args(["doctor", "--invalid-option"])
+        .envs(
+            cli_environment
+                .get_envs()
+                .filter_map(|(name, value)| value.map(|value| (name, value))),
+        )
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("crewdesk-cli doctor"));
+}
+
+#[test]
+fn live_sigma_named_process_is_detected_in_its_pane() {
+    let server = RestoredServer::new(vec![]);
+    let sigma = server.root.join("sigma.exe");
+    // Detection promises executable-name evidence, not vendor authentication.
+    // Reuse our own offline binary: api serve waits on the pane's stdin.
+    std::fs::copy(env!("CARGO_BIN_EXE_crewdesk-cli"), &sigma).unwrap();
+    assert!(
+        server
+            .command()
+            .args(["set", "agent-detection", "on"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    server.run(&[
+        "pane",
+        "run",
+        "p1",
+        &format!("& '{}' api serve", sigma.display()),
+    ]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let pane = server.run(&["pane", "get", "p1"]);
+        if pane["result"]["pane"]["detected_agent"]["agent"] == "sigma" {
+            assert_eq!(
+                pane["result"]["pane"]["detected_agent"]["evidence"],
+                "windows-descendant-process"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "Sigma was not detected: {pane}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
