@@ -1,7 +1,9 @@
 //! Optional advisory decisions, with a dependency-free and offline default.
 mod local;
 mod types;
-pub use types::{Config, Decision, Kind, Mode};
+pub use types::{
+    CONTROLLER_EFFORT, CONTROLLER_ENDPOINT, CONTROLLER_MODEL, Config, Decision, Kind, Mode,
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -65,18 +67,33 @@ pub fn decide(config: &Config, kind: Kind, input: Value, cwd: &Path) -> Result<D
         tokens: None,
         calls: 0,
         latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+        controller_model: None,
+        controller_effort: None,
         error,
     })
 }
 
 fn external(config: &Config, kind: Kind, input: &Input, cwd: &Path) -> Result<Decision> {
+    let request =
+        serde_json::to_vec(&json!({"kind":kind,"input":input.value()?,"mode":config.mode}))?;
+    let decision = exchange(config, kind, &request, cwd)?;
+    validate_result(input, decision.result.clone()).context("invalid decision adapter result")?;
+    Ok(decision)
+}
+
+/// Sends one adapter request and validates only the untrusted envelope. Callers that own a
+/// different result contract (the planner) validate `result` themselves.
+pub(crate) fn exchange(
+    config: &Config,
+    kind: Kind,
+    request: &[u8],
+    cwd: &Path,
+) -> Result<Decision> {
     ensure!(
         !config.command.is_empty(),
         "Luna adapter command is not configured; using local rules requires local or auto mode"
     );
-    let request =
-        serde_json::to_vec(&json!({"kind":kind,"input":input.value()?,"mode":config.mode}))?;
-    let output = super::process::run(&config.command, cwd, Some(&request), config.timeout_ms)
+    let output = super::process::run(&config.command, cwd, Some(request), config.timeout_ms)
         .context("run decision adapter")?;
     // Adapter stderr may repeat task text or credentials; do not copy it into durable output.
     ensure!(
@@ -101,8 +118,35 @@ fn external(config: &Config, kind: Kind, input: &Input, cwd: &Path) -> Result<De
             "invalid decision cost"
         );
     }
-    validate_result(input, decision.result.clone()).context("invalid decision adapter result")?;
+    if let Some(tokens) = &decision.tokens {
+        ensure!(
+            tokens.is_object(),
+            "decision tokens must be an object or null"
+        );
+    }
+    provenance(&decision).context("invalid controller provenance")?;
     Ok(decision)
+}
+
+/// The controller identity is trusted only as host-reported metadata: it must describe the
+/// fixed control model that the adapter actually requested, and cannot be inferred from the
+/// worker effort inside `result.effort`. Adapters that do not use a control model omit both.
+fn provenance(decision: &Decision) -> Result<()> {
+    match (&decision.controller_model, &decision.controller_effort) {
+        (None, None) => Ok(()),
+        (Some(model), Some(effort)) => {
+            ensure!(
+                model == CONTROLLER_MODEL && effort == CONTROLLER_EFFORT,
+                "decision adapter claimed an unexpected control model or effort"
+            );
+            ensure!(
+                decision.calls >= 1,
+                "controller provenance requires at least one adapter API call"
+            );
+            Ok(())
+        }
+        _ => anyhow::bail!("controller provenance requires both model and effort"),
+    }
 }
 
 fn probability(value: Option<f64>) -> Result<()> {

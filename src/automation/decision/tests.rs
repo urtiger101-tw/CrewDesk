@@ -290,6 +290,113 @@ fn output_boundary_rejects_writes_and_protected_context_changes() {
 }
 
 #[test]
+fn controller_provenance_is_optional_and_separate_from_worker_effort() {
+    // Local rules never claim a control model.
+    for (kind, value) in [
+        (Kind::Route, route_input()),
+        (Kind::MemoryWrite, json!({"observation":"Always test"})),
+    ] {
+        let decision = local(kind, value);
+        assert!(decision.controller_model.is_none());
+        assert!(decision.controller_effort.is_none());
+        let serialized = serde_json::to_value(&decision).unwrap();
+        assert!(serialized.get("controllerModel").is_none());
+        assert!(serialized.get("controllerEffort").is_none());
+    }
+
+    // A host-reported controller keeps its own effort while the result carries the worker one.
+    let worker_route =
+        json!({"task":"debug concurrency", "models":[{"id":"z-cheapest","efforts":["low"]}]});
+    let mut response = local(Kind::Route, worker_route.clone());
+    assert_eq!(response.result["effort"], "low");
+    response.source = "luna".into();
+    response.calls = 1;
+    response.controller_model = Some(CONTROLLER_MODEL.into());
+    response.controller_effort = Some(CONTROLLER_EFFORT.into());
+    let serialized = serde_json::to_value(&response).unwrap();
+    assert_eq!(serialized["controllerModel"], "gpt-6-luna");
+    assert_eq!(serialized["controllerEffort"], "high");
+    assert_ne!(
+        serialized["result"]["effort"],
+        serialized["controllerEffort"]
+    );
+
+    let request = worker_route;
+    #[cfg(windows)]
+    let script = format!(
+        "[Console]::Out.Write('{}')",
+        serde_json::to_string(&response).unwrap()
+    );
+    #[cfg(not(windows))]
+    let script = format!(
+        "printf '%s' '{}'",
+        serde_json::to_string(&response).unwrap()
+    );
+    let accepted = decide(
+        &Config {
+            mode: Mode::Luna,
+            command: fixture(&script),
+            timeout_ms: 10_000,
+        },
+        Kind::Route,
+        request,
+        Path::new("."),
+    )
+    .unwrap();
+    assert_eq!(accepted.controller_model.as_deref(), Some(CONTROLLER_MODEL));
+    assert_eq!(
+        accepted.controller_effort.as_deref(),
+        Some(CONTROLLER_EFFORT)
+    );
+    assert_eq!(accepted.result["effort"], "low");
+    assert_eq!(accepted.calls, 1);
+}
+
+#[test]
+fn the_boundary_rejects_claimed_controller_metadata_it_cannot_vouch_for() {
+    let base = local(Kind::Route, route_input());
+    let original = serde_json::to_string(&base).unwrap();
+    let cases = [
+        // Unknown controller model.
+        original.replace(
+            "\"calls\":0",
+            "\"calls\":1,\"controllerModel\":\"other-model\",\"controllerEffort\":\"high\"",
+        ),
+        // Wrong controller effort, e.g. the worker effort reused for the controller.
+        original.replace(
+            "\"calls\":0",
+            "\"calls\":1,\"controllerModel\":\"gpt-6-luna\",\"controllerEffort\":\"low\"",
+        ),
+        // Half a provenance claim.
+        original.replace("\"calls\":0", "\"calls\":1,\"controllerEffort\":\"high\""),
+        original.replace(
+            "\"calls\":0",
+            "\"calls\":1,\"controllerModel\":\"gpt-6-luna\"",
+        ),
+        // Provenance without any adapter call.
+        original.replace(
+            "\"calls\":0",
+            "\"controllerModel\":\"gpt-6-luna\",\"controllerEffort\":\"high\"",
+        ),
+    ];
+    for response in cases {
+        #[cfg(windows)]
+        let script = format!("[Console]::Out.Write('{}')", response.replace('\'', "''"));
+        #[cfg(not(windows))]
+        let script = format!("printf '%s' '{}'", response.replace('\'', "'\\''"));
+        let config = Config {
+            mode: Mode::Luna,
+            command: fixture(&script),
+            timeout_ms: 10_000,
+        };
+        assert!(
+            decide(&config, Kind::Route, route_input(), Path::new(".")).is_err(),
+            "{response}"
+        );
+    }
+}
+
+#[test]
 fn adapters_cannot_echo_secret_observations_even_when_skipping() {
     let observation = "Remember api_key=secret-value";
     for location in ["text", "reasons", "error", "missing_adapter"] {

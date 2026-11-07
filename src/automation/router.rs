@@ -42,12 +42,19 @@ fn default_timeout_ms() -> u64 {
 pub struct RouteDecision {
     pub model: String,
     pub estimated_microusd: u64,
+    /// Worker effort for the selected model. This is not the control-model effort.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    /// Control-model provenance: the fixed model and reasoning effort of the advisory
+    /// decision layer, preserved so `effort` is never mistaken for the controller's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,9 +166,12 @@ pub fn route_task(
         return Ok(RouteDecision {
             model: model.to_owned(),
             estimated_microusd: *estimate,
+            // Worker effort from the decision result, distinct from controller provenance.
             effort: decision.result["effort"].as_str().map(str::to_owned),
             source: Some(decision.source),
             fallback_reason: decision.error,
+            controller_model: decision.controller_model,
+            controller_effort: decision.controller_effort,
         });
     }
 
@@ -174,6 +184,8 @@ pub fn route_task(
                 effort: None,
                 source: None,
                 fallback_reason: None,
+                controller_model: None,
+                controller_effort: None,
             };
             if cheapest.as_ref().is_none_or(|current| {
                 (candidate.estimated_microusd, &candidate.model)
@@ -214,6 +226,8 @@ pub fn route_task(
         effort: None,
         source: None,
         fallback_reason: None,
+        controller_model: None,
+        controller_effort: None,
     })
 }
 
@@ -336,6 +350,8 @@ mod tests {
                 effort: None,
                 source: None,
                 fallback_reason: None,
+                controller_model: None,
+                controller_effort: None,
             }
         );
     }
@@ -406,6 +422,8 @@ mod tests {
                 effort: None,
                 source: None,
                 fallback_reason: None,
+                controller_model: None,
+                controller_effort: None,
             }
         );
     }
@@ -451,8 +469,69 @@ mod tests {
         assert_eq!(decision.source.as_deref(), Some("rules"));
         assert!(decision.effort.is_some());
         assert!(decision.fallback_reason.is_some());
+        // Local rules never claim a control model.
+        assert!(decision.controller_model.is_none());
+        assert!(decision.controller_effort.is_none());
         cfg.luna.as_mut().unwrap().mode = super::super::decision::Mode::Luna;
         assert!(route(&cfg, &request(), Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn luna_controller_provenance_is_persisted_apart_from_worker_effort() {
+        let decision = serde_json::json!({
+            "kind": "route",
+            "source": "luna",
+            "result": {
+                "model": "cheap", "effort": "low", "fallbackChain": [],
+                "modelProbabilities": null, "effortProbabilities": null
+            },
+            "confidence": null,
+            "reasons": ["controller fixture"],
+            "cost": null,
+            "tokens": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+            "calls": 1,
+            "latencyMs": 3,
+            "controllerModel": "gpt-6-luna",
+            "controllerEffort": "high"
+        });
+        let stdout = decision.to_string();
+        #[cfg(windows)]
+        let command = vec![
+            "powershell.exe".into(),
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            format!(
+                "[Console]::In.ReadToEnd() | Out-Null; [Console]::Out.Write('{}')",
+                stdout.replace('\'', "''")
+            ),
+        ];
+        #[cfg(not(windows))]
+        let command = vec![
+            "sh".into(),
+            "-c".into(),
+            format!(
+                "cat >/dev/null; printf '%s' '{}'",
+                stdout.replace('\'', "'\\''")
+            ),
+        ];
+        let mut cfg = config(vec![model("cheap", 1, 1), model("costly", 10, 10)]);
+        cfg.luna = Some(super::super::decision::Config {
+            mode: super::super::decision::Mode::Luna,
+            command,
+            timeout_ms: 10_000,
+        });
+        let decision = route_task(&cfg, &request(), "fix the router", Path::new(".")).unwrap();
+        assert_eq!(decision.model, "cheap");
+        assert_eq!(decision.source.as_deref(), Some("luna"));
+        assert_eq!(decision.effort.as_deref(), Some("low"), "worker effort");
+        assert_eq!(decision.controller_model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(decision.controller_effort.as_deref(), Some("high"));
+        assert_ne!(decision.effort, decision.controller_effort);
+        assert_eq!(
+            decision.estimated_microusd, 2,
+            "pricing stays from the plan"
+        );
     }
 
     #[test]

@@ -14,8 +14,11 @@ local (default): built-in rules, no runtime/package/key/network required.
 auto: try the configured adapter, then use local rules on failure.
 luna: require a successful configured adapter; report failures.
 Memory and compression decisions are advisory; no stored memory or transcript is changed.
+Only auto/luna may contact a network; local never launches the adapter.
 The config is JSON {\"mode\":\"local\",\"command\":[],\"timeout_ms\":5000}.
 See docs/team/automation/luna-decision.md for all input/result fields and the optional Luna Core bridge.
+See docs/team/automation/luna-high-control.md for the optional OpenAI Responses control model
+(gpt-6-luna, reasoning effort high) and its scripts/luna-responses-adapter.mjs adapter.
 ";
 
 #[derive(Debug, PartialEq)]
@@ -145,7 +148,15 @@ pub fn run(args: &[String]) -> Result<()> {
                 "local_available": true,
                 "fallback_on_adapter_failure": config.mode == Mode::Auto,
                 "operations": ["route","skills","retrieve","memory_recall","memory_write","compress"],
-                "advisory_only": true
+                "orchestrator_operations": ["orchestrator propose","orchestrator plan","orchestrator run","orchestrator status"],
+                "advisory_only": true,
+                // Fixed contract of the optional OpenAI Responses control model. Reported
+                // from configuration knowledge only: no request is made and no key is read.
+                "controller_model": decision::CONTROLLER_MODEL,
+                "controller_effort": decision::CONTROLLER_EFFORT,
+                "controller_endpoint": decision::CONTROLLER_ENDPOINT,
+                "controller_probed": false,
+                "worker_effort_field": "result.effort"
             }))?
         );
         return Ok(());

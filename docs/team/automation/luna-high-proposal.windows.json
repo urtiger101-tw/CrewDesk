@@ -1,0 +1,52 @@
+{
+  "objective": "Fixture only: propose a code task and a dependent review task. The two configured PowerShell workers only emit fixture JSON; they do not implement or review code.",
+  "cwd": ".",
+  "write_scopes": ["fixture-code", "fixture-review"],
+  "max_tasks": 4,
+  "task_defaults": {
+    "input_tokens": 1000,
+    "output_tokens": 1000,
+    "timeout_ms": 60000
+  },
+  "template": {
+    "state_file": "luna-high-proposal.fixture.state.json",
+    "max_parallel": 2,
+    "budget_microusd": 0,
+    "router": {
+      "models": [
+        {
+          "id": "fixture-only-no-model",
+          "input_microusd_per_million": 0,
+          "output_microusd_per_million": 0
+        }
+      ]
+    },
+    "agents": [
+      {
+        "id": "fixture-code-worker",
+        "capabilities": ["code"],
+        "command": [
+          "powershell.exe",
+          "-NoLogo",
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "$null = [Console]::In.ReadToEnd(); [Console]::Out.Write('{\"usage\":{\"input_tokens\":0,\"output_tokens\":0},\"summary\":\"Fixture only; no implementation performed\"}')"
+        ]
+      },
+      {
+        "id": "fixture-review-worker",
+        "capabilities": ["review"],
+        "command": [
+          "powershell.exe",
+          "-NoLogo",
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "$null = [Console]::In.ReadToEnd(); [Console]::Out.Write('{\"usage\":{\"input_tokens\":0,\"output_tokens\":0},\"summary\":\"Fixture only; no independent review performed\"}')"
+        ]
+      }
+    ],
+    "tasks": []
+  }
+}

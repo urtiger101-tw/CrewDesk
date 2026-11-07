@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 
+mod planner;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
@@ -482,10 +484,67 @@ fn execute(plan: &Plan, state: &mut State, state_path: &Path) -> Result<()> {
     })
 }
 
+/// `orchestrator propose REQUEST [--config CONTROLLER] --out PLAN`.
+/// Produces one validated plan file and never executes a task or agent.
+fn propose(args: &[String]) -> Result<()> {
+    let mut request = None;
+    let mut config = None;
+    let mut out = None;
+    let mut execute_flags = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (name, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
+        if !name.starts_with("--") {
+            ensure!(request.is_none(), "propose accepts one request file");
+            request = Some(PathBuf::from(arg));
+            continue;
+        }
+        if name == "--execute" {
+            // Recorded and then refused, so the message explains why nothing ran.
+            execute_flags.push(name.to_owned());
+            continue;
+        }
+        let value = inline
+            .or_else(|| args.next().map(String::as_str))
+            .with_context(|| format!("{name} requires a value"))?;
+        match name {
+            "--out" => {
+                ensure!(out.is_none(), "duplicate --out");
+                out = Some(PathBuf::from(value));
+            }
+            "--config" => {
+                ensure!(config.is_none(), "duplicate --config");
+                let path = crate::brand::external_path(Path::new(value))?;
+                let bytes = std::fs::read(path)
+                    .with_context(|| format!("read controller config {value}"))?;
+                config = Some(
+                    serde_json::from_slice::<super::decision::Config>(&bytes)
+                        .context("invalid controller config")?,
+                );
+            }
+            _ => bail!("unknown propose option {name}"),
+        }
+    }
+    planner::reject_execute(&execute_flags)?;
+    let request = request.context("propose requires a request file")?;
+    let out = out.context("propose requires --out PLAN.json")?;
+    if let Some(config) = &config {
+        super::decision::validate(config)?;
+    }
+    let (receipt, _) = planner::propose(&request, config.as_ref(), &out)?;
+    println!("{}", serde_json::to_string_pretty(&receipt)?);
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
         println!("{}", super::HELP);
         return Ok(());
+    }
+    if args[0] == "propose" {
+        return propose(&args[1..]);
     }
     let [action, path, flags @ ..] = args else {
         bail!("usage: crewdesk-cli orchestrator plan|run|status FILE [--execute]");

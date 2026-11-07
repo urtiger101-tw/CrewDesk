@@ -39,6 +39,8 @@ pub enum Kind {
     MemoryRecall,
     MemoryWrite,
     Compress,
+    /// Task decomposition for `orchestrator propose`. Not a general CLI decision input.
+    Orchestrate,
 }
 
 /// Advisory output. `memory_write` never persists a record; compression returns a proposal.
@@ -54,9 +56,20 @@ pub struct Decision {
     pub tokens: Option<Value>,
     pub calls: u64,
     pub latency_ms: u64,
+    /// Control-model provenance, set by the adapter host side from the request it actually
+    /// sent. Never taken from model text, and never the worker effort inside `result.effort`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
+
+/// Fixed control-model contract of the optional OpenAI Responses adapter.
+pub const CONTROLLER_MODEL: &str = "gpt-6-luna";
+pub const CONTROLLER_EFFORT: &str = "high";
+pub const CONTROLLER_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 
 pub const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 fn efforts() -> Vec<String> {
@@ -293,8 +306,14 @@ fn memories(values: &[Memory]) -> Result<()> {
 }
 
 impl Input {
-    /// This is the owning boundary: inward code receives only validated typed candidates.
+    /// The general six decision inputs are the only ones this boundary accepts. Task
+    /// decomposition has its own validated shape (`orchestrator propose`) because its Plan
+    /// fields are owned by the caller template, not by the model.
     pub fn parse(kind: Kind, value: Value) -> Result<Self> {
+        ensure!(
+            kind != Kind::Orchestrate,
+            "orchestrate is not a decision input; use orchestrator propose"
+        );
         Ok(match kind {
             Kind::Route => {
                 let i: RouteInput = serde_json::from_value(value)?;
@@ -394,6 +413,7 @@ impl Input {
                 }
                 Self::Compress(i)
             }
+            Kind::Orchestrate => unreachable!("orchestrate is rejected above"),
         })
     }
 
