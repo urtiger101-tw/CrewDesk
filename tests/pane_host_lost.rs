@@ -2,10 +2,12 @@
 
 #[path = "../src/process_tree.rs"]
 mod process_tree;
+#[path = "common/unique_temp.rs"]
+mod unique_temp;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -78,16 +80,8 @@ struct IsolatedServer {
 
 impl IsolatedServer {
     fn new() -> Self {
-        let suffix = format!(
-            "{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let root = std::env::temp_dir().join(format!("crewdesk-p5-{suffix}"));
-        std::fs::create_dir(&root).unwrap();
+        let root = unique_temp::create("crewdesk-p5");
+        let socket = format!("{}.sock", root.file_name().unwrap().to_string_lossy());
         let config = root.join("config.toml");
         let shell = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
             .join("System32/WindowsPowerShell/v1.0/powershell.exe");
@@ -105,7 +99,7 @@ impl IsolatedServer {
         .unwrap();
         let mut server = Self {
             root: root.clone(),
-            socket: format!("crewdesk-p5-test-{suffix}.sock"),
+            socket,
             daemon: None,
             config,
             state: root.join("state.json"),
