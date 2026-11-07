@@ -155,7 +155,7 @@ def main():
         ("format", ["fmt", "--all", "--check"]),
         ("clippy", ["clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]),
         ("build-debug-all-bins", ["build", "--locked", "--workspace", "--bins"]),
-        ("tests", ["test", "--locked", "--workspace"]),
+        ("tests", ["test", "--locked", "--workspace", "--no-fail-fast"]),
         ("build-release-all-bins", ["build", "--locked", "--workspace", "--release", "--bins",
                                     "--target", args.target]),
     ]
