@@ -241,6 +241,7 @@ fn build(
             mode: Mode::Local, ..
         }) => (local_plan, "rules".to_owned(), 0, (None, None), None),
         Some(config) => {
+            let (controller_model, controller_effort) = decision::controller_selection(config)?;
             let payload = json!({
                 "objective": &request.objective,
                 "capabilities": &caps,
@@ -251,6 +252,7 @@ fn build(
                 "kind": "orchestrate",
                 "input": payload,
                 "mode": config.mode,
+                "controller": {"model": controller_model, "effort": controller_effort},
             }))?;
             // The whole model attempt - transport, envelope, proposal shape, caller boundaries
             // and scheduler validation - shares one fallback boundary.
@@ -447,5 +449,7 @@ pub fn reject_execute(flags: &[String]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod controller_tests;
 #[cfg(test)]
 mod tests;

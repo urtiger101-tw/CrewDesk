@@ -8,6 +8,7 @@ pub const HELP: &str = "\
 crewdesk-cli decision status [--config FILE]
 crewdesk-cli decision examples
 crewdesk-cli decision route|skills|retrieve|recall|remember|compress --input FILE|- [--config FILE] [--mode local|auto|luna]
+    [--controller-model ID] [--controller-effort LEVEL]
 
 JSON goes to stdout. Use --input - for stdin; --opt=value accepts option-like file names.
 local (default): built-in rules, no runtime/package/key/network required.
@@ -15,10 +16,14 @@ auto: try the configured adapter, then use local rules on failure.
 luna: require a successful configured adapter; report failures.
 Memory and compression decisions are advisory; no stored memory or transcript is changed.
 Only auto/luna may contact a network; local never launches the adapter.
-The config is JSON {\"mode\":\"local\",\"command\":[],\"timeout_ms\":5000}.
+The config is JSON {\"mode\":\"local\",\"command\":[],\"timeout_ms\":5000,\
+\"controller_model\":\"gpt-6-luna\",\"controller_effort\":\"high\"}.
+Controller models: gpt-6-luna (default), gpt-6.1-sol, gpt-6.1-terra, gpt-6-astra.
+Controller efforts: low, medium, high (default), xhigh, max. These describe the optional
+control model, never the worker effort reported in result.effort.
 See docs/team/automation/luna-decision.md for all input/result fields and the optional Luna Core bridge.
 See docs/team/automation/luna-high-control.md for the optional OpenAI Responses control model
-(gpt-6-luna, reasoning effort high) and its scripts/luna-responses-adapter.mjs adapter.
+(default gpt-6-luna, reasoning effort high) and its scripts/luna-responses-adapter.mjs adapter.
 ";
 
 #[derive(Debug, PartialEq)]
@@ -27,6 +32,8 @@ struct Options {
     input: Option<String>,
     config: Option<String>,
     mode: Option<Mode>,
+    controller_model: Option<String>,
+    controller_effort: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Option<Options>> {
@@ -46,6 +53,8 @@ fn parse(args: &[String]) -> Result<Option<Options>> {
         input: None,
         config: None,
         mode: None,
+        controller_model: None,
+        controller_effort: None,
     };
     let mut args = args.iter().skip(1);
     while let Some(arg) = args.next() {
@@ -56,7 +65,10 @@ fn parse(args: &[String]) -> Result<Option<Options>> {
             .split_once('=')
             .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
         ensure!(
-            matches!(name, "--input" | "--config" | "--mode"),
+            matches!(
+                name,
+                "--input" | "--config" | "--mode" | "--controller-model" | "--controller-effort"
+            ),
             "unknown decision option: {name}"
         );
         let value = inline
@@ -81,13 +93,31 @@ fn parse(args: &[String]) -> Result<Option<Options>> {
                     _ => bail!("--mode must be local, auto or luna"),
                 });
             }
+            "--controller-model" => {
+                ensure!(
+                    options.controller_model.is_none(),
+                    "duplicate --controller-model"
+                );
+                options.controller_model = Some(value.to_owned());
+            }
+            "--controller-effort" => {
+                ensure!(
+                    options.controller_effort.is_none(),
+                    "duplicate --controller-effort"
+                );
+                options.controller_effort = Some(value.to_owned());
+            }
             _ => unreachable!(),
         }
     }
     match action.as_str() {
         "status" => ensure!(options.input.is_none(), "status does not accept --input"),
         "examples" => ensure!(
-            options.input.is_none() && options.config.is_none() && options.mode.is_none(),
+            options.input.is_none()
+                && options.config.is_none()
+                && options.mode.is_none()
+                && options.controller_model.is_none()
+                && options.controller_effort.is_none(),
             "examples does not accept options"
         ),
         _ => ensure!(options.input.is_some(), "--input FILE|- is required"),
@@ -137,6 +167,12 @@ pub fn run(args: &[String]) -> Result<()> {
     if let Some(mode) = options.mode {
         config.mode = mode;
     }
+    if let Some(model) = options.controller_model {
+        config.controller_model = model;
+    }
+    if let Some(effort) = options.controller_effort {
+        config.controller_effort = effort;
+    }
     decision::validate(&config)?;
     if options.action == "status" {
         println!(
@@ -150,10 +186,18 @@ pub fn run(args: &[String]) -> Result<()> {
                 "operations": ["route","skills","retrieve","memory_recall","memory_write","compress"],
                 "orchestrator_operations": ["orchestrator propose","orchestrator plan","orchestrator run","orchestrator status"],
                 "advisory_only": true,
-                // Fixed contract of the optional OpenAI Responses control model. Reported
-                // from configuration knowledge only: no request is made and no key is read.
-                "controller_model": decision::CONTROLLER_MODEL,
-                "controller_effort": decision::CONTROLLER_EFFORT,
+                // Selection of the optional OpenAI Responses control model. Reported from
+                // configuration knowledge only: no request is made and no key is read.
+                "controller_model": config.controller_model,
+                "controller_effort": config.controller_effort,
+                "controller_default_model": decision::CONTROLLER_MODEL,
+                "controller_default_effort": decision::CONTROLLER_EFFORT,
+                "controller_model_is_default":
+                    config.controller_model == decision::CONTROLLER_MODEL,
+                "controller_effort_is_default":
+                    config.controller_effort == decision::CONTROLLER_EFFORT,
+                "controller_models": decision::CONTROLLER_MODELS,
+                "controller_efforts": decision::CONTROLLER_EFFORTS,
                 "controller_endpoint": decision::CONTROLLER_ENDPOINT,
                 "controller_probed": false,
                 "worker_effort_field": "result.effort"

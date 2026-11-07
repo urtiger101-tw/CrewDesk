@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // Optional CrewDesk control-model adapter: one OpenAI Responses API request per decision.
 //
-// stdin  : {"kind":"route|skills|retrieve|memory_recall|memory_write|compress|orchestrate","input":{...},"mode":"auto|luna"}
+// stdin  : {"kind":"route|skills|retrieve|memory_recall|memory_write|compress|orchestrate","input":{...},"mode":"auto|luna",
+//           "controller":{"model":"gpt-6-luna","effort":"high"}}
 // stdout : one CrewDesk Decision envelope (camelCase)
 //
-// Fixed controller contract: model "gpt-6-luna", reasoning.effort "high", store false,
-// bounded max_output_tokens, one request, no retry, no model substitution, official endpoint only.
+// Controller contract: the caller-selected model (default "gpt-6-luna") and reasoning.effort
+// (default "high"), store false, bounded max_output_tokens, one request, no retry, no model
+// substitution, official endpoint only. Unsupported selections are refused before any request.
 // The API key is read only from the inherited environment (LUNA_API_KEY, then OPENAI_API_KEY);
 // no env file, config file or repository is scanned and no key is ever printed.
 // An explicitly configured OPENAI_PROJECT_ID / OPENAI_ORG_ID (or OPENAI_ORGANIZATION) becomes
@@ -15,11 +17,47 @@ import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 export const ENDPOINT = 'https://api.openai.com/v1/responses';
+// Selectable control models. The default keeps the original fixed contract; the other three
+// are opt-in selections that a caller must name explicitly.
+export const CONTROLLER_MODELS = ['gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra'];
 export const CONTROLLER_MODEL = 'gpt-6-luna';
+// Selectable reasoning efforts for the control model, lowest first.
+export const CONTROLLER_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const CONTROLLER_EFFORT = 'high';
 export const MAX_OUTPUT_TOKENS = 8192;
 export const DEFAULT_DEADLINE_MS = 40_000;
 export const REDACTED = '[redacted]';
+
+// A selection is honoured only when both halves are known strings; anything else is refused
+// before a request exists, so an unsupported name can never be billed or claimed as provenance.
+// `controller` must be *absent* to mean "use the documented default": a present-but-wrong shape
+// (null, string, array, number) is a caller mistake and must not silently become Luna/high.
+export function controllerSelection(request) {
+  const envelope = asObject(request);
+  const declared = envelope.controller;
+  if (declared !== undefined && (declared === null || typeof declared !== 'object')) {
+    fail('controller selection must be a JSON object when present');
+  }
+  if (Array.isArray(declared)) {
+    fail('controller selection must be a JSON object, not an array');
+  }
+  const raw = declared === undefined ? {} : declared;
+  if (raw.model !== undefined && typeof raw.model !== 'string') {
+    fail('controller.model must be a string');
+  }
+  if (raw.effort !== undefined && typeof raw.effort !== 'string') {
+    fail('controller.effort must be a string');
+  }
+  const model = raw.model === undefined ? CONTROLLER_MODEL : raw.model;
+  const effort = raw.effort === undefined ? CONTROLLER_EFFORT : raw.effort;
+  if (!CONTROLLER_MODELS.includes(model)) {
+    fail('caller selected an unsupported control model');
+  }
+  if (!CONTROLLER_EFFORTS.includes(effort)) {
+    fail('caller selected an unsupported control-model reasoning effort');
+  }
+  return { model, effort };
+}
 
 const KINDS = [
   'route',
@@ -765,7 +803,9 @@ export function readUsage(usage) {
 
 // Parses the raw wire response. `output_text` at the top level is an SDK convenience,
 // not part of the HTTP payload, so only output[].message.content[].output_text is used.
-export function parseControllerResponse(payload) {
+export function parseControllerResponse(payload, expected = {}) {
+  const model = expected.model ?? CONTROLLER_MODEL;
+  const effort = expected.effort ?? CONTROLLER_EFFORT;
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     fail('controller returned a malformed response object');
   }
@@ -774,11 +814,13 @@ export function parseControllerResponse(payload) {
     fail('controller response status is not completed');
   }
   if (payload.incomplete_details) fail('controller response was incomplete');
-  if (payload.model !== undefined && payload.model !== CONTROLLER_MODEL) {
+  // The identity must match what this host actually requested; a different model or effort
+  // returned by the service is rejected rather than recorded as the caller's selection.
+  if (payload.model !== undefined && payload.model !== model) {
     fail('controller reported an unexpected model identity');
   }
-  const effort = asObject(payload.reasoning).effort;
-  if (effort !== undefined && effort !== CONTROLLER_EFFORT) {
+  const reported = asObject(payload.reasoning).effort;
+  if (reported !== undefined && reported !== effort) {
     fail('controller reported an unexpected reasoning effort');
   }
   let text = '';
@@ -897,6 +939,9 @@ export async function runDecision(request, options = {}) {
   }
   const input = asObject(request.input);
   const plan = PLANS[kind](input);
+  // The caller's selection decides the actual wire model and reasoning effort. An absent
+  // `controller` object keeps the documented default, so existing configs stay unchanged.
+  const selection = controllerSelection(request);
   const key = apiKey(env);
   if (typeof fetchImpl !== 'function') {
     fail('fetch is unavailable; Node 22 or newer is required');
@@ -905,8 +950,8 @@ export async function runDecision(request, options = {}) {
   // the host still keeps the caller's original text for rebuilding the result.
   const sent = redactDeep(plan.payload);
   const body = {
-    model: CONTROLLER_MODEL,
-    reasoning: { effort: CONTROLLER_EFFORT },
+    model: selection.model,
+    reasoning: { effort: selection.effort },
     store: false,
     stream: false,
     max_output_tokens: MAX_OUTPUT_TOKENS,
@@ -933,10 +978,10 @@ export async function runDecision(request, options = {}) {
     deadlineMs,
     headers: attributionHeaders(env),
   });
-  const { output, usage } = parseControllerResponse(payload);
+  const { output, usage } = parseControllerResponse(payload, selection);
   const result = plan.finish(output);
   const reasons = [
-    `OpenAI Responses controller ${CONTROLLER_MODEL} at reasoning effort ${CONTROLLER_EFFORT}; advisory only`,
+    `OpenAI Responses controller ${selection.model} at reasoning effort ${selection.effort}; advisory only`,
   ];
   if (REASONS[kind]) reasons.push(REASONS[kind]);
   const elapsed = Number(now()) - Number(started);
@@ -950,8 +995,9 @@ export async function runDecision(request, options = {}) {
     tokens: usage,
     calls: 1,
     latencyMs: Number.isFinite(elapsed) && elapsed > 0 ? Math.round(elapsed) : 0,
-    controllerModel: CONTROLLER_MODEL,
-    controllerEffort: CONTROLLER_EFFORT,
+    // Host-generated provenance: exactly the values this process put on the wire.
+    controllerModel: selection.model,
+    controllerEffort: selection.effort,
   };
 }
 

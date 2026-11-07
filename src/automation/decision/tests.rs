@@ -177,6 +177,7 @@ fn unavailable_nonzero_malformed_and_timeout_adapters_fall_back_in_auto() {
             mode: Mode::Auto,
             command,
             timeout_ms: if index == 3 { 100 } else { 10_000 },
+            ..Config::default()
         };
         let result = decide(&cfg, Kind::Route, route_input(), Path::new(".")).unwrap();
         assert_eq!(result.result["model"], "z-cheapest");
@@ -225,6 +226,7 @@ fn external_success_consumes_the_envelope_and_unknown_model_falls_back() {
         mode: Mode::Auto,
         command: fixture(&script),
         timeout_ms: 10_000,
+        ..Config::default()
     };
     let accepted = decide(&cfg, Kind::Route, route_input(), Path::new(".")).unwrap();
     assert!(accepted.error.is_none());
@@ -337,6 +339,7 @@ fn controller_provenance_is_optional_and_separate_from_worker_effort() {
             mode: Mode::Luna,
             command: fixture(&script),
             timeout_ms: 10_000,
+            ..Config::default()
         },
         Kind::Route,
         request,
@@ -388,6 +391,7 @@ fn the_boundary_rejects_claimed_controller_metadata_it_cannot_vouch_for() {
             mode: Mode::Luna,
             command: fixture(&script),
             timeout_ms: 10_000,
+            ..Config::default()
         };
         assert!(
             decide(&config, Kind::Route, route_input(), Path::new(".")).is_err(),
@@ -422,6 +426,7 @@ fn adapters_cannot_echo_secret_observations_even_when_skipping() {
                 mode,
                 command: command.clone(),
                 timeout_ms: 10000,
+                ..Config::default()
             };
             let result = decide(
                 &config,

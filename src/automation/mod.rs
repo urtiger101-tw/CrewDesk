@@ -13,6 +13,7 @@ crewdesk-cli orchestrator run FILE --execute
 crewdesk-cli orchestrator status FILE
 crewdesk-cli decision status [--config FILE]
 crewdesk-cli decision route|skills|retrieve|recall|remember|compress --input FILE|- [--config FILE] [--mode local|auto|luna]
+    [--controller-model ID] [--controller-effort LEVEL]
 crewdesk-cli workflow plan FILE
 crewdesk-cli workflow advance FILE [--execute] [--allow-ci]
 crewdesk-cli workflow run FILE [--execute] [--allow-ci] [--poll-ms N] [--timeout-ms N]
@@ -23,4 +24,6 @@ then run it separately with --execute.
 See docs/team/automation/README.md for adapters, budgets, state and recovery.
 Decision commands work offline by default; Luna is optional. See docs/team/automation/luna-decision.md.
 Task decomposition and the gpt-6-luna high controller: docs/team/automation/luna-high-control.md.
+Selectable control models (default gpt-6-luna/high; opt-in gpt-6.1-sol, gpt-6.1-terra,
+gpt-6-astra at low/medium/high/xhigh/max): docs/team/automation/controller-models.md.
 ";

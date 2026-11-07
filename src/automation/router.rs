@@ -462,6 +462,7 @@ mod tests {
             mode: super::super::decision::Mode::Auto,
             command: vec!["crewdesk-missing-luna-adapter-fixture".into()],
             timeout_ms: 1000,
+            ..super::super::decision::Config::default()
         });
         let decision = route_task(&cfg, &request(), "fix the router", Path::new(".")).unwrap();
         assert_eq!(decision.model, "cheap");
@@ -520,6 +521,7 @@ mod tests {
             mode: super::super::decision::Mode::Luna,
             command,
             timeout_ms: 10_000,
+            ..super::super::decision::Config::default()
         });
         let decision = route_task(&cfg, &request(), "fix the router", Path::new(".")).unwrap();
         assert_eq!(decision.model, "cheap");

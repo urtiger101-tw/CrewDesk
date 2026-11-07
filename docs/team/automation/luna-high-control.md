@@ -1,6 +1,6 @@
 # GPT-6 Luna high 中控（OpenAI Responses）
 
-`crewdesk-cli decision` 與排程器的 `router.luna` 可選擇性使用 OpenAI Responses API 的**控制模型** `gpt-6-luna`（`reasoning.effort: high`）來做六種決策。`orchestrator propose` 另可把自然語言需求轉成經驗證的工作 DAG，寫成供人檢查的 Plan。單獨的決策不啟動 worker、不寫記憶、不改逐字稿；`propose` 只建立新 Plan，執行仍需要另一個 `orchestrator run ... --execute` 指令。
+`crewdesk-cli decision` 與排程器的 `router.luna` 可選擇性使用 OpenAI Responses API 的**控制模型**（預設 `gpt-6-luna`，`reasoning.effort: high`）來做六種決策。模型與推理強度可另行選擇 Sol／Terra／Astra 與 `low`…`max`，見[中控模型選擇](controller-models.md)；不設定時即維持此處敘述的預設。`orchestrator propose` 另可把自然語言需求轉成經驗證的工作 DAG，寫成供人檢查的 Plan。單獨的決策不啟動 worker、不寫記憶、不改逐字稿；`propose` 只建立新 Plan，執行仍需要另一個 `orchestrator run ... --execute` 指令。
 
 - **預設完全離線。** 未給設定或使用 `local` 時走內建 Rust 規則，不需 Node、金鑰或網路；`auto` 未設定 adapter 時也可備援，`luna` 嚴格模式則會失敗。
 - **本文件描述中控（control model）**；被選出的 worker 模型及其 effort 是另一件事，見下文〈兩種 effort〉。
@@ -10,19 +10,19 @@
 
 | 欄位 | 意義 | 來源 |
 |---|---|---|
-| `controllerModel` | 中控模型，固定 `gpt-6-luna` | adapter 依**實際送出的 request** 填入 |
-| `controllerEffort` | 中控推理強度，固定 `high` | 同上 |
+| `controllerModel` | 中控模型，預設 `gpt-6-luna`（可選 Sol／Terra／Astra） | adapter 依**實際送出的 request** 填入 |
+| `controllerEffort` | 中控推理強度，預設 `high`（可選 `low`…`max`） | 同上 |
 | `result.effort`（`route`） | **worker** 模型的 effort，例如 `low` | 決策結果，Rust 依候選驗證 |
 
-Decision 信封及 propose receipt 使用 camelCase；排程器的 `RouteDecision` 狀態使用 snake_case：`route.controller_model`／`route.controller_effort`／`route.effort`。`result.effort = "high"` 不代表中控用了 `high`；Decision 的 `controllerEffort` 才描述中控設定。模型輸出的文字**不能用來宣稱** controller 身分：這些欄位只由 host 端（adapter）填入，Rust 再核對必須正是 `gpt-6-luna`／`high`，且 `calls >= 1`。
+Decision 信封及 propose receipt 使用 camelCase；排程器的 `RouteDecision` 狀態使用 snake_case：`route.controller_model`／`route.controller_effort`／`route.effort`。`result.effort = "high"` 不代表中控用了 `high`；Decision 的 `controllerEffort` 才描述中控設定。模型輸出的文字**不能用來宣稱** controller 身分：這些欄位只由 host 端（adapter）填入，Rust 再核對必須正是**本次設定所選**的模型與強度（預設 `gpt-6-luna`／`high`），且 `calls >= 1`。非預設選擇若 adapter 不回報身分，Rust 視為錯誤，不靜默接受。
 
-## 固定合約（不可由設定覆寫）
+## 固定合約（除模型與推理強度外，不可由設定覆寫）
 
 | 項目 | 值 |
 |---|---|
 | 端點 | `POST https://api.openai.com/v1/responses` |
-| 模型 | `gpt-6-luna` |
-| 推理 | `reasoning: {effort: "high"}` |
+| 模型 | 由設定選擇，預設 `gpt-6-luna`；允許 `gpt-6.1-sol`／`gpt-6.1-terra`／`gpt-6-astra` |
+| 推理 | 由設定選擇，預設 `reasoning: {effort: "high"}`；允許 `low`／`medium`／`high`／`xhigh`／`max` |
 | 儲存 | `store: false` |
 | 串流 | `stream: false` |
 | 輸出上限 | `max_output_tokens: 8192`（含 reasoning 與可見 JSON） |
@@ -58,7 +58,7 @@ crewdesk-cli decision route --input task.json --config luna-high.json
 - 金鑰只從**繼承的** `LUNA_API_KEY`（優先）或 `OPENAI_API_KEY` 讀取。adapter 不讀 `.env`、不讀設定檔、不掃描 repo、不改金鑰、不列印金鑰；錯誤訊息是固定文字。
 - 明確設定的 `OPENAI_PROJECT_ID` 會成為 `OpenAI-Project` header；`OPENAI_ORG_ID`（優先）或 `OPENAI_ORGANIZATION` 會成為 `OpenAI-Organization` header。未設定時不猜帳戶或計費專案；使用前須確認目前繼承的 key、project 與 organization 是預期對象。
 - `local` 模式不啟動 adapter；被誤呼叫時 adapter 亦自行拒絕 `local`，不連網。
-- `status` 只讀設定：`controller_model`／`controller_effort`／`controller_endpoint` 來自固定常數，`controller_probed` 恆為 `false`，**不發請求、不讀金鑰**。
+- `status` 只讀設定：`controller_model`／`controller_effort` 來自設定檔與旗標（預設常數 `gpt-6-luna`／`high`），另回報 `controller_default_*`、`controller_model_is_default`、`controller_effort_is_default` 與允許值清單 `controller_models`／`controller_efforts`；`controller_probed` 恆為 `false`，**不發請求、不讀金鑰**。
 
 ### 排程器（`router.luna`）
 
@@ -95,7 +95,7 @@ crewdesk-cli decision route --input task.json --config luna-high.json
 ```
 
 - 傳給中控的任務文字是 `task.prompt`；候選只有設定檔中的模型，Rust 會拒絕候選外的模型。
-- `{model}`／`{effort}` 是**worker** 的模型與 effort；中控本身固定 `gpt-6-luna`／`high`，不會出現在 agent argv。
+- `{model}`／`{effort}` 是**worker** 的模型與 effort；中控本身是設定所選的模型與強度（預設 `gpt-6-luna`／`high`），不會出現在 agent argv。
 - worker 估價一律取自 caller 設定的價格；`estimated_microusd` 只依 `router.models` 計算，模型不能提供價格。中控 API 費用另計，不在這份 worker ledger 內。
 - `auto` 失敗時改用本機規則選出的最低成本模型，原因寫入 `fallback_reason`；`luna` 失敗時整個任務失敗。
 - 任務狀態檔保留 `route.model`、`route.effort`（worker）、`route.source`、`route.fallback_reason`、`route.controller_model`、`route.controller_effort`。
@@ -123,10 +123,10 @@ adapter 失敗時：非零退出、stdout 空、stderr 只有固定文字（不�
 - `status !== "completed"`，或存在 `incomplete_details`（`max_output_tokens` 用盡時只剩片段，仍拒絕）；
 - 頂層 `error`；
 - 沒有 `output_text`、只有 SDK 便利欄位 `output_text`、或內容不是 JSON 物件；
-- 回應的 `model` 存在且不是 `gpt-6-luna`；
-- 回應的 `reasoning.effort` 存在且不是 `high`。
+- 回應的 `model` 存在且不是**本次請求的模型**（預設 `gpt-6-luna`）；
+- 回應的 `reasoning.effort` 存在且不是本次請求選定的強度（預設 `high`）。
 
-回應未帶 `model`／`reasoning.effort` 時，adapter 不宣稱服務端已驗證該值；`controllerModel`／`controllerEffort` 仍固定為 host 端實際送出的值。
+回應未帶 `model`／`reasoning.effort` 時，adapter 不宣稱服務端已驗證該值；`controllerModel`／`controllerEffort` 仍為 host 端實際送出的值（即本次設定所選）。
 
 ## 模型只回選擇，其餘由 host 還原
 
@@ -155,7 +155,7 @@ adapter 失敗時：非零退出、stdout 空、stderr 只有固定文字（不�
 
 ## 費用
 
-啟用 `auto`／`luna` 後，候選文字與任務描述可能送往 `gpt-6-luna` 並產生費用；此實作不估算中控成本，`cost` 保留 `null`。失敗的嘗試也可能計費（逾時亦可能已計費）；備援結果的 `calls: 0` 只描述本機規則，不能證明前一次失敗的 adapter 沒有費用。`router.models` 的 worker 單價與排程預算另行計算，未涵蓋中控 API 費用。
+啟用 `auto`／`luna` 後，候選文字與任務描述可能送往所選的中控模型（預設 `gpt-6-luna`）並產生費用；此實作不估算中控成本，`cost` 保留 `null`。失敗的嘗試也可能計費（逾時亦可能已計費）；備援結果的 `calls: 0` 只描述本機規則，不能證明前一次失敗的 adapter 沒有費用。`router.models` 的 worker 單價與排程預算另行計算，未涵蓋中控 API 費用。
 
 ## 自然語言產生工作計畫
 

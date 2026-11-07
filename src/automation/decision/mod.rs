@@ -2,7 +2,8 @@
 mod local;
 mod types;
 pub use types::{
-    CONTROLLER_EFFORT, CONTROLLER_ENDPOINT, CONTROLLER_MODEL, Config, Decision, Kind, Mode,
+    CONTROLLER_EFFORT, CONTROLLER_EFFORTS, CONTROLLER_ENDPOINT, CONTROLLER_MODEL,
+    CONTROLLER_MODELS, Config, Decision, Kind, Mode,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -30,7 +31,20 @@ pub fn validate(config: &Config) -> Result<()> {
         config.command.first().is_none_or(|s| !s.trim().is_empty()),
         "decision command executable must not be empty"
     );
+    // Reject an unsupported controller selection before any adapter process exists, so the
+    // name can never travel in a request or masquerade as verified provenance.
+    types::controller_model(&config.controller_model)?;
+    types::controller_effort(&config.controller_effort)?;
     Ok(())
+}
+
+/// The validated `(model, effort)` control selection of a config. Callers that build their own
+/// adapter request (the planner) must include it so the adapter can honour it.
+pub(crate) fn controller_selection(config: &Config) -> Result<(&str, &str)> {
+    Ok((
+        types::controller_model(&config.controller_model)?,
+        types::controller_effort(&config.controller_effort)?,
+    ))
 }
 
 /// Validate unknown input once, then ask the configured adapter or use local rules.
@@ -74,8 +88,13 @@ pub fn decide(config: &Config, kind: Kind, input: Value, cwd: &Path) -> Result<D
 }
 
 fn external(config: &Config, kind: Kind, input: &Input, cwd: &Path) -> Result<Decision> {
-    let request =
-        serde_json::to_vec(&json!({"kind":kind,"input":input.value()?,"mode":config.mode}))?;
+    let (model, effort) = controller_selection(config)?;
+    let request = serde_json::to_vec(&json!({
+        "kind": kind,
+        "input": input.value()?,
+        "mode": config.mode,
+        "controller": {"model": model, "effort": effort},
+    }))?;
     let decision = exchange(config, kind, &request, cwd)?;
     validate_result(input, decision.result.clone()).context("invalid decision adapter result")?;
     Ok(decision)
@@ -124,19 +143,31 @@ pub(crate) fn exchange(
             "decision tokens must be an object or null"
         );
     }
-    provenance(&decision).context("invalid controller provenance")?;
+    provenance(&decision, config).context("invalid controller provenance")?;
     Ok(decision)
 }
 
 /// The controller identity is trusted only as host-reported metadata: it must describe the
-/// fixed control model that the adapter actually requested, and cannot be inferred from the
-/// worker effort inside `result.effort`. Adapters that do not use a control model omit both.
-fn provenance(decision: &Decision) -> Result<()> {
+/// control model the caller actually selected, and cannot be inferred from the worker effort
+/// inside `result.effort`.
+///
+/// A legacy adapter that reports no identity stays compatible for the historical default
+/// selection, but a non-default selection must never be silently ignored: omitting the identity
+/// there is an error, because the caller paid for a model it cannot confirm.
+fn provenance(decision: &Decision, config: &Config) -> Result<()> {
+    let (model, effort) = controller_selection(config)?;
     match (&decision.controller_model, &decision.controller_effort) {
-        (None, None) => Ok(()),
-        (Some(model), Some(effort)) => {
+        (None, None) => {
             ensure!(
-                model == CONTROLLER_MODEL && effort == CONTROLLER_EFFORT,
+                types::is_default_controller(model, effort),
+                "decision adapter did not report controller provenance for the selected \
+                 {model} at {effort}; a non-default controller selection cannot be confirmed"
+            );
+            Ok(())
+        }
+        (Some(reported_model), Some(reported_effort)) => {
+            ensure!(
+                reported_model == model && reported_effort == effort,
                 "decision adapter claimed an unexpected control model or effort"
             );
             ensure!(
@@ -468,5 +499,7 @@ fn validate_result(input: &Input, value: Value) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod controller_tests;
 #[cfg(test)]
 mod tests;

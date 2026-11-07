@@ -18,6 +18,11 @@ pub struct Config {
     pub mode: Mode,
     pub command: Vec<String>,
     pub timeout_ms: u64,
+    /// Control model of the optional Responses adapter. Defaults keep the historical
+    /// `gpt-6-luna` / `high` contract; the name is validated by `super::validate`.
+    pub controller_model: String,
+    /// Control-model reasoning effort, independent of the worker effort in `result.effort`.
+    pub controller_effort: String,
 }
 
 impl Default for Config {
@@ -26,6 +31,8 @@ impl Default for Config {
             mode: Mode::Local,
             command: Vec::new(),
             timeout_ms: 5000,
+            controller_model: CONTROLLER_MODEL.to_owned(),
+            controller_effort: CONTROLLER_EFFORT.to_owned(),
         }
     }
 }
@@ -66,10 +73,47 @@ pub struct Decision {
     pub error: Option<String>,
 }
 
-/// Fixed control-model contract of the optional OpenAI Responses adapter.
+/// Selectable control models of the optional OpenAI Responses adapter.
+///
+/// `gpt-6-luna` is the documented default and keeps the historical `high` effort. The other
+/// three are opt-in selections; nothing is probed and no request is made by validation.
+pub const CONTROLLER_MODELS: &[&str] =
+    &["gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra"];
+
+/// Reasoning efforts a caller may select for the control model, lowest first.
+pub const CONTROLLER_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Default control model and effort, unchanged from the original fixed contract.
 pub const CONTROLLER_MODEL: &str = "gpt-6-luna";
 pub const CONTROLLER_EFFORT: &str = "high";
 pub const CONTROLLER_ENDPOINT: &str = "https://api.openai.com/v1/responses";
+
+/// The selected control model. Rejects anything outside `CONTROLLER_MODELS` so an unknown
+/// name can never reach an adapter request or a provenance comparison.
+pub fn controller_model(value: &str) -> Result<&str> {
+    ensure!(
+        CONTROLLER_MODELS.contains(&value),
+        "controller_model must be one of {}",
+        CONTROLLER_MODELS.join(", ")
+    );
+    Ok(value)
+}
+
+/// The selected control-model effort. Rejects anything outside `CONTROLLER_EFFORTS`.
+pub fn controller_effort(value: &str) -> Result<&str> {
+    ensure!(
+        CONTROLLER_EFFORTS.contains(&value),
+        "controller_effort must be one of {}",
+        CONTROLLER_EFFORTS.join(", ")
+    );
+    Ok(value)
+}
+
+/// True when the selection is the historical default, which a legacy adapter that reports no
+/// controller identity still satisfies.
+pub fn is_default_controller(model: &str, effort: &str) -> bool {
+    model == CONTROLLER_MODEL && effort == CONTROLLER_EFFORT
+}
 
 pub const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 fn efforts() -> Vec<String> {

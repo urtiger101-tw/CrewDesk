@@ -4,6 +4,8 @@
 
 [GPT-6 Luna high 中控與工作提案](luna-high-control.md) 涵蓋 Responses adapter、來源欄位、帳戶 header，以及 `orchestrator propose REQUEST.json --config CONTROLLER.json --out PLAN.json`；見 [controller 設定](luna-high.windows.json)與[只提案／預覽的離線 Windows fixture](luna-high-proposal.windows.json)。
 
+[中控模型選擇](controller-models.md) 說明如何把中控從預設 `gpt-6-luna`／`high` 改為 `gpt-6.1-sol`、`gpt-6.1-terra` 或 `gpt-6-astra`，並搭配 `low`／`medium`／`high`／`xhigh`／`max`；設定範例見 [controller-models.windows.json](controller-models.windows.json)，CLI 可用 `--controller-model`／`--controller-effort` 逐次覆寫，`decision status` 會回報實際選擇與允許值。
+
 Orchestrator 與 Workflow Engine 是前景 CLI，不依賴 Crew daemon。以 `cargo build --locked` 建置後使用 `target/debug/crewdesk-cli.exe`；安裝中的舊 binary 不會自動取得此功能。
 
 ## 排程與路由

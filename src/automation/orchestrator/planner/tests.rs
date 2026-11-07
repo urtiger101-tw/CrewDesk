@@ -81,6 +81,7 @@ impl Fixture {
             mode,
             command,
             timeout_ms: 10_000,
+            ..Config::default()
         }
     }
 }
@@ -231,6 +232,7 @@ fn auto_with_a_broken_controller_falls_back_to_one_local_task_and_reports_why() 
             mode: Mode::Auto,
             command: vec!["crewdesk-missing-planner-adapter".into()],
             timeout_ms: 1000,
+            ..Config::default()
         },
         // A capability no agent offers.
         f.config(
@@ -347,6 +349,7 @@ fn strict_mode_reports_controller_failures_instead_of_falling_back() {
         mode: Mode::Luna,
         command: vec!["crewdesk-missing-planner-adapter".into()],
         timeout_ms: 1000,
+        ..Config::default()
     };
     assert!(propose(&request, Some(&missing), &out).is_err());
     assert!(!out.exists());
@@ -542,6 +545,7 @@ fn invalid_caller_settings_and_existing_output_never_start_the_adapter() {
             mode,
             command: command.clone(),
             timeout_ms: 1000,
+            ..Config::default()
         };
         for request in [&invalid_parallel, &invalid_timeout] {
             let request_path = f.write_request(request);
