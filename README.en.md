@@ -1,5 +1,7 @@
 # CrewDesk
 
+The optional [Luna Decision layer](docs/team/automation/luna-decision.md) provides model/effort routing, skill selection, retrieval, memory advice and context compression. `crewdesk-cli decision` defaults to local rules and works without Node, Luna or an API key. The orchestrator can opt in through `router.luna`.
+
 CrewDesk is a Windows-first native desktop workspace designed for coding agent teams. Derived from the [Crew](https://github.com/urtiger101-tw/Crew) project, it preserves the complete Git development history and the [MIT License](LICENSE). CrewDesk evolves as a completely new native client, engineered for high performance, low latency, strong process isolation, and multi-agent coordination.
 
 [繁體中文說明文件](README.md)

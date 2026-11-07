@@ -23,7 +23,7 @@ pub struct Plan {
 pub struct Agent {
     pub id: String,
     pub capabilities: Vec<String>,
-    /// Exact argv placeholders: {model}, {prompt}, {task_id}.
+    /// Exact argv placeholders: {model}, {effort}, {prompt}, {task_id}.
     pub command: Vec<String>,
 }
 
@@ -369,7 +369,7 @@ fn execute(plan: &Plan, state: &mut State, state_path: &Path) -> Result<()> {
                         input_tokens: task.input_tokens,
                         output_tokens: task.output_tokens,
                     };
-                    match router::route(&plan.router, &request, &task.cwd) {
+                    match router::route_task(&plan.router, &request, &task.prompt, &task.cwd) {
                         Ok(decision) => {
                             state.tasks.get_mut(&task.id).unwrap().route = Some(decision)
                         }
@@ -401,14 +401,18 @@ fn execute(plan: &Plan, state: &mut State, state_path: &Path) -> Result<()> {
                     .iter()
                     .map(|arg| match arg.as_str() {
                         "{model}" => decision.model.clone(),
+                        "{effort}" => decision.effort.clone().unwrap_or_else(|| "medium".into()),
                         "{prompt}" => task.prompt.clone(),
                         "{task_id}" => task.id.clone(),
                         _ => arg.clone(),
                     })
                     .collect();
-                let input = serde_json::to_vec(
-                    &serde_json::json!({"task":task,"model":decision.model,"agent":agent.id}),
-                )?;
+                let mut input =
+                    serde_json::json!({"task":task,"model":decision.model,"agent":agent.id});
+                if let Some(effort) = &decision.effort {
+                    input["effort"] = serde_json::json!(effort);
+                }
+                let input = serde_json::to_vec(&input)?;
                 let sender = sender.clone();
                 threads.spawn(move || {
                     let result = process::run(&argv, &task.cwd, Some(&input), task.timeout_ms);

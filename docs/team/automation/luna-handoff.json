@@ -1,0 +1,126 @@
+{
+  "task_id": "crewdesk-luna-decision",
+  "base_sha": "afb55d41c2c05d34f54dade4183ad058d073d2c8",
+  "actor_instance": "lead",
+  "result": "PASS",
+  "observed_at": "2026-11-07T06:17:15.4990273+00:00",
+  "source_files": [
+    {
+      "sha256": "73a26b7e824dd246179f04a8bb74ef20fce7787ed681d1befc5c7ab5c7d8a756",
+      "path": "src/automation/decision/local.rs"
+    },
+    {
+      "sha256": "f967a434a09e4d10a66bc8a41688d2951a0d12b012ad78bfe602d8724edc353b",
+      "path": "src/automation/decision/mod.rs"
+    },
+    {
+      "sha256": "c49956210eeb5f57e7a5e946a11b45a28a84e3b5f5e4832ed926dd064a32d6ad",
+      "path": "src/automation/decision/types.rs"
+    },
+    {
+      "sha256": "db08b6b415c3d3d562072f2ba0defde2ec2ac180d838277f7d48bd6e1c45e0cf",
+      "path": "src/automation/decision/tests.rs"
+    },
+    {
+      "sha256": "bfa7efc2fcc4dd5c3622d951e8ff62ef3d751c4c942f0826bf452c88cff91445",
+      "path": "src/automation/decision_cli.rs"
+    },
+    {
+      "sha256": "12aed53b50c6369ea751008059953941015d3890d243354351254b26b83def8e",
+      "path": "src/automation/router.rs"
+    },
+    {
+      "sha256": "6499856a08baf731c957f493896e895bd7b532b19319a762ac8e2c37d34dde35",
+      "path": "src/automation/orchestrator.rs"
+    },
+    {
+      "sha256": "8ba3b2eba035789b5c39ba2382bc42f3fc8963a05a44771adaad70354de5fa24",
+      "path": "src/automation/orchestrator/tests.rs"
+    },
+    {
+      "sha256": "78dd103dcfc6613a185587f7121a8c808857e6407135d8ec89f8505865bec371",
+      "path": "src/automation/mod.rs"
+    },
+    {
+      "sha256": "4068367ec538e44e68e657e6eea4c586c66a43d4e6bb0999772dc87fd495af65",
+      "path": "src/lib.rs"
+    },
+    {
+      "sha256": "b150b4a1b7cdbbc09fe75f92035493ac17602f4239123cdff9ef51ad52973d8f",
+      "path": "tests/luna_decision.rs"
+    },
+    {
+      "sha256": "6ebda78e59441597d42d67324e42ab2762944cb854bb033249206dacf5286e25",
+      "path": "scripts/luna-core-bridge.mjs"
+    },
+    {
+      "sha256": "693dfcc9ba366b277892da95a78fed16e109ac7e61fe9285bde2663e37107737",
+      "path": "scripts/luna-core-bridge.test.mjs"
+    }
+  ],
+  "checks": [
+    {
+      "exit_code": 0,
+      "evidence": "target/verification/luna/acceptance/receipt.json",
+      "result": "PASS",
+      "failed": 0,
+      "ignored": 5,
+      "passed": 868,
+      "name": "workspace-full-serial"
+    },
+    {
+      "exit_code": 0,
+      "name": "automation",
+      "result": "PASS",
+      "passed": 51,
+      "evidence": "target/verification/luna/acceptance/receipt.json"
+    },
+    {
+      "exit_code": 0,
+      "name": "cli",
+      "result": "PASS",
+      "passed": 2
+    },
+    {
+      "exit_code": 0,
+      "name": "bridge",
+      "result": "PASS",
+      "passed": 9,
+      "skipped": 0
+    },
+    {
+      "exit_code": 0,
+      "name": "core-output-rust-contract",
+      "result": "PASS",
+      "operations": 6
+    },
+    {
+      "exit_code": 0,
+      "name": "fmt-check-clippy",
+      "result": "PASS"
+    }
+  ],
+  "parallel_full_suite": {
+    "reason": "Existing pane_host_lost fixture timestamp collision",
+    "result": "FAIL",
+    "evidence": "target/verification/luna/full-tests/receipt.json"
+  },
+  "not_run": [
+    "live Luna inference",
+    "hosted CI",
+    "Linux runtime",
+    "GUI acceptance",
+    "deployment"
+  ],
+  "review": "APPROVED: independent Terra Rust and JavaScript review; all reported findings resolved",
+  "external_side_effects": {
+    "performed": [],
+    "authorized": [
+      "commit",
+      "push",
+      "merge main"
+    ]
+  },
+  "kind": "verification_handoff",
+  "receiver_instance": "lead_git_delivery"
+}

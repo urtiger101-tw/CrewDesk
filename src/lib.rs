@@ -113,7 +113,7 @@ fn help_args(args: &[String]) -> Option<Vec<String>> {
     if sub.starts_with("__") {
         return None;
     }
-    if matches!(sub, "orchestrator" | "workflow") {
+    if matches!(sub, "orchestrator" | "workflow" | "decision") {
         return None; // Automation parsers own their option/value boundaries.
     }
     // API option scanners own their value boundaries and the help sentinel.
@@ -255,6 +255,7 @@ pub fn run() {
         "server" if args.len() == 1 => server::run(),
         "doctor" => doctor::run(&args[1..]),
         "orchestrator" => automation::orchestrator::run(&args[1..]),
+        "decision" => automation::decision_cli::run(&args[1..]),
         "workflow" => automation::workflow::run(&args[1..]),
         "integration" => match integrations::run(&args[1..]) {
             Ok(code) => std::process::exit(code),
