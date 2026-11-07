@@ -258,6 +258,16 @@ pub(super) fn submit_checked(
     text: &str,
     settle_ms: Option<u64>,
 ) -> ApiResult {
+    submit_with_settle(shared, pane, text, settle_ms, std::thread::sleep)
+}
+
+fn submit_with_settle(
+    shared: &Shared,
+    pane: usize,
+    text: &str,
+    settle_ms: Option<u64>,
+    settle: impl FnOnce(Duration),
+) -> ApiResult {
     let settle_ms = settle_ms.unwrap_or(DEFAULT_SETTLE_MS);
     if settle_ms > MAX_SETTLE_MS {
         return Err(ApiError::invalid("settle_ms must be in 0..=10000"));
@@ -288,7 +298,7 @@ pub(super) fn submit_checked(
     {
         return result("unconfirmed", "paste_attempted", "paste_write_failed");
     }
-    std::thread::sleep(Duration::from_millis(settle_ms));
+    settle(Duration::from_millis(settle_ms));
     let (before, enter) = {
         let mut st = lock(shared);
         let Some(p) = st.panes.get(&pane) else {
@@ -575,6 +585,41 @@ mod tests {
     }
 
     #[test]
+    fn guarded_submit_leaves_partial_echo_unconfirmed_without_enter() {
+        let (mut state, _, _) = crate::server::mock_pane_state();
+        let pane = state.panes.get_mut(&9).unwrap();
+        pane.parser.screen_mut().set_size(10, 80);
+        pane.parser
+            .process("\x1b[?2004h\x1b[2J\x1b[H› hando".as_bytes());
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        pane.writer = crate::server::input_writer::QueuedWriter::new(Box::new(RecordingWriter {
+            inner: Box::new(std::io::sink()),
+            bytes: bytes.clone(),
+        }))
+        .unwrap();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+        let text = format!("{}complete", "handoff ".repeat(34));
+        let paste = format!("\x1b[200~{text}\x1b[201~").into_bytes();
+        let Reply::Json(reply) = submit_checked(&shared, 9, &text, Some(0)).unwrap() else {
+            panic!("expected JSON")
+        };
+        assert_eq!(reply["status"], "unconfirmed");
+        assert_eq!(reply["stage"], "pasted");
+        assert_eq!(reply["evidence"], "composer_target_not_confirmed");
+        assert_eq!(*bytes.lock().unwrap(), paste);
+        // A later display update alone does not make another submit API call.
+        let mut st = lock(&shared);
+        st.panes
+            .get_mut(&9)
+            .unwrap()
+            .parser
+            .process(format!("\x1b[2J\x1b[H› {text}").as_bytes());
+        let (screen, cursor) = capture(&mut st, 9).unwrap();
+        assert!(composer_for_enter(&screen, cursor, &text, false).is_some_and(|c| c.exact));
+        assert_eq!(*bytes.lock().unwrap(), paste);
+    }
+
+    #[test]
     fn guarded_submit_cancels_enter_when_unreported_target_gains_an_agent() {
         use std::sync::atomic::Ordering;
         let (state, bytes, _) = crate::server::mock_pane_state();
@@ -737,33 +782,44 @@ mod tests {
         let mut input = std::io::stdin().lock();
         let mut pending = Vec::new();
         let mut count = 0;
-        loop {
-            let mut byte = [0];
-            if input.read_exact(&mut byte).is_err() {
+        let mut buffer = [0; 4096];
+        while let Ok(length) = input.read(&mut buffer) {
+            if length == 0 {
                 break;
             }
-            pending.push(byte[0]);
-            if cfg!(windows) && byte[0] != b'\r' {
-                write!(out, "\r\x1b[2K› {}", String::from_utf8_lossy(&pending)).unwrap();
-                out.flush().unwrap();
-            } else if pending.ends_with(b"\x1b[201~") {
-                let payload = &pending[6..pending.len() - 6];
-                write!(out, "\r\x1b[2K› {}", String::from_utf8_lossy(payload)).unwrap();
-                out.flush().unwrap();
-                pending.clear();
-            } else if byte[0] == b'\r' {
-                count += 1;
-                if !swallow {
-                    if wrapped {
-                        write!(out, "\x1b[2J\x1b[H› ").unwrap();
-                    } else {
-                        write!(out, "\r\x1b[2K› ").unwrap();
+            let mut redraw = false;
+            for &byte in &buffer[..length] {
+                pending.push(byte);
+                if cfg!(windows) && byte != b'\r' {
+                    // ConPTY delivers this fixture's paste without the framing.
+                    // Render once per input batch, not every growing prefix.
+                    redraw = true;
+                } else if pending.ends_with(b"\x1b[201~") {
+                    let payload = &pending[6..pending.len() - 6];
+                    write!(out, "\x1b[2J\x1b[H› {}", String::from_utf8_lossy(payload)).unwrap();
+                    out.flush().unwrap();
+                    pending.clear();
+                } else if byte == b'\r' {
+                    count += 1;
+                    if !swallow {
+                        if wrapped {
+                            write!(out, "\x1b[2J\x1b[H› ").unwrap();
+                        } else {
+                            write!(out, "\r\x1b[2K› ").unwrap();
+                        }
                     }
+                    let cursor = if swallow { 8 } else { 3 };
+                    write!(out, "\x1b[2;1HENTERS={count}\x1b[1;{cursor}H").unwrap();
+                    out.flush().unwrap();
+                    pending.clear();
+                    redraw = false;
                 }
-                let cursor = if swallow { 8 } else { 3 };
-                write!(out, "\x1b[2;1HENTERS={count}\x1b[1;{cursor}H").unwrap();
+            }
+            if redraw {
+                // Anchor the whole redraw; CR alone starts on a continuation row
+                // after wrapping and leaves stale composer rows behind.
+                write!(out, "\x1b[2J\x1b[H› {}", String::from_utf8_lossy(&pending)).unwrap();
                 out.flush().unwrap();
-                pending.clear();
             }
         }
     }
@@ -801,7 +857,27 @@ mod tests {
         }
     }
 
-    fn spawn_fixture(name: &str) -> (Shared, usize, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+    struct FixtureGuard {
+        shared: Shared,
+        pane: usize,
+    }
+
+    impl Drop for FixtureGuard {
+        fn drop(&mut self) {
+            // Remove the private pane as well as its child, including on panic.
+            // The reader owns Shared, so killing only the child can retain the PTY.
+            lock(&self.shared).kill_pane(self.pane);
+        }
+    }
+
+    fn spawn_fixture(
+        name: &str,
+    ) -> (
+        Shared,
+        usize,
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        FixtureGuard,
+    ) {
         let mut st = crate::server::test_state();
         let executable = std::env::current_exe().unwrap();
         st.cfg.shell = Some(format!(
@@ -810,6 +886,10 @@ mod tests {
         ));
         let shared = std::sync::Arc::new(std::sync::Mutex::new(st));
         let pane = lock(&shared).spawn_pane(&shared, 10, 80, None).unwrap();
+        let guard = FixtureGuard {
+            shared: shared.clone(),
+            pane,
+        };
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             {
@@ -838,7 +918,7 @@ mod tests {
             }))
             .unwrap();
         drop(st);
-        (shared, pane, bytes)
+        (shared, pane, bytes, guard)
     }
 
     #[test]
@@ -847,7 +927,7 @@ mod tests {
             ("fixture_clear", "submitted"),
             ("fixture_swallow", "unconfirmed"),
         ] {
-            let (shared, pane, bytes) = spawn_fixture(fixture_name);
+            let (shared, pane, bytes, _fixture) = spawn_fixture(fixture_name);
             let Reply::Json(reply) = crate::api::handle(
                 &shared,
                 crate::api::Request::PaneSubmit {
@@ -865,19 +945,41 @@ mod tests {
             let screen = read_text(&mut st, pane, ReadSource::Visible, None).unwrap();
             assert!(screen.contains("ENTERS=1"), "{screen}");
             assert!(!screen.contains("ENTERS=2"), "{screen}");
-            let _ = st.panes.get_mut(&pane).unwrap().child.kill();
         }
     }
 
     #[test]
     fn bracketed_wrapped_prompt_gets_one_enter_and_reports_submitted() {
-        let (shared, pane, bytes) = spawn_fixture("fixture_wrapped");
+        let (shared, pane, bytes, _fixture) = spawn_fixture("fixture_wrapped");
         let text = format!("{}complete", "handoff ".repeat(34));
         assert_eq!(text.len(), 280);
-        let Reply::Json(reply) = submit_checked(&shared, pane, &text, Some(250)).unwrap() else {
+        let Reply::Json(reply) = submit_with_settle(&shared, pane, &text, Some(250), |_| {
+            // This positive case tests one-Enter delivery after the fixture has
+            // rendered the draft, not a wall-clock scheduling guarantee. The
+            // real API still sleeps; partial/late echoes have a separate test.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                {
+                    let mut st = lock(&shared);
+                    let (screen, cursor) = capture(&mut st, pane).unwrap();
+                    if composer_for_enter(&screen, cursor, &text, false).is_some_and(|c| c.exact) {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "fixture did not render its paste: cursor={cursor:?}, screen={screen:?}"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+        .unwrap() else {
             panic!("expected JSON")
         };
-        assert_eq!(reply["status"], "submitted", "{reply}");
+        assert_eq!(reply["status"], "submitted", "{reply}; snapshot={:?}", {
+            let mut st = lock(&shared);
+            capture(&mut st, pane)
+        });
         assert_eq!(reply["stage"], "enter_attempted");
         assert_eq!(
             *bytes.lock().unwrap(),
@@ -887,7 +989,6 @@ mod tests {
         let screen = read_text(&mut st, pane, ReadSource::Visible, None).unwrap();
         assert!(screen.contains("ENTERS=1"), "{screen}");
         assert!(!screen.contains("ENTERS=2"), "{screen}");
-        let _ = st.panes.get_mut(&pane).unwrap().child.kill();
     }
 
     struct FailOnWrite {
@@ -917,7 +1018,7 @@ mod tests {
                 b"\x1b[200~hello\x1b[201~".as_slice(),
             ),
         ] {
-            let (shared, pane, bytes) = spawn_fixture("fixture_clear");
+            let (shared, pane, bytes, _fixture) = spawn_fixture("fixture_clear");
             {
                 let mut st = lock(&shared);
                 let p = st.panes.get_mut(&pane).unwrap();
@@ -939,13 +1040,12 @@ mod tests {
             assert_eq!(reply["status"], "unconfirmed");
             assert_eq!(reply["evidence"], expected);
             assert_eq!(*bytes.lock().unwrap(), expected_bytes);
-            let _ = lock(&shared).panes.get_mut(&pane).unwrap().child.kill();
         }
     }
 
     #[test]
     fn closing_pane_after_paste_cancels_enter_without_holding_lock() {
-        let (shared, pane, bytes) = spawn_fixture("fixture_clear");
+        let (shared, pane, bytes, _fixture) = spawn_fixture("fixture_clear");
         let worker_shared = shared.clone();
         let worker = std::thread::spawn(move || {
             submit_checked(&worker_shared, pane, "hello", Some(1000)).unwrap()
@@ -967,10 +1067,9 @@ mod tests {
 
     #[test]
     fn daemon_rejects_out_of_range_before_paste() {
-        let (shared, pane, bytes) = spawn_fixture("fixture_clear");
+        let (shared, pane, bytes, _fixture) = spawn_fixture("fixture_clear");
         assert!(submit_checked(&shared, pane, "hello", Some(10001)).is_err());
         assert!(bytes.lock().unwrap().is_empty());
-        let _ = lock(&shared).panes.get_mut(&pane).unwrap().child.kill();
     }
 
     #[test]
