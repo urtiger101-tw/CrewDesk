@@ -2,8 +2,7 @@
 use crate::api::{Reply, Request};
 use serde_json::{Value, json};
 
-pub const HELP: &str =
-    "crewdesk-cli doctor [--json]  Show daemon version, start time and color environment hazards";
+pub const HELP: &str = "crewdesk-cli doctor [--json]  Show client/daemon paths, socket, version and environment hazards";
 
 pub fn snapshot() -> Value {
     let hazards: Vec<_> = ["NO_COLOR", "TERM", "CLICOLOR", "FORCE_COLOR"]
@@ -24,6 +23,7 @@ pub fn snapshot() -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
         "executable": std::env::current_exe().ok(),
+        "socket": crate::ipc::base_name(),
         "started_at_unix_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
         "environment_hazards": hazards,
         "pane_color_policy": "inherited NO_COLOR removed; TERM=xterm-256color; COLORTERM=truecolor; explicit pane overrides win",
@@ -42,15 +42,26 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     if !args.is_empty() && args != ["--json"] {
         anyhow::bail!("{HELP}");
     }
-    let Reply::Json(value) = crate::client::request(Request::ServerDoctor)? else {
+    let Reply::Json(mut value) = crate::client::request(Request::ServerDoctor)? else {
         anyhow::bail!("unexpected doctor response; update the daemon");
     };
+    value["client_executable"] = serde_json::to_value(std::env::current_exe().ok())?;
+    value["client_version"] = env!("CARGO_PKG_VERSION").into();
+    value["client_socket"] = crate::ipc::base_name().into();
     if args.is_empty() {
         println!(
             "Client {} / daemon {} (PID {})",
             env!("CARGO_PKG_VERSION"),
             value["version"].as_str().unwrap_or("unavailable"),
             value["pid"]
+        );
+        println!(
+            "Client executable: {}",
+            value["client_executable"].as_str().unwrap_or("unavailable")
+        );
+        println!(
+            "Socket: {}",
+            value["client_socket"].as_str().unwrap_or("unavailable")
         );
         println!(
             "Daemon executable: {}",
