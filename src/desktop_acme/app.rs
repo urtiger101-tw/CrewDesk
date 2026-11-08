@@ -3,6 +3,10 @@
 use super::caret::Blink;
 use super::input::{self, Clip, KeyEvent, KeyInput};
 use super::selection::Selection;
+
+/// A caret that has not been touched for this long stops blinking: a full CPU repaint
+/// every half second is not worth it while nobody is typing.
+const BLINK_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 use crate::desktop_model::{DesktopBackend, GuiAction, GuiState, RenameReply};
 use crate::desktop_protocol::{GridTarget, MouseProtocol, PaneGrid, PointerButton, PointerKind};
 use std::collections::HashMap;
@@ -32,6 +36,10 @@ pub struct App {
     pub area: Option<(f32, f32)>,
     /// Caret blink phase; it only runs while a pane holds the keyboard.
     pub blink: Blink,
+    /// The window has keyboard focus. An unfocused window never blinks.
+    pub window_focused: bool,
+    /// Last keystroke or click; the caret stops blinking (steady on) after `BLINK_IDLE`.
+    last_input: std::time::Instant,
     /// A modal dialog is open, so the terminal does not own the keyboard.
     pub modal: bool,
     /// Mouse selection in one pane, highlighted until it is copied or input arrives.
@@ -63,6 +71,8 @@ impl App {
             cell: None,
             area: None,
             blink: Blink::default(),
+            window_focused: true,
+            last_input: std::time::Instant::now(),
             modal: false,
             selection: None,
             copy_request: None,
@@ -104,17 +114,26 @@ impl App {
         let Some(frame) = self.state.frame.as_ref() else {
             return false;
         };
-        !self.modal && frame.active_pane.is_some()
+        !self.modal
+            && frame.active_pane.is_some()
+            && self.window_focused
+            && self.last_input.elapsed() < BLINK_IDLE
     }
 
     /// One caret blink tick from the UI timer. Returns true when a repaint is needed.
     pub fn caret_tick(&mut self) -> bool {
+        // Idle or unfocused: stop the phase (steady caret) so the window stops repainting.
+        if !self.focused() {
+            return self.blink.set_running(false);
+        }
         self.blink.tick()
     }
 
     /// Restart the caret's "on" phase after a keystroke or a click.
     pub fn wake_caret(&mut self) -> bool {
-        self.blink.restart()
+        self.last_input = std::time::Instant::now();
+        let started = self.sync_caret();
+        self.blink.restart() || started
     }
 
     /// Start or stop the blink to match the current focus.

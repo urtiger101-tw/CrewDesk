@@ -32,6 +32,16 @@ pub fn rgb(color: GridColor) -> Option<(u8, u8, u8)> {
     }
 }
 
+/// Resolve a cell *background*. ANSI black (index 0) is drawn as the terminal background,
+/// as Windows Terminal schemes do: ConPTY/PSReadLine paint the cell at the cursor with an
+/// explicit black background, which would otherwise show as a box over the input cell.
+pub fn background(color: GridColor) -> Option<(u8, u8, u8)> {
+    match color {
+        GridColor::Indexed(0) => None,
+        other => rgb(other),
+    }
+}
+
 fn indexed(index: u8) -> (u8, u8, u8) {
     if index < 16 {
         ANSI[usize::from(index)]
@@ -62,5 +72,16 @@ mod tests {
         assert_eq!(rgb(GridColor::Indexed(232)), Some((8, 8, 8)));
         assert_eq!(rgb(GridColor::Rgb(1, 2, 3)), Some((1, 2, 3)));
         assert_eq!(dim((100, 50, 0)), (60, 30, 0));
+        assert_eq!(
+            background(GridColor::Indexed(0)),
+            None,
+            "black bg is the pane bg"
+        );
+        assert_eq!(background(GridColor::Indexed(1)), Some(ANSI[1]));
+        assert_eq!(
+            rgb(GridColor::Indexed(0)),
+            Some(ANSI[0]),
+            "black text stays black"
+        );
     }
 }

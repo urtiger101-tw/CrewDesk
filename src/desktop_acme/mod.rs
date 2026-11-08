@@ -16,8 +16,8 @@ mod input;
 mod model;
 mod paint;
 mod palette;
-mod selection;
 mod prefs;
+mod selection;
 mod shortcuts;
 mod sidebar;
 #[cfg(test)]
@@ -56,7 +56,7 @@ impl Shell {
             ..acme_platform::WindowConfig::default()
         };
         Ok(Self {
-            host: host::Host::new(app, remote.clone(), config),
+            host: host::Host::new(app, remote.clone(), config).with_prefs(prefs::path()),
             remote,
         })
     }

@@ -1,16 +1,22 @@
 //! Desktop preferences that survive a restart: sidebar, language, terminal font size and
 //! collapsed recent groups. Owner: wave-3 worker (see docs/team/acme-shell/TASK-ux-wave3.md).
+use serde::{Deserialize, Deserializer, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const FONT_DEFAULT: f32 = 14.0;
 pub const FONT_MIN: f32 = 9.0;
 pub const FONT_MAX: f32 = 28.0;
 
-#[derive(Clone, Debug, PartialEq)]
+const FILE_NAME: &str = "desktop-prefs.json";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Prefs {
     pub sidebar_open: bool,
     /// `None` keeps the launch default (system language).
     pub zh: Option<bool>,
+    #[serde(deserialize_with = "font_from_json")]
     pub font_size: f32,
     /// `NodeKey::RecentGroup` keys the user collapsed.
     pub collapsed_groups: Vec<String>,
@@ -27,24 +33,258 @@ impl Default for Prefs {
     }
 }
 
+/// Accept any JSON value for the font size: a number is kept as is (clamped later), anything
+/// else (`null`, a string, an object) becomes the default so one bad field cannot discard the
+/// rest of the file.
+fn font_from_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_f64().map_or(FONT_DEFAULT, |size| size as f32))
+}
+
+/// Clamp a font size into `[FONT_MIN, FONT_MAX]`; a non-finite size becomes the default.
+fn clamp_font(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(FONT_MIN, FONT_MAX)
+    } else {
+        FONT_DEFAULT
+    }
+}
+
 impl Prefs {
     /// Read `path`; a missing, unreadable or invalid file yields defaults (never an error).
-    pub fn load(_path: &Path) -> Self {
-        Self::default()
+    pub fn load(path: &Path) -> Self {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Self::default();
+        };
+        serde_json::from_slice::<Self>(&bytes)
+            .map(Self::sanitized)
+            .unwrap_or_default()
     }
 
     /// Write atomically (temp file + rename) so a crash never leaves a torn file.
-    pub fn save(&self, _path: &Path) -> std::io::Result<()> {
-        Ok(())
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec_pretty(&self.clone().sanitized())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let temp = temp_path(path);
+        let written = write_synced(&temp, &bytes).and_then(|()| std::fs::rename(&temp, path));
+        if written.is_err() {
+            // Best effort: the original error is what the caller needs, not a cleanup failure.
+            let _ = std::fs::remove_file(&temp);
+        }
+        written
+    }
+
+    /// Enforce the value limits on data read from disk or about to be written.
+    fn sanitized(mut self) -> Self {
+        self.font_size = clamp_font(self.font_size);
+        self
     }
 }
 
-/// Where the desktop keeps its preferences: `<CrewDesk state dir>/desktop-prefs.json`.
+fn temp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    PathBuf::from(name)
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Where the desktop keeps its preferences: `<CrewDesk home>/desktop-prefs.json`.
+/// `RuntimePaths::state` names a state *file*, so the preferences live beside it under `home`.
 pub fn path() -> Option<PathBuf> {
-    None
+    crate::brand::paths()
+        .ok()
+        .map(|paths| paths.home.join(FILE_NAME))
 }
 
 /// Next font size for a zoom step (+1, -1, 0 = reset), clamped to the limits.
-pub fn zoom(size: f32, _step: i8) -> f32 {
-    size
+pub fn zoom(size: f32, step: i8) -> f32 {
+    match step {
+        0 => FONT_DEFAULT,
+        _ => clamp_font(size + f32::from(step.signum())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Unique scratch directory under the system temp dir, removed on drop (also on panic).
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let unique = format!(
+                "crewdesk-prefs-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let dir = std::env::temp_dir().join(unique);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create prefs test dir");
+            Self(dir)
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::write(path, text).expect("write prefs test file");
+    }
+
+    #[test]
+    fn round_trip_keeps_every_field_and_creates_parent_dir() {
+        let dir = TempDir::new();
+        let path = dir.file("nested/deeper/desktop-prefs.json");
+        let saved = Prefs {
+            sidebar_open: false,
+            zh: Some(true),
+            font_size: 17.5,
+            collapsed_groups: vec!["recent:alpha".into(), "recent:beta".into()],
+        };
+        saved.save(&path).expect("save creates parent dirs");
+        assert_eq!(Prefs::load(&path), saved);
+        assert!(!temp_path(&path).exists(), "temp file must be renamed away");
+    }
+
+    #[test]
+    fn missing_file_yields_defaults() {
+        let dir = TempDir::new();
+        assert_eq!(Prefs::load(&dir.file("absent.json")), Prefs::default());
+    }
+
+    #[test]
+    fn corrupt_or_wrong_shape_file_yields_defaults() {
+        let dir = TempDir::new();
+        let path = dir.file("desktop-prefs.json");
+        for text in ["{not json", "[1, 2, 3]", "", "\"just a string\""] {
+            write(&path, text);
+            assert_eq!(Prefs::load(&path), Prefs::default(), "input {text:?}");
+        }
+    }
+
+    #[test]
+    fn font_size_is_clamped_on_load() {
+        let dir = TempDir::new();
+        let path = dir.file("desktop-prefs.json");
+        write(&path, r#"{"font_size": 100.0}"#);
+        assert_eq!(Prefs::load(&path).font_size, FONT_MAX);
+        write(&path, r#"{"font_size": 1.0}"#);
+        assert_eq!(Prefs::load(&path).font_size, FONT_MIN);
+        write(&path, r#"{"font_size": 16.0}"#);
+        assert_eq!(Prefs::load(&path).font_size, 16.0);
+    }
+
+    #[test]
+    fn non_finite_or_non_numeric_font_size_falls_back_without_losing_other_fields() {
+        let dir = TempDir::new();
+        let path = dir.file("desktop-prefs.json");
+        for text in [
+            r#"{"font_size": null, "zh": true}"#,
+            r#"{"font_size": "huge", "zh": true}"#,
+            r#"{"font_size": {"px": 20}, "zh": true}"#,
+        ] {
+            write(&path, text);
+            let loaded = Prefs::load(&path);
+            assert_eq!(loaded.font_size, FONT_DEFAULT, "input {text}");
+            assert_eq!(loaded.zh, Some(true), "input {text}");
+        }
+    }
+
+    #[test]
+    fn save_never_writes_a_non_finite_or_out_of_range_font_size() {
+        let dir = TempDir::new();
+        let path = dir.file("desktop-prefs.json");
+        let nan = Prefs {
+            font_size: f32::NAN,
+            ..Prefs::default()
+        };
+        nan.save(&path).unwrap();
+        assert_eq!(Prefs::load(&path).font_size, FONT_DEFAULT);
+        Prefs {
+            font_size: 99.0,
+            ..Prefs::default()
+        }
+        .save(&path)
+        .unwrap();
+        assert_eq!(Prefs::load(&path).font_size, FONT_MAX);
+    }
+
+    #[test]
+    fn partial_json_fills_missing_fields_with_defaults() {
+        let dir = TempDir::new();
+        let path = dir.file("desktop-prefs.json");
+        write(&path, r#"{"zh": false}"#);
+        assert_eq!(
+            Prefs::load(&path),
+            Prefs {
+                zh: Some(false),
+                ..Prefs::default()
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored() {
+        let dir = TempDir::new();
+        let path = dir.file("desktop-prefs.json");
+        write(
+            &path,
+            r#"{"sidebar_open": false, "future_flag": [1, 2], "theme": {"x": 1}, "font_size": 15}"#,
+        );
+        let loaded = Prefs::load(&path);
+        assert!(!loaded.sidebar_open);
+        assert_eq!(loaded.font_size, 15.0);
+    }
+
+    #[test]
+    fn save_replaces_existing_file_and_failure_is_reported() {
+        let dir = TempDir::new();
+        let path = dir.file("desktop-prefs.json");
+        Prefs::default().save(&path).unwrap();
+        let second = Prefs {
+            zh: Some(true),
+            ..Prefs::default()
+        };
+        second.save(&path).unwrap();
+        assert_eq!(Prefs::load(&path), second);
+
+        let blocker = dir.file("blocker");
+        write(&blocker, "a file, not a directory");
+        assert!(Prefs::default().save(&blocker.join("child.json")).is_err());
+    }
+
+    #[test]
+    fn zoom_steps_and_reset() {
+        assert_eq!(zoom(14.0, 1), 15.0);
+        assert_eq!(zoom(14.0, -1), 13.0);
+        assert_eq!(zoom(FONT_MAX, 1), FONT_MAX);
+        assert_eq!(zoom(FONT_MIN, -1), FONT_MIN);
+        assert_eq!(zoom(20.0, 0), FONT_DEFAULT);
+        assert_eq!(zoom(f32::NAN, 1), FONT_DEFAULT);
+    }
+
+    #[test]
+    fn path_names_the_prefs_file() {
+        if let Some(path) = path() {
+            assert_eq!(path.file_name(), Some(std::ffi::OsStr::new(FILE_NAME)));
+        }
+    }
 }

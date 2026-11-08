@@ -1,19 +1,21 @@
 //! The AcmeUI `Application`: owns the controller, paints each frame and routes platform
 //! events to it. Runs on the UI thread; other threads reach it only through the `Waker`.
 use super::app::{App, PasteRequest};
-use super::canvas::{self, Canvas, Hit, MONO_SIZE, Pointer, UiAction};
+use super::canvas::{self, Canvas, Direction, Hit, Pointer, UiAction};
 use super::chrome;
 use super::drag::HeaderDrag;
 use super::input::KeyInput;
 use super::model::{AgentModel, ChromeModel, Dialog, NodeKey, RecentGroup, RenameField, TabModel};
 use super::paint::{Fonts, Painter, TextSpec};
+use super::prefs::{self, Prefs};
+use super::shortcuts;
 use super::sidebar;
 use super::terminal;
 use super::theme;
 use super::tree;
 use super::view::{self, PaneView};
 use crate::desktop_model::GuiAction;
-use crate::desktop_protocol::{GridTarget, TerminalKey};
+use crate::desktop_protocol::{GridTarget, PaneState, TerminalKey};
 use acme_core::Scene;
 use acme_platform::{
     Application, Clipboard, CursorIcon, FrameContext, PlatformEvent, PlatformKey,
@@ -90,6 +92,8 @@ pub struct Host {
     tree_scroll: f32,
     /// Sidebar tree nodes the user collapsed; everything else is expanded.
     collapsed: BTreeSet<NodeKey>,
+    /// Where preferences are saved; `None` when the CrewDesk home is unavailable.
+    prefs_path: Option<PathBuf>,
     requests: Vec<WindowRequest>,
     clipboard: Option<Clipboard>,
     images: (Sender<ImageResult>, Receiver<ImageResult>),
@@ -121,9 +125,52 @@ impl Host {
             recent_scroll: 0.0,
             tree_scroll: 0.0,
             collapsed: BTreeSet::new(),
+            prefs_path: None,
             requests: Vec::new(),
             clipboard: Clipboard::new().ok(),
             images: channel(),
+        }
+    }
+
+    /// Apply saved preferences (sidebar, language, font size, collapsed groups).
+    pub fn with_prefs(mut self, path: Option<PathBuf>) -> Self {
+        if let Some(path) = &path {
+            let saved = Prefs::load(path);
+            self.sidebar_open = saved.sidebar_open;
+            if let Some(zh) = saved.zh {
+                self.app.zh = zh;
+                self.painter.set_families(Fonts::platform(zh));
+            }
+            self.painter.mono_size = saved.font_size;
+            self.collapsed = saved
+                .collapsed_groups
+                .into_iter()
+                .map(NodeKey::RecentGroup)
+                .collect();
+        }
+        self.prefs_path = path;
+        self
+    }
+
+    fn save_prefs(&mut self) {
+        let Some(path) = &self.prefs_path else {
+            return;
+        };
+        let current = Prefs {
+            sidebar_open: self.sidebar_open,
+            zh: Some(self.app.zh),
+            font_size: self.painter.mono_size,
+            collapsed_groups: self
+                .collapsed
+                .iter()
+                .filter_map(|key| match key {
+                    NodeKey::RecentGroup(group) => Some(group.clone()),
+                    _ => None,
+                })
+                .collect(),
+        };
+        if let Err(error) = current.save(path) {
+            self.app.local_notice = Some(format!("preferences: {error}"));
         }
     }
 
@@ -201,8 +248,8 @@ impl Host {
             recent_groups: self.recent_groups(),
             recent_scroll: self.recent_scroll,
             tree_scroll: self.tree_scroll,
-            attention: 0,
-            font_size: super::prefs::FONT_DEFAULT,
+            attention: self.attention_targets().len(),
+            font_size: self.painter.mono_size,
             no_panes,
             dialog,
         }
@@ -224,9 +271,9 @@ impl Host {
 
     /// Measure one monospace cell and hand it to the controller when it changes.
     fn sync_cell(&mut self) -> (f32, f32) {
-        let spec = TextSpec::mono(MONO_SIZE);
-        let m = self.painter.measure("MMMMMMMMMM", spec);
-        let cell = (m.width / 10.0, (m.height + 2.0).max(16.0));
+        let size = self.painter.mono_size;
+        let m = self.painter.measure("MMMMMMMMMM", TextSpec::mono(size));
+        let cell = (m.width / 10.0, (m.height + 2.0).max(size + 2.0));
         if self.app.cell != Some(cell) {
             self.app.cell_changed(cell.0, cell.1);
         }
@@ -244,7 +291,8 @@ impl Host {
         let cell = self.sync_cell();
         let layout = chrome::layout(width, height, self.sidebar_open);
         self.sync_area(layout.panes);
-        let on = self.app.blink.on() && self.app.blink.running();
+        // A stopped phase reads "on": idle and unfocused carets are steady, not dimmed.
+        let on = self.app.blink.on();
         let mut panes: Vec<PaneView> = self.app.state.frame.as_deref().map_or_else(Vec::new, |f| {
             view::panes(f, cell, on, self.app.selection.as_ref())
         });
@@ -263,7 +311,6 @@ impl Host {
             zh: self.app.zh,
             hits: Vec::new(),
         };
-        chrome::titlebar(&mut canvas, layout.titlebar, &model);
         let metrics = layout
             .sidebar
             .map(|rect| sidebar::sidebar(&mut canvas, rect, &model));
@@ -285,6 +332,8 @@ impl Host {
             chrome::empty_panes(&mut canvas, layout.panes, &model);
         }
         chrome::statusbar(&mut canvas, layout.statusbar, &model);
+        // Drawn after the panes so its tooltips sit on top; its hits do not overlap theirs.
+        chrome::titlebar(&mut canvas, layout.titlebar, &model);
         if let Some(rect) = chrome::dialog(&mut canvas, [0.0, 0.0, width, height], &model) {
             ime = Some(rect);
         }
@@ -310,13 +359,17 @@ impl Host {
 
     fn run_action(&mut self, action: UiAction) {
         match action {
-            UiAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            UiAction::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+                self.save_prefs();
+            }
             UiAction::NewTab => self.app.send(GuiAction::NewTab),
             UiAction::NewPane => self.app.send(GuiAction::NewPane),
             UiAction::ToggleAutofocus => self.app.send(GuiAction::ToggleAutofocus),
             UiAction::ToggleLanguage => {
                 self.app.zh = !self.app.zh;
                 self.painter.set_families(Fonts::platform(self.app.zh));
+                self.save_prefs();
             }
             UiAction::OpenAbout => self.set_dialog(Dialog::About),
             UiAction::OpenQuit => self.set_dialog(Dialog::Quit),
@@ -339,7 +392,13 @@ impl Host {
             UiAction::Resume(id) => self.app.send(GuiAction::Resume { id, new_tab: true }),
             UiAction::RefreshSessions => self.app.send(GuiAction::RefreshSessions),
             UiAction::FocusPane(pane_id) => self.focus_pane(pane_id),
-            UiAction::ToggleNode(key) => tree::toggle(&mut self.collapsed, key),
+            UiAction::ToggleNode(key) => {
+                let persistent = matches!(key, NodeKey::RecentGroup(_));
+                tree::toggle(&mut self.collapsed, key);
+                if persistent {
+                    self.save_prefs();
+                }
+            }
             UiAction::ClosePane(pane_id) => self.ask_close_pane(pane_id),
             UiAction::ConfirmClosePane(pane_id) => {
                 self.set_dialog(Dialog::None);
@@ -348,11 +407,18 @@ impl Host {
                     confirmed: true,
                 });
             }
-            UiAction::NextAttention
-            | UiAction::FontZoom(_)
-            | UiAction::FocusDirection(_)
-            | UiAction::CloseFocusedPane
-            | UiAction::CycleTab(_) => {}
+            UiAction::NextAttention => self.next_attention(),
+            UiAction::FontZoom(step) => {
+                self.painter.mono_size = prefs::zoom(self.painter.mono_size, step);
+                self.save_prefs();
+            }
+            UiAction::FocusDirection(dir) => self.focus_direction(dir),
+            UiAction::CloseFocusedPane => {
+                if let Some(pane_id) = self.active_pane() {
+                    self.ask_close_pane(pane_id);
+                }
+            }
+            UiAction::CycleTab(forward) => self.cycle_tab(forward),
             UiAction::PaneBody(_) | UiAction::Swallow => {}
         }
     }
@@ -365,6 +431,94 @@ impl Host {
         self.press = None;
         self.set_cursor(CursorIcon::Default);
         true
+    }
+
+    fn active_pane(&self) -> Option<u64> {
+        self.app.state.frame.as_ref()?.active_pane
+    }
+
+    /// Everything blocked on the user, in visiting order: panes of the active tab (other
+    /// than the focused one), then other tabs whose agents are blocked.
+    fn attention_targets(&self) -> Vec<UiAction> {
+        let s = &self.app.state;
+        let Some(frame) = s.frame.as_deref() else {
+            return Vec::new();
+        };
+        let mut targets: Vec<UiAction> = s
+            .agents
+            .iter()
+            .filter(|a| a.state == PaneState::Blocked && Some(a.pane_id) != frame.active_pane)
+            .map(|a| UiAction::FocusAgent {
+                tab_id: a.tab_id,
+                pane_id: a.pane_id,
+            })
+            .collect();
+        // Other tabs, starting after the active one so repeated presses walk forward.
+        let start = frame
+            .tabs
+            .iter()
+            .position(|t| Some(t.tab_id) == frame.active_tab)
+            .map_or(0, |i| i + 1);
+        let n = frame.tabs.len();
+        targets.extend(
+            (0..n)
+                .map(|i| &frame.tabs[(start + i) % n.max(1)])
+                .filter(|t| {
+                    t.state == Some(PaneState::Blocked) && Some(t.tab_id) != frame.active_tab
+                })
+                .map(|t| UiAction::SwitchTab(t.tab_id)),
+        );
+        targets
+    }
+
+    /// Ctrl+Shift+A / the "needs you" chip: go to the next agent waiting for the user.
+    fn next_attention(&mut self) {
+        match self.attention_targets().into_iter().next() {
+            Some(UiAction::SwitchTab(tab_id)) => self.app.send(GuiAction::SwitchTab { tab_id }),
+            Some(action) => self.run_action(action),
+            None => {
+                let text = if self.app.zh {
+                    "沒有代理在等你"
+                } else {
+                    "No agent is waiting for you"
+                };
+                self.app.local_notice = Some(text.into());
+            }
+        }
+    }
+
+    fn focus_direction(&mut self, dir: Direction) {
+        let Some(from) = self.active_pane() else {
+            return;
+        };
+        if let Some(pane_id) = shortcuts::neighbor(&self.bodies, from, dir) {
+            self.focus_pane(pane_id);
+        }
+    }
+
+    fn cycle_tab(&mut self, forward: bool) {
+        let Some(frame) = self.app.state.frame.as_deref() else {
+            return;
+        };
+        let tabs: Vec<u64> = frame
+            .tabs
+            .iter()
+            .filter(|t| frame.active_workspace.is_none_or(|w| t.workspace_id == w))
+            .map(|t| t.tab_id)
+            .collect();
+        let Some(index) = tabs.iter().position(|id| Some(*id) == frame.active_tab) else {
+            return;
+        };
+        let n = tabs.len();
+        if n < 2 {
+            return;
+        }
+        let next = if forward {
+            (index + 1) % n
+        } else {
+            (index + n - 1) % n
+        };
+        self.app.send(GuiAction::SwitchTab { tab_id: tabs[next] });
     }
 
     fn ask_close_pane(&mut self, pane_id: u64) {
@@ -850,6 +1004,11 @@ impl Application for Host {
                 self.shift = shift;
                 if key == PlatformKey::Escape && self.cancel_drag() {
                     // Escape only cancels the drag; it does not reach the terminal.
+                } else if !self.modal()
+                    && let Some(action) =
+                        shortcuts::shortcut(key, character.as_deref(), ctrl, alt, shift)
+                {
+                    self.run_action(action);
                 } else if self.modal() {
                     self.dialog_key(key, text.as_deref(), character.as_deref(), ctrl);
                 } else {
@@ -901,11 +1060,17 @@ impl Application for Host {
             }
             // Losing focus also drops a header drag whose release may never arrive.
             PlatformEvent::FocusChanged { gained: false, .. } => {
+                self.app.window_focused = false;
+                self.app.sync_caret();
                 self.clear_preedit();
                 self.cancel_drag();
                 true
             }
-            PlatformEvent::FocusChanged { .. } => true,
+            PlatformEvent::FocusChanged { .. } => {
+                self.app.window_focused = true;
+                self.app.wake_caret();
+                true
+            }
             _ => false,
         };
         self.serve_clipboard();

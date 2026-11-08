@@ -11,6 +11,11 @@ const TITLEBAR: [f32; 4] = [10.0, 10.0, 1180.0, 46.0];
 
 /// Draws with a fresh canvas and returns the scene and the registered hits.
 fn run(zh: bool, draw: impl FnOnce(&mut Canvas<'_>)) -> (Scene, Vec<Hit>) {
+    run_at(zh, Pointer::default(), draw)
+}
+
+/// Like [`run`], with the pointer at `pointer`.
+fn run_at(zh: bool, pointer: Pointer, draw: impl FnOnce(&mut Canvas<'_>)) -> (Scene, Vec<Hit>) {
     let mut scene = Scene::new();
     let mut painter = Painter::new(Fonts::platform(zh));
     painter.begin_frame(1.0);
@@ -19,7 +24,7 @@ fn run(zh: bool, draw: impl FnOnce(&mut Canvas<'_>)) -> (Scene, Vec<Hit>) {
         scene: &mut scene,
         painter: &mut painter,
         theme: &theme,
-        pointer: Pointer::default(),
+        pointer,
         zh,
         hits: Vec::new(),
     };
@@ -363,4 +368,247 @@ fn overflowing_tabs_shrink_and_keep_the_active_tab() {
         switches, 3,
         "three long tabs shrink instead of being dropped"
     );
+}
+
+fn center(rect: [f32; 4]) -> (f32, f32) {
+    (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0)
+}
+
+fn rect_of(hits: &[Hit], action: &UiAction) -> [f32; 4] {
+    hits.iter()
+        .find(|h| &h.action == action)
+        .unwrap_or_else(|| panic!("no hit for {action:?}"))
+        .rect
+}
+
+fn one_tab_model(attention: usize) -> ChromeModel {
+    ChromeModel {
+        tabs: vec![tab(1, "alpha", true)],
+        attention,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn attention_chip_appears_only_when_an_agent_waits() {
+    let idle = one_tab_model(0);
+    let (idle_scene, idle_hits) = run(false, |c| titlebar(c, TITLEBAR, &idle));
+    assert!(!actions(&idle_hits).contains(&UiAction::NextAttention));
+
+    let waiting = one_tab_model(2);
+    let (scene, hits) = run(false, |c| titlebar(c, TITLEBAR, &waiting));
+    assert!(scene.validate().is_ok());
+    assert_eq!(
+        scene.commands().len(),
+        idle_scene.commands().len() + 2,
+        "chip adds one panel and one label"
+    );
+    let chip = rect_of(&hits, &UiAction::NextAttention);
+    let tab_rect = rect_of(&hits, &UiAction::SwitchTab(1));
+    let new_tab = rect_of(&hits, &UiAction::NewTab);
+    assert!(tab_rect[0] + tab_rect[2] <= chip[0], "chip after the tabs");
+    assert!(chip[0] + chip[2] <= new_tab[0], "chip before the actions");
+    assert!(
+        contains(TITLEBAR, (chip[0], chip[1])),
+        "chip inside the bar"
+    );
+}
+
+#[test]
+fn attention_text_follows_the_language() {
+    assert_eq!(attention_text(false, 2), "● Needs you 2");
+    assert_eq!(attention_text(true, 2), "● 需要你 2");
+    let (_, hits) = run(true, |c| titlebar(c, TITLEBAR, &one_tab_model(1)));
+    assert!(actions(&hits).contains(&UiAction::NextAttention));
+}
+
+#[test]
+fn tooltip_text_names_each_control_with_its_shortcut() {
+    let cases = [
+        (
+            UiAction::NewPane,
+            "New pane  Alt+Shift+D",
+            "新窗格  Alt+Shift+D",
+        ),
+        (
+            UiAction::NewTab,
+            "New tab  Ctrl+Shift+T",
+            "新分頁  Ctrl+Shift+T",
+        ),
+        (
+            UiAction::ToggleSidebar,
+            "Toggle sidebar  Ctrl+Shift+B",
+            "切換側邊欄  Ctrl+Shift+B",
+        ),
+        (
+            UiAction::ToggleLanguage,
+            "Switch language  Ctrl+Shift+L",
+            "切換語言  Ctrl+Shift+L",
+        ),
+        (
+            UiAction::NextAttention,
+            "Next agent  Ctrl+Shift+A",
+            "下一位代理  Ctrl+Shift+A",
+        ),
+        (UiAction::ToggleAutofocus, "AutoFocus", "自動焦點"),
+        (UiAction::OpenAbout, "About", "關於"),
+    ];
+    for (action, en, zh) in cases {
+        assert_eq!(tooltip_text(false, &action).as_deref(), Some(en));
+        assert_eq!(tooltip_text(true, &action).as_deref(), Some(zh));
+    }
+    assert_eq!(tooltip_text(false, &UiAction::SwitchTab(1)), None);
+    assert_eq!(tooltip_text(false, &UiAction::Swallow), None);
+}
+
+#[test]
+fn tooltip_appears_only_on_hover_and_registers_no_hit() {
+    let model = one_tab_model(0);
+    let (plain, plain_hits) = run(false, |c| titlebar(c, TITLEBAR, &model));
+    assert!(matches!(
+        plain.commands().last(),
+        Some(DrawCommand::PopClip)
+    ));
+    let button = rect_of(&plain_hits, &UiAction::NewPane);
+    let pointer = Pointer {
+        pos: Some(center(button)),
+        pressed: false,
+    };
+    let (hovered, hover_hits) = run_at(false, pointer, |c| titlebar(c, TITLEBAR, &model));
+    assert_eq!(hover_hits, plain_hits, "the tooltip adds no hit");
+    assert!(
+        matches!(hovered.commands().last(), Some(DrawCommand::Text(_))),
+        "tooltip label is drawn last"
+    );
+    assert_eq!(
+        hovered.commands().len(),
+        plain.commands().len() + 2,
+        "tooltip card and label"
+    );
+    assert!(hovered.validate().is_ok());
+}
+
+#[test]
+fn tooltip_is_hidden_over_tabs_and_while_a_dialog_is_open() {
+    let model = one_tab_model(0);
+    let (_, hits) = run(false, |c| titlebar(c, TITLEBAR, &model));
+    let tab_rect = rect_of(&hits, &UiAction::SwitchTab(1));
+    let on_tab = Pointer {
+        pos: Some(center(tab_rect)),
+        pressed: false,
+    };
+    let (scene, _) = run_at(false, on_tab, |c| titlebar(c, TITLEBAR, &model));
+    assert!(matches!(
+        scene.commands().last(),
+        Some(DrawCommand::PopClip)
+    ));
+
+    let open = ChromeModel {
+        dialog: Dialog::About,
+        ..one_tab_model(0)
+    };
+    let button = rect_of(&hits, &UiAction::NewPane);
+    let on_button = Pointer {
+        pos: Some(center(button)),
+        pressed: false,
+    };
+    let (scene, _) = run_at(false, on_button, |c| titlebar(c, TITLEBAR, &open));
+    assert!(matches!(
+        scene.commands().last(),
+        Some(DrawCommand::PopClip)
+    ));
+}
+
+#[test]
+fn tabs_still_fit_beside_the_attention_chip_at_800px() {
+    let tabs: Vec<TabModel> = (0..40)
+        .map(|i| tab(i, &format!("a long tab title number {i}"), i == 39))
+        .collect();
+    let model = ChromeModel {
+        tabs,
+        attention: 3,
+        ..Default::default()
+    };
+    let bar = layout(800.0, 600.0, false).titlebar;
+    let (scene, hits) = run(false, |c| titlebar(c, bar, &model));
+    assert!(scene.validate().is_ok());
+    let chip = rect_of(&hits, &UiAction::NextAttention);
+    let toggle = rect_of(&hits, &UiAction::ToggleSidebar);
+    assert!(
+        toggle[0] + toggle[2] <= chip[0],
+        "chip clears the sidebar toggle"
+    );
+    assert!(chip[0] + chip[2] <= rect_of(&hits, &UiAction::NewTab)[0]);
+    let switches: Vec<&Hit> = hits
+        .iter()
+        .filter(|h| matches!(h.action, UiAction::SwitchTab(_)))
+        .collect();
+    assert!(
+        !switches.is_empty() && switches.len() < 40,
+        "{} kept",
+        switches.len()
+    );
+    assert!(
+        switches.iter().all(|h| h.rect[0] + h.rect[2] <= chip[0]),
+        "tabs stop before the chip"
+    );
+    assert!(hits.iter().any(|h| h.action == UiAction::SwitchTab(39)));
+}
+
+#[test]
+fn hint_text_is_bilingual_and_the_status_bar_has_no_hits() {
+    assert!(hint_text(false).starts_with("Ctrl+Shift+A next agent"));
+    assert!(hint_text(false).contains("Alt+Shift+D split"));
+    assert!(hint_text(false).ends_with("Ctrl+= zoom"));
+    assert!(hint_text(true).starts_with("Ctrl+Shift+A 下一位代理"));
+    assert!(hint_text(true).ends_with("Ctrl+= 放大"));
+    let model = ChromeModel {
+        connection: "connected",
+        autofocus: "off".into(),
+        font_size: FONT_DEFAULT,
+        ..Default::default()
+    };
+    let (scene, hits) = run(false, |c| statusbar(c, [10.0, 760.0, 1180.0, 30.0], &model));
+    assert!(hits.is_empty());
+    assert!(scene.validate().is_ok());
+}
+
+#[test]
+fn status_bar_elides_hint_and_keeps_the_notice_when_narrow() {
+    let model = ChromeModel {
+        connection: "connected",
+        autofocus: "off".into(),
+        font_size: FONT_DEFAULT,
+        notice: "warning text".into(),
+        ..Default::default()
+    };
+    for width in [60.0, 200.0, 420.0] {
+        let (scene, hits) = run(false, |c| statusbar(c, [10.0, 760.0, width, 30.0], &model));
+        assert!(hits.is_empty());
+        assert!(scene.validate().is_ok(), "width {width}");
+    }
+}
+
+#[test]
+fn font_chip_appears_only_when_the_font_differs_from_default() {
+    let status = |size: f32| {
+        let model = ChromeModel {
+            connection: "connected",
+            autofocus: "off".into(),
+            font_size: size,
+            ..Default::default()
+        };
+        run(false, |c| statusbar(c, [10.0, 760.0, 1180.0, 30.0], &model))
+            .0
+            .commands()
+            .len()
+    };
+    let default = status(FONT_DEFAULT);
+    assert_eq!(status(14.0), default, "14 is the default");
+    assert_eq!(
+        status(16.0),
+        default + 3,
+        "chip is a card, a dot and a label"
+    );
+    assert_eq!(status(12.0), default + 3);
 }
