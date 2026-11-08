@@ -1,7 +1,7 @@
 //! Pane frames and terminal grids. See docs/team/acme-shell/TASK-terminal.md.
 //! Paints one pane (glow, glass frame, metal header, terminal body with its cell runs,
 //! selection, caret and IME preedit) and maps window pixels back to grid cells.
-use super::canvas::{Canvas, SMALL_SIZE, UI_SIZE, UiAction};
+use super::canvas::{Canvas, SMALL_SIZE, TINY_SIZE, UI_SIZE, UiAction};
 use super::caret::Caret;
 use super::geometry::{PAD_X, PAD_Y};
 use super::grid::Run;
@@ -19,6 +19,9 @@ const STRIP_GAP: f32 = 6.0;
 const TITLE_PAD: f32 = 10.0;
 /// Status chip height (`status-chip.slint`: `height: 20px`).
 const CHIP_H: f32 = 20.0;
+/// Pane number badge height and horizontal padding.
+const BADGE_H: f32 = 18.0;
+const BADGE_PAD_X: f32 = 6.0;
 /// Terminal body inset from the frame: x 4px, y header + 2px, bottom 6px.
 const BODY_INSET_X: f32 = 4.0;
 const BODY_TOP: f32 = HEADER_H + 2.0;
@@ -94,7 +97,7 @@ pub fn pane(
     draw_glow(canvas, frame, view);
     draw_frame(canvas, frame, view);
     draw_header(canvas, frame, view);
-    draw_body_background(canvas, frame);
+    draw_body_background(canvas, frame, view);
     let grid = body_rect(frame, view, cell);
     paint::push_clip(canvas.scene, grid);
     draw_runs(canvas, grid, view, cell);
@@ -146,7 +149,7 @@ fn draw_glow(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
         colors.ring
     };
     let edge = canvas.color(edge.with_alpha(0.5));
-    let radius = canvas.theme.radii.md + GLOW_OUTSET;
+    let radius = frame_radius(canvas, view) + if view.snapped { 0.0 } else { GLOW_OUTSET };
     let [x, y, w, h] = frame;
     let outset = [
         x - GLOW_OUTSET,
@@ -166,8 +169,17 @@ fn draw_frame(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
     } else {
         colors.border
     };
-    let radius = canvas.theme.radii.md;
-    canvas.panel(frame, colors.surface, edge, radius);
+    canvas.panel(frame, colors.surface, edge, frame_radius(canvas, view));
+}
+
+/// Snapped frames touch their neighbours, so they are square: rounded corners would leave
+/// notches where four panes meet.
+fn frame_radius(canvas: &Canvas<'_>, view: &PaneView) -> f32 {
+    if view.snapped {
+        0.0
+    } else {
+        canvas.theme.radii.md
+    }
 }
 
 /// Header strip, title, autofocus marker, state chip and close button. The close button sits
@@ -175,7 +187,7 @@ fn draw_frame(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
 /// title never runs under the button.
 fn draw_header(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
     let colors = canvas.theme.colors;
-    let radius = canvas.theme.radii.md;
+    let radius = frame_radius(canvas, view);
     let [x, y, w, _] = frame;
     let alpha = if view.focused { 1.0 } else { 0.75 };
     canvas.fill(
@@ -195,7 +207,7 @@ fn draw_header(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
     if view.autofocus {
         right = draw_autofocus_marker(canvas, y, right);
     }
-    let title_x = x + TITLE_PAD;
+    let title_x = draw_pane_badge(canvas, x + TITLE_PAD, y, view);
     let title_rect = [title_x, y, (right - title_x).max(0.0), HEADER_H];
     canvas.label(
         title_rect,
@@ -204,6 +216,33 @@ fn draw_header(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
         colors.foreground,
     );
     draw_close(canvas, frame);
+}
+
+/// The pane's number badge (`p2`), the same id `crewdesk-cli pane …` takes, so a person
+/// can name a pane to an agent and an agent can name it back. Returns the title's left edge.
+fn draw_pane_badge(canvas: &mut Canvas<'_>, x: f32, y: f32, view: &PaneView) -> f32 {
+    let colors = canvas.theme.colors;
+    let text = pane_label(view.pane_id);
+    let spec = TextSpec::ui(TINY_SIZE + 1.0).bold();
+    let w = canvas.painter.measure(&text, spec).width + 2.0 * BADGE_PAD_X;
+    let rect = [x, y + (HEADER_H - BADGE_H) / 2.0, w, BADGE_H];
+    let (fill, edge, ink) = if view.focused {
+        (
+            colors.accent.with_alpha(0.22),
+            colors.accent,
+            colors.foreground,
+        )
+    } else {
+        (colors.muted, colors.border, colors.muted_foreground)
+    };
+    canvas.panel(rect, fill, edge, canvas.theme.radii.sm);
+    canvas.label_centered(rect, &text, spec, ink);
+    x + w + STRIP_GAP
+}
+
+/// The automation id of a pane, as `crewdesk-cli pane list` prints it.
+pub fn pane_label(pane_id: u64) -> String {
+    format!("p{pane_id}")
 }
 
 /// The `×` close button. Hover fills it with `ghost_hover` and turns the glyph `danger`;
@@ -249,7 +288,7 @@ fn draw_autofocus_marker(canvas: &mut Canvas<'_>, y: f32, right: f32) -> f32 {
 }
 
 /// Terminal body background at the inset below the header.
-fn draw_body_background(canvas: &mut Canvas<'_>, frame: [f32; 4]) {
+fn draw_body_background(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
     let [x, y, w, h] = frame;
     let rect = [
         x + BODY_INSET_X,
@@ -258,7 +297,11 @@ fn draw_body_background(canvas: &mut Canvas<'_>, frame: [f32; 4]) {
         h - BODY_TOP - BODY_BOTTOM,
     ];
     let fill = theme::terminal_bg(canvas.theme);
-    let radius = canvas.theme.radii.sm;
+    let radius = if view.snapped {
+        0.0
+    } else {
+        canvas.theme.radii.sm
+    };
     canvas.fill(rect, fill, radius);
 }
 
@@ -396,7 +439,7 @@ mod tests {
 
     fn focused_view() -> PaneView {
         let frame = sample_frame();
-        panes(&frame, CELL, true, None)
+        panes(&frame, CELL, true, None, None)
             .into_iter()
             .find(|view| view.focused)
             .expect("sample frame has a focused pane")

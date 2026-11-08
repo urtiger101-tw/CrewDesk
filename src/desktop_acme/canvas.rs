@@ -22,6 +22,8 @@ pub enum UiAction {
     SubmitRename,
     SwitchTab(u64),
     Layout(&'static str),
+    /// Snap (magnetic) pane mode: frames touch, with no empty strip between panes.
+    ToggleSnap,
     FocusAgent {
         tab_id: u64,
         pane_id: u64,
@@ -97,6 +99,8 @@ pub enum ButtonKind {
     Accent,
     /// Icon glyph drawn with the symbol face.
     Icon,
+    /// An icon toggle that is on: accent fill, symbol face.
+    IconOn,
 }
 
 pub const UI_SIZE: f32 = 13.0;
@@ -171,7 +175,7 @@ impl Canvas<'_> {
     /// Natural width of a button showing `text`.
     pub fn button_width(&mut self, text: &str, kind: ButtonKind) -> f32 {
         match kind {
-            ButtonKind::Icon => 34.0,
+            ButtonKind::Icon | ButtonKind::IconOn => 34.0,
             _ => self.painter.measure(text, TextSpec::ui(UI_SIZE)).width + 24.0,
         }
     }
@@ -182,7 +186,7 @@ impl Canvas<'_> {
         let hover = self.hovered(rect);
         let pressed = hover && self.pointer.pressed;
         let (fill, fg, edge) = match kind {
-            ButtonKind::Accent => (
+            ButtonKind::Accent | ButtonKind::IconOn => (
                 if pressed {
                     c.primary_pressed
                 } else if hover {
@@ -207,7 +211,7 @@ impl Canvas<'_> {
         };
         self.panel(rect, fill, edge, self.theme.radii.md.min(rect[3] / 2.0));
         let spec = match kind {
-            ButtonKind::Icon => TextSpec {
+            ButtonKind::Icon | ButtonKind::IconOn => TextSpec {
                 face: super::paint::Face::Symbol,
                 ..TextSpec::ui(15.0)
             },

@@ -35,6 +35,7 @@ const CAPABILITIES: &[&str] = &[
     "rename",
     "close_pane",
     "move_pane",
+    "clipboard",
 ];
 const METADATA_ITEMS: usize = 256;
 const METADATA_BYTES: usize = 256;
@@ -82,6 +83,8 @@ enum Wake {
     Dirty,
     Message(Box<GridClientMessage>),
     Closed,
+    /// An app's OSC 52 copy, written by the client's own worker outside the state lock.
+    Clipboard(Box<GridClipboard>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,6 +200,35 @@ impl Hub {
             }
         }
         self.invalidate();
+    }
+
+    /// Hand an app's OSC 52 copy to every desktop client showing `workspace` that enabled
+    /// the `clipboard` capability. No I/O here: each client's worker writes it outside the
+    /// state lock, and the client itself decides (window focus, pane on screen). A copy
+    /// that does not fit the client's frame limit, measured exactly as it will be written,
+    /// or a full wake queue drops it; the client stays connected. Returns how many got it.
+    pub(crate) fn app_clipboard(&self, workspace: usize, pane: usize, text: &str) -> usize {
+        let copy = GridClipboard {
+            pane_id: pane as u64,
+            text: text.to_owned(),
+        };
+        // Measure the complete value `Connection::write` sends, the `ServerMsg::Grid`
+        // envelope included, with the same cap `write_frame` applies.
+        let wire = ServerMsg::Grid(Box::new(GridServerMessage::Clipboard(copy.clone())));
+        self.clients
+            .values()
+            .filter(|client| {
+                client.workspace == workspace
+                    && client.capabilities.iter().any(|c| c == "clipboard")
+                    && grid::fits_frame(&wire, client.limits.frame_bytes)
+            })
+            .filter(|client| {
+                client
+                    .wake
+                    .try_send(Wake::Clipboard(Box::new(copy.clone())))
+                    .is_ok()
+            })
+            .count()
     }
 
     pub(crate) fn clear_native_viewport(&mut self, workspace: usize) {
@@ -852,10 +884,9 @@ fn capture(shared: &Shared, id: u64) -> Result<Capture, GridError> {
     if client.composition.as_ref().is_some_and(|target| {
         usize::try_from(target.pane_id).ok().is_none_or(|pane| {
             !panes.contains_key(&pane)
-                || desktop
-                    .panes
-                    .get(&pane)
-                    .is_none_or(|version| version.grid != target.grid_epoch)
+                || desktop.panes.get(&pane).is_none_or(|version| {
+                    target.grid_epoch == 0 || target.grid_epoch > version.grid
+                })
         })
     }) {
         client.composition = None;
@@ -1139,6 +1170,49 @@ fn validate_target(state: &State, client: u64, target: &GridTarget) -> Result<us
     Ok(pane)
 }
 
+/// Validate a pane-addressed text/key/paste/composition target. Unlike coordinate-based
+/// `Pointer` or `HistoryPage` requests, character input remains valid for an existing
+/// acknowledged pane even when `grid_epoch` advanced (e.g. during a viewport resize or
+/// alternate-screen toggle) before the client has acknowledged the next snapshot.
+fn validate_input_target(
+    state: &State,
+    client: u64,
+    target: &GridTarget,
+) -> Result<usize, GridError> {
+    if target.daemon_epoch != state.events.epoch() {
+        return Err(GridError::WrongEpoch);
+    }
+    let pane = usize::try_from(target.pane_id).map_err(|_| GridError::StaleTarget)?;
+    if !state.panes.contains_key(&pane) || state.locate(pane).is_none() {
+        return Err(GridError::StaleTarget);
+    }
+    let subscription = state
+        .desktop
+        .clients
+        .get(&client)
+        .ok_or(GridError::StaleTarget)?;
+    let current = state
+        .desktop
+        .panes
+        .get(&pane)
+        .ok_or(GridError::StaleTarget)?;
+    if target.grid_epoch == 0
+        || target.grid_epoch > current.grid
+        || subscription
+            .acknowledged
+            .get(&pane)
+            .is_none_or(|v| v.grid == 0 || v.grid > current.grid)
+    {
+        return Err(GridError::StaleTarget);
+    }
+    if subscription.composition.as_ref().is_some_and(|pinned| {
+        pinned.daemon_epoch != target.daemon_epoch || pinned.pane_id != target.pane_id
+    }) {
+        return Err(GridError::StaleTarget);
+    }
+    Ok(pane)
+}
+
 fn request_id(message: &GridClientMessage) -> u64 {
     match message {
         GridClientMessage::Ack { request_id, .. }
@@ -1322,7 +1396,7 @@ fn action(
             text,
             ..
         } => {
-            let pane = validate_target(&state, id, target)?;
+            let pane = validate_input_target(&state, id, target)?;
             Some((pane, *input_seq, grid::committed_text_bytes(text, &limits)?))
         }
         GridClientMessage::Paste {
@@ -1331,7 +1405,7 @@ fn action(
             text,
             ..
         } => {
-            let pane = validate_target(&state, id, target)?;
+            let pane = validate_input_target(&state, id, target)?;
             Some((
                 pane,
                 *input_seq,
@@ -1349,7 +1423,7 @@ fn action(
             modifiers,
             ..
         } => {
-            let pane = validate_target(&state, id, target)?;
+            let pane = validate_input_target(&state, id, target)?;
             Some((
                 pane,
                 *input_seq,
@@ -1440,7 +1514,7 @@ fn action(
     }
     match message {
         GridClientMessage::Composition { target, active, .. } => {
-            let pane = validate_target(&state, id, &target)?;
+            let pane = validate_input_target(&state, id, &target)?;
             target_pane = Some(pane as u64);
             let client = state.desktop.clients.get_mut(&id).unwrap();
             client.composition = active.then_some(target);
@@ -2642,6 +2716,14 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared) {
         match event {
             Wake::Closed => break,
             Wake::Dirty => {}
+            Wake::Clipboard(copy) => {
+                if connection
+                    .write(GridServerMessage::Clipboard(*copy), limits.frame_bytes)
+                    .is_err()
+                {
+                    break;
+                }
+            }
             Wake::Message(message) => {
                 let request = request_id(&message);
                 let quit = matches!(*message, GridClientMessage::QuitAll { .. });
@@ -4818,5 +4900,250 @@ mod tests {
             "C-a",
             "the republished controls carry the applied prefix"
         );
+    }
+
+    #[test]
+    fn stale_grid_epoch_rejects_pointer_and_history_but_delivers_text_key_paste_and_composition() {
+        use crate::desktop_protocol::{KeyModifiers, PointerButton, PointerKind, TerminalKey};
+        let (mut state, input, _) = super::super::arrangements::tests::mock_pane_state();
+        let size = state.panes[&9].parser.screen().size();
+        state.desktop.pane_changed(9, size, false, false);
+        let stale_version = state.desktop.panes[&9];
+        let mut client =
+            subscription(&["pointer", "history", "composition", "text", "key", "paste"]);
+        client.acknowledged.insert(9, stale_version);
+        state.desktop.clients.insert(1, client);
+        // Simulate a resize / alternate-screen toggle advancing `grid` before the viewer
+        // acknowledges the next snapshot.
+        state
+            .desktop
+            .pane_changed(9, (size.0, size.1 + 4), false, true);
+        let current_version = state.desktop.panes[&9];
+        assert!(current_version.grid > stale_version.grid);
+        let epoch = state.events.epoch().to_owned();
+        let stale_target = GridTarget {
+            daemon_epoch: epoch.clone(),
+            pane_id: 9,
+            grid_epoch: stale_version.grid,
+        };
+        let shared = Arc::new(Mutex::new(state));
+
+        // Coordinate- and history-indexed requests still reject a stale `grid_epoch`.
+        assert_eq!(
+            action(
+                &shared,
+                1,
+                GridClientMessage::Pointer {
+                    request_id: 1,
+                    target: stale_target.clone(),
+                    input_seq: 1,
+                    row: 0,
+                    col: 0,
+                    button: PointerButton::Left,
+                    kind: PointerKind::Press,
+                    modifiers: KeyModifiers::default(),
+                }
+            ),
+            Err(GridError::StaleTarget)
+        );
+        assert_eq!(
+            action(
+                &shared,
+                1,
+                GridClientMessage::HistoryPage {
+                    request_id: 2,
+                    target: stale_target.clone(),
+                    history_epoch: current_version.history,
+                    offset_from_live_rows: 1,
+                    count: 1,
+                }
+            ),
+            Err(GridError::StaleTarget)
+        );
+        assert_eq!(input.load(Ordering::SeqCst), 0);
+
+        // IME composition and committed text on the existing acknowledged pane succeed
+        // across the grid_epoch bump, while still enforcing pane existence and input_seq.
+        assert!(
+            action(
+                &shared,
+                1,
+                GridClientMessage::Composition {
+                    request_id: 3,
+                    target: stale_target.clone(),
+                    active: true,
+                }
+            )
+            .is_ok()
+        );
+        // Capture keeps the active composition across a grid_epoch advance on the same pane.
+        let captured = capture(&shared, 1).unwrap();
+        assert_eq!(captured.frame.focus.composition_pane, Some(9));
+
+        let commit = |target: GridTarget, seq: u64, text: &str| GridClientMessage::TextCommit {
+            request_id: 10 + seq,
+            target,
+            input_seq: seq,
+            text: text.into(),
+        };
+        // While composition is pinned to pane 9, another pane is rejected.
+        assert_eq!(
+            action(
+                &shared,
+                1,
+                commit(
+                    GridTarget {
+                        daemon_epoch: epoch.clone(),
+                        pane_id: 3,
+                        grid_epoch: stale_version.grid,
+                    },
+                    1,
+                    "x"
+                )
+            ),
+            Err(GridError::StaleTarget)
+        );
+        // Non-existent pane or future grid_epoch is rejected.
+        assert_eq!(
+            action(
+                &shared,
+                1,
+                commit(
+                    GridTarget {
+                        daemon_epoch: epoch.clone(),
+                        pane_id: 999,
+                        grid_epoch: stale_version.grid,
+                    },
+                    1,
+                    "x"
+                )
+            ),
+            Err(GridError::StaleTarget)
+        );
+        assert_eq!(
+            action(
+                &shared,
+                1,
+                commit(
+                    GridTarget {
+                        daemon_epoch: epoch,
+                        pane_id: 9,
+                        grid_epoch: current_version.grid + 1,
+                    },
+                    1,
+                    "x"
+                )
+            ),
+            Err(GridError::StaleTarget)
+        );
+
+        // Old-epoch TextCommit delivers and clears the composition lock.
+        let GridServerMessage::Reply(reply_msg) =
+            action(&shared, 1, commit(stale_target.clone(), 1, "測試")).unwrap()
+        else {
+            panic!("expected reply");
+        };
+        assert_eq!(reply_msg.status, DeliveryStatus::Delivered);
+        assert_eq!(input.load(Ordering::SeqCst), "測試".len());
+        assert_eq!(shared.lock().unwrap().desktop.clients[&1].composition, None);
+
+        // Duplicate input_seq is still rejected.
+        assert_eq!(
+            action(&shared, 1, commit(stale_target.clone(), 1, "a")),
+            Err(GridError::WrongSequence)
+        );
+
+        // Old-epoch Key and Paste with strictly increasing input_seq also deliver.
+        assert!(
+            action(
+                &shared,
+                1,
+                GridClientMessage::Key {
+                    request_id: 20,
+                    target: stale_target.clone(),
+                    input_seq: 2,
+                    key: TerminalKey::Character('a'),
+                    modifiers: KeyModifiers::default(),
+                    repeat: false,
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            action(
+                &shared,
+                1,
+                GridClientMessage::Paste {
+                    request_id: 21,
+                    target: stale_target,
+                    input_seq: 3,
+                    text: "ok".into(),
+                }
+            )
+            .is_ok()
+        );
+        assert_eq!(input.load(Ordering::SeqCst), "測試".len() + 1 + 2);
+    }
+
+    /// Review round 4: the size check must measure the `ServerMsg::Grid` envelope that is
+    /// actually written. 174,754 U+0001 fit as a bare clipboard message (1,048,575 bytes)
+    /// but not once wrapped (1,048,584 bytes); 174,752 fit wrapped (1,048,572 bytes).
+    #[test]
+    fn app_clipboard_measures_the_wrapped_frame_and_drops_an_oversized_copy() {
+        let limit = GridLimits::default().frame_bytes;
+        assert_eq!(limit, 1 << 20);
+        let wrapped = |count: usize| {
+            ServerMsg::Grid(Box::new(GridServerMessage::Clipboard(GridClipboard {
+                pane_id: 1,
+                text: "\u{1}".repeat(count),
+            })))
+        };
+        let bare = GridServerMessage::Clipboard(GridClipboard {
+            pane_id: 1,
+            text: "\u{1}".repeat(174_754),
+        });
+        assert_eq!(serde_json::to_vec(&bare).unwrap().len(), 1_048_575);
+        assert!(
+            grid::fits_frame(&bare, limit),
+            "the bare message alone fits"
+        );
+        let over = wrapped(174_754);
+        assert_eq!(serde_json::to_vec(&over).unwrap().len(), 1_048_584);
+        assert!(!grid::fits_frame(&over, limit));
+        let mut out = Vec::new();
+        assert!(grid::write_frame(&mut out, &over, limit).is_err());
+        assert!(out.is_empty(), "nothing partial is written");
+        let under = wrapped(174_752);
+        assert_eq!(serde_json::to_vec(&under).unwrap().len(), 1_048_572);
+        assert!(grid::fits_frame(&under, limit));
+        let mut out = Vec::new();
+        grid::write_frame(&mut out, &under, limit).unwrap();
+        assert_eq!(out.len(), 4 + 1_048_572);
+
+        let mut hub = Hub::default();
+        let (wake, receiver) = mpsc::sync_channel(4);
+        let mut client = subscription(&["clipboard"]);
+        client.wake = wake;
+        hub.clients.insert(1, client);
+        let closed = hub.clients[&1].closed.clone();
+        // Oversized once wrapped: dropped, nothing queued, the viewer stays connected.
+        assert_eq!(hub.app_clipboard(1, 1, &"\u{1}".repeat(174_754)), 0);
+        assert!(receiver.try_recv().is_err());
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(hub.clients.contains_key(&1));
+        // Just fitting: queued for the worker, which writes it with the same cap.
+        assert_eq!(hub.app_clipboard(1, 1, &"\u{1}".repeat(174_752)), 1);
+        let Ok(Wake::Clipboard(copy)) = receiver.try_recv() else {
+            panic!("expected a queued clipboard copy");
+        };
+        let mut out = Vec::new();
+        grid::write_frame(
+            &mut out,
+            &ServerMsg::Grid(Box::new(GridServerMessage::Clipboard(*copy))),
+            limit,
+        )
+        .unwrap();
+        // A later small copy still reaches the same viewer.
+        assert_eq!(hub.app_clipboard(1, 1, "ok"), 1);
     }
 }

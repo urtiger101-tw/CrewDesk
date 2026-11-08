@@ -55,6 +55,22 @@ pub struct App {
     /// Whether the clipboard holds an image; replaced in tests so the host clipboard
     /// cannot change their outcome.
     pub image_probe: fn() -> bool,
+    /// A button press forwarded to a mouse-aware app: (pane, button, last reported cell).
+    /// Drag motion is reported to the app until the release, as xterm and Windows Terminal do.
+    mouse_drag: Option<(u64, PointerButton, (u16, u16))>,
+    /// Last hover cell reported to an any-motion (1003) app, so a still pointer sends nothing.
+    mouse_hover: Option<(u64, (u16, u16))>,
+    /// A left press that started a local selection in this pane. Its release finishes
+    /// the selection locally even if Shift or the app's mouse mode changed meanwhile.
+    local_drag: Option<u64>,
+    /// `seq` of the last app clipboard copy this UI handled.
+    app_clipboard_seq: u64,
+    /// Snap (magnetic) pane mode: frames touch, with no empty strip between panes.
+    pub snap: bool,
+    /// The pane area for which the viewport was last requested.
+    viewport_area: Option<(f32, f32)>,
+    /// The active tab and pane set for which the viewport was last requested.
+    viewport_layout: Option<(Option<u64>, Vec<u64>)>,
 }
 
 impl App {
@@ -80,6 +96,13 @@ impl App {
             paste_armed: false,
             last_click: None,
             image_probe: crate::clipboard::image_available,
+            mouse_drag: None,
+            mouse_hover: None,
+            local_drag: None,
+            app_clipboard_seq: 0,
+            snap: true,
+            viewport_area: None,
+            viewport_layout: None,
         }
     }
 
@@ -101,11 +124,36 @@ impl App {
                 RenameReply::Uncertain => self.rename_error = "uncertain".into(),
             }
         }
+        self.take_app_clipboard();
         // A new frame can change the layout, so re-derive the viewport before painting.
         self.refit_if_needed();
         // Focus can arrive or leave with a frame; keep the caret phase in step.
         self.sync_caret();
         true
+    }
+
+    /// An app copied text with OSC 52. Like Windows Terminal, only a focused window may
+    /// change the clipboard, and only for a pane that is on screen; anything else is
+    /// dropped, never queued for later.
+    fn take_app_clipboard(&mut self) {
+        let Some(copy) = self.state.app_clipboard.clone() else {
+            return;
+        };
+        if copy.seq == self.app_clipboard_seq {
+            return;
+        }
+        self.app_clipboard_seq = copy.seq;
+        if self.window_focused && self.pane_on_screen(copy.pane_id) {
+            self.copy_request = Some(copy.text.clone());
+        }
+    }
+
+    fn pane_on_screen(&self, pane_id: u64) -> bool {
+        self.state.frame.as_ref().is_some_and(|frame| {
+            frame.layouts.iter().any(|rect| {
+                rect.pane_id == pane_id && frame.active_tab.is_none_or(|tab| rect.tab_id == tab)
+            })
+        })
     }
 
     /// Whether a pane holds the keyboard, which is what makes the caret blink. A modal
@@ -239,6 +287,14 @@ impl App {
         self.wake_caret();
     }
 
+    /// An IME composition opened (`true`) or closed in the active pane. The daemon holds
+    /// AutoFocus while it is open, so the pane is not switched away mid-word.
+    pub fn composition(&mut self, active: bool) {
+        if let Some(target) = self.active() {
+            self.send(GuiAction::Composition { target, active });
+        }
+    }
+
     /// Copy the selection to the clipboard and clear it. False when nothing is selected.
     pub fn copy_selection(&mut self) -> bool {
         let Some(sel) = self.selection.take() else {
@@ -342,7 +398,15 @@ impl App {
             return false;
         };
         let cell = Self::cell_of(pane, row, col);
-        if pane.modes.mouse_protocol == MouseProtocol::None || shift {
+        // The press decides who owns the gesture. A release always goes to the owner,
+        // even if Shift changed or the app switched mouse modes mid-drag.
+        let releasing = kind != "press";
+        let app_owns_release =
+            releasing && self.mouse_drag.is_some_and(|(drag, ..)| drag == pane_id);
+        let local_owns_release = releasing && button == "left" && self.local_drag == Some(pane_id);
+        if local_owns_release
+            || (!app_owns_release && (pane.modes.mouse_protocol == MouseProtocol::None || shift))
+        {
             return match (button, kind) {
                 ("left", "press") => {
                     self.selection = Some(match clicks {
@@ -350,9 +414,13 @@ impl App {
                         n if n >= 3 => Selection::line(pane, pane_id, cell.0),
                         _ => Selection::start(pane_id, cell),
                     });
+                    // A release lost outside the window must not leave a stale app drag.
+                    self.mouse_drag = None;
+                    self.local_drag = Some(pane_id);
                     true
                 }
                 ("left", _) => {
+                    self.local_drag = None;
                     if let Some(sel) = self.selection.as_mut()
                         && sel.dragging
                     {
@@ -367,6 +435,7 @@ impl App {
                     true
                 }
                 ("right", "press") => {
+                    self.mouse_drag = None;
                     if !self.copy_selection() {
                         self.request_paste(target);
                     }
@@ -380,9 +449,23 @@ impl App {
             "right" => PointerButton::Right,
             _ => PointerButton::Middle,
         };
+        let motion = Self::reports_motion(pane.modes.mouse_protocol);
+        // The app has now seen the pointer at this cell; hover dedupe must start here.
+        self.mouse_hover = Some((pane_id, cell));
         let kind = if kind == "press" {
+            self.mouse_drag = Some((pane_id, button, cell));
+            self.local_drag = None;
             PointerKind::Press
         } else {
+            // A fast drag can end on a cell the app never heard about; report it first
+            // so the app's selection ends where the button was released.
+            if let Some((drag_pane, drag_button, last)) = self.mouse_drag.take()
+                && drag_pane == pane_id
+                && last != cell
+                && motion
+            {
+                self.send_motion(target.clone(), cell, drag_button);
+            }
             PointerKind::Release
         };
         let (row, col) = cell;
@@ -397,12 +480,24 @@ impl App {
         false
     }
 
-    /// Pointer motion while a button is down: extend a drag selection.
+    /// Pointer motion while a button is down: report the drag to a mouse-aware app that
+    /// asked for motion (1002/1003), so its own selection works; otherwise extend the
+    /// local drag selection.
     pub fn pointer_move(&mut self, pane_id: u64, row: i32, col: i32) -> bool {
-        let Some((_, pane)) = self.pane(pane_id) else {
+        let Some((target, pane)) = self.pane(pane_id) else {
             return false;
         };
         let cell = Self::cell_of(pane, row, col);
+        if let Some((drag_pane, button, last)) = self.mouse_drag
+            && drag_pane == pane_id
+        {
+            if last != cell && Self::reports_motion(pane.modes.mouse_protocol) {
+                self.mouse_drag = Some((pane_id, button, cell));
+                self.mouse_hover = Some((pane_id, cell));
+                self.send_motion(target, cell, button);
+            }
+            return false;
+        }
         match self.selection.as_mut() {
             Some(sel) if sel.dragging && sel.pane_id == pane_id && sel.head != cell => {
                 sel.head = cell;
@@ -410,6 +505,41 @@ impl App {
             }
             _ => false,
         }
+    }
+
+    /// Pointer motion with no button down: only any-motion (1003) apps want hover.
+    pub fn pointer_hover(&mut self, pane_id: u64, row: i32, col: i32) {
+        let Some((target, pane)) = self.pane(pane_id) else {
+            return;
+        };
+        if pane.modes.mouse_protocol != MouseProtocol::AnyMotion {
+            self.mouse_hover = None;
+            return;
+        }
+        let cell = Self::cell_of(pane, row, col);
+        if self.mouse_hover == Some((pane_id, cell)) {
+            return;
+        }
+        self.mouse_hover = Some((pane_id, cell));
+        self.send_motion(target, cell, PointerButton::None);
+    }
+
+    fn reports_motion(protocol: MouseProtocol) -> bool {
+        matches!(
+            protocol,
+            MouseProtocol::ButtonMotion | MouseProtocol::AnyMotion
+        )
+    }
+
+    fn send_motion(&mut self, target: GridTarget, (row, col): (u16, u16), button: PointerButton) {
+        self.send(GuiAction::Pointer {
+            target,
+            row,
+            col,
+            button,
+            kind: PointerKind::Move,
+            modifiers: Default::default(),
+        });
     }
 
     /// Wheel: forward to mouse-aware apps, otherwise scroll daemon history.
@@ -464,6 +594,8 @@ impl App {
     /// The measured cell size, from the UI's font probe.
     pub fn cell_changed(&mut self, width: f32, height: f32) {
         self.cell = Some((width.max(0.1), height.max(0.1)));
+        self.viewport_area = None;
+        self.viewport_layout = None;
         self.refit();
     }
 
@@ -481,9 +613,17 @@ impl App {
         else {
             return false;
         };
-        let (cols, rows) = super::view::viewport(&frame, area, cell);
-        let changed = self.viewport != Some((cols, rows));
-        self.viewport(i32::from(cols), i32::from(rows));
+        let layout_key = tab_pane_key(&frame);
+        let area_or_layout_changed =
+            self.viewport_area != Some(area) || self.viewport_layout.as_ref() != Some(&layout_key);
+        let candidate = super::view::viewport(&frame, area, cell, self.snap);
+        let Some(target) = next_viewport(self.viewport, candidate, area_or_layout_changed) else {
+            return false;
+        };
+        self.viewport_area = Some(area);
+        self.viewport_layout = Some(layout_key);
+        let changed = self.viewport != Some(target);
+        self.viewport(i32::from(target.0), i32::from(target.1));
         changed
     }
 
@@ -518,6 +658,43 @@ impl App {
             tab_id,
             name: name.into(),
         });
+    }
+}
+
+/// Key identifying the active tab and its sorted set of panes.
+pub fn tab_pane_key(frame: &crate::desktop_protocol::GridFrame) -> (Option<u64>, Vec<u64>) {
+    let mut panes: Vec<u64> = frame
+        .layouts
+        .iter()
+        .filter(|rect| frame.active_tab.is_none_or(|t| rect.tab_id == t))
+        .map(|r| r.pane_id)
+        .collect();
+    panes.sort_unstable();
+    panes.dedup();
+    (frame.active_tab, panes)
+}
+
+/// Decide whether to request a new viewport given the current size, candidate size,
+/// and whether the window area changed since the last request.
+///
+/// When the area is unchanged, a new viewport is requested only if it is strictly
+/// smaller on some axis than the current one (meaning the current layout would overflow),
+/// and the new viewport per axis is `min(current, candidate)`. This ensures monotonicity
+/// and guaranteed termination without resize cycling.
+pub fn next_viewport(
+    current: Option<(u16, u16)>,
+    candidate: (u16, u16),
+    area_changed: bool,
+) -> Option<(u16, u16)> {
+    match current {
+        Some(cur) if !area_changed => {
+            if candidate.0 < cur.0 || candidate.1 < cur.1 {
+                Some((candidate.0.min(cur.0), candidate.1.min(cur.1)))
+            } else {
+                None
+            }
+        }
+        _ => Some(candidate),
     }
 }
 
@@ -637,6 +814,224 @@ mod tests {
         assert!(sent.lock().unwrap().is_empty());
     }
 
+    fn set_mouse(app: &mut App, protocol: MouseProtocol) {
+        let frame = Arc::make_mut(app.state.frame.as_mut().unwrap());
+        frame.panes[0].modes.mouse_protocol = protocol;
+    }
+
+    fn pointer_kinds(sent: &Mutex<Vec<GuiAction>>) -> Vec<(PointerKind, PointerButton, u16, u16)> {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|a| match a {
+                GuiAction::Pointer {
+                    kind,
+                    button,
+                    row,
+                    col,
+                    ..
+                } => Some((*kind, *button, *row, *col)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_drag_in_a_motion_app_reports_each_new_cell_then_release() {
+        let (mut app, sent) = app();
+        set_mouse(&mut app, MouseProtocol::ButtonMotion);
+        app.pointer(1, 0, 0, "left", "press", false, 1);
+        app.pointer_move(1, 0, 0); // same cell: nothing
+        app.pointer_move(1, 0, 2);
+        app.pointer_move(1, 0, 2); // still the same cell
+        app.pointer_move(1, 1, 3);
+        app.pointer(1, 1, 3, "left", "release", false, 1);
+        app.pointer_move(1, 1, 4); // after release: no drag report
+        use PointerButton::Left;
+        assert_eq!(
+            pointer_kinds(&sent),
+            vec![
+                (PointerKind::Press, Left, 0, 0),
+                (PointerKind::Move, Left, 0, 2),
+                (PointerKind::Move, Left, 1, 3),
+                (PointerKind::Release, Left, 1, 3),
+            ]
+        );
+        assert!(app.selection.is_none(), "the app owns the selection");
+    }
+
+    #[test]
+    fn the_press_owns_the_gesture_through_shift_and_mode_changes() {
+        let (mut app, sent) = app();
+        set_mouse(&mut app, MouseProtocol::ButtonMotion);
+        app.pointer(1, 0, 0, "left", "press", false, 1);
+        // Shift pressed and the app dropped mouse reporting before the release:
+        // the release still belongs to the app, and no local selection starts.
+        set_mouse(&mut app, MouseProtocol::None);
+        app.pointer(1, 0, 0, "left", "release", true, 1);
+        assert!(matches!(
+            pointer_kinds(&sent).last(),
+            Some((PointerKind::Release, PointerButton::Left, 0, 0))
+        ));
+        assert!(app.selection.is_none());
+        // The next drag is local and selects normally.
+        sent.lock().unwrap().clear();
+        assert!(app.pointer(1, 0, 0, "left", "press", false, 1));
+        assert!(app.pointer_move(1, 0, 3));
+        assert!(app.pointer(1, 0, 3, "left", "release", false, 1));
+        assert!(app.selection.is_some());
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    fn app_copy(app: &mut App, seq: u64, pane_id: u64, text: &str) {
+        app.state.app_clipboard = Some(Arc::new(crate::desktop_model::AppClipboard {
+            seq,
+            pane_id,
+            text: text.into(),
+        }));
+        app.take_app_clipboard();
+    }
+
+    #[test]
+    fn an_app_copy_reaches_the_clipboard_only_when_focused_and_on_screen() {
+        let (mut app, _) = app();
+        app_copy(&mut app, 1, 1, "visible");
+        assert_eq!(app.copy_request.take().as_deref(), Some("visible"));
+        // The same copy is handled once.
+        app.take_app_clipboard();
+        assert_eq!(app.copy_request, None);
+        // A pane that is not on screen cannot write.
+        app_copy(&mut app, 2, 999, "hidden pane");
+        assert_eq!(app.copy_request, None);
+        // An unfocused window cannot write, and the copy is dropped, not deferred.
+        app.window_focused = false;
+        app_copy(&mut app, 3, 1, "window in background");
+        assert_eq!(app.copy_request, None);
+        app.window_focused = true;
+        app.take_app_clipboard();
+        assert_eq!(app.copy_request, None);
+    }
+
+    #[test]
+    fn a_local_drag_finishes_locally_after_shift_is_released() {
+        let (mut app, sent) = app();
+        set_mouse(&mut app, MouseProtocol::ButtonMotion);
+        assert!(app.pointer(1, 0, 0, "left", "press", true, 1));
+        assert!(app.pointer_move(1, 0, 2));
+        // Shift released before the button: the release still ends the local selection.
+        assert!(app.pointer(1, 0, 4, "left", "release", false, 1));
+        let sel = app.selection.as_ref().expect("local selection kept");
+        assert!(!sel.dragging);
+        assert_eq!(sel.head, (0, 4));
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "the app never saw this gesture"
+        );
+    }
+
+    #[test]
+    fn a_local_drag_stays_local_when_the_app_turns_on_mouse_mode() {
+        let (mut app, sent) = app();
+        assert!(app.pointer(1, 0, 0, "left", "press", false, 1));
+        set_mouse(&mut app, MouseProtocol::ButtonMotion);
+        assert!(app.pointer_move(1, 0, 3));
+        assert!(app.pointer(1, 0, 3, "left", "release", false, 1));
+        let sel = app.selection.as_ref().expect("local selection kept");
+        assert!(!sel.dragging);
+        assert_eq!(sel.head, (0, 3));
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_lost_app_release_does_not_hijack_the_next_local_drag() {
+        let (mut app, sent) = app();
+        set_mouse(&mut app, MouseProtocol::ButtonMotion);
+        app.pointer(1, 0, 0, "left", "press", false, 1); // release never arrives
+        sent.lock().unwrap().clear();
+        assert!(app.pointer(1, 0, 0, "left", "press", true, 1));
+        assert!(app.pointer_move(1, 0, 3));
+        assert!(app.selection.is_some());
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "no app motion for a local drag"
+        );
+    }
+
+    #[test]
+    fn hover_after_a_drag_reports_a_return_to_the_old_cell() {
+        let (mut app, sent) = app();
+        set_mouse(&mut app, MouseProtocol::AnyMotion);
+        app.pointer_hover(1, 0, 1);
+        app.pointer(1, 0, 1, "left", "press", false, 1);
+        app.pointer_move(1, 0, 4);
+        app.pointer(1, 0, 4, "left", "release", false, 1);
+        sent.lock().unwrap().clear();
+        app.pointer_hover(1, 0, 1);
+        assert_eq!(
+            pointer_kinds(&sent),
+            vec![(PointerKind::Move, PointerButton::None, 0, 1)]
+        );
+    }
+
+    #[test]
+    fn a_release_on_an_unreported_cell_is_preceded_by_a_motion_report() {
+        let (mut app, sent) = app();
+        set_mouse(&mut app, MouseProtocol::ButtonMotion);
+        app.pointer(1, 0, 0, "left", "press", false, 1);
+        app.pointer_move(1, 0, 2);
+        app.pointer(1, 0, 5, "left", "release", false, 1);
+        use PointerButton::Left;
+        assert_eq!(
+            pointer_kinds(&sent),
+            vec![
+                (PointerKind::Press, Left, 0, 0),
+                (PointerKind::Move, Left, 0, 2),
+                (PointerKind::Move, Left, 0, 5),
+                (PointerKind::Release, Left, 0, 5),
+            ]
+        );
+    }
+
+    #[test]
+    fn press_only_apps_get_no_motion_and_shift_drag_still_selects_locally() {
+        let (mut app, sent) = app();
+        set_mouse(&mut app, MouseProtocol::PressRelease);
+        app.pointer(1, 0, 0, "left", "press", false, 1);
+        app.pointer_move(1, 0, 3);
+        app.pointer(1, 0, 3, "left", "release", false, 1);
+        assert!(
+            pointer_kinds(&sent)
+                .iter()
+                .all(|(kind, ..)| *kind != PointerKind::Move)
+        );
+        sent.lock().unwrap().clear();
+        set_mouse(&mut app, MouseProtocol::ButtonMotion);
+        assert!(app.pointer(1, 0, 0, "left", "press", true, 1));
+        assert!(app.pointer_move(1, 0, 3));
+        assert!(app.pointer(1, 0, 3, "left", "release", true, 1));
+        assert!(app.selection.is_some());
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hover_reaches_only_any_motion_apps_once_per_cell() {
+        let (mut app, sent) = app();
+        set_mouse(&mut app, MouseProtocol::ButtonMotion);
+        app.pointer_hover(1, 0, 1);
+        assert!(sent.lock().unwrap().is_empty());
+        set_mouse(&mut app, MouseProtocol::AnyMotion);
+        app.pointer_hover(1, 0, 1);
+        app.pointer_hover(1, 0, 1);
+        app.pointer_hover(1, 0, 2);
+        assert_eq!(
+            pointer_kinds(&sent),
+            vec![
+                (PointerKind::Move, PointerButton::None, 0, 1),
+                (PointerKind::Move, PointerButton::None, 0, 2),
+            ]
+        );
+    }
+
     fn frame_pane(app: &App) -> PaneGrid {
         app.state.frame.as_ref().unwrap().panes[0].clone()
     }
@@ -737,5 +1132,250 @@ mod tests {
             app.paste_request.is_some(),
             "right click without selection pastes"
         );
+    }
+
+    #[test]
+    fn next_viewport_handles_area_change_and_monotonicity() {
+        // Area changed -> candidate is requested
+        assert_eq!(
+            next_viewport(Some((80, 24)), (85, 26), true),
+            Some((85, 26))
+        );
+        assert_eq!(
+            next_viewport(Some((80, 24)), (75, 22), true),
+            Some((75, 22))
+        );
+        assert_eq!(next_viewport(None, (80, 24), false), Some((80, 24)));
+
+        // Same area, candidate smaller on some axis -> per-axis min
+        assert_eq!(
+            next_viewport(Some((87, 34)), (87, 32), false),
+            Some((87, 32))
+        );
+        assert_eq!(
+            next_viewport(Some((87, 34)), (83, 34), false),
+            Some((83, 34))
+        );
+        assert_eq!(
+            next_viewport(Some((87, 32)), (83, 34), false),
+            Some((83, 32))
+        );
+
+        // Same area, candidate equal or larger -> None
+        assert_eq!(next_viewport(Some((83, 32)), (83, 34), false), None);
+        assert_eq!(next_viewport(Some((83, 32)), (87, 32), false), None);
+        assert_eq!(next_viewport(Some((83, 32)), (87, 34), false), None);
+        assert_eq!(next_viewport(Some((83, 32)), (83, 32), false), None);
+    }
+
+    #[test]
+    fn closing_a_pane_in_the_same_area_grows_the_viewport_again() {
+        let (mut app, _sent) = app();
+        app.cell = Some((10.0, 18.0));
+        app.area = Some((1000.0, 600.0));
+        assert!(app.refit());
+        let initial_viewport = app.viewport.unwrap();
+
+        // Initially tab 1 has 2 panes side-by-side (from sample_frame), deepest is (2, 1)
+        // Now pane 2 is closed, leaving only pane 1 in tab 1
+        let mut frame = super::super::snapshot::sample_frame();
+        frame.layouts.retain(|r| r.pane_id == 1);
+        frame.panes.retain(|p| p.pane_id == 1);
+        app.state.frame = Some(Arc::new(frame));
+
+        // Refit in the same window area must allow growth because the pane set changed
+        assert!(app.refit());
+        let new_viewport = app.viewport.unwrap();
+        assert!(
+            new_viewport.0 > initial_viewport.0,
+            "viewport columns must grow when a pane is closed: {} > {}",
+            new_viewport.0,
+            initial_viewport.0
+        );
+    }
+
+    #[test]
+    fn switching_to_a_tab_with_fewer_panes_grows_the_viewport() {
+        let (mut app, _sent) = app();
+        app.cell = Some((10.0, 18.0));
+        app.area = Some((1000.0, 600.0));
+
+        // In sample_frame, tab 1 has 2 panes (pane 1 and pane 2)
+        // Add tab 2 layout with only 1 pane (pane 3)
+        let mut frame = super::super::snapshot::sample_frame();
+        frame.layouts.push(crate::desktop_protocol::PaneRect {
+            pane_id: 3,
+            tab_id: 2,
+            row: 0,
+            col: 0,
+            rows: 36,
+            cols: 120,
+        });
+        app.state.frame = Some(Arc::new(frame.clone()));
+        assert!(app.refit());
+        let tab1_viewport = app.viewport.unwrap();
+
+        // Switch to tab 2 (which has only 1 pane instead of 2 side-by-side)
+        frame.active_tab = Some(2);
+        app.state.frame = Some(Arc::new(frame));
+
+        // Refit in the same window area must allow growth because the active tab changed
+        assert!(app.refit());
+        let tab2_viewport = app.viewport.unwrap();
+        assert!(
+            tab2_viewport.0 > tab1_viewport.0,
+            "viewport columns must grow when switching to tab with fewer panes: {} > {}",
+            tab2_viewport.0,
+            tab1_viewport.0
+        );
+    }
+
+    #[test]
+    fn snap_and_plain_refit_converge_for_seven_pane_tree() {
+        use crate::layout::{Dir, Node, Rect};
+        // Review round 6: H(0.49, H(0.40, p1, V(0.20, H(0.33,p2,p3), H(0.25,p4,p5))), V(0.25,p6,p7))
+        // with area (967, 707) and cell (10, 18).
+        let inner_v = Node::Split {
+            dir: Dir::V,
+            ratio: 0.20,
+            a: Box::new(Node::Split {
+                dir: Dir::H,
+                ratio: 0.33,
+                a: Box::new(Node::Leaf(2)),
+                b: Box::new(Node::Leaf(3)),
+            }),
+            b: Box::new(Node::Split {
+                dir: Dir::H,
+                ratio: 0.25,
+                a: Box::new(Node::Leaf(4)),
+                b: Box::new(Node::Leaf(5)),
+            }),
+        };
+        let left = Node::Split {
+            dir: Dir::H,
+            ratio: 0.40,
+            a: Box::new(Node::Leaf(1)),
+            b: Box::new(inner_v),
+        };
+        let right = Node::Split {
+            dir: Dir::V,
+            ratio: 0.25,
+            a: Box::new(Node::Leaf(6)),
+            b: Box::new(Node::Leaf(7)),
+        };
+        let tree = Node::Split {
+            dir: Dir::H,
+            ratio: 0.49,
+            a: Box::new(left),
+            b: Box::new(right),
+        };
+
+        let cell = (10.0, 18.0);
+        let area = (967.0, 707.0);
+
+        for snap in [false, true] {
+            for start in [(87, 34), (80, 30), (120, 40)] {
+                let mut current = start;
+                let mut requested = vec![current];
+                // Run loop driving Node::layout -> view::viewport -> next_viewport
+                for _ in 0..16 {
+                    let mut out = Vec::new();
+                    tree.layout(
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            w: current.0,
+                            h: current.1,
+                        },
+                        &mut out,
+                    );
+                    let layouts: Vec<_> = out
+                        .into_iter()
+                        .map(|(id, r)| crate::desktop_protocol::PaneRect {
+                            pane_id: id as u64,
+                            tab_id: 1,
+                            row: r.y,
+                            col: r.x,
+                            rows: r.h,
+                            cols: r.w,
+                        })
+                        .collect();
+                    let dummy_frame = crate::desktop_protocol::GridFrame {
+                        daemon_epoch: "test".into(),
+                        view_revision: 1,
+                        viewport: crate::desktop_protocol::Viewport {
+                            cols: current.0,
+                            rows: current.1,
+                        },
+                        workspaces: vec![],
+                        tabs: vec![],
+                        pane_metadata: vec![],
+                        active_workspace: None,
+                        active_tab: None,
+                        active_pane: None,
+                        focus: Default::default(),
+                        layouts,
+                        panes: vec![],
+                    };
+                    let candidate =
+                        crate::desktop_acme::view::viewport(&dummy_frame, area, cell, snap);
+                    if let Some(next) = next_viewport(Some(current), candidate, false) {
+                        current = next;
+                        requested.push(current);
+                    } else {
+                        break;
+                    }
+                }
+                let fixed = *requested.last().unwrap();
+                // Drive 8 more steps to assert it stays firmly at the fixed point
+                for _ in 0..8 {
+                    let mut out = Vec::new();
+                    tree.layout(
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            w: fixed.0,
+                            h: fixed.1,
+                        },
+                        &mut out,
+                    );
+                    let layouts: Vec<_> = out
+                        .into_iter()
+                        .map(|(id, r)| crate::desktop_protocol::PaneRect {
+                            pane_id: id as u64,
+                            tab_id: 1,
+                            row: r.y,
+                            col: r.x,
+                            rows: r.h,
+                            cols: r.w,
+                        })
+                        .collect();
+                    let dummy_frame = crate::desktop_protocol::GridFrame {
+                        daemon_epoch: "test".into(),
+                        view_revision: 1,
+                        viewport: crate::desktop_protocol::Viewport {
+                            cols: fixed.0,
+                            rows: fixed.1,
+                        },
+                        workspaces: vec![],
+                        tabs: vec![],
+                        pane_metadata: vec![],
+                        active_workspace: None,
+                        active_tab: None,
+                        active_pane: None,
+                        focus: Default::default(),
+                        layouts,
+                        panes: vec![],
+                    };
+                    let candidate =
+                        crate::desktop_acme::view::viewport(&dummy_frame, area, cell, snap);
+                    assert_eq!(
+                        next_viewport(Some(fixed), candidate, false),
+                        None,
+                        "must stay at fixed point for snap={snap}, start={start:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -141,6 +141,7 @@ impl Host {
         if let Some(path) = &path {
             let saved = Prefs::load(path);
             self.sidebar_open = saved.sidebar_open;
+            self.app.snap = saved.snap;
             if let Some(zh) = saved.zh {
                 self.zh_chosen = true;
                 self.app.zh = zh;
@@ -163,6 +164,7 @@ impl Host {
         };
         let current = Prefs {
             sidebar_open: self.sidebar_open,
+            snap: self.app.snap,
             zh: self.zh_chosen.then_some(self.app.zh),
             font_size: self.painter.mono_size,
             collapsed_groups: self
@@ -191,6 +193,9 @@ impl Host {
     }
 
     fn clear_preedit(&mut self) {
+        if !self.preedit.is_empty() {
+            self.app.composition(false);
+        }
         self.preedit.clear();
         if let Dialog::Rename(field) = &mut self.dialog {
             field.preedit.clear();
@@ -225,6 +230,7 @@ impl Host {
         ChromeModel {
             zh: self.app.zh,
             sidebar_open: self.sidebar_open,
+            snap: self.app.snap,
             connection: view::connection_name(s.connection),
             autofocus: if s.autofocus.is_empty() {
                 "off".into()
@@ -304,7 +310,8 @@ impl Host {
         // A stopped phase reads "on": idle and unfocused carets are steady, not dimmed.
         let on = self.app.blink.on();
         let mut panes: Vec<PaneView> = self.app.state.frame.as_deref().map_or_else(Vec::new, |f| {
-            view::panes(f, cell, on, self.app.selection.as_ref())
+            let snap = self.app.snap.then_some((layout.panes[2], layout.panes[3]));
+            view::panes(f, cell, on, self.app.selection.as_ref(), snap)
         });
         if let Some(drag) = self.header_drag() {
             for pane in &mut panes {
@@ -396,6 +403,12 @@ impl Host {
             UiAction::SubmitRename => self.submit_rename(),
             UiAction::SwitchTab(tab_id) => self.switch_tab(tab_id),
             UiAction::Layout(name) => self.app.send(GuiAction::Layout { name: name.into() }),
+            UiAction::ToggleSnap => {
+                self.app.snap = !self.app.snap;
+                // Snapped frames share consistent edges, which can need a different grid.
+                self.app.refit_if_needed();
+                self.save_prefs();
+            }
             UiAction::FocusAgent { tab_id, pane_id } => {
                 self.app.send(GuiAction::SwitchTab { tab_id });
                 self.app.send(GuiAction::FocusPane { pane_id });
@@ -720,6 +733,14 @@ impl Host {
         {
             return true;
         }
+        if self.press.is_none()
+            && !self.modal()
+            && let Some(UiAction::PaneBody(pane_id)) =
+                canvas::hit_at(&self.hits, point).map(|h| h.action.clone())
+            && let Some((row, col)) = self.cell_at(pane_id, point)
+        {
+            self.app.pointer_hover(pane_id, row, col);
+        }
         before != self.hovered()
     }
 
@@ -822,8 +843,11 @@ impl Host {
             }
             return;
         }
-        if let Some(text) = text.filter(|t| !t.is_empty()) {
-            self.app.text(text);
+        // winit can drop `text` when another key message is queued ahead of WM_CHAR;
+        // `character` still names the key, so the typed character is not lost.
+        let space = (key == PlatformKey::Space && self.preedit.is_empty()).then_some(" ");
+        if let Some(text) = super::input::fallback_text(text, character.or(space), shift) {
+            self.app.text(&text);
         }
     }
 
@@ -1053,7 +1077,15 @@ impl Application for Host {
             PlatformEvent::ImePreedit { text, .. } => {
                 match &mut self.dialog {
                     Dialog::Rename(field) => field.preedit = text,
-                    _ => self.preedit = text,
+                    _ => {
+                        // Tell the daemon while a composition is open, so AutoFocus does
+                        // not move the pane away mid-word.
+                        let composing = !text.is_empty();
+                        if composing == self.preedit.is_empty() && self.dialog == Dialog::None {
+                            self.app.composition(composing);
+                        }
+                        self.preedit = text;
+                    }
                 }
                 true
             }
@@ -1064,6 +1096,9 @@ impl Application for Host {
                         insert(field, &text);
                     }
                     Dialog::None => {
+                        if !self.preedit.is_empty() {
+                            self.app.composition(false);
+                        }
                         self.preedit.clear();
                         self.app.text(&text);
                     }

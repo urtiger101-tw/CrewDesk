@@ -461,6 +461,57 @@ fn terminal_title_callbacks_sanitize_and_bound_untrusted_display_text() {
 }
 
 #[test]
+fn osc52_writes_are_captured_for_the_clipboard_and_reads_are_ignored() {
+    let mut parser =
+        super::PaneParser::new_with_callbacks(4, 80, 0, super::PaneCallbacks::default());
+    let encoded = crate::copy::base64("選取 text\n".as_bytes());
+    // Split across reads, as a pane reader may deliver it.
+    let seq = format!("before\x1b]52;c;{encoded}\x07after");
+    let (head, tail) = seq.split_at(12);
+    parser.process(head.as_bytes());
+    assert_eq!(parser.callbacks().clipboard, None);
+    parser.process(tail.as_bytes());
+    assert_eq!(
+        parser.callbacks_mut().clipboard.take().as_deref(),
+        Some("選取 text\n")
+    );
+    assert_eq!(parser.screen().contents(), "beforeafter");
+    // A read request never produces clipboard text.
+    parser.process(b"\x1b]52;c;?\x07");
+    assert_eq!(parser.callbacks().clipboard, None);
+    // An oversized payload is dropped.
+    let huge = "A".repeat(super::model::OSC52_MAX_ENCODED + 4);
+    parser.process(format!("\x1b]52;c;{huge}\x07").as_bytes());
+    assert_eq!(parser.callbacks().clipboard, None);
+}
+
+#[test]
+fn app_clipboard_never_reaches_terminal_clients_or_background_panes() {
+    let mut st = super::test_state();
+    let mut shown = super::test_session("shown", 80, 24, 1);
+    // A second, inactive window holds pane 2.
+    shown.windows.push(super::Window {
+        id: 2,
+        name: "w2".into(),
+        manual_name: true,
+        layout: crate::layout::Node::Leaf(2),
+        active: 2,
+        zoomed: false,
+        layout_preset: None,
+    });
+    st.sessions.push(shown);
+    st.clients.insert(1, super::test_client("shown"));
+
+    // No desktop client is subscribed, and terminal clients are never written from
+    // here (that would be I/O under the server lock), so nobody receives it.
+    assert_eq!(st.app_clipboard(1, "active pane".into()), 0);
+    assert_eq!(st.app_clipboard(2, "inactive window".into()), 0);
+    assert_eq!(st.app_clipboard(99, "unknown pane".into()), 0);
+    st.cfg.osc52 = false;
+    assert_eq!(st.app_clipboard(1, "osc52 is off".into()), 0);
+}
+
+#[test]
 fn agent_session_vars_are_not_inherited_by_panes() {
     for name in [
         "CLAUDECODE",
