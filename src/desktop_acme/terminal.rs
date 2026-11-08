@@ -1,7 +1,7 @@
 //! Pane frames and terminal grids. See docs/team/acme-shell/TASK-terminal.md.
 //! Paints one pane (glow, glass frame, metal header, terminal body with its cell runs,
 //! selection, caret and IME preedit) and maps window pixels back to grid cells.
-use super::canvas::{Canvas, MONO_SIZE, SMALL_SIZE, UI_SIZE, UiAction};
+use super::canvas::{Canvas, SMALL_SIZE, UI_SIZE, UiAction};
 use super::caret::Caret;
 use super::geometry::{PAD_X, PAD_Y};
 use super::grid::Run;
@@ -277,7 +277,7 @@ fn draw_run(canvas: &mut Canvas<'_>, grid: [f32; 4], run: &Run, cell: (f32, f32)
     }
     let spec = TextSpec {
         face: if run.symbol { Face::Symbol } else { Face::Mono },
-        size: MONO_SIZE,
+        size: canvas.painter.mono_size,
         bold: run.bold,
         italic: run.italic,
     };
@@ -328,7 +328,7 @@ fn draw_preedit(
     cell: (f32, f32),
     text: &str,
 ) {
-    let spec = TextSpec::mono(MONO_SIZE);
+    let spec = TextSpec::mono(canvas.painter.mono_size);
     let (x, y) = cell_origin(grid, cell, view.caret_cell.row, view.caret_cell.col);
     let metrics = canvas.painter.measure(text, spec);
     let ink = canvas.color(canvas.theme.colors.foreground);

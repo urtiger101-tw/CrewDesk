@@ -3,17 +3,18 @@
 //! this module never starts an agent, creates a pane, or persists display data.
 use crewdesk_sessions::{
     self as core, Agent, Budget, Cancel, Clock, Completeness, Diagnostic, Entry, Profile,
+    SessionKey,
     discovery::{self, DiscoveryCursor},
 };
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const MAX_ROOTS: usize = 16;
@@ -24,7 +25,19 @@ const MAX_FILES: usize = 256;
 const LINE_LIMIT: usize = 64 * 1024;
 const TICK_MS: u64 = 250;
 pub const BURST_MS: u64 = 500;
-pub const POLL_MS: u64 = 10_000;
+/// Background re-walk of the conversation stores. The list is history, so a minute of
+/// latency is fine (the refresh button walks at once); a walk of a large store costs
+/// most of a CPU-second.
+pub const POLL_MS: u64 = 60_000;
+/// Walk steps per tick. Reused sources and discovery pages spend steps, not parse budget.
+const MAX_STEPS: usize = MAX_FILES * 32;
+/// Hard bound on cached source results; complete generations also prune it.
+const MAX_CACHED_FILES: usize = MAX_ROOTS * MAX_FILES;
+#[cfg(test)]
+thread_local! {
+    /// Test seam: counts parser invocations on the calling thread.
+    static PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Fixed categories only: never format parser errors, paths, IDs or raw titles.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -290,9 +303,10 @@ pub struct SessionService {
     resolver: Box<dyn NativeResolver>,
     scans: Vec<SourceScan>,
     entries: Vec<Entry>,
-    seen: HashMap<String, u64>,
-    availability: HashMap<String, Option<SafeReason>>,
-    entry_source: HashMap<String, usize>,
+    seen: HashMap<SessionKey, u64>,
+    availability: HashMap<SessionKey, Option<SafeReason>>,
+    owners: HashMap<SessionKey, Owner>,
+    files: HashMap<(usize, PathBuf), CachedFile>,
     generation: u64,
     next_source: usize,
     last_tick: Option<u64>,
@@ -315,7 +329,8 @@ impl SessionService {
             entries: Vec::new(),
             seen: HashMap::new(),
             availability: HashMap::new(),
-            entry_source: HashMap::new(),
+            owners: HashMap::new(),
+            files: HashMap::new(),
             generation: 0,
             next_source: 0,
             last_tick: None,
@@ -342,7 +357,7 @@ impl SessionService {
             .map(|entry| {
                 let id = opaque_key(entry);
                 SessionRow {
-                    stale: self.seen.get(&id) != Some(&self.generation),
+                    stale: self.seen.get(&entry.key) != Some(&self.generation),
                     id,
                     generic_title: privacy || entry.title == core::GENERIC_TITLE,
                     title: if privacy {
@@ -373,11 +388,7 @@ impl SessionService {
                         ActivitySource::RecordTimestamp
                     },
                     message_count: entry.message_count,
-                    resume_unavailable: self
-                        .availability
-                        .get(&opaque_key(entry))
-                        .copied()
-                        .flatten(),
+                    resume_unavailable: self.availability.get(&entry.key).copied().flatten(),
                 }
             })
             .collect();
@@ -405,6 +416,8 @@ impl SessionService {
     }
     /// Serialized mutable access coalesces refresh triggers. Each source gets at
     /// most 64 discovery records before rotation; candidate parsing also rotates.
+    /// A source whose `(len, modified)` is unchanged is re-applied from cache and
+    /// spends no parse budget.
     /// The deadline is cooperative, not a claim about arbitrary OS I/O latency.
     pub fn refresh(
         &mut self,
@@ -477,8 +490,10 @@ impl SessionService {
                 clock,
                 cancel,
             };
-            for _ in 0..MAX_FILES {
-                if self.scans.is_empty() || self.scans.iter().all(|s| s.done) {
+            let mut parses = 0;
+            for _ in 0..MAX_STEPS {
+                if parses >= MAX_FILES || self.scans.is_empty() || self.scans.iter().all(|s| s.done)
+                {
                     break;
                 }
                 if let Err(reason) = budget.check() {
@@ -527,105 +542,10 @@ impl SessionService {
                         self.scans[index].cursor = None;
                     }
                 }
-                if let Some(path) = self.scans[index].pending.pop_front() {
-                    let root = &self.config.roots[index];
-                    // Table profiles are distinct stores even inside one DB;
-                    // never merge session/session_v2 solely on a shared ID.
-                    let mut store = root.path.as_os_str().as_encoded_bytes().to_vec();
-                    store.push(0);
-                    store.extend_from_slice(profile_label(root.profile).as_bytes());
-                    let mut entries = Vec::new();
-                    let mut errors = Vec::new();
-                    let file_root = if root.path.is_file() {
-                        root.path.parent().unwrap_or(&root.path)
-                    } else {
-                        &root.path
-                    };
-                    if root.agent == Agent::OpenCode {
-                        if root.profile == Profile::OpenCodeLegacy
-                            || path.extension().is_some_and(|x| x == "json")
-                        {
-                            errors.push(Diagnostic::Unsupported);
-                        } else if root.path == path || path.extension().is_some_and(|x| x == "db") {
-                            let started = Instant::now();
-                            let remaining = Duration::from_millis(
-                                budget
-                                    .deadline_ms
-                                    .saturating_sub(clock.now_ms())
-                                    .min(TICK_MS),
-                            );
-                            let parsed = core::sqlite::read_database(
-                                file_root,
-                                &path,
-                                root.profile,
-                                &store,
-                                &mut budget,
-                                false,
-                                MAX_ROWS,
-                                Arc::new(move || started.elapsed() >= remaining),
-                            );
-                            entries = parsed.entries;
-                            errors = parsed.diagnostics;
-                        }
-                    } else if let Some(id) = filename_id(root.agent, &path) {
-                        let parsed = core::index_jsonl(
-                            file_root,
-                            &path,
-                            root.agent,
-                            &id,
-                            &store,
-                            &mut budget,
-                            false,
-                        );
-                        entries.extend(parsed.entry);
-                        errors = parsed.diagnostics;
-                    } else if path.extension().is_some_and(|x| x == "jsonl") {
-                        errors.push(Diagnostic::Unsupported);
-                    }
-                    for reason in errors {
-                        self.scans[index].partial = true;
-                        self.scans[index].reason = Some(reason.into());
-                        self.record(reason.into());
-                    }
-                    for entry in entries {
-                        let id = opaque_key(&entry);
-                        if let Some(old) = self.entries.iter().position(|e| e.key == entry.key) {
-                            self.entries.remove(old);
-                        }
-                        let cwd_ok = entry
-                            .cwd
-                            .as_ref()
-                            .is_some_and(|p| discovery::approved_local(p) && p.is_dir());
-                        self.availability
-                            .insert(id.clone(), (!cwd_ok).then_some(SafeReason::MissingCwd));
-                        self.entry_source.insert(id.clone(), index);
-                        self.seen.insert(id, self.generation);
-                        self.entries.push(entry);
-                    }
-                    core::sort_entries(&mut self.entries);
-                    // Keep the new generation's top rows separately from stale
-                    // display rows: a deleted recent row must not evict an older
-                    // valid candidate before final removal can run.
-                    let mut current = 0;
-                    let mut stale = 0;
-                    self.entries.retain(|entry| {
-                        let count = if self.seen.get(&opaque_key(entry)) == Some(&self.generation) {
-                            &mut current
-                        } else {
-                            &mut stale
-                        };
-                        *count += 1;
-                        *count <= MAX_ROWS
-                    });
-                    if current > MAX_ROWS {
-                        self.record(SafeReason::Budget);
-                    }
-                    self.seen
-                        .retain(|key, _| self.entries.iter().any(|e| opaque_key(e) == *key));
-                    self.availability
-                        .retain(|key, _| self.seen.contains_key(key));
-                    self.entry_source
-                        .retain(|key, _| self.seen.contains_key(key));
+                if let Some(path) = self.scans[index].pending.pop_front()
+                    && self.visit(index, path, &mut budget, clock)
+                {
+                    parses += 1;
                 }
                 self.scans[index].done =
                     self.scans[index].cursor.is_none() && self.scans[index].pending.is_empty();
@@ -634,19 +554,16 @@ impl SessionService {
                 // Only a complete walk may remove unseen entries. A partial walk
                 // retains them with stale=true, and activation rechecks the source.
                 self.entries.retain(|e| {
-                    let id = opaque_key(e);
-                    self.seen.get(&id) == Some(&self.generation)
+                    self.seen.get(&e.key) == Some(&self.generation)
                         || self
-                            .entry_source
-                            .get(&id)
-                            .is_none_or(|i| self.scans[*i].partial)
+                            .owners
+                            .get(&e.key)
+                            .is_none_or(|o| self.scans[o.source].partial)
                 });
-                self.seen
-                    .retain(|key, _| self.entries.iter().any(|e| opaque_key(e) == *key));
-                self.availability
-                    .retain(|key, _| self.seen.contains_key(key));
-                self.entry_source
-                    .retain(|key, _| self.seen.contains_key(key));
+                self.prune();
+                // Cache only paths that the last complete generation still reached.
+                self.files
+                    .retain(|_, cached| cached.visited == self.generation);
                 self.scanning = false;
                 self.last_completed = Some(now);
             }
@@ -705,6 +622,154 @@ impl SessionService {
             args: spec.args,
             cwd: spec.cwd,
         })
+    }
+}
+
+impl SessionService {
+    /// Records one source-level diagnostic exactly as a fresh parse does.
+    fn report(&mut self, index: usize, reason: Diagnostic) {
+        self.scans[index].partial = true;
+        self.scans[index].reason = Some(reason.into());
+        self.record(reason.into());
+    }
+
+    /// Visits one discovered source. Returns true only when the parser actually ran.
+    fn visit(
+        &mut self,
+        index: usize,
+        path: PathBuf,
+        budget: &mut Budget<'_>,
+        clock: &dyn Clock,
+    ) -> bool {
+        let key = (index, path);
+        let identity = std::fs::metadata(&key.1)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
+        if let Some(identity) = identity
+            && self.reuse(&key, identity)
+        {
+            return false;
+        }
+        self.files.remove(&key);
+        // A budget cut is a property of the file only when this visit started with a
+        // whole tick budget and ended before the deadline; otherwise it depends on
+        // what earlier sources in the same tick consumed.
+        let full_tick = budget.bytes_left >= MAX_BYTES;
+        let parsed = parse_source(&self.config.roots[index], &key.1, budget, clock);
+        let full_tick = full_tick && clock.now_ms() < budget.deadline_ms;
+        for reason in &parsed.errors {
+            self.report(index, *reason);
+        }
+        let keys: Vec<SessionKey> = parsed.entries.iter().map(|e| e.key).collect();
+        self.apply_entries(index, &key.1, parsed.entries);
+        if let Some((len, modified)) = identity
+            && parsed.reusable
+            && cacheable(&parsed.errors, len, full_tick)
+            && self.files.len() < MAX_CACHED_FILES
+        {
+            let cached = CachedFile {
+                len,
+                modified,
+                keys,
+                diagnostics: parsed.errors,
+                visited: self.generation,
+            };
+            self.files.insert(key, cached);
+        }
+        true
+    }
+
+    /// Re-applies an unchanged source's cached result through the same bookkeeping
+    /// as a fresh parse. Returns false when the caller must parse the source.
+    fn reuse(&mut self, key: &(usize, PathBuf), identity: (u64, SystemTime)) -> bool {
+        let Some(cached) = self.files.get(key) else {
+            return false;
+        };
+        if (cached.len, cached.modified) != identity || !self.owns_all(key, &cached.keys) {
+            return false;
+        }
+        let keys = cached.keys.clone();
+        let diagnostics = cached.diagnostics.clone();
+        for reason in diagnostics {
+            self.report(key.0, reason);
+        }
+        for id in &keys {
+            if let Some(entry) = self.entries.iter().find(|e| e.key == *id) {
+                self.availability.insert(*id, availability_for(entry));
+            }
+            self.seen.insert(*id, self.generation);
+        }
+        self.settle();
+        if let Some(cached) = self.files.get_mut(key) {
+            cached.visited = self.generation;
+        }
+        true
+    }
+
+    /// A cached source is reusable only while each row it produced is still owned by it.
+    fn owns_all(&self, key: &(usize, PathBuf), keys: &[SessionKey]) -> bool {
+        keys.iter().all(|id| {
+            self.owners
+                .get(id)
+                .is_some_and(|owner| owner.source == key.0 && owner.path == key.1)
+                && self.entries.iter().any(|e| e.key == *id)
+        })
+    }
+
+    /// Applies a freshly parsed source: a same-key row is replaced, then rows are re-sorted.
+    fn apply_entries(&mut self, index: usize, path: &Path, entries: Vec<Entry>) {
+        for entry in entries {
+            let key = entry.key;
+            if let Some(old) = self.entries.iter().position(|e| e.key == key) {
+                self.entries.remove(old);
+            }
+            self.availability.insert(key, availability_for(&entry));
+            self.owners.insert(
+                key,
+                Owner {
+                    source: index,
+                    path: path.to_owned(),
+                },
+            );
+            self.seen.insert(key, self.generation);
+            self.entries.push(entry);
+        }
+        core::sort_entries(&mut self.entries);
+        self.settle();
+    }
+
+    /// Keeps at most MAX_ROWS current and MAX_ROWS stale rows in sorted order.
+    /// Rows are sorted whenever they change, so a trim needs no re-sort.
+    fn settle(&mut self) {
+        if self.entries.len() <= MAX_ROWS {
+            return;
+        }
+        // Keep the new generation's top rows separately from stale display rows:
+        // a deleted recent row must not evict an older valid candidate before final
+        // removal can run.
+        let mut current = 0;
+        let mut stale = 0;
+        self.entries.retain(|entry| {
+            let count = if self.seen.get(&entry.key) == Some(&self.generation) {
+                &mut current
+            } else {
+                &mut stale
+            };
+            *count += 1;
+            *count <= MAX_ROWS
+        });
+        if current > MAX_ROWS {
+            self.record(SafeReason::Budget);
+        }
+        self.prune();
+    }
+
+    /// Side tables never outlive their entries.
+    fn prune(&mut self) {
+        let live: HashSet<SessionKey> = self.entries.iter().map(|e| e.key).collect();
+        self.seen.retain(|key, _| live.contains(key));
+        self.availability.retain(|key, _| live.contains(key));
+        self.owners.retain(|key, _| live.contains(key));
     }
 }
 
@@ -902,6 +967,156 @@ fn filename_id(agent: Agent, path: &Path) -> Option<String> {
     };
     core::valid_id(agent, id).then(|| id.to_owned())
 }
+
+/// Last parsed result of one source, reusable only for its exact `(len, modified)`.
+struct CachedFile {
+    len: u64,
+    modified: SystemTime,
+    keys: Vec<SessionKey>,
+    diagnostics: Vec<Diagnostic>,
+    /// Generation that last reached this path; complete generations prune older ones.
+    visited: u64,
+}
+
+/// The source whose most recent parse produced a row with this key.
+struct Owner {
+    source: usize,
+    path: PathBuf,
+}
+
+/// Output of one source visit, before it is applied to the service.
+struct Parsed {
+    entries: Vec<Entry>,
+    errors: Vec<Diagnostic>,
+    /// False for SQLite sources, which are never cached.
+    reusable: bool,
+}
+
+/// A cached result may persist only when a fresh parse of the same bytes must agree.
+/// Transient failures never persist. A budget cut persists only for a source larger
+/// than one whole tick budget, parsed with a whole budget: its bounded prefix is then
+/// the designed partial result rather than a function of the tick's leftovers.
+fn cacheable(diagnostics: &[Diagnostic], len: u64, full_tick: bool) -> bool {
+    diagnostics.iter().all(|reason| match reason {
+        Diagnostic::Malformed
+        | Diagnostic::Oversized
+        | Diagnostic::Unsupported
+        | Diagnostic::IdMismatch
+        | Diagnostic::Denied
+        | Diagnostic::MissingCwd => true,
+        Diagnostic::Budget => full_tick && len > MAX_BYTES as u64,
+        Diagnostic::Cancelled | Diagnostic::Stale | Diagnostic::Io => false,
+    })
+}
+
+/// A row whose project directory is missing or unapproved cannot be resumed.
+fn availability_for(entry: &Entry) -> Option<SafeReason> {
+    let cwd_ok = entry
+        .cwd
+        .as_ref()
+        .is_some_and(|p| discovery::approved_local(p) && p.is_dir());
+    (!cwd_ok).then_some(SafeReason::MissingCwd)
+}
+
+fn file_root(root: &SessionRoot) -> &Path {
+    if root.path.is_file() {
+        root.path.parent().unwrap_or(&root.path)
+    } else {
+        &root.path
+    }
+}
+
+fn store_key(root: &SessionRoot) -> Vec<u8> {
+    // Table profiles are distinct stores even inside one DB;
+    // never merge session/session_v2 solely on a shared ID.
+    let mut store = root.path.as_os_str().as_encoded_bytes().to_vec();
+    store.push(0);
+    store.extend_from_slice(profile_label(root.profile).as_bytes());
+    store
+}
+
+fn parse_source(
+    root: &SessionRoot,
+    path: &Path,
+    budget: &mut Budget<'_>,
+    clock: &dyn Clock,
+) -> Parsed {
+    if root.agent == Agent::OpenCode {
+        return parse_opencode(root, path, budget, clock);
+    }
+    let Some(id) = filename_id(root.agent, path) else {
+        let unsupported = path.extension().is_some_and(|x| x == "jsonl");
+        let errors = if unsupported {
+            vec![Diagnostic::Unsupported]
+        } else {
+            Vec::new()
+        };
+        return Parsed {
+            entries: Vec::new(),
+            errors,
+            reusable: true,
+        };
+    };
+    note_parse();
+    let parsed = core::index_jsonl(
+        file_root(root),
+        path,
+        root.agent,
+        &id,
+        &store_key(root),
+        budget,
+        false,
+    );
+    Parsed {
+        entries: parsed.entry.into_iter().collect(),
+        errors: parsed.diagnostics,
+        reusable: true,
+    }
+}
+
+fn parse_opencode(
+    root: &SessionRoot,
+    path: &Path,
+    budget: &mut Budget<'_>,
+    clock: &dyn Clock,
+) -> Parsed {
+    let mut parsed = Parsed {
+        entries: Vec::new(),
+        errors: Vec::new(),
+        reusable: false,
+    };
+    if root.profile == Profile::OpenCodeLegacy || path.extension().is_some_and(|x| x == "json") {
+        parsed.errors.push(Diagnostic::Unsupported);
+    } else if root.path == path || path.extension().is_some_and(|x| x == "db") {
+        let started = Instant::now();
+        let remaining = Duration::from_millis(
+            budget
+                .deadline_ms
+                .saturating_sub(clock.now_ms())
+                .min(TICK_MS),
+        );
+        let db = core::sqlite::read_database(
+            file_root(root),
+            path,
+            root.profile,
+            &store_key(root),
+            budget,
+            false,
+            MAX_ROWS,
+            Arc::new(move || started.elapsed() >= remaining),
+        );
+        parsed.entries = db.entries;
+        parsed.errors = db.diagnostics;
+    }
+    parsed
+}
+
+#[cfg(test)]
+fn note_parse() {
+    PARSE_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+#[cfg(not(test))]
+fn note_parse() {}
 
 /// Deliberately no Debug/Serialize: OS argv/cwd contain private identifiers.
 pub struct NativeResumePlan {
@@ -1327,6 +1542,7 @@ mod tests {
         cell::Cell,
         fs,
         sync::atomic::{AtomicU64, Ordering},
+        time::UNIX_EPOCH,
     };
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1979,6 +2195,223 @@ mod tests {
                 .rows
                 .iter()
                 .all(|r| r.generic_title && r.title == core::GENERIC_TITLE)
+        );
+    }
+    fn parses() -> usize {
+        PARSE_CALLS.with(Cell::get)
+    }
+    fn synthetic_id(i: u32) -> String {
+        format!("00000000-0000-4000-8000-{i:012}")
+    }
+    fn set_mtime(path: &Path, secs: u64) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn unchanged_sources_are_reused_without_reparsing() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        for i in 0..40 {
+            jsonl(
+                Agent::Claude,
+                &store,
+                &cwd,
+                &synthetic_id(i),
+                "Synthetic topic",
+            );
+        }
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store)], &f);
+        let first = finish(&mut service, &clock);
+        assert_eq!(first.rows.len(), 40);
+        let parsed_once = parses();
+        assert_eq!(parsed_once, 40);
+
+        clock.0.set(POLL_MS);
+        let again = service.refresh(
+            RefreshRequest {
+                force: true,
+                privacy: false,
+            },
+            &clock,
+            &clock,
+        );
+        assert!(!again.scanning, "an unchanged tree finishes in one tick");
+        assert_eq!(parses(), parsed_once);
+        assert_eq!(again.rows, first.rows);
+        assert_eq!(again.diagnostics, first.diagnostics);
+        assert!(again.changed_ids.is_empty() && again.removed_ids.is_empty());
+    }
+
+    #[test]
+    fn modified_source_is_reparsed_when_only_its_mtime_changes() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        let id = "00000000-0000-4000-8000-000000000001";
+        let source = jsonl(Agent::Claude, &store, &cwd, id, "Synthetic topic");
+        set_mtime(&source, 1_000);
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store.clone())], &f);
+        let first = finish(&mut service, &clock);
+        assert_eq!(first.rows[0].title, "Synthetic topic");
+        let parsed_once = parses();
+
+        let first_len = fs::metadata(&source).unwrap().len();
+        jsonl(Agent::Claude, &store, &cwd, id, "Synthetic topiX");
+        assert_eq!(fs::metadata(&source).unwrap().len(), first_len);
+        set_mtime(&source, 2_000);
+        clock.0.set(POLL_MS);
+        let second = finish(&mut service, &clock);
+        assert_eq!(parses(), parsed_once + 1);
+        assert_eq!(second.rows[0].title, "Synthetic topiX");
+        assert!(second.changed_ids.len() == 1);
+    }
+
+    #[test]
+    fn modified_source_with_new_length_is_reparsed_and_row_updates() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        let id = "00000000-0000-4000-8000-000000000001";
+        jsonl(Agent::Claude, &store, &cwd, id, "Synthetic topic");
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store.clone())], &f);
+        let first = finish(&mut service, &clock);
+        let parsed_once = parses();
+        jsonl(
+            Agent::Claude,
+            &store,
+            &cwd,
+            id,
+            "A much longer replacement topic",
+        );
+        clock.0.set(POLL_MS);
+        let second = finish(&mut service, &clock);
+        assert_eq!(parses(), parsed_once + 1);
+        assert_eq!(second.rows.len(), 1);
+        assert_eq!(second.rows[0].id, first.rows[0].id);
+        assert_eq!(second.rows[0].title, "A much longer replacement topic");
+    }
+
+    #[test]
+    fn deleted_source_disappears_and_its_cache_entry_is_dropped() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        let source = jsonl(
+            Agent::Claude,
+            &store,
+            &cwd,
+            "00000000-0000-4000-8000-000000000001",
+            "Synthetic topic",
+        );
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store)], &f);
+        assert_eq!(finish(&mut service, &clock).rows.len(), 1);
+        assert_eq!(service.files.len(), 1);
+        fs::remove_file(source).unwrap();
+        clock.0.set(POLL_MS);
+        let gone = finish(&mut service, &clock);
+        assert!(gone.rows.is_empty());
+        assert_eq!(gone.removed_ids.len(), 1);
+        assert!(service.files.is_empty());
+        assert!(service.seen.is_empty() && service.owners.is_empty());
+    }
+
+    #[test]
+    fn reused_diagnostics_match_a_fresh_parse() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        fs::write(
+            store.join("00000000-0000-4000-8000-0000000000aa.jsonl"),
+            b"{not json\n",
+        )
+        .unwrap();
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store)], &f);
+        let first = finish(&mut service, &clock);
+        assert!(!first.diagnostics.is_empty());
+        let parsed_once = parses();
+        clock.0.set(POLL_MS);
+        let second = finish(&mut service, &clock);
+        assert_eq!(second.diagnostics, first.diagnostics);
+        assert_eq!(parses(), parsed_once);
+        assert!(second.partial);
+    }
+
+    #[test]
+    fn source_larger_than_one_tick_is_cached_as_its_bounded_partial() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        let id = "00000000-0000-4000-8000-000000000001";
+        let source = jsonl(Agent::Claude, &store, &cwd, id, "Synthetic topic");
+        let filler = serde_json::json!({
+            "type": "assistant", "sessionId": id,
+            "message": {"role": "assistant", "content": "x".repeat(900)},
+        });
+        let line = format!("{filler}\n");
+        let mut bytes = fs::read(&source).unwrap();
+        while bytes.len() <= MAX_BYTES + 4096 {
+            bytes.extend_from_slice(line.as_bytes());
+        }
+        fs::write(&source, bytes).unwrap();
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store)], &f);
+        let first = finish(&mut service, &clock);
+        assert!(first.partial);
+        let parsed_once = parses();
+        clock.0.set(POLL_MS);
+        let second = finish(&mut service, &clock);
+        assert_eq!(parses(), parsed_once);
+        assert_eq!(second.rows, first.rows);
+    }
+
+    fn oversized_source(store: &Path, cwd: &Path, id: &str) {
+        let source = jsonl(Agent::Claude, store, cwd, id, "Synthetic topic");
+        let filler = serde_json::json!({
+            "type": "assistant", "sessionId": id,
+            "message": {"role": "assistant", "content": "x".repeat(900)},
+        });
+        let line = format!(
+            "{filler}
+"
+        );
+        let mut bytes = fs::read(&source).unwrap();
+        while bytes.len() <= MAX_BYTES + 4096 {
+            bytes.extend_from_slice(line.as_bytes());
+        }
+        fs::write(&source, bytes).unwrap();
+    }
+
+    #[test]
+    fn oversized_sources_converge_to_cached_partials() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        for i in 1..=2 {
+            oversized_source(&store, &cwd, &synthetic_id(i));
+        }
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store)], &f);
+        let first = finish(&mut service, &clock);
+        assert!(first.partial);
+        let mut counts = Vec::new();
+        for _ in 0..3 {
+            clock.0.set(clock.0.get() + POLL_MS);
+            finish(&mut service, &clock);
+            counts.push(parses());
+        }
+        // Each oversized source is parsed at most twice in total: once when it is
+        // visited, and once more if its first visit did not start with a whole budget.
+        assert!(parses() <= 4, "parses={}", parses());
+        assert_eq!(
+            counts[1], counts[2],
+            "the last generations must reuse everything"
         );
     }
 }

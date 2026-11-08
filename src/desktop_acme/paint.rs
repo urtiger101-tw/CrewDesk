@@ -120,11 +120,14 @@ pub struct Painter {
     shapes: HashMap<ShapeKey, TextLayout>,
     /// Device scale of the frame being painted.
     pub scale: f32,
+    /// Terminal (monospace) font size in logical points; the user zooms it.
+    pub mono_size: f32,
 }
 
 impl Painter {
     pub fn new(families: Fonts) -> Self {
         Self {
+            mono_size: super::canvas::MONO_SIZE,
             fonts: FontSystem::new(),
             atlas: GlyphAtlas::new(ATLAS_EDGE, ATLAS_EDGE),
             families,

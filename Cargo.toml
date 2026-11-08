@@ -50,10 +50,10 @@ crewdesk-sessions = { path = "crates/crewdesk-sessions" }
 
 # Desktop shell: AcmeUI-Native (wgpu with a CPU fallback; system fonts only).
 # Sibling checkout during development; pin a git rev before CI.
-acme-core = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9", optional = true }
-acme-text = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9", optional = true }
-acme-theme = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9", optional = true }
-acme-platform = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9", optional = true }
+acme-core = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "99e8b160da10d7e69f247c438a3ca0cd4cee0ee5", optional = true }
+acme-text = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "99e8b160da10d7e69f247c438a3ca0cd4cee0ee5", optional = true }
+acme-theme = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "99e8b160da10d7e69f247c438a3ca0cd4cee0ee5", optional = true }
+acme-platform = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "99e8b160da10d7e69f247c438a3ca0cd4cee0ee5", optional = true }
 
 
 [target.'cfg(unix)'.dependencies]
