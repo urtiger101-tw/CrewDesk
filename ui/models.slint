@@ -14,6 +14,13 @@ export struct RunVm {
     symbol: bool,
 }
 
+// One highlighted stretch of a text selection, in cells.
+export struct SelVm {
+    row: int,
+    col: int,
+    cols: int,
+}
+
 export struct PaneVm {
     pane-id: int,
     // Cell geometry inside the viewport.
@@ -36,6 +43,7 @@ export struct PaneVm {
     pw: length,
     ph: length,
     runs: [RunVm],
+    selection: [SelVm],
 }
 
 export struct TabVm {
@@ -100,13 +108,22 @@ export global AppState {
     // here, so the platform IME places its composition/candidate window at the caret.
     in-out property <length> ime-x: 0px;
     in-out property <length> ime-y: 0px;
+    // Clipboard requests from the host, served by TerminalInput's hidden fields:
+    // bumping copy-epoch puts copy-text on the clipboard; bumping paste-epoch pastes.
+    in property <string> copy-text;
+    in property <int> copy-epoch: 0;
+    in property <int> paste-epoch: 0;
 }
 
 export global AppLogic {
     // Terminal input
     callback key(/* text */ string, /* ctrl */ bool, /* alt */ bool, /* shift */ bool, /* repeat */ bool) -> bool;
     callback text-commit(string);
-    callback pointer(/* pane */ int, /* row */ int, /* col */ int, /* button */ string, /* kind */ string);
+    // A requested paste has run; an empty clipboard committed nothing.
+    callback paste-finished();
+    callback pointer(/* pane */ int, /* row */ int, /* col */ int, /* button */ string, /* kind */ string, /* shift */ bool);
+    // Pointer motion with a button down, for drag selection.
+    callback pointer-move(/* pane */ int, /* row */ int, /* col */ int);
     callback scroll(/* pane */ int, /* lines */ int);
     callback viewport-changed(/* cols */ int, /* rows */ int);
     // Measured size of one terminal cell, in logical pixels.

@@ -527,3 +527,106 @@ fn the_ime_field_follows_the_focused_caret() {
         );
     });
 }
+
+impl Harness {
+    fn chord(&mut self, modifier: slint::platform::Key, text: &str) {
+        let m: slint::SharedString = char::from(modifier).into();
+        self.window
+            .dispatch_event(WindowEvent::KeyPressed { text: m.clone() });
+        self.window
+            .dispatch_event(WindowEvent::KeyPressed { text: text.into() });
+        self.window
+            .dispatch_event(WindowEvent::KeyReleased { text: text.into() });
+        self.window
+            .dispatch_event(WindowEvent::KeyReleased { text: m });
+        self.settle();
+    }
+
+    fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
+        use slint::LogicalPosition;
+        let (from, to) = (
+            LogicalPosition::new(from.0, from.1),
+            LogicalPosition::new(to.0, to.1),
+        );
+        self.window
+            .dispatch_event(WindowEvent::PointerMoved { position: from });
+        self.settle();
+        self.window.dispatch_event(WindowEvent::PointerPressed {
+            position: from,
+            button: PointerEventButton::Left,
+        });
+        self.window
+            .dispatch_event(WindowEvent::PointerMoved { position: to });
+        self.window.dispatch_event(WindowEvent::PointerReleased {
+            position: to,
+            button: PointerEventButton::Left,
+        });
+        self.settle();
+    }
+
+    fn app(&self) -> std::rc::Rc<std::cell::RefCell<super::app::App>> {
+        super::APP.with(|slot| slot.borrow().clone()).expect("app")
+    }
+}
+
+/// Drag-select in a pane, copy with Ctrl+C, then paste multi-line clipboard text with
+/// Ctrl+V: the text reaches the PTY whole, line breaks included, as one bracketed paste.
+#[test]
+fn drag_copy_and_paste_round_trip_through_the_clipboard() {
+    test_support::on_ui_thread(|| {
+        let mut h = Harness::new(1280, 800);
+        h.app().borrow_mut().image_probe = || false;
+        h.take();
+
+        h.drag((330.0, 140.0), (1200.0, 300.0));
+        let selection = h.app().borrow().selection.expect("a drag selects text");
+        let frame = h.app().borrow().state.frame.clone().unwrap();
+        let pane = frame
+            .panes
+            .iter()
+            .find(|p| p.pane_id == selection.pane_id)
+            .unwrap();
+        let expected = selection.text(pane);
+        assert!(
+            !expected.trim().is_empty(),
+            "the sample frame has text there"
+        );
+        let painted = h.shell.ui.global::<AppState>().get_panes();
+        let highlighted = (0..slint::Model::row_count(&painted)).any(|i| {
+            slint::Model::row_data(&painted, i)
+                .is_some_and(|p| slint::Model::row_count(&p.selection) > 0)
+        });
+        assert!(highlighted, "the selection is painted");
+
+        test_support::CLIPBOARD.with(|c| c.borrow_mut().clear());
+        h.chord(slint::platform::Key::Control, "c");
+        h.advance();
+        assert_eq!(
+            test_support::CLIPBOARD.with(|c| c.borrow().clone()),
+            expected
+        );
+        let sent = h.take();
+        assert!(
+            sent.iter().all(|a| a.starts_with("focus:")),
+            "a copy must not send ^C to the PTY: {sent:?}"
+        );
+        assert!(h.app().borrow().selection.is_none());
+
+        test_support::CLIPBOARD.with(|c| *c.borrow_mut() = "hello\nworld".into());
+        h.chord(slint::platform::Key::Control, "v");
+        h.advance();
+        h.advance();
+        assert_eq!(h.take(), vec!["paste:hello\nworld".to_string()]);
+
+        // An empty clipboard pastes nothing, and the next keystroke is plain typing.
+        test_support::CLIPBOARD.with(|c| c.borrow_mut().clear());
+        h.chord(slint::platform::Key::Control, "v");
+        h.advance();
+        h.key("q");
+        assert_eq!(h.take(), vec!["text:q".to_string()]);
+
+        // Without a selection, Ctrl+C is still the interrupt.
+        h.chord(slint::platform::Key::Control, "c");
+        assert!(h.take().iter().any(|a| a.starts_with("key:Character('c')")));
+    });
+}

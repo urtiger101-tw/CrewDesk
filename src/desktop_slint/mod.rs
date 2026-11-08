@@ -11,6 +11,7 @@ mod grid;
 mod icons;
 mod input;
 mod palette;
+mod selection;
 #[cfg(test)]
 mod snapshot;
 #[cfg(test)]
@@ -80,6 +81,13 @@ fn sync_metrics(ui: &ui::MainWindow, app: &Rc<RefCell<app::App>>) {
     app.cell_changed(cell_w, cell_h);
     if area_w > 0.0 && area_h > 0.0 {
         app.area_changed(area_w, area_h);
+    }
+}
+
+/// Run `f` with the UI-thread controller, if the shell is still alive.
+fn with_app(f: impl FnOnce(&Rc<RefCell<app::App>>)) {
+    if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+        f(&app);
     }
 }
 

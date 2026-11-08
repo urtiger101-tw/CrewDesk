@@ -17,6 +17,28 @@ pub(crate) fn image_shortcut(event: &Event) -> Option<bool> {
     }
 }
 
+/// Whether the clipboard currently offers an image. A native format query: it neither
+/// opens nor changes the clipboard, so ordinary text paste stays fast.
+#[cfg(windows)]
+pub(crate) fn image_available() -> bool {
+    use windows_sys::Win32::System::{
+        DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW},
+        Ole::CF_BITMAP,
+    };
+    // SAFETY: the PNG name is a valid, NUL-terminated UTF-16 constant for the call;
+    // availability queries take scalar format IDs and transfer no ownership.
+    unsafe {
+        let png = RegisterClipboardFormatW([80, 78, 71, 0].as_ptr());
+        (png != 0 && IsClipboardFormatAvailable(png) != 0)
+            || IsClipboardFormatAvailable(u32::from(CF_BITMAP)) != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn image_available() -> bool {
+    false
+}
+
 #[cfg(windows)]
 pub(crate) fn read_image() -> Result<Option<PathBuf>> {
     use anyhow::Context;

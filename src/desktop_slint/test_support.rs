@@ -9,7 +9,21 @@ use std::sync::mpsc;
 
 struct Platform;
 
+thread_local! {
+    /// The headless clipboard, so copy and paste run end to end without the host's.
+    pub static CLIPBOARD: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
 impl slint::platform::Platform for Platform {
+    fn set_clipboard_text(&self, text: &str, clipboard: slint::platform::Clipboard) {
+        if clipboard == slint::platform::Clipboard::DefaultClipboard {
+            CLIPBOARD.with(|c| *c.borrow_mut() = text.to_owned());
+        }
+    }
+    fn clipboard_text(&self, clipboard: slint::platform::Clipboard) -> Option<String> {
+        (clipboard == slint::platform::Clipboard::DefaultClipboard)
+            .then(|| CLIPBOARD.with(|c| c.borrow().clone()))
+    }
     fn create_window_adapter(
         &self,
     ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {

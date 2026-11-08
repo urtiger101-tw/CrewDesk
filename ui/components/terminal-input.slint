@@ -35,6 +35,31 @@ export component TerminalInput inherits FocusScope {
             ime.focus();
         }
     }
+    // Clipboard requests from the host. Copy goes through a hidden read-only field so the
+    // platform clipboard is written by the toolkit; paste reads it into the IME field,
+    // whose `edited` hands the text to the host as a bracketed paste.
+    property <int> copy-epoch: AppState.copy-epoch;
+    changed copy-epoch => {
+        clip.text = AppState.copy-text;
+        clip.select-all();
+        clip.copy();
+        clip.text = "";
+    }
+    property <int> paste-epoch: AppState.paste-epoch;
+    changed paste-epoch => {
+        if !self.modal {
+            ime.focus();
+            ime.paste();
+        }
+        AppLogic.paste-finished();
+    }
+    clip := TextInput {
+        read-only: true;
+        single-line: false;
+        width: 0px;
+        height: 0px;
+        opacity: 0;
+    }
     // The claim can be dropped again by the scene; retry while focus is missing.
     watchdog := Timer {
         interval: 16ms;
@@ -70,7 +95,10 @@ export component TerminalInput inherits FocusScope {
         opacity: 0;
         font-family: Theme.mono-font;
         font-size: Theme.mono-size;
-        single-line: true;
+        // Multi-line so a pasted block keeps its line breaks; Enter never reaches the
+        // field because the host takes it as a terminal key first.
+        single-line: false;
+        wrap: no-wrap;
         edited => {
             if self.text != "" {
                 AppLogic.text-commit(self.text);

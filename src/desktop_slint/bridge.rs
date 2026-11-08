@@ -4,7 +4,10 @@ use super::caret::{Caret, CaretCell, CaretState};
 use super::geometry;
 use super::grid;
 use super::palette;
-use super::ui::{AgentVm, AppState, MainWindow, PaneVm, RecentVm, RunVm, TabVm, WorkspaceVm};
+use super::selection::Selection;
+use super::ui::{
+    AgentVm, AppState, MainWindow, PaneVm, RecentVm, RunVm, SelVm, TabVm, WorkspaceVm,
+};
 use crate::desktop_model::ConnectionState;
 use crate::desktop_protocol::{GridFrame, PaneState};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -68,7 +71,12 @@ pub fn caret(
     (state.draw(on), state.cell(pane.rows, pane.cols))
 }
 
-pub fn panes(frame: &GridFrame, cell: (f32, f32), on: bool) -> Vec<PaneVm> {
+pub fn panes(
+    frame: &GridFrame,
+    cell: (f32, f32),
+    on: bool,
+    selection: Option<&Selection>,
+) -> Vec<PaneVm> {
     let rects: Vec<_> = frame
         .layouts
         .iter()
@@ -115,6 +123,19 @@ pub fn panes(frame: &GridFrame, cell: (f32, f32), on: bool) -> Vec<PaneVm> {
                 pw,
                 ph,
                 runs: model(grid::runs(pane).into_iter().map(run_vm).collect()),
+                selection: model(
+                    selection
+                        .filter(|s| s.pane_id == rect.pane_id)
+                        .map(|s| s.spans(pane.cols))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(row, col, cols)| SelVm {
+                            row: i32::from(row),
+                            col: i32::from(col),
+                            cols: i32::from(cols),
+                        })
+                        .collect(),
+                ),
             })
         })
         .collect()
@@ -216,5 +237,10 @@ pub fn apply(ui: &MainWindow, app: &App) {
     let cell = app.cell.unwrap_or((8.4, 18.0));
     // A focused pane blinks on the tick; an unfocused shell draws steady carets.
     g.set_caret_on(app.blink.on() && app.blink.running());
-    g.set_panes(model(panes(frame, cell, g.get_caret_on())));
+    g.set_panes(model(panes(
+        frame,
+        cell,
+        g.get_caret_on(),
+        app.selection.as_ref(),
+    )));
 }

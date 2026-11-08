@@ -45,6 +45,14 @@ export component TerminalView inherits Rectangle {
             background: run.fg;
         }
     }
+    // Text selection, drawn over the glyphs so it reads on any cell background.
+    for span in root.pane.selection: Rectangle {
+        x: span.col * root.cw;
+        y: span.row * root.ch;
+        width: span.cols * root.cw;
+        height: root.ch;
+        background: Theme.accent.with-alpha(0.35);
+    }
     // Caret. The host decides which variant to draw from the PTY cursor and the blink
     // phase, so a hidden DECTCEM cursor is never painted and an unfocused pane stays steady.
     if root.pane.caret == "solid": Rectangle {
@@ -70,6 +78,16 @@ export component TerminalView inherits Rectangle {
         border-color: Theme.accent.with-alpha(0.45);
     }
     TouchArea {
+        // Shift+drag selects even when the app asks for mouse reports; the I-beam says so.
+        mouse-cursor: MouseCursor.text;
+        moved => {
+            if self.pressed {
+                AppLogic.pointer-move(
+                    root.pane.pane-id,
+                    (self.mouse-y / root.ch).floor(),
+                    (self.mouse-x / root.cw).floor());
+            }
+        }
         pointer-event(ev) => {
             if ev.kind == PointerEventKind.down {
                 AppLogic.focus-pane(root.pane.pane-id);
@@ -83,7 +101,8 @@ export component TerminalView inherits Rectangle {
                     (self.mouse-y / root.ch).floor(),
                     (self.mouse-x / root.cw).floor(),
                     ev.button == PointerEventButton.left ? "left" : (ev.button == PointerEventButton.right ? "right" : "middle"),
-                    ev.kind == PointerEventKind.down ? "press" : "release");
+                    ev.kind == PointerEventKind.down ? "press" : "release",
+                    ev.modifiers.shift);
             }
         }
         scroll-event(ev) => {

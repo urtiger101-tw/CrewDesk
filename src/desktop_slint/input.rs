@@ -50,6 +50,37 @@ fn special(c: char, shift: bool) -> Option<TerminalKey> {
     })
 }
 
+/// Clipboard shortcuts the shell handles itself instead of sending them to the PTY.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clip {
+    /// Ctrl+Shift+C: copy the selection; never reaches the PTY.
+    Copy,
+    /// Ctrl+C: copy when text is selected, otherwise it stays an interrupt.
+    CopyOrInterrupt,
+    /// Ctrl+V, Ctrl+Shift+V and Shift+Insert: paste an image path or text.
+    Paste,
+}
+
+pub fn clip(event: &KeyEvent<'_>) -> Option<Clip> {
+    let mut chars = event.text.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() || event.alt {
+        return None;
+    }
+    if event.shift && !event.ctrl && char::from(Key::Insert) == c {
+        return Some(Clip::Paste);
+    }
+    if !event.ctrl {
+        return None;
+    }
+    match c.to_ascii_lowercase() {
+        'c' if event.shift => Some(Clip::Copy),
+        'c' => Some(Clip::CopyOrInterrupt),
+        'v' => Some(Clip::Paste),
+        _ => None,
+    }
+}
+
 /// `None` means "not a terminal chord": let the IME text field take it.
 pub fn map(event: &KeyEvent<'_>) -> Option<(TerminalKey, KeyModifiers)> {
     let mut chars = event.text.chars();
@@ -65,7 +96,7 @@ pub fn map(event: &KeyEvent<'_>) -> Option<(TerminalKey, KeyModifiers)> {
     if let Some(key) = special(c, event.shift) {
         return Some((key, modifiers));
     }
-    // Ctrl+V and Ctrl+Shift+V paste through the text field so the clipboard is read once.
+    // Ctrl+V and Ctrl+Shift+V are clipboard chords (see [`clip`]), never PTY input.
     if event.ctrl && !event.alt && c.eq_ignore_ascii_case(&'v') {
         return None;
     }
@@ -110,6 +141,27 @@ mod tests {
         let (key, m) = ev("c", true, false, false).unwrap();
         assert_eq!(key, TerminalKey::Character('c'));
         assert!(m.control);
+    }
+
+    #[test]
+    fn clipboard_chords() {
+        let k = |text: &str, ctrl, shift| {
+            clip(&KeyEvent {
+                text,
+                ctrl,
+                alt: false,
+                shift,
+            })
+        };
+        assert_eq!(k("c", true, false), Some(Clip::CopyOrInterrupt));
+        assert_eq!(k("C", true, true), Some(Clip::Copy));
+        assert_eq!(k("v", true, false), Some(Clip::Paste));
+        assert_eq!(k("V", true, true), Some(Clip::Paste));
+        let insert: String = char::from(Key::Insert).into();
+        assert_eq!(k(&insert, false, true), Some(Clip::Paste));
+        assert_eq!(k(&insert, false, false), None);
+        assert_eq!(k("c", false, false), None);
+        assert_eq!(k("x", true, false), None);
     }
 
     #[test]

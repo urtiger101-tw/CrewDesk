@@ -1,10 +1,21 @@
 //! Toolkit-neutral controller: turns UI intents into backend actions against the
 //! current frame. Slint callbacks call these methods; tests drive them directly.
 use super::caret::Blink;
-use super::input::{self, KeyEvent};
+use super::input::{self, Clip, KeyEvent};
+use super::selection::Selection;
 use crate::desktop_model::{DesktopBackend, GuiAction, GuiState, RenameReply};
 use crate::desktop_protocol::{GridTarget, MouseProtocol, PaneGrid, PointerButton, PointerKind};
 use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// A clipboard read the UI must perform; the controller cannot touch the clipboard itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PasteRequest {
+    /// Paste the clipboard text through the IME field.
+    Text,
+    /// The clipboard holds an image: save it off the UI thread, then paste its path here.
+    Image(GridTarget),
+}
 
 pub struct App {
     backend: Box<dyn DesktopBackend>,
@@ -23,6 +34,19 @@ pub struct App {
     pub blink: Blink,
     /// A modal dialog is open, so the terminal does not own the keyboard.
     pub modal: bool,
+    /// Mouse selection in one pane, highlighted until it is copied or input arrives.
+    pub selection: Option<Selection>,
+    /// Text the UI must place on the clipboard.
+    pub copy_request: Option<String>,
+    /// A clipboard read the UI must perform.
+    pub paste_request: Option<PasteRequest>,
+    /// The next IME commit is clipboard text, so it is sent as a bracketed paste.
+    paste_armed: bool,
+    /// Last left press (pane, row, col, time, count), for double and triple clicks.
+    last_click: Option<(u64, i32, i32, std::time::Instant, i32)>,
+    /// Whether the clipboard holds an image; replaced in tests so the host clipboard
+    /// cannot change their outcome.
+    pub image_probe: fn() -> bool,
 }
 
 impl App {
@@ -40,6 +64,12 @@ impl App {
             area: None,
             blink: Blink::default(),
             modal: false,
+            selection: None,
+            copy_request: None,
+            paste_request: None,
+            paste_armed: false,
+            last_click: None,
+            image_probe: crate::clipboard::image_available,
         }
     }
 
@@ -113,19 +143,37 @@ impl App {
         Some(self.pane(id)?.0)
     }
 
-    /// Returns true when the key was a terminal chord and has been forwarded.
+    /// Returns true when the key was a terminal chord and has been forwarded, or a
+    /// clipboard shortcut the shell handled.
     pub fn key(&mut self, text: &str, ctrl: bool, alt: bool, shift: bool, repeat: bool) -> bool {
-        let Some((key, modifiers)) = input::map(&KeyEvent {
+        let event = KeyEvent {
             text,
             ctrl,
             alt,
             shift,
-        }) else {
+        };
+        self.paste_armed = false;
+        match input::clip(&event) {
+            Some(Clip::Copy) => {
+                self.copy_selection();
+                return true;
+            }
+            Some(Clip::CopyOrInterrupt) if self.copy_selection() => return true,
+            Some(Clip::Paste) => {
+                if let Some(target) = self.active() {
+                    self.request_paste(target);
+                }
+                return true;
+            }
+            _ => {}
+        }
+        let Some((key, modifiers)) = input::map(&event) else {
             return false;
         };
         let Some(target) = self.active() else {
             return false;
         };
+        self.selection = None;
         self.send(GuiAction::Key {
             target,
             key,
@@ -138,6 +186,17 @@ impl App {
 
     /// Committed text from the IME field. Multi-line or long text is treated as a paste.
     pub fn text(&mut self, text: &str) {
+        self.selection = None;
+        if std::mem::take(&mut self.paste_armed) {
+            if let Some(target) = self.active() {
+                self.send(GuiAction::Paste {
+                    target,
+                    text: text.to_string(),
+                });
+                self.wake_caret();
+            }
+            return;
+        }
         // The view's fallback path forwards whatever key arrives while focus is elsewhere,
         // and Slint encodes special keys as private-use characters. Those are key
         // identities, not text, so encode them as the key instead of pasting them.
@@ -165,12 +224,141 @@ impl App {
         self.wake_caret();
     }
 
-    pub fn pointer(&mut self, pane_id: u64, row: i32, col: i32, button: &str, kind: &str) {
-        let Some((target, pane)) = self.pane(pane_id) else {
-            return;
+    /// Copy the selection to the clipboard and clear it. False when nothing is selected.
+    pub fn copy_selection(&mut self) -> bool {
+        let Some(sel) = self.selection.take() else {
+            return false;
         };
-        if pane.modes.mouse_protocol == MouseProtocol::None {
-            return;
+        let text = self
+            .pane(sel.pane_id)
+            .map(|(_, pane)| sel.text(pane))
+            .unwrap_or_default();
+        if text.is_empty() {
+            return false;
+        }
+        self.copy_request = Some(text);
+        true
+    }
+
+    /// The UI ran a text paste. Its commit, if any, already arrived; an empty clipboard
+    /// must not turn the next typed character into a paste.
+    pub fn paste_finished(&mut self) {
+        self.paste_armed = false;
+    }
+
+    /// Ask the UI to paste into `target`: an image becomes its saved PNG path.
+    pub fn request_paste(&mut self, target: GridTarget) {
+        self.selection = None;
+        if (self.image_probe)() {
+            self.paste_request = Some(PasteRequest::Image(target));
+        } else {
+            self.paste_request = Some(PasteRequest::Text);
+            self.paste_armed = true;
+        }
+    }
+
+    /// The image read requested by [`PasteRequest::Image`] finished.
+    pub fn image_saved(&mut self, target: GridTarget, result: Result<Option<PathBuf>, String>) {
+        match result {
+            Ok(Some(path)) => {
+                // Same form as the terminal client; forward slashes suit agent path parsers.
+                let path = path.to_string_lossy().replace('\\', "/");
+                self.send(GuiAction::Paste {
+                    target,
+                    text: format!("\"{path}\" "),
+                });
+                self.wake_caret();
+            }
+            // The image vanished between the check and the read: paste text instead.
+            Ok(None) => {
+                self.paste_request = Some(PasteRequest::Text);
+                self.paste_armed = true;
+            }
+            Err(error) => {
+                self.local_notice = Some(if self.zh {
+                    format!("貼上剪貼簿圖片失敗：{error}")
+                } else {
+                    format!("Clipboard image paste failed: {error}")
+                });
+            }
+        }
+    }
+
+    /// Count rapid left presses on the same cell: 1, 2 (word), 3 (line), then wrap to 1.
+    pub fn clicks(&mut self, pane_id: u64, row: i32, col: i32, button: &str, kind: &str) -> i32 {
+        const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
+        if button != "left" || kind != "press" {
+            return self.last_click.map_or(1, |c| c.4);
+        }
+        let now = std::time::Instant::now();
+        let count = match self.last_click {
+            Some((p, r, c, at, n))
+                if p == pane_id && r == row && c == col && now - at < DOUBLE_CLICK =>
+            {
+                n % 3 + 1
+            }
+            _ => 1,
+        };
+        self.last_click = Some((pane_id, row, col, now, count));
+        count
+    }
+
+    fn cell_of(pane: &PaneGrid, row: i32, col: i32) -> (u16, u16) {
+        let clamp = |v: i32, max: u16| v.clamp(0, i32::from(max.saturating_sub(1))) as u16;
+        (clamp(row, pane.rows), clamp(col, pane.cols))
+    }
+
+    /// Mouse press/release. Without a mouse-aware app (or with Shift held) the left button
+    /// selects text and the right button copies the selection, or pastes when there is
+    /// none. `clicks` counts rapid presses: 2 selects a word, 3 a line. Returns true when
+    /// the selection changed and the view must repaint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer(
+        &mut self,
+        pane_id: u64,
+        row: i32,
+        col: i32,
+        button: &str,
+        kind: &str,
+        shift: bool,
+        clicks: i32,
+    ) -> bool {
+        let Some((target, pane)) = self.pane(pane_id) else {
+            return false;
+        };
+        let cell = Self::cell_of(pane, row, col);
+        if pane.modes.mouse_protocol == MouseProtocol::None || shift {
+            return match (button, kind) {
+                ("left", "press") => {
+                    self.selection = Some(match clicks {
+                        2 => Selection::word(pane, pane_id, cell),
+                        n if n >= 3 => Selection::line(pane, pane_id, cell.0),
+                        _ => Selection::start(pane_id, cell),
+                    });
+                    true
+                }
+                ("left", _) => {
+                    if let Some(sel) = self.selection.as_mut()
+                        && sel.dragging
+                    {
+                        if sel.pane_id == pane_id {
+                            sel.head = cell;
+                        }
+                        sel.dragging = false;
+                        if sel.is_empty() {
+                            self.selection = None;
+                        }
+                    }
+                    true
+                }
+                ("right", "press") => {
+                    if !self.copy_selection() {
+                        self.request_paste(target);
+                    }
+                    true
+                }
+                _ => false,
+            };
         }
         let button = match button {
             "left" => PointerButton::Left,
@@ -182,8 +370,7 @@ impl App {
         } else {
             PointerKind::Release
         };
-        let clamp = |v: i32, max: u16| v.clamp(0, i32::from(max.saturating_sub(1))) as u16;
-        let (row, col) = (clamp(row, pane.rows), clamp(col, pane.cols));
+        let (row, col) = cell;
         self.send(GuiAction::Pointer {
             target,
             row,
@@ -192,6 +379,22 @@ impl App {
             kind,
             modifiers: Default::default(),
         });
+        false
+    }
+
+    /// Pointer motion while a button is down: extend a drag selection.
+    pub fn pointer_move(&mut self, pane_id: u64, row: i32, col: i32) -> bool {
+        let Some((_, pane)) = self.pane(pane_id) else {
+            return false;
+        };
+        let cell = Self::cell_of(pane, row, col);
+        match self.selection.as_mut() {
+            Some(sel) if sel.dragging && sel.pane_id == pane_id && sel.head != cell => {
+                sel.head = cell;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Wheel: forward to mouse-aware apps, otherwise scroll daemon history.
@@ -224,6 +427,7 @@ impl App {
         };
         if next != current {
             self.history.insert(pane_id, next);
+            self.selection = None;
             self.send(GuiAction::History {
                 target,
                 offset: next,
@@ -411,7 +615,109 @@ mod tests {
     #[test]
     fn pointer_is_dropped_without_mouse_protocol() {
         let (mut app, sent) = app();
-        app.pointer(1, 2, 3, "left", "press");
+        app.pointer(1, 2, 3, "middle", "press", false, 1);
         assert!(sent.lock().unwrap().is_empty());
+    }
+
+    fn frame_pane(app: &App) -> PaneGrid {
+        app.state.frame.as_ref().unwrap().panes[0].clone()
+    }
+
+    #[test]
+    fn drag_selects_and_ctrl_c_copies_then_interrupts() {
+        let (mut app, sent) = app();
+        assert!(app.pointer(1, 0, 0, "left", "press", false, 1));
+        assert!(app.pointer_move(1, 0, 3));
+        assert!(app.pointer(1, 0, 3, "left", "release", false, 1));
+        let expected = app.selection.unwrap().text(&frame_pane(&app));
+        assert!(!expected.is_empty());
+        assert!(app.key("c", true, false, false, false));
+        assert_eq!(app.copy_request.take(), Some(expected));
+        assert!(app.selection.is_none());
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "a copy must not reach the PTY"
+        );
+        // Without a selection Ctrl+C is the terminal interrupt again.
+        assert!(app.key("c", true, false, false, false));
+        assert!(matches!(&sent.lock().unwrap()[0], GuiAction::Key { .. }));
+    }
+
+    #[test]
+    fn an_image_on_the_clipboard_is_read_off_thread() {
+        let (mut app, _) = app();
+        app.image_probe = || true;
+        assert!(app.key("v", true, false, false, false));
+        assert!(matches!(app.paste_request, Some(PasteRequest::Image(ref t)) if t.pane_id == 1));
+        app.image_saved(app.active().unwrap(), Ok(None));
+        assert_eq!(
+            app.paste_request,
+            Some(PasteRequest::Text),
+            "no image: fall back to text"
+        );
+    }
+
+    #[test]
+    fn a_click_without_drag_selects_nothing() {
+        let (mut app, _) = app();
+        app.pointer(1, 1, 1, "left", "press", false, 1);
+        app.pointer(1, 1, 1, "left", "release", false, 1);
+        assert!(app.selection.is_none());
+        assert!(
+            app.key("C", true, false, true, false),
+            "Ctrl+Shift+C is always handled"
+        );
+        assert!(app.copy_request.is_none());
+    }
+
+    #[test]
+    fn double_and_triple_click_select_word_and_line() {
+        let (mut app, _) = app();
+        app.pointer(1, 0, 1, "left", "press", false, 3);
+        app.pointer(1, 0, 1, "left", "release", false, 3);
+        let line = app.selection.unwrap().text(&frame_pane(&app));
+        assert!(!line.is_empty(), "triple click selects the row");
+        app.pointer(1, 0, 1, "left", "press", false, 2);
+        let word = app.selection.unwrap().text(&frame_pane(&app));
+        assert!(!word.contains(' ') && line.contains(word.as_str()));
+    }
+
+    #[test]
+    fn pasted_text_is_sent_as_a_bracketed_paste() {
+        let (mut app, sent) = app();
+        app.image_probe = || false;
+        assert!(app.key("v", true, false, false, false));
+        assert_eq!(app.paste_request.take(), Some(PasteRequest::Text));
+        app.text("ab");
+        assert!(matches!(&sent.lock().unwrap()[0], GuiAction::Paste { text, .. } if text == "ab"));
+        // The arm lasts for one commit only.
+        app.text("x");
+        assert!(
+            sent.lock()
+                .unwrap()
+                .iter()
+                .any(|a| matches!(a, GuiAction::TextCommit { text, .. } if text == "x"))
+        );
+    }
+
+    #[test]
+    fn saved_image_pastes_a_quoted_path_and_right_click_pastes() {
+        let (mut app, sent) = app();
+        let target = app.active().unwrap();
+        app.image_saved(target.clone(), Ok(Some(PathBuf::from(r"C:\x\shot.png"))));
+        assert!(matches!(&sent.lock().unwrap()[0],
+            GuiAction::Paste { text, .. } if text == "\"C:/x/shot.png\" "));
+        app.image_saved(target, Err("denied".into()));
+        assert!(
+            app.local_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("denied"))
+        );
+        app.image_probe = || false;
+        assert!(app.pointer(1, 0, 0, "right", "press", false, 1));
+        assert!(
+            app.paste_request.is_some(),
+            "right click without selection pastes"
+        );
     }
 }
