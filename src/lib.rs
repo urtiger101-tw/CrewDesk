@@ -36,6 +36,8 @@ pub mod desktop_protocol;
 #[cfg(test)]
 mod desktop_reflow_tests;
 pub mod desktop_sessions;
+#[cfg(feature = "desktop-acme")]
+mod desktop_acme;
 #[cfg(feature = "desktop")]
 mod desktop_slint;
 #[cfg(test)]

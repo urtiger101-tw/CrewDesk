@@ -18,6 +18,8 @@ vt100 = { path = "vendor/vt100" }
 [features]
 default = ["desktop"]
 desktop = ["dep:slint", "dep:slint-build"]
+# AcmeUI-Native desktop shell (replaces the Slint shell once validated).
+desktop-acme = ["dep:acme-core", "dep:acme-text", "dep:acme-theme"]
 
 [[bin]]
 name = "crewdesk"
@@ -48,6 +50,13 @@ vt100 = "0.16.2"
 crewdesk-sessions = { path = "crates/crewdesk-sessions" }
 # Desktop shell. Software and FemtoVG renderers; no bundled fonts (system fonts only).
 slint = { version = "=1.18.1", optional = true, default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility"] }
+
+# AcmeUI-Native shell. Sibling checkout during development; pin a git rev before CI.
+acme-core = { path = "../AcmeUI-016-host/crates/acme-core", optional = true }
+acme-text = { path = "../AcmeUI-016-host/crates/acme-text", optional = true }
+acme-textinput = { path = "../AcmeUI-016-host/crates/acme-textinput", optional = true }
+acme-theme = { path = "../AcmeUI-016-host/crates/acme-theme", optional = true }
+acme-platform = { path = "../AcmeUI-016-host/crates/acme-platform", optional = true }
 
 [build-dependencies]
 slint-build = { version = "=1.18.1", optional = true }

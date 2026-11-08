@@ -1,0 +1,365 @@
+//! Text and shape painting onto an AcmeUI [`Scene`]. Shaping is cached per string and
+//! style; glyph rasterization is cached by the AcmeUI glyph atlas.
+use acme_core::{
+    AtlasUpload, Color, DrawCommand, GlyphDraw, GlyphFormat, Point, QuadPrimitive, Rect, Scene,
+    TextPrimitive,
+};
+use acme_text::{AtlasFormat, FontSystem, GlyphAtlas, TextConstraints, TextLayout, TextStyle, TextWrap};
+use std::collections::HashMap;
+
+/// Shaped strings kept across frames. Terminal rows repeat, so a few thousand is plenty.
+const SHAPE_CACHE_LIMIT: usize = 4096;
+const ATLAS_EDGE: u32 = 2048;
+
+/// Font role; the concrete family names are chosen per platform in [`Fonts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Face {
+    Ui,
+    Mono,
+    Symbol,
+}
+
+/// A text style request in logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextSpec {
+    pub face: Face,
+    pub size: f32,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl TextSpec {
+    pub const fn ui(size: f32) -> Self {
+        Self {
+            face: Face::Ui,
+            size,
+            bold: false,
+            italic: false,
+        }
+    }
+    pub const fn mono(size: f32) -> Self {
+        Self {
+            face: Face::Mono,
+            size,
+            bold: false,
+            italic: false,
+        }
+    }
+    pub const fn bold(mut self) -> Self {
+        self.bold = true;
+        self
+    }
+}
+
+/// Platform family names. CJK falls back through the system font list.
+#[derive(Clone, Debug)]
+pub struct Fonts {
+    pub ui: String,
+    pub mono: String,
+    pub symbol: String,
+}
+
+impl Fonts {
+    pub fn platform(zh: bool) -> Self {
+        let (ui, mono, symbol) = if cfg!(windows) {
+            (
+                if zh { "Microsoft JhengHei UI" } else { "Segoe UI" },
+                "Consolas",
+                "Segoe UI Symbol",
+            )
+        } else if cfg!(target_os = "macos") {
+            ("Helvetica Neue", "Menlo", "Apple Symbols")
+        } else {
+            ("sans-serif", "monospace", "Symbola")
+        };
+        Self {
+            ui: ui.into(),
+            mono: mono.into(),
+            symbol: symbol.into(),
+        }
+    }
+
+    fn family(&self, face: Face) -> &str {
+        match face {
+            Face::Ui => &self.ui,
+            Face::Mono => &self.mono,
+            Face::Symbol => &self.symbol,
+        }
+    }
+}
+
+/// Size of a shaped string.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Metrics {
+    pub width: f32,
+    pub height: f32,
+    /// Distance from the layout top to the first baseline.
+    pub baseline: f32,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShapeKey {
+    text: String,
+    face: Face,
+    size: u32,
+    bold: bool,
+    italic: bool,
+    scale: u32,
+}
+
+pub struct Painter {
+    fonts: FontSystem,
+    atlas: GlyphAtlas,
+    families: Fonts,
+    shapes: HashMap<ShapeKey, TextLayout>,
+    /// Device scale of the frame being painted.
+    pub scale: f32,
+}
+
+impl Painter {
+    pub fn new(families: Fonts) -> Self {
+        Self {
+            fonts: FontSystem::new(),
+            atlas: GlyphAtlas::new(ATLAS_EDGE, ATLAS_EDGE),
+            families,
+            shapes: HashMap::new(),
+            scale: 1.0,
+        }
+    }
+
+    pub fn set_families(&mut self, families: Fonts) {
+        self.families = families;
+        self.shapes.clear();
+    }
+
+    /// Start a frame at `scale`. Stale atlas pages may be recycled between frames.
+    pub fn begin_frame(&mut self, scale: f32) {
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        if (scale - self.scale).abs() > f32::EPSILON {
+            self.shapes.clear();
+        }
+        self.scale = scale;
+        if self.shapes.len() > SHAPE_CACHE_LIMIT {
+            self.shapes.clear();
+        }
+        self.atlas.begin_frame();
+    }
+
+    /// The renderer lost its GPU atlas; re-upload every glyph on the next frame.
+    pub fn reset_atlas(&mut self) {
+        self.atlas.clear();
+    }
+
+    fn layout(&mut self, text: &str, spec: TextSpec) -> &TextLayout {
+        let key = ShapeKey {
+            text: text.to_owned(),
+            face: spec.face,
+            size: spec.size.to_bits(),
+            bold: spec.bold,
+            italic: spec.italic,
+            scale: self.scale.to_bits(),
+        };
+        if !self.shapes.contains_key(&key) {
+            let style = TextStyle {
+                font_size: spec.size,
+                line_height: (spec.size * 1.3).ceil(),
+                family: self.families.family(spec.face).to_owned(),
+                bold: spec.bold,
+                italic: spec.italic,
+            };
+            let constraints = TextConstraints {
+                max_width: None,
+                wrap: TextWrap::None,
+            };
+            let layout = self.fonts.shape(text, &style, constraints, self.scale);
+            self.shapes.insert(key.clone(), layout);
+        }
+        &self.shapes[&key]
+    }
+
+    pub fn measure(&mut self, text: &str, spec: TextSpec) -> Metrics {
+        let layout = self.layout(text, spec);
+        Metrics {
+            width: layout.width,
+            height: layout.height,
+            baseline: layout.baseline,
+        }
+    }
+
+    /// Byte index where `text` must be cut so it fits `max_width`, or `None` if it fits.
+    pub fn fit_index(&mut self, text: &str, spec: TextSpec, max_width: f32) -> Option<usize> {
+        let layout = self.layout(text, spec);
+        if layout.width <= max_width {
+            return None;
+        }
+        let cut = layout
+            .glyphs
+            .iter()
+            .find(|g| g.x + g.advance > max_width)
+            .map_or(text.len(), |g| g.byte_range.start);
+        Some(cut)
+    }
+
+    /// Draw `text` with its layout top-left at `(x, y)`. Returns the drawn width.
+    pub fn text(
+        &mut self,
+        scene: &mut Scene,
+        text: &str,
+        spec: TextSpec,
+        (x, y): (f32, f32),
+        color: Color,
+    ) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let layout = self.layout(text, spec).clone();
+        let prepared = self.fonts.prepare(&layout, &mut self.atlas);
+        let format = |f: AtlasFormat| match f {
+            AtlasFormat::Alpha8 => GlyphFormat::Alpha8,
+            AtlasFormat::Rgba8 => GlyphFormat::Rgba8,
+        };
+        let uploads = prepared
+            .uploads
+            .iter()
+            .map(|u| AtlasUpload {
+                page: u.page,
+                origin: [u.x, u.y],
+                size: [u.width, u.height],
+                format: format(u.format),
+                pixels: u.pixels.clone(),
+            })
+            .collect();
+        // Glyph offsets and sizes are physical pixels (as both AcmeUI renderers expect);
+        // only the origin is logical.
+        let glyphs = prepared
+            .glyphs
+            .iter()
+            .map(|g| GlyphDraw {
+                x: g.x as f32,
+                y: g.y as f32,
+                width: g.width as f32,
+                height: g.height as f32,
+                atlas_x: g.atlas_x,
+                atlas_y: g.atlas_y,
+                atlas_page: g.atlas_page,
+                format: format(g.format),
+            })
+            .collect();
+        scene.push(DrawCommand::Text(TextPrimitive {
+            origin: Point::new(x, y + layout.baseline),
+            color,
+            glyphs,
+            uploads,
+        }));
+        layout.width
+    }
+
+    /// Draw `text` cut with an ellipsis so it fits `max_width`.
+    pub fn text_elided(
+        &mut self,
+        scene: &mut Scene,
+        text: &str,
+        spec: TextSpec,
+        origin: (f32, f32),
+        max_width: f32,
+        color: Color,
+    ) -> f32 {
+        match self.fit_index(text, spec, max_width) {
+            None => self.text(scene, text, spec, origin, color),
+            Some(_) => {
+                let ellipsis = self.measure("…", spec).width;
+                let cut = self
+                    .fit_index(text, spec, (max_width - ellipsis).max(0.0))
+                    .unwrap_or(text.len());
+                let shown = format!("{}…", &text[..cut]);
+                self.text(scene, &shown, spec, origin, color)
+            }
+        }
+    }
+}
+
+pub fn rect([x, y, w, h]: [f32; 4]) -> Rect<acme_core::Logical> {
+    Rect::new(x, y, w.max(0.0), h.max(0.0))
+}
+
+/// Filled, optionally rounded and bordered rectangle.
+pub fn quad(scene: &mut Scene, r: [f32; 4], color: Color, radius: f32) {
+    scene.push(DrawCommand::Quad(QuadPrimitive {
+        rect: rect(r),
+        color,
+        radius,
+        border_width: 0.0,
+        border_color: color,
+    }));
+}
+
+pub fn framed(
+    scene: &mut Scene,
+    r: [f32; 4],
+    color: Color,
+    radius: f32,
+    border: (f32, Color),
+) {
+    scene.push(DrawCommand::Quad(QuadPrimitive {
+        rect: rect(r),
+        color,
+        radius,
+        border_width: border.0,
+        border_color: border.1,
+    }));
+}
+
+pub fn push_clip(scene: &mut Scene, r: [f32; 4]) {
+    scene.push(DrawCommand::PushClip(rect(r)));
+}
+
+pub fn pop_clip(scene: &mut Scene) {
+    scene.push(DrawCommand::PopClip);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measures_and_draws_cached_text() {
+        let mut painter = Painter::new(Fonts::platform(false));
+        painter.begin_frame(1.0);
+        let m = painter.measure("CrewDesk", TextSpec::ui(13.0));
+        assert!(m.width > 20.0 && m.height > 10.0 && m.baseline > 0.0);
+        let mut scene = Scene::new();
+        let w = painter.text(&mut scene, "CrewDesk", TextSpec::ui(13.0), (4.0, 4.0), Color::rgba(1.0, 1.0, 1.0, 1.0));
+        assert_eq!(w, m.width);
+        assert_eq!(scene.commands().len(), 1);
+        assert!(scene.validate().is_ok());
+        assert_eq!(painter.shapes.len(), 1, "the second request reuses the shaped layout");
+    }
+
+    #[test]
+    fn elides_long_text_to_the_width() {
+        let mut painter = Painter::new(Fonts::platform(false));
+        painter.begin_frame(1.0);
+        let spec = TextSpec::ui(13.0);
+        let full = painter.measure("a long window title that does not fit", spec).width;
+        let mut scene = Scene::new();
+        let drawn = painter.text_elided(
+            &mut scene,
+            "a long window title that does not fit",
+            spec,
+            (0.0, 0.0),
+            full / 2.0,
+            Color::rgba(1.0, 1.0, 1.0, 1.0),
+        );
+        assert!(drawn <= full / 2.0 + 1.0, "{drawn} > {}", full / 2.0);
+        assert!(painter.fit_index("ok", spec, 500.0).is_none());
+    }
+
+    #[test]
+    fn mono_cells_have_one_advance() {
+        let mut painter = Painter::new(Fonts::platform(false));
+        painter.begin_frame(1.0);
+        let one = painter.measure("M", TextSpec::mono(14.0)).width;
+        let ten = painter.measure("MMMMMMMMMM", TextSpec::mono(14.0)).width;
+        assert!((ten - one * 10.0).abs() < 1.0, "{one} * 10 != {ten}");
+    }
+}
