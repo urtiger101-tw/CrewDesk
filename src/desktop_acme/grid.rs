@@ -34,6 +34,26 @@ pub(crate) fn needs_symbol_font(text: &str) -> bool {
     })
 }
 
+/// Narrow (`width == 1`) characters whose glyph comes from a proportional fallback font
+/// (Zhuyin spacing tone marks, narrow Bopomofo, general punctuation like `•`, `›`, `…`).
+/// Giving each its own cell-positioned run prevents its proportional advance from shifting
+/// subsequent columns on the same row.
+fn needs_standalone_cell(text: &str, symbol: bool) -> bool {
+    symbol
+        || text.chars().any(|c| {
+            matches!(
+                c as u32,
+                0x02C7
+                    | 0x02CA
+                    | 0x02CB
+                    | 0x02D9
+                    | 0x2000..=0x218F
+                    | 0x3100..=0x312F
+                    | 0x31A0..=0x31BF
+            )
+        })
+}
+
 #[derive(PartialEq)]
 struct Style {
     fg: (u8, u8, u8),
@@ -84,8 +104,10 @@ pub fn runs(pane: &PaneGrid) -> Vec<Run> {
             };
             let blank = text == " " && s.bg.is_none() && !s.underline;
             let symbol = needs_symbol_font(text);
-            // Symbol cells stand alone: their family has other advances than the mono one.
-            let joinable = width == 1 && !blank && !symbol;
+            let standalone = width == 2 || needs_standalone_cell(text, symbol);
+            // Standalone cells (wide CJK, symbols, tone marks, proportional punctuation) get
+            // their own run so fallback font advances never shift subsequent columns.
+            let joinable = !blank && !standalone;
             match &mut current {
                 Some((run, rs))
                     if joinable
@@ -114,7 +136,7 @@ pub fn runs(pane: &PaneGrid) -> Vec<Run> {
                             underline: s.underline,
                             symbol,
                         };
-                        if width == 2 || symbol {
+                        if standalone {
                             out.push(run);
                         } else {
                             current = Some((run, s));
@@ -220,5 +242,30 @@ mod tests {
         let r = runs(&pane(vec![c]));
         assert_eq!(r[0].bg, Some(DEFAULT_FG));
         assert_eq!(r[0].fg, DEFAULT_BG);
+    }
+
+    #[test]
+    fn tone_marks_and_proportional_punctuation_stay_cell_aligned() {
+        let cells = vec![
+            cell("•", 1, GridColor::Default),
+            cell("o", 1, GridColor::Default),
+            cell("k", 1, GridColor::Default),
+            cell("ˋ", 1, GridColor::Default),
+            cell("a", 1, GridColor::Default),
+        ];
+        let r = runs(&pane(cells));
+        let got: Vec<_> = r
+            .iter()
+            .map(|r| (r.col, r.cols, r.text.as_str(), r.symbol))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, 1, "•", false),
+                (1, 2, "ok", false),
+                (3, 1, "ˋ", false),
+                (4, 1, "a", false),
+            ]
+        );
     }
 }
