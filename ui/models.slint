@@ -96,6 +96,10 @@ export global AppState {
     // Measured by the UI so the host can size the daemon viewport.
     in-out property <length> cell-width: 8.4px;
     in-out property <length> cell-height: 18px;
+    // Window position of the focused pane's terminal cursor. The hidden IME field sits
+    // here, so the platform IME places its composition/candidate window at the caret.
+    in-out property <length> ime-x: 0px;
+    in-out property <length> ime-y: 0px;
 }
 
 export global AppLogic {

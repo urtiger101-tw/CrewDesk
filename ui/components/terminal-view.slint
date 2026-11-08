@@ -7,6 +7,22 @@ export component TerminalView inherits Rectangle {
     property <length> cw: AppState.cell-width;
     property <length> ch: AppState.cell-height;
     clip: true;
+    // The focused pane publishes its cursor in window coordinates for the IME field.
+    // `focused`, not `caret`: TUIs such as Claude Code hide the cursor (DECTCEM) but still
+    // leave it where the next character goes.
+    property <bool> owns-ime: root.pane.focused;
+    property <length> ime-ax: self.absolute-position.x + min(root.pane.cursor-col, max(0, root.pane.cols - 1)) * root.cw;
+    property <length> ime-ay: self.absolute-position.y + root.pane.cursor-row * root.ch;
+    function publish-ime() {
+        if root.owns-ime {
+            AppState.ime-x = root.ime-ax;
+            AppState.ime-y = root.ime-ay;
+        }
+    }
+    init => { root.publish-ime(); }
+    changed owns-ime => { root.publish-ime(); }
+    changed ime-ax => { root.publish-ime(); }
+    changed ime-ay => { root.publish-ime(); }
     for run in root.pane.runs: Rectangle {
         x: run.col * root.cw;
         y: run.row * root.ch;
