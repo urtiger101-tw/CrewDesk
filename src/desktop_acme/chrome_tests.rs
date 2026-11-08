@@ -3,11 +3,11 @@ use super::super::canvas::{Hit, Pointer, contains};
 use super::super::paint::{Fonts, Painter};
 use super::super::theme;
 use super::*;
+use crate::desktop_protocol::PaneState;
 use acme_core::{Color, DrawCommand, Scene};
 
 const WINDOW: [f32; 4] = [0.0, 0.0, 800.0, 600.0];
 const TITLEBAR: [f32; 4] = [10.0, 10.0, 1180.0, 46.0];
-const SIDEBAR: [f32; 4] = [10.0, 64.0, 280.0, 680.0];
 
 /// Draws with a fresh canvas and returns the scene and the registered hits.
 fn run(zh: bool, draw: impl FnOnce(&mut Canvas<'_>)) -> (Scene, Vec<Hit>) {
@@ -38,24 +38,6 @@ fn tab(id: u64, title: &str, active: bool) -> TabModel {
         title: title.into(),
         state: Some(PaneState::Working),
         active,
-    }
-}
-
-fn recent(id: &str, pending: bool) -> RecentModel {
-    RecentModel {
-        id: id.into(),
-        title: format!("title {id}"),
-        detail: "agent · project".into(),
-        pending,
-    }
-}
-
-fn agent(pane_id: u64, tab_id: u64, state: PaneState) -> AgentModel {
-    AgentModel {
-        pane_id,
-        tab_id,
-        title: format!("agent {pane_id}"),
-        state,
     }
 }
 
@@ -172,66 +154,6 @@ fn titlebar_labels_follow_the_language() {
     );
     assert_eq!(zh[2].kind, ButtonKind::Metal, "off is not an accent toggle");
     assert_eq!(titlebar_actions(false, "tabs")[2].kind, ButtonKind::Accent);
-}
-
-#[test]
-fn sidebar_registers_layout_refresh_and_agents() {
-    let model = ChromeModel {
-        agents: vec![
-            agent(10, 1, PaneState::Blocked),
-            agent(11, 2, PaneState::Done),
-        ],
-        ..Default::default()
-    };
-    let (scene, hits) = run(false, |c| sidebar(c, SIDEBAR, &model));
-    let got = actions(&hits);
-    for mode in ["even-horizontal", "even-vertical", "tiled"] {
-        assert!(
-            got.contains(&UiAction::Layout(mode)),
-            "missing layout {mode}"
-        );
-    }
-    assert!(got.contains(&UiAction::RefreshSessions));
-    assert!(got.contains(&UiAction::FocusAgent {
-        tab_id: 1,
-        pane_id: 10
-    }));
-    assert!(got.contains(&UiAction::FocusAgent {
-        tab_id: 2,
-        pane_id: 11
-    }));
-    assert!(scene.validate().is_ok());
-}
-
-#[test]
-fn sidebar_skips_pending_and_scrolled_out_recent_rows() {
-    let recents: Vec<RecentModel> = (0..12).map(|i| recent(&format!("r{i}"), i == 1)).collect();
-    let model = ChromeModel {
-        recent: recents,
-        ..Default::default()
-    };
-    let (_, hits) = run(false, |c| sidebar(c, SIDEBAR, &model));
-    let got = actions(&hits);
-    assert!(got.contains(&UiAction::Resume("r0".into())));
-    assert!(
-        !got.contains(&UiAction::Resume("r1".into())),
-        "pending row is not clickable"
-    );
-    assert!(
-        !got.contains(&UiAction::Resume("r11".into())),
-        "row below the clip"
-    );
-
-    let scrolled = ChromeModel {
-        recent_scroll: 10_000.0,
-        ..model
-    };
-    let (_, hits) = run(false, |c| sidebar(c, SIDEBAR, &scrolled));
-    let resumes = actions(&hits)
-        .iter()
-        .filter(|a| matches!(a, UiAction::Resume(_)))
-        .count();
-    assert_eq!(resumes, 0, "every row scrolled out of the clip");
 }
 
 #[test]

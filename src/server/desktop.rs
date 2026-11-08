@@ -33,6 +33,8 @@ const CAPABILITIES: &[&str] = &[
     "quit_all",
     "controls",
     "rename",
+    "close_pane",
+    "move_pane",
 ];
 const METADATA_ITEMS: usize = 256;
 const METADATA_BYTES: usize = 256;
@@ -1179,6 +1181,8 @@ fn capability(message: &GridClientMessage) -> &'static str {
             GridAction::SetAutoFocus { .. } => "autofocus",
             GridAction::InvokeControl { .. } | GridAction::SetCopyBuffer { .. } => "controls",
             GridAction::RenameTab { .. } | GridAction::RenameWorkspace { .. } => "rename",
+            GridAction::ClosePane { .. } => "close_pane",
+            GridAction::SwapPanes { .. } => "move_pane",
         },
         GridClientMessage::Resume { .. } => "resume",
         GridClientMessage::QuitAll { .. } => "quit_all",
@@ -1784,6 +1788,39 @@ fn action(
                     state.relayout_pane(active);
                     target_pane = Some(active as u64);
                 }
+                GridAction::ClosePane { pane_id, confirmed } => {
+                    // Same policy as the configured kill-pane binding: always confirmed.
+                    if !confirmed {
+                        return Err(GridError::InvalidRequest);
+                    }
+                    let pane = usize::try_from(pane_id).map_err(|_| GridError::StaleTarget)?;
+                    let (si, _) = state.locate(pane).ok_or(GridError::StaleTarget)?;
+                    let workspace = state.desktop.clients[&id].workspace;
+                    if state.sessions[si].id != workspace || !state.kill_pane(pane) {
+                        return Err(GridError::StaleTarget);
+                    }
+                    target_pane = retarget_after_close(&mut state, id, workspace);
+                }
+                GridAction::SwapPanes {
+                    pane_id,
+                    other_pane_id,
+                } => {
+                    let pane = usize::try_from(pane_id).map_err(|_| GridError::StaleTarget)?;
+                    let other =
+                        usize::try_from(other_pane_id).map_err(|_| GridError::StaleTarget)?;
+                    let (si, wi) = state.locate(pane).ok_or(GridError::StaleTarget)?;
+                    if state.sessions[si].id != state.desktop.clients[&id].workspace
+                        || !state.panes.contains_key(&pane)
+                        || !state.panes.contains_key(&other)
+                        || state.locate(other) != Some((si, wi))
+                    {
+                        return Err(GridError::StaleTarget);
+                    }
+                    state
+                        .swap_panes(pane, other)
+                        .map_err(|_| GridError::InvalidRequest)?;
+                    target_pane = Some(pane as u64);
+                }
                 GridAction::InvokeControl { input_seq, .. } => {
                     use crate::commands::Cmd;
                     use crate::layout::{Dir, Move};
@@ -2134,6 +2171,24 @@ fn action(
         target_pane,
         None,
     )))
+}
+
+/// After a pane closed, keep the viewer on its workspace, or move it to the most
+/// recently used one when the workspace closed with its last pane. `None` means
+/// nothing is left to show; the next capture resyncs the viewer.
+fn retarget_after_close(state: &mut State, id: u64, workspace: usize) -> Option<u64> {
+    if let Some(remaining) = state.sessions.iter().position(|s| s.id == workspace) {
+        return Some(state.active_pane(remaining) as u64);
+    }
+    let next = state
+        .sessions
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, session)| (session.last_used, session.id))
+        .map(|(index, _)| index)?;
+    let workspace = state.sessions[next].id;
+    state.desktop.clients.get_mut(&id)?.workspace = workspace;
+    Some(state.active_pane(next) as u64)
 }
 
 fn resume(
@@ -3600,6 +3655,78 @@ mod tests {
         );
         assert!(!confirmed);
         assert!(command.is_none());
+    }
+
+    /// Closing and moving panes: explicit capabilities, confirmation, stable-ID scoping.
+    #[test]
+    fn close_and_swap_panes_are_confirmed_scoped_and_typed() {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        state.desktop.clients.insert(1, subscription(&[]));
+        let epoch = state.events.epoch().to_owned();
+        let shared = Arc::new(Mutex::new(state));
+        let send = |action_value: GridAction| GridClientMessage::Action {
+            request_id: 1,
+            daemon_epoch: epoch.clone(),
+            action: action_value,
+        };
+        let close = |pane_id, confirmed| send(GridAction::ClosePane { pane_id, confirmed });
+        let swap = |pane_id, other_pane_id| {
+            send(GridAction::SwapPanes {
+                pane_id,
+                other_pane_id,
+            })
+        };
+        assert_eq!(
+            action(&shared, 1, close(3, true)),
+            Err(GridError::UnsupportedCapability)
+        );
+        assert_eq!(
+            action(&shared, 1, swap(9, 3)),
+            Err(GridError::UnsupportedCapability)
+        );
+        {
+            let mut state = shared.lock().unwrap();
+            let caps = &mut state.desktop.clients.get_mut(&1).unwrap().capabilities;
+            caps.push("close_pane".into());
+            caps.push("move_pane".into());
+        }
+        let order = |shared: &Shared| shared.lock().unwrap().sessions[0].windows[0].panes();
+        assert_eq!(order(&shared), vec![9, 3, 7]);
+
+        // Swap moves occupants; unknown and self targets are refused.
+        assert!(action(&shared, 1, swap(9, 7)).is_ok());
+        assert_eq!(order(&shared), vec![7, 3, 9]);
+        assert_eq!(action(&shared, 1, swap(9, 42)), Err(GridError::StaleTarget));
+        assert!(action(&shared, 1, swap(3, 3)).is_ok());
+        assert_eq!(order(&shared), vec![7, 3, 9]);
+
+        // Close needs explicit confirmation and an existing pane.
+        assert_eq!(
+            action(&shared, 1, close(3, false)),
+            Err(GridError::InvalidRequest)
+        );
+        assert!(shared.lock().unwrap().panes.contains_key(&3));
+        assert_eq!(
+            action(&shared, 1, close(42, true)),
+            Err(GridError::StaleTarget)
+        );
+        assert!(action(&shared, 1, close(3, true)).is_ok());
+        assert!(!shared.lock().unwrap().panes.contains_key(&3));
+        assert_eq!(order(&shared), vec![7, 9]);
+
+        // A pane of another workspace is out of reach.
+        shared
+            .lock()
+            .unwrap()
+            .desktop
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .workspace = 99;
+        assert_eq!(
+            action(&shared, 1, close(7, true)),
+            Err(GridError::StaleTarget)
+        );
     }
 
     /// Renames: explicit capability, the protocol's own validation, stable-ID scoping

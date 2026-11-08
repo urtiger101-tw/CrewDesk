@@ -3,13 +3,17 @@
 use super::app::{App, PasteRequest};
 use super::canvas::{self, Canvas, Hit, MONO_SIZE, Pointer, UiAction};
 use super::chrome;
+use super::drag::HeaderDrag;
 use super::input::KeyInput;
 use super::model::{
-    AgentModel, ChromeModel, Dialog, RecentModel, RenameField, TabModel, WorkspaceModel,
+    AgentModel, ChromeModel, Dialog, NodeKey, RecentGroup, RecentModel, RenameField, TabModel,
+    WorkspaceModel,
 };
 use super::paint::{Fonts, Painter, TextSpec};
+use super::sidebar;
 use super::terminal;
 use super::theme;
+use super::tree;
 use super::view::{self, PaneView};
 use crate::desktop_model::GuiAction;
 use crate::desktop_protocol::{GridTarget, TerminalKey};
@@ -19,6 +23,7 @@ use acme_platform::{
     RenderBackendPreference, Waker, WindowConfig, WindowId, WindowRequest,
 };
 use acme_theme::Theme;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -59,6 +64,8 @@ enum Press {
     Chrome(UiAction),
     /// Pane id and the button name that was pressed.
     Pane(u64, &'static str),
+    /// Left press on a pane frame outside its grid: focus, and maybe a drag to move it.
+    Header(HeaderDrag),
 }
 
 pub struct Host {
@@ -84,6 +91,8 @@ pub struct Host {
     preedit: String,
     ime_rect: Option<[f32; 4]>,
     recent_scroll: f32,
+    /// Sidebar tree nodes the user collapsed; everything else is expanded.
+    collapsed: BTreeSet<NodeKey>,
     requests: Vec<WindowRequest>,
     clipboard: Option<Clipboard>,
     images: (Sender<ImageResult>, Receiver<ImageResult>),
@@ -113,6 +122,7 @@ impl Host {
             preedit: String::new(),
             ime_rect: None,
             recent_scroll: 0.0,
+            collapsed: BTreeSet::new(),
             requests: Vec::new(),
             clipboard: Clipboard::new().ok(),
             images: channel(),
@@ -210,9 +220,23 @@ impl Host {
                     pending: s.pending_resumes.contains(&r.id) || r.resume_unavailable.is_some(),
                 })
                 .collect(),
+            tree: tree::workspaces(frame, &s.agents, &self.collapsed),
+            recent_groups: self.recent_groups(),
             recent_scroll: self.recent_scroll,
             no_panes,
             dialog,
+        }
+    }
+
+    fn recent_groups(&self) -> Vec<RecentGroup> {
+        let s = &self.app.state;
+        tree::recent_groups(&s.recent, &s.pending_resumes, &self.collapsed, self.app.zh)
+    }
+
+    fn header_drag(&self) -> Option<&HeaderDrag> {
+        match &self.press {
+            Some(Press::Header(drag)) => Some(drag),
+            _ => None,
         }
     }
 
@@ -241,9 +265,14 @@ impl Host {
         let layout = chrome::layout(width, height, self.sidebar_open);
         self.sync_area(layout.panes);
         let on = self.app.blink.on() && self.app.blink.running();
-        let panes: Vec<PaneView> = self.app.state.frame.as_deref().map_or_else(Vec::new, |f| {
+        let mut panes: Vec<PaneView> = self.app.state.frame.as_deref().map_or_else(Vec::new, |f| {
             view::panes(f, cell, on, self.app.selection.as_ref())
         });
+        if let Some(drag) = self.header_drag() {
+            for pane in &mut panes {
+                pane.drag = drag.role(pane.pane_id);
+            }
+        }
         let model = self.chrome_model(panes.is_empty());
         let mut scene = Scene::with_clear(theme::to_color(self.theme.colors.background));
         let mut canvas = Canvas {
@@ -256,7 +285,7 @@ impl Host {
         };
         chrome::titlebar(&mut canvas, layout.titlebar, &model);
         if let Some(rect) = layout.sidebar {
-            chrome::sidebar(&mut canvas, rect, &model);
+            sidebar::sidebar(&mut canvas, rect, &model);
         }
         self.sidebar = layout.sidebar;
         let origin = (layout.panes[0], layout.panes[1]);
@@ -319,8 +348,28 @@ impl Host {
             UiAction::Resume(id) => self.app.send(GuiAction::Resume { id, new_tab: true }),
             UiAction::RefreshSessions => self.app.send(GuiAction::RefreshSessions),
             UiAction::FocusPane(pane_id) => self.focus_pane(pane_id),
+            UiAction::ToggleNode(key) => tree::toggle(&mut self.collapsed, key),
+            UiAction::ClosePane(pane_id) => self.ask_close_pane(pane_id),
+            UiAction::ConfirmClosePane(pane_id) => {
+                self.set_dialog(Dialog::None);
+                self.app.send(GuiAction::ClosePane {
+                    pane_id,
+                    confirmed: true,
+                });
+            }
             UiAction::PaneBody(_) | UiAction::Swallow => {}
         }
+    }
+
+    fn ask_close_pane(&mut self, pane_id: u64) {
+        let title = self
+            .app
+            .state
+            .agents
+            .iter()
+            .find(|a| a.pane_id == pane_id)
+            .map_or_else(|| format!("p{pane_id}"), |a| a.title.clone());
+        self.set_dialog(Dialog::ClosePane { pane_id, title });
     }
 
     /// A second click on the same tab within the double-click time renames it.
@@ -405,6 +454,15 @@ impl Host {
                     self.run_action(action);
                 }
             }
+            Some(Press::Header(drag)) => {
+                if let Some((pane_id, other_pane_id)) = drag.release() {
+                    self.app.send(GuiAction::SwapPanes {
+                        pane_id,
+                        other_pane_id,
+                    });
+                }
+                self.sync_cursor((x, y));
+            }
             Some(Press::Chrome(_)) | None => {}
         }
         true
@@ -419,7 +477,7 @@ impl Host {
             }
             Some(UiAction::FocusPane(pane_id)) if !self.modal() => {
                 self.focus_pane(pane_id);
-                None
+                (button == 0).then(|| Press::Header(HeaderDrag::new(pane_id, point)))
             }
             Some(action) if button == 0 => Some(Press::Chrome(action)),
             _ => None,
@@ -451,6 +509,17 @@ impl Host {
     fn pointer_moved(&mut self, point: (f32, f32)) -> bool {
         let before = self.hovered();
         self.pointer.pos = Some(point);
+        if let Some(Press::Header(drag)) = &mut self.press {
+            let over = pane_under(&self.hits, point);
+            let changed = drag.moved(point, over);
+            let icon = if drag.live() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            };
+            self.set_cursor(icon);
+            return changed;
+        }
         self.sync_cursor(point);
         if let Some(Press::Pane(pane_id, _)) = self.press
             && let Some((row, col)) = self.cell_at(pane_id, point)
@@ -473,6 +542,10 @@ impl Host {
         } else {
             CursorIcon::Default
         };
+        self.set_cursor(icon);
+    }
+
+    fn set_cursor(&mut self, icon: CursorIcon) {
         if self.cursor != icon {
             self.cursor = icon;
             self.requests.push(WindowRequest::SetCursor(icon));
@@ -500,7 +573,7 @@ impl Host {
             return false;
         }
         // Keep at least the last row in view.
-        let rows = self.app.state.recent.len().min(12).saturating_sub(1);
+        let rows = tree::recent_rows(&self.recent_groups()).saturating_sub(1);
         let max = rows as f32 * RECENT_ROW;
         let next = (self.recent_scroll - delta_y).clamp(0.0, max);
         let changed = next != self.recent_scroll;
@@ -588,6 +661,10 @@ impl Host {
             }
             Dialog::Quit if key == PlatformKey::Enter => self.run_action(UiAction::QuitAll),
             Dialog::About if key == PlatformKey::Enter => self.run_action(UiAction::CloseDialog),
+            Dialog::ClosePane { pane_id, .. } if key == PlatformKey::Enter => {
+                let pane_id = *pane_id;
+                self.run_action(UiAction::ConfirmClosePane(pane_id));
+            }
             _ => {}
         }
     }
@@ -873,4 +950,15 @@ mod tests {
         assert_eq!(Host::named(PlatformKey::Space), None);
         assert_eq!(Host::named(PlatformKey::Other), None);
     }
+}
+
+/// The pane whose frame is under `point` (header or grid), if any.
+fn pane_under(hits: &[Hit], point: (f32, f32)) -> Option<u64> {
+    hits.iter()
+        .rev()
+        .filter(|h| canvas::contains(h.rect, point))
+        .find_map(|h| match h.action {
+            UiAction::FocusPane(id) | UiAction::PaneBody(id) => Some(id),
+            _ => None,
+        })
 }

@@ -32,6 +32,12 @@ pub enum UiAction {
     FocusPane(u64),
     /// The terminal grid of a pane: pointer events map to cells.
     PaneBody(u64),
+    /// Expand or collapse a sidebar tree node.
+    ToggleNode(super::model::NodeKey),
+    /// Ask to close a pane (opens the confirmation dialog).
+    ClosePane(u64),
+    /// Confirmed close from the dialog.
+    ConfirmClosePane(u64),
     /// A dialog card swallows clicks so they do not reach the backdrop.
     Swallow,
 }

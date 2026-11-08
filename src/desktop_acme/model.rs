@@ -35,6 +35,56 @@ pub struct RecentModel {
     pub pending: bool,
 }
 
+/// Stable key of a collapsible sidebar tree node. Nodes are expanded unless their key
+/// is in the shell's collapsed set, so new workspaces and groups start open.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum NodeKey {
+    Workspace(u64),
+    Tab(u64),
+    /// A recent-session group, keyed by its project label.
+    RecentGroup(String),
+}
+
+/// A pane leaf under its tab. Only the active tab's panes are known to the shell.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaneNode {
+    pub pane_id: u64,
+    pub tab_id: u64,
+    pub title: String,
+    pub state: PaneState,
+    pub focused: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabNode {
+    pub tab_id: u64,
+    pub title: String,
+    pub state: Option<PaneState>,
+    pub active: bool,
+    pub expanded: bool,
+    /// Empty for tabs other than the active one (the daemon sends no metadata).
+    pub panes: Vec<PaneNode>,
+}
+
+/// Workspace ▸ tab ▸ pane tree drawn at the top of the sidebar.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkspaceNode {
+    pub workspace_id: u64,
+    pub name: String,
+    pub active: bool,
+    pub expanded: bool,
+    pub tabs: Vec<TabNode>,
+}
+
+/// Recent sessions grouped by project, in first-seen (most recent) order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecentGroup {
+    /// Project label; also the `NodeKey::RecentGroup` key.
+    pub key: String,
+    pub expanded: bool,
+    pub items: Vec<RecentModel>,
+}
+
 /// Which modal dialog is open, if any.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Dialog {
@@ -43,6 +93,11 @@ pub enum Dialog {
     Quit,
     About,
     Rename(RenameField),
+    /// Confirm closing one pane (its process is killed).
+    ClosePane {
+        pane_id: u64,
+        title: String,
+    },
 }
 
 /// The rename dialog's single-line field.
@@ -70,6 +125,10 @@ pub struct ChromeModel {
     pub notice: String,
     pub tabs: Vec<TabModel>,
     pub workspaces: Vec<WorkspaceModel>,
+    /// Workspace ▸ tab ▸ pane tree (replaces the flat workspace/agent lists).
+    pub tree: Vec<WorkspaceNode>,
+    /// Recent sessions grouped by project (replaces the flat `recent` list).
+    pub recent_groups: Vec<RecentGroup>,
     pub agents: Vec<AgentModel>,
     /// At most 12 entries.
     pub recent: Vec<RecentModel>,

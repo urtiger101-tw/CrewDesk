@@ -88,6 +88,16 @@ pub enum GuiAction {
     },
     NewPane,
     NewTab,
+    /// Close one pane; `confirmed` must be true (the shell asks first).
+    ClosePane {
+        pane_id: u64,
+        confirmed: bool,
+    },
+    /// Move `pane_id` into `other_pane_id`'s slot by swapping the two.
+    SwapPanes {
+        pane_id: u64,
+        other_pane_id: u64,
+    },
     RenameTab {
         tab_id: u64,
         name: String,

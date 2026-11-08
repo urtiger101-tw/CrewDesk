@@ -8,6 +8,7 @@ mod app;
 mod canvas;
 mod caret;
 mod chrome;
+mod drag;
 mod geometry;
 mod grid;
 mod host;
@@ -16,10 +17,12 @@ mod model;
 mod paint;
 mod palette;
 mod selection;
+mod sidebar;
 #[cfg(test)]
 mod snapshot;
 mod terminal;
 mod theme;
+mod tree;
 mod view;
 
 use crate::desktop_model::DesktopBackend;

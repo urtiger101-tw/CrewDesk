@@ -44,6 +44,19 @@ pub struct PaneView {
     pub runs: Vec<Run>,
     /// Selected cell spans `(row, col, cols)`.
     pub selection: Vec<(u16, u16, u16)>,
+    /// Role of this pane in a header drag-to-move gesture.
+    pub drag: PaneDrag,
+}
+
+/// Header drag-to-move: the dragged pane and the pane it would swap with on release.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaneDrag {
+    #[default]
+    None,
+    /// This pane is being dragged.
+    Source,
+    /// Releasing now swaps the dragged pane into this pane's slot.
+    Target,
 }
 
 /// The caret a pane draws this instant, and the cell it sits in. A focused pane blinks;
@@ -113,6 +126,7 @@ pub fn panes(
                     .filter(|s| s.pane_id == rect.pane_id)
                     .map(|s| s.spans(pane.cols))
                     .unwrap_or_default(),
+                drag: PaneDrag::None,
             })
         })
         .collect()
