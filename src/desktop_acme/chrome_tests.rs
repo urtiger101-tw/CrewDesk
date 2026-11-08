@@ -612,3 +612,18 @@ fn font_chip_appears_only_when_the_font_differs_from_default() {
     );
     assert_eq!(status(12.0), default + 3);
 }
+
+#[test]
+fn about_dialog_fits_the_smallest_window_and_keeps_its_button() {
+    for zh in [false, true] {
+        let parts = fit_parts(about_parts(zh), 440.0 - 2.0 * DIALOG_MARGIN);
+        assert!(card_height(&parts) <= 440.0 - 2.0 * DIALOG_MARGIN);
+        assert!(matches!(parts.last(), Some(DialogPart::Buttons(_))));
+    }
+    let full = about_parts(false);
+    assert_eq!(
+        fit_parts(full.clone(), 10_000.0).len(),
+        full.len(),
+        "room for all"
+    );
+}

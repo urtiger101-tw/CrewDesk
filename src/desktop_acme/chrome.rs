@@ -641,6 +641,22 @@ fn rename_parts(zh: bool, field: &RenameField) -> Vec<DialogPart> {
     parts
 }
 
+/// Drop body lines from the end (keeping titles, fields and buttons) until the card fits
+/// `available` height, so a long list such as the About shortcuts never pushes the
+/// buttons off a small window.
+fn fit_parts(mut parts: Vec<DialogPart>, available: f32) -> Vec<DialogPart> {
+    while card_height(&parts) > available {
+        let Some(index) = parts
+            .iter()
+            .rposition(|part| matches!(part, DialogPart::Line(_, Tone::Body)))
+        else {
+            break;
+        };
+        parts.remove(index);
+    }
+    parts
+}
+
 fn card_height(parts: &[DialogPart]) -> f32 {
     let content: f32 = parts.iter().map(part_height).sum();
     let gaps = DIALOG_GAP * parts.len().saturating_sub(1) as f32;
@@ -659,6 +675,7 @@ pub fn dialog(canvas: &mut Canvas<'_>, window: [f32; 4], model: &ChromeModel) ->
     canvas.fill(window, c.background.with_alpha(BACKDROP_ALPHA), 0.0);
     canvas.hit(window, UiAction::CloseDialog);
     let card_w = (window[2] - 2.0 * DIALOG_MARGIN).clamp(0.0, DIALOG_MAX_W);
+    let parts = fit_parts(parts, window[3] - 2.0 * DIALOG_MARGIN);
     let card_h = card_height(&parts);
     let card_x = window[0] + ((window[2] - card_w) / 2.0).max(0.0);
     let card_y = window[1] + ((window[3] - card_h) / 2.0).max(0.0);

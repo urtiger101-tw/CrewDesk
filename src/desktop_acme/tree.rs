@@ -1,8 +1,9 @@
 //! Builds the sidebar tree (workspace ▸ tab ▸ pane) and the project-grouped recent list
 //! from daemon state. Pure functions so grouping and collapse rules are unit tested.
+use super::canvas::UiAction;
 use super::model::{NodeKey, PaneNode, RecentGroup, RecentModel, TabNode, WorkspaceNode};
 use crate::desktop_model::{AgentRow, RecentRow};
-use crate::desktop_protocol::GridFrame;
+use crate::desktop_protocol::{GridFrame, PaneState};
 use std::collections::{BTreeSet, HashSet};
 
 /// Most recent sessions shown across all groups.
@@ -106,6 +107,39 @@ pub fn recent_groups(
     groups
 }
 
+/// Everything blocked on the user, in visiting order for "next agent": blocked panes after
+/// the focused one in layout order, then other blocked tabs after the active tab (wrapping),
+/// then blocked panes before the focused one. The focused pane itself is never a target,
+/// so repeated presses walk every waiting agent instead of bouncing between two.
+pub fn attention(frame: &GridFrame, agents: &[AgentRow]) -> Vec<UiAction> {
+    let blocked =
+        |a: &&AgentRow| a.state == PaneState::Blocked && Some(a.pane_id) != frame.active_pane;
+    let focus = |a: &AgentRow| UiAction::FocusAgent {
+        tab_id: a.tab_id,
+        pane_id: a.pane_id,
+    };
+    let split = agents
+        .iter()
+        .position(|a| Some(a.pane_id) == frame.active_pane)
+        .map_or(0, |i| i + 1);
+    let (before, after) = agents.split_at(split);
+    let mut targets: Vec<UiAction> = after.iter().filter(blocked).map(focus).collect();
+    let start = frame
+        .tabs
+        .iter()
+        .position(|t| Some(t.tab_id) == frame.active_tab)
+        .map_or(0, |i| i + 1);
+    let n = frame.tabs.len();
+    targets.extend(
+        (0..n)
+            .map(|i| &frame.tabs[(start + i) % n])
+            .filter(|t| t.state == Some(PaneState::Blocked) && Some(t.tab_id) != frame.active_tab)
+            .map(|t| UiAction::SwitchTab(t.tab_id)),
+    );
+    targets.extend(before.iter().filter(blocked).map(focus));
+    targets
+}
+
 /// Flip one node between expanded and collapsed.
 pub fn toggle(collapsed: &mut BTreeSet<NodeKey>, key: NodeKey) {
     if !collapsed.remove(&key) {
@@ -159,6 +193,71 @@ mod tests {
         assert!(!groups[0].expanded);
         toggle(&mut collapsed, NodeKey::RecentGroup("crew".into()));
         assert!(collapsed.is_empty());
+    }
+
+    #[test]
+    fn next_attention_walks_every_blocked_pane_and_tab() {
+        let mut frame = super::super::snapshot::sample_frame();
+        frame.tabs = vec![
+            TabMeta {
+                tab_id: 1,
+                workspace_id: 1,
+                title: "here".into(),
+                state: Some(PaneState::Blocked),
+            },
+            TabMeta {
+                tab_id: 2,
+                workspace_id: 1,
+                title: "there".into(),
+                state: Some(PaneState::Blocked),
+            },
+        ];
+        frame.active_tab = Some(1);
+        let agent = |pane_id, state| AgentRow {
+            pane_id,
+            title: format!("p{pane_id}"),
+            state,
+            tab_id: 1,
+        };
+        let agents = [
+            agent(4, PaneState::Idle),
+            agent(1, PaneState::Blocked),
+            agent(2, PaneState::Blocked),
+            agent(3, PaneState::Blocked),
+        ];
+        // Simulate pressing "next" repeatedly, following each target.
+        let mut seen = Vec::new();
+        frame.active_pane = Some(4);
+        for _ in 0..5 {
+            match attention(&frame, &agents).first().cloned() {
+                Some(UiAction::FocusAgent { pane_id, .. }) => {
+                    seen.push(format!("p{pane_id}"));
+                    frame.active_pane = Some(pane_id);
+                }
+                Some(UiAction::SwitchTab(tab)) => {
+                    seen.push(format!("t{tab}"));
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(seen, ["p1", "p2", "p3", "t2"], "every target is reached");
+        frame.active_pane = Some(2);
+        let order = attention(&frame, &agents);
+        assert_eq!(
+            order,
+            vec![
+                UiAction::FocusAgent {
+                    tab_id: 1,
+                    pane_id: 3
+                },
+                UiAction::SwitchTab(2),
+                UiAction::FocusAgent {
+                    tab_id: 1,
+                    pane_id: 1
+                },
+            ]
+        );
     }
 
     #[test]

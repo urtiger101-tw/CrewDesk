@@ -44,7 +44,7 @@ fn font_from_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::
 /// Clamp a font size into `[FONT_MIN, FONT_MAX]`; a non-finite size becomes the default.
 fn clamp_font(size: f32) -> f32 {
     if size.is_finite() {
-        size.clamp(FONT_MIN, FONT_MAX)
+        size.round().clamp(FONT_MIN, FONT_MAX)
     } else {
         FONT_DEFAULT
     }
@@ -156,7 +156,7 @@ mod tests {
         let saved = Prefs {
             sidebar_open: false,
             zh: Some(true),
-            font_size: 17.5,
+            font_size: 17.0,
             collapsed_groups: vec!["recent:alpha".into(), "recent:beta".into()],
         };
         saved.save(&path).expect("save creates parent dirs");

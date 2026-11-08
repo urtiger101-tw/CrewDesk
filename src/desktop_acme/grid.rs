@@ -46,7 +46,8 @@ struct Style {
 fn style(cell: &GridCell) -> Style {
     let a = cell.attrs;
     let mut fg = palette::rgb(cell.fg).unwrap_or(DEFAULT_FG);
-    let mut bg = palette::background(cell.bg);
+    let blank = cell.text.trim().is_empty();
+    let mut bg = palette::background(cell.bg, blank);
     if a.inverse {
         let old_bg = bg.unwrap_or(DEFAULT_BG);
         bg = Some(fg);

@@ -15,7 +15,7 @@ use super::theme;
 use super::tree;
 use super::view::{self, PaneView};
 use crate::desktop_model::GuiAction;
-use crate::desktop_protocol::{GridTarget, PaneState, TerminalKey};
+use crate::desktop_protocol::{GridTarget, TerminalKey};
 use acme_core::Scene;
 use acme_platform::{
     Application, Clipboard, CursorIcon, FrameContext, PlatformEvent, PlatformKey,
@@ -94,6 +94,9 @@ pub struct Host {
     collapsed: BTreeSet<NodeKey>,
     /// Where preferences are saved; `None` when the CrewDesk home is unavailable.
     prefs_path: Option<PathBuf>,
+    /// The user picked the language (saved prefs or the toggle); otherwise it follows
+    /// the system and is not written to the preferences file.
+    zh_chosen: bool,
     requests: Vec<WindowRequest>,
     clipboard: Option<Clipboard>,
     images: (Sender<ImageResult>, Receiver<ImageResult>),
@@ -126,6 +129,7 @@ impl Host {
             tree_scroll: 0.0,
             collapsed: BTreeSet::new(),
             prefs_path: None,
+            zh_chosen: false,
             requests: Vec::new(),
             clipboard: Clipboard::new().ok(),
             images: channel(),
@@ -138,6 +142,7 @@ impl Host {
             let saved = Prefs::load(path);
             self.sidebar_open = saved.sidebar_open;
             if let Some(zh) = saved.zh {
+                self.zh_chosen = true;
                 self.app.zh = zh;
                 self.painter.set_families(Fonts::platform(zh));
             }
@@ -158,7 +163,7 @@ impl Host {
         };
         let current = Prefs {
             sidebar_open: self.sidebar_open,
-            zh: Some(self.app.zh),
+            zh: self.zh_chosen.then_some(self.app.zh),
             font_size: self.painter.mono_size,
             collapsed_groups: self
                 .collapsed
@@ -170,7 +175,12 @@ impl Host {
                 .collect(),
         };
         if let Err(error) = current.save(path) {
-            self.app.local_notice = Some(format!("preferences: {error}"));
+            let label = if self.app.zh {
+                "偏好設定無法儲存"
+            } else {
+                "Preferences not saved"
+            };
+            self.app.local_notice = Some(format!("{label}: {error}"));
         }
     }
 
@@ -369,6 +379,7 @@ impl Host {
             UiAction::ToggleLanguage => {
                 self.app.zh = !self.app.zh;
                 self.painter.set_families(Fonts::platform(self.app.zh));
+                self.zh_chosen = true;
                 self.save_prefs();
             }
             UiAction::OpenAbout => self.set_dialog(Dialog::About),
@@ -412,13 +423,17 @@ impl Host {
                 self.painter.mono_size = prefs::zoom(self.painter.mono_size, step);
                 self.save_prefs();
             }
-            UiAction::FocusDirection(dir) => self.focus_direction(dir),
+            UiAction::FocusDirection(dir) => {
+                self.focus_direction(dir);
+            }
             UiAction::CloseFocusedPane => {
                 if let Some(pane_id) = self.active_pane() {
                     self.ask_close_pane(pane_id);
                 }
             }
-            UiAction::CycleTab(forward) => self.cycle_tab(forward),
+            UiAction::CycleTab(forward) => {
+                self.cycle_tab(forward);
+            }
             UiAction::PaneBody(_) | UiAction::Swallow => {}
         }
     }
@@ -437,38 +452,14 @@ impl Host {
         self.app.state.frame.as_ref()?.active_pane
     }
 
-    /// Everything blocked on the user, in visiting order: panes of the active tab (other
-    /// than the focused one), then other tabs whose agents are blocked.
+    /// Everything blocked on the user, as one ring in visiting order: panes of the active
+    /// tab after the focused one (wrapping, the focused pane itself excluded), then other
+    /// tabs after the active one (wrapping). Repeated presses therefore walk every target.
     fn attention_targets(&self) -> Vec<UiAction> {
         let s = &self.app.state;
-        let Some(frame) = s.frame.as_deref() else {
-            return Vec::new();
-        };
-        let mut targets: Vec<UiAction> = s
-            .agents
-            .iter()
-            .filter(|a| a.state == PaneState::Blocked && Some(a.pane_id) != frame.active_pane)
-            .map(|a| UiAction::FocusAgent {
-                tab_id: a.tab_id,
-                pane_id: a.pane_id,
-            })
-            .collect();
-        // Other tabs, starting after the active one so repeated presses walk forward.
-        let start = frame
-            .tabs
-            .iter()
-            .position(|t| Some(t.tab_id) == frame.active_tab)
-            .map_or(0, |i| i + 1);
-        let n = frame.tabs.len();
-        targets.extend(
-            (0..n)
-                .map(|i| &frame.tabs[(start + i) % n.max(1)])
-                .filter(|t| {
-                    t.state == Some(PaneState::Blocked) && Some(t.tab_id) != frame.active_tab
-                })
-                .map(|t| UiAction::SwitchTab(t.tab_id)),
-        );
-        targets
+        s.frame
+            .as_deref()
+            .map_or_else(Vec::new, |frame| tree::attention(frame, &s.agents))
     }
 
     /// Ctrl+Shift+A / the "needs you" chip: go to the next agent waiting for the user.
@@ -487,18 +478,24 @@ impl Host {
         }
     }
 
-    fn focus_direction(&mut self, dir: Direction) {
+    /// Returns false when there is no pane that way, so the key goes to the terminal.
+    fn focus_direction(&mut self, dir: Direction) -> bool {
         let Some(from) = self.active_pane() else {
-            return;
+            return false;
         };
-        if let Some(pane_id) = shortcuts::neighbor(&self.bodies, from, dir) {
-            self.focus_pane(pane_id);
+        match shortcuts::neighbor(&self.bodies, from, dir) {
+            Some(pane_id) => {
+                self.focus_pane(pane_id);
+                true
+            }
+            None => false,
         }
     }
 
-    fn cycle_tab(&mut self, forward: bool) {
+    /// Returns false with fewer than two tabs, so the key goes to the terminal.
+    fn cycle_tab(&mut self, forward: bool) -> bool {
         let Some(frame) = self.app.state.frame.as_deref() else {
-            return;
+            return false;
         };
         let tabs: Vec<u64> = frame
             .tabs
@@ -507,11 +504,11 @@ impl Host {
             .map(|t| t.tab_id)
             .collect();
         let Some(index) = tabs.iter().position(|id| Some(*id) == frame.active_tab) else {
-            return;
+            return false;
         };
         let n = tabs.len();
         if n < 2 {
-            return;
+            return false;
         }
         let next = if forward {
             (index + 1) % n
@@ -519,6 +516,28 @@ impl Host {
             (index + n - 1) % n
         };
         self.app.send(GuiAction::SwitchTab { tab_id: tabs[next] });
+        true
+    }
+
+    /// Run a keyboard shortcut. Returns false when it did nothing and the key should
+    /// reach the terminal instead. Only navigation and zoom act on key repeat: holding a
+    /// chord must never spawn tabs or panes, or flip the language back and forth.
+    fn shortcut_key(&mut self, action: UiAction, repeat: bool) -> bool {
+        let repeatable = matches!(
+            action,
+            UiAction::FontZoom(_) | UiAction::FocusDirection(_) | UiAction::CycleTab(_)
+        );
+        if repeat && !repeatable {
+            return true;
+        }
+        match action {
+            UiAction::FocusDirection(dir) => self.focus_direction(dir),
+            UiAction::CycleTab(forward) => self.cycle_tab(forward),
+            other => {
+                self.run_action(other);
+                true
+            }
+        }
     }
 
     fn ask_close_pane(&mut self, pane_id: u64) {
@@ -1005,10 +1024,13 @@ impl Application for Host {
                 if key == PlatformKey::Escape && self.cancel_drag() {
                     // Escape only cancels the drag; it does not reach the terminal.
                 } else if !self.modal()
+                    && self.press.is_none()
+                    && self.preedit.is_empty()
                     && let Some(action) =
                         shortcuts::shortcut(key, character.as_deref(), ctrl, alt, shift)
+                    && self.shortcut_key(action, repeat)
                 {
-                    self.run_action(action);
+                    // Handled by the shell.
                 } else if self.modal() {
                     self.dialog_key(key, text.as_deref(), character.as_deref(), ctrl);
                 } else {
