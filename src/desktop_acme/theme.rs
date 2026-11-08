@@ -1,9 +1,9 @@
 //! CrewDesk's semantic mapping onto AcmeUI theme tokens. The dark workspace with glass
 //! panels and metal chrome is expressed as an `acme_theme::Theme`, so every widget reads
 //! semantic fields instead of literal colours.
+use crate::desktop_protocol::PaneState;
 use acme_core::Color;
 use acme_theme::{ColorTokens, Theme, ThemeColor, ThemeMode};
-use crate::desktop_protocol::PaneState;
 
 const fn hex(rgb: u32) -> ThemeColor {
     ThemeColor {

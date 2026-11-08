@@ -108,7 +108,12 @@ pub fn control_key(text: &str) -> Option<TerminalKey> {
 mod tests {
     use super::*;
 
-    fn ev(key: KeyInput<'_>, ctrl: bool, alt: bool, shift: bool) -> Option<(TerminalKey, KeyModifiers)> {
+    fn ev(
+        key: KeyInput<'_>,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+    ) -> Option<(TerminalKey, KeyModifiers)> {
         map(&KeyEvent {
             key,
             ctrl,
@@ -123,11 +128,22 @@ mod tests {
 
     #[test]
     fn special_keys_and_chords() {
-        assert_eq!(text("\n", false, false, false).unwrap().0, TerminalKey::Enter);
-        assert_eq!(text("\t", false, false, true).unwrap().0, TerminalKey::BackTab);
+        assert_eq!(
+            text("\n", false, false, false).unwrap().0,
+            TerminalKey::Enter
+        );
+        assert_eq!(
+            text("\t", false, false, true).unwrap().0,
+            TerminalKey::BackTab
+        );
         let up = ev(KeyInput::Named(TerminalKey::Up), false, false, false);
         assert_eq!(up.unwrap().0, TerminalKey::Up);
-        let f5 = ev(KeyInput::Named(TerminalKey::Function(5)), false, false, false);
+        let f5 = ev(
+            KeyInput::Named(TerminalKey::Function(5)),
+            false,
+            false,
+            false,
+        );
         assert_eq!(f5.unwrap().0, TerminalKey::Function(5));
         let backtab = ev(KeyInput::Named(TerminalKey::Tab), false, false, true);
         assert_eq!(backtab.unwrap().0, TerminalKey::BackTab);

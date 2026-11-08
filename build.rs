@@ -1,13 +1,6 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    // The Slint shell compiles on every desktop target; the Windows icon below is extra.
-    #[cfg(feature = "desktop")]
-    slint_build::compile_with_config(
-        "ui/main.slint",
-        slint_build::CompilerConfiguration::new().with_style("fluent-dark".into()),
-    )
-    .expect("CrewDesk Slint UI must compile");
     println!("cargo:rerun-if-changed=assets/crewdesk/crewdesk.ico");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || env::var_os("CARGO_FEATURE_DESKTOP").is_none()

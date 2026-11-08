@@ -1,0 +1,807 @@
+//! The AcmeUI `Application`: owns the controller, paints each frame and routes platform
+//! events to it. Runs on the UI thread; other threads reach it only through the `Waker`.
+use super::app::{App, PasteRequest};
+use super::canvas::{self, Canvas, Hit, MONO_SIZE, Pointer, UiAction};
+use super::chrome;
+use super::input::KeyInput;
+use super::model::{
+    AgentModel, ChromeModel, Dialog, RecentModel, RenameField, TabModel, WorkspaceModel,
+};
+use super::paint::{Fonts, Painter, TextSpec};
+use super::terminal;
+use super::theme;
+use super::view::{self, PaneView};
+use crate::desktop_model::GuiAction;
+use crate::desktop_protocol::{GridTarget, TerminalKey};
+use acme_core::Scene;
+use acme_platform::{
+    Application, Clipboard, FrameContext, PlatformEvent, PlatformKey, Waker, WindowConfig,
+    WindowId, WindowRequest,
+};
+use acme_theme::Theme;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const CARET_PERIOD: Duration = Duration::from_millis(530);
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+const RECENT_ROW: f32 = 46.0;
+
+type ImageResult = (GridTarget, Result<Option<PathBuf>, String>);
+
+/// State shared with other threads: the waker and pending activation.
+#[derive(Clone, Default)]
+pub struct Remote {
+    waker: Arc<Mutex<Option<Waker>>>,
+    activate: Arc<AtomicBool>,
+}
+
+impl Remote {
+    pub fn wake(&self) {
+        if let Ok(slot) = self.waker.lock()
+            && let Some(waker) = slot.as_ref()
+        {
+            waker.wake();
+        }
+    }
+
+    /// Ask the window to come forward (second launch).
+    pub fn activate(&self) {
+        self.activate.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+}
+
+/// A pointer press waiting for its release.
+enum Press {
+    Chrome(UiAction),
+    Pane(u64),
+}
+
+pub struct Host {
+    app: App,
+    painter: Painter,
+    theme: Theme,
+    remote: Remote,
+    config: WindowConfig,
+    window: Option<WindowId>,
+    size: (f32, f32),
+    pointer: Pointer,
+    shift: bool,
+    hits: Vec<Hit>,
+    /// Grid rects of the panes painted last frame, for pointer -> cell mapping.
+    bodies: Vec<(u64, [f32; 4])>,
+    press: Option<Press>,
+    last_tab_click: Option<(u64, Instant)>,
+    sidebar_open: bool,
+    dialog: Dialog,
+    preedit: String,
+    ime_rect: Option<[f32; 4]>,
+    recent_scroll: f32,
+    requests: Vec<WindowRequest>,
+    clipboard: Option<Clipboard>,
+    images: (Sender<ImageResult>, Receiver<ImageResult>),
+}
+
+impl Host {
+    pub fn new(app: App, remote: Remote, config: WindowConfig) -> Self {
+        let zh = app.zh;
+        Self {
+            app,
+            painter: Painter::new(Fonts::platform(zh)),
+            theme: theme::theme(),
+            remote,
+            config,
+            window: None,
+            size: (0.0, 0.0),
+            pointer: Pointer::default(),
+            shift: false,
+            hits: Vec::new(),
+            bodies: Vec::new(),
+            press: None,
+            last_tab_click: None,
+            sidebar_open: true,
+            dialog: Dialog::None,
+            preedit: String::new(),
+            ime_rect: None,
+            recent_scroll: 0.0,
+            requests: Vec::new(),
+            clipboard: Clipboard::new().ok(),
+            images: channel(),
+        }
+    }
+
+    pub fn set_bounds(&mut self, position: (f64, f64), size: (f64, f64)) {
+        self.config.position = Some(position);
+        self.config.width = size.0;
+        self.config.height = size.1;
+    }
+
+    fn clear_preedit(&mut self) {
+        self.preedit.clear();
+        if let Dialog::Rename(field) = &mut self.dialog {
+            field.preedit.clear();
+        }
+    }
+
+    fn modal(&self) -> bool {
+        self.dialog != Dialog::None
+    }
+
+    fn set_dialog(&mut self, dialog: Dialog) {
+        self.dialog = dialog;
+        self.app.modal = self.modal();
+        self.app.sync_caret();
+    }
+
+    // ── Model ───────────────────────────────────────────────────────────────────────
+
+    fn chrome_model(&self, no_panes: bool) -> ChromeModel {
+        let s = &self.app.state;
+        let frame = s.frame.as_deref();
+        let notice = self
+            .app
+            .local_notice
+            .clone()
+            .or_else(|| s.notice.clone())
+            .unwrap_or_default();
+        let mut dialog = self.dialog.clone();
+        if let Dialog::Rename(field) = &mut dialog {
+            field.error = self.app.rename_error.clone();
+        }
+        ChromeModel {
+            zh: self.app.zh,
+            sidebar_open: self.sidebar_open,
+            connection: view::connection_name(s.connection),
+            autofocus: if s.autofocus.is_empty() {
+                "off".into()
+            } else {
+                s.autofocus.clone()
+            },
+            notice,
+            tabs: frame.map_or_else(Vec::new, |f| {
+                f.tabs
+                    .iter()
+                    .filter(|t| f.active_workspace.is_none_or(|w| t.workspace_id == w))
+                    .map(|t| TabModel {
+                        tab_id: t.tab_id,
+                        title: t.title.clone(),
+                        state: t.state,
+                        active: f.active_tab == Some(t.tab_id),
+                    })
+                    .collect()
+            }),
+            workspaces: frame.map_or_else(Vec::new, |f| {
+                f.workspaces
+                    .iter()
+                    .map(|w| WorkspaceModel {
+                        workspace_id: w.workspace_id,
+                        name: w.name.clone(),
+                        active: f.active_workspace == Some(w.workspace_id),
+                    })
+                    .collect()
+            }),
+            agents: s
+                .agents
+                .iter()
+                .map(|a| AgentModel {
+                    pane_id: a.pane_id,
+                    tab_id: a.tab_id,
+                    title: a.title.clone(),
+                    state: a.state,
+                })
+                .collect(),
+            recent: s
+                .recent
+                .iter()
+                .take(12)
+                .map(|r| RecentModel {
+                    id: r.id.clone(),
+                    title: r.title.clone(),
+                    detail: format!("{} · {}", r.agent, r.project),
+                    pending: s.pending_resumes.contains(&r.id) || r.resume_unavailable.is_some(),
+                })
+                .collect(),
+            recent_scroll: self.recent_scroll,
+            no_panes,
+            dialog,
+        }
+    }
+
+    // ── Frame ───────────────────────────────────────────────────────────────────────
+
+    /// Measure one monospace cell and hand it to the controller when it changes.
+    fn sync_cell(&mut self) -> (f32, f32) {
+        let spec = TextSpec::mono(MONO_SIZE);
+        let m = self.painter.measure("MMMMMMMMMM", spec);
+        let cell = (m.width / 10.0, (m.height + 2.0).max(16.0));
+        if self.app.cell != Some(cell) {
+            self.app.cell_changed(cell.0, cell.1);
+        }
+        cell
+    }
+
+    fn sync_area(&mut self, area: [f32; 4]) {
+        let size = (area[2], area[3]);
+        if self.app.area != Some(size) {
+            self.app.area_changed(size.0, size.1);
+        }
+    }
+
+    fn paint(&mut self, width: f32, height: f32) -> Scene {
+        let cell = self.sync_cell();
+        let layout = chrome::layout(width, height, self.sidebar_open);
+        self.sync_area(layout.panes);
+        let on = self.app.blink.on() && self.app.blink.running();
+        let panes: Vec<PaneView> = self.app.state.frame.as_deref().map_or_else(Vec::new, |f| {
+            view::panes(f, cell, on, self.app.selection.as_ref())
+        });
+        let model = self.chrome_model(panes.is_empty());
+        let mut scene = Scene::with_clear(theme::to_color(self.theme.colors.background));
+        let mut canvas = Canvas {
+            scene: &mut scene,
+            painter: &mut self.painter,
+            theme: &self.theme,
+            pointer: self.pointer,
+            zh: self.app.zh,
+            hits: Vec::new(),
+        };
+        chrome::titlebar(&mut canvas, layout.titlebar, &model);
+        if let Some(rect) = layout.sidebar {
+            chrome::sidebar(&mut canvas, rect, &model);
+        }
+        let origin = (layout.panes[0], layout.panes[1]);
+        let mut bodies = Vec::with_capacity(panes.len());
+        let mut ime = None;
+        for pane in &panes {
+            let preedit =
+                (pane.focused && !self.preedit.is_empty()).then_some(self.preedit.as_str());
+            terminal::pane(&mut canvas, origin, pane, cell, preedit);
+            let frame = offset(pane.frame, origin);
+            let body = terminal::body_rect(frame, pane, cell);
+            if pane.focused {
+                ime = Some(terminal::caret_rect(body, pane, cell));
+            }
+            bodies.push((pane.pane_id, body));
+        }
+        if panes.is_empty() {
+            chrome::empty_panes(&mut canvas, layout.panes, &model);
+        }
+        chrome::statusbar(&mut canvas, layout.statusbar, &model);
+        if let Some(rect) = chrome::dialog(&mut canvas, [0.0, 0.0, width, height], &model) {
+            ime = Some(rect);
+        }
+        self.hits = canvas.hits;
+        self.bodies = bodies;
+        self.ime_rect = ime;
+        scene
+    }
+
+    // ── Actions ─────────────────────────────────────────────────────────────────────
+
+    fn run_action(&mut self, action: UiAction) {
+        match action {
+            UiAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            UiAction::NewTab => self.app.send(GuiAction::NewTab),
+            UiAction::NewPane => self.app.send(GuiAction::NewPane),
+            UiAction::ToggleAutofocus => self.app.send(GuiAction::ToggleAutofocus),
+            UiAction::ToggleLanguage => {
+                self.app.zh = !self.app.zh;
+                self.painter.set_families(Fonts::platform(self.app.zh));
+            }
+            UiAction::OpenAbout => self.set_dialog(Dialog::About),
+            UiAction::OpenQuit => self.set_dialog(Dialog::Quit),
+            UiAction::CloseDialog => {
+                self.app.rename_tab = None;
+                self.set_dialog(Dialog::None);
+            }
+            UiAction::QuitAll => {
+                self.set_dialog(Dialog::None);
+                self.app.send(GuiAction::QuitAll);
+                self.requests.push(WindowRequest::Close);
+            }
+            UiAction::SubmitRename => self.submit_rename(),
+            UiAction::SwitchTab(tab_id) => self.switch_tab(tab_id),
+            UiAction::Layout(name) => self.app.send(GuiAction::Layout { name: name.into() }),
+            UiAction::FocusAgent { tab_id, pane_id } => {
+                self.app.send(GuiAction::SwitchTab { tab_id });
+                self.app.send(GuiAction::FocusPane { pane_id });
+            }
+            UiAction::Resume(id) => self.app.send(GuiAction::Resume { id, new_tab: true }),
+            UiAction::RefreshSessions => self.app.send(GuiAction::RefreshSessions),
+            UiAction::PaneBody(_) | UiAction::Swallow => {}
+        }
+    }
+
+    /// A second click on the same tab within the double-click time renames it.
+    fn switch_tab(&mut self, tab_id: u64) {
+        let now = Instant::now();
+        match self.last_tab_click {
+            Some((id, at)) if id == tab_id && now - at < DOUBLE_CLICK => {
+                self.last_tab_click = None;
+                self.begin_rename(tab_id);
+            }
+            _ => {
+                self.last_tab_click = Some((tab_id, now));
+                self.app.send(GuiAction::SwitchTab { tab_id });
+            }
+        }
+    }
+
+    fn begin_rename(&mut self, tab_id: u64) {
+        if let Some(title) = self.app.begin_rename(tab_id) {
+            let caret = title.chars().count();
+            self.set_dialog(Dialog::Rename(RenameField {
+                text: title,
+                caret,
+                ..RenameField::default()
+            }));
+        }
+    }
+
+    fn submit_rename(&mut self) {
+        let Dialog::Rename(field) = &self.dialog else {
+            return;
+        };
+        let text = field.text.clone();
+        self.app.submit_rename(&text);
+        if self.app.rename_error.is_empty() {
+            // The daemon's reply closes the dialog (see `wake`); keep it open meanwhile.
+        }
+    }
+
+    // ── Pointer ─────────────────────────────────────────────────────────────────────
+
+    fn body_of(&self, pane_id: u64) -> Option<[f32; 4]> {
+        self.bodies
+            .iter()
+            .find(|(id, _)| *id == pane_id)
+            .map(|(_, r)| *r)
+    }
+
+    fn cell_at(&self, pane_id: u64, point: (f32, f32)) -> Option<(i32, i32)> {
+        let body = self.body_of(pane_id)?;
+        let cell = self.app.cell?;
+        Some(terminal::cell_at(body, cell, point))
+    }
+
+    fn pointer_button(&mut self, pressed: bool, (x, y): (f32, f32), button: u16) -> bool {
+        self.pointer.pos = Some((x, y));
+        self.pointer.pressed = pressed && button == 0;
+        let name = match button {
+            0 => "left",
+            1 => "right",
+            _ => "middle",
+        };
+        if pressed {
+            let action = canvas::hit_at(&self.hits, (x, y)).map(|h| h.action.clone());
+            match action {
+                Some(UiAction::PaneBody(pane_id)) if !self.modal() => {
+                    self.pane_press(pane_id, (x, y), name);
+                    self.press = Some(Press::Pane(pane_id));
+                }
+                Some(action) => self.press = Some(Press::Chrome(action)),
+                None => self.press = None,
+            }
+            return true;
+        }
+        match self.press.take() {
+            Some(Press::Pane(pane_id)) => {
+                if let Some((row, col)) = self.cell_at(pane_id, (x, y)) {
+                    self.app
+                        .pointer(pane_id, row, col, name, "release", self.shift, 1);
+                }
+            }
+            Some(Press::Chrome(action)) => {
+                let still = canvas::hit_at(&self.hits, (x, y)).map(|h| &h.action) == Some(&action);
+                if still {
+                    self.run_action(action);
+                }
+            }
+            None => {}
+        }
+        true
+    }
+
+    fn pane_press(&mut self, pane_id: u64, point: (f32, f32), button: &str) {
+        let focused = self
+            .app
+            .state
+            .frame
+            .as_ref()
+            .is_some_and(|f| f.active_pane == Some(pane_id));
+        if !focused {
+            self.app.send(GuiAction::FocusPane { pane_id });
+        }
+        self.app.wake_caret();
+        if let Some((row, col)) = self.cell_at(pane_id, point) {
+            let clicks = self.app.clicks(pane_id, row, col, button, "press");
+            self.app
+                .pointer(pane_id, row, col, button, "press", self.shift, clicks);
+        }
+    }
+
+    fn pointer_moved(&mut self, point: (f32, f32)) -> bool {
+        let before = self.hovered();
+        self.pointer.pos = Some(point);
+        if let Some(Press::Pane(pane_id)) = self.press
+            && let Some((row, col)) = self.cell_at(pane_id, point)
+            && self.app.pointer_move(pane_id, row, col)
+        {
+            return true;
+        }
+        before != self.hovered()
+    }
+
+    fn hovered(&self) -> Option<usize> {
+        let p = self.pointer.pos?;
+        self.hits.iter().rposition(|h| canvas::contains(h.rect, p))
+    }
+
+    fn scroll(&mut self, point: (f32, f32), delta_y: f32, lines: bool) -> bool {
+        let steps = if lines { delta_y } else { delta_y / 40.0 };
+        if steps == 0.0 {
+            return false;
+        }
+        match canvas::hit_at(&self.hits, point).map(|h| h.action.clone()) {
+            Some(UiAction::PaneBody(pane_id)) if !self.modal() => {
+                self.app.scroll(pane_id, if steps > 0.0 { 3 } else { -3 });
+                false
+            }
+            Some(UiAction::Resume(_) | UiAction::RefreshSessions) => {
+                let max = (self.app.state.recent.len().min(12) as f32 * RECENT_ROW).max(0.0);
+                self.recent_scroll = (self.recent_scroll - steps * RECENT_ROW).clamp(0.0, max);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // ── Keyboard ────────────────────────────────────────────────────────────────────
+
+    fn named(key: PlatformKey) -> Option<TerminalKey> {
+        Some(match key {
+            PlatformKey::Tab => TerminalKey::Tab,
+            PlatformKey::Enter => TerminalKey::Enter,
+            PlatformKey::Escape => TerminalKey::Escape,
+            PlatformKey::ArrowLeft => TerminalKey::Left,
+            PlatformKey::ArrowRight => TerminalKey::Right,
+            PlatformKey::ArrowUp => TerminalKey::Up,
+            PlatformKey::ArrowDown => TerminalKey::Down,
+            PlatformKey::PageUp => TerminalKey::PageUp,
+            PlatformKey::PageDown => TerminalKey::PageDown,
+            PlatformKey::Insert => TerminalKey::Insert,
+            PlatformKey::Backspace => TerminalKey::Backspace,
+            PlatformKey::Delete => TerminalKey::Delete,
+            PlatformKey::Home => TerminalKey::Home,
+            PlatformKey::End => TerminalKey::End,
+            PlatformKey::Function(n) => TerminalKey::Function(n),
+            PlatformKey::Space | PlatformKey::Other => return None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn terminal_key(
+        &mut self,
+        key: PlatformKey,
+        text: Option<&str>,
+        character: Option<&str>,
+        (ctrl, alt, shift): (bool, bool, bool),
+        repeat: bool,
+    ) {
+        if let Some(named) = Self::named(key) {
+            self.app
+                .key(KeyInput::Named(named), ctrl, alt, shift, repeat);
+            return;
+        }
+        if ctrl || alt {
+            // Ctrl turns the key text into a control character; the chord needs the letter.
+            if let Some(c) = character.or(text) {
+                let c = if key == PlatformKey::Space { " " } else { c };
+                self.app.key(KeyInput::Text(c), ctrl, alt, shift, repeat);
+            }
+            return;
+        }
+        if let Some(text) = text.filter(|t| !t.is_empty()) {
+            self.app.text(text);
+        }
+    }
+
+    fn dialog_key(&mut self, key: PlatformKey, text: Option<&str>, ctrl: bool) {
+        if key == PlatformKey::Escape {
+            self.run_action(UiAction::CloseDialog);
+            return;
+        }
+        match &mut self.dialog {
+            Dialog::Rename(field) => {
+                if key == PlatformKey::Enter {
+                    self.submit_rename();
+                } else {
+                    rename_key(field, key, if ctrl { None } else { text });
+                }
+            }
+            Dialog::Quit if key == PlatformKey::Enter => self.run_action(UiAction::QuitAll),
+            Dialog::About if key == PlatformKey::Enter => self.run_action(UiAction::CloseDialog),
+            _ => {}
+        }
+    }
+
+    // ── Clipboard and background work ───────────────────────────────────────────────
+
+    fn serve_clipboard(&mut self) {
+        if let Some(text) = self.app.copy_request.take()
+            && let Some(clipboard) = &self.clipboard
+            && let Err(error) = clipboard.set_text(&text)
+        {
+            self.app.local_notice = Some(format!("clipboard: {error}"));
+        }
+        match self.app.paste_request.take() {
+            Some(PasteRequest::Text) => {
+                let text = self.clipboard.as_ref().and_then(|c| c.get_text().ok());
+                if let Some(text) = text.filter(|t| !t.is_empty()) {
+                    self.app.text(&text);
+                }
+                self.app.paste_finished();
+            }
+            Some(PasteRequest::Image(target)) => self.read_image(target),
+            None => {}
+        }
+    }
+
+    fn read_image(&mut self, target: GridTarget) {
+        let tx = self.images.0.clone();
+        let remote = self.remote.clone();
+        let spawned = std::thread::Builder::new()
+            .name("crewdesk-clipboard-image".into())
+            .spawn(move || {
+                let result = crate::clipboard::read_image().map_err(|e| format!("{e:#}"));
+                let _ = tx.send((target, result));
+                remote.wake();
+            });
+        if let Err(error) = spawned {
+            self.app.local_notice = Some(format!("clipboard: {error}"));
+        }
+    }
+
+    /// Close the rename dialog once the daemon applied the new name.
+    fn sync_rename(&mut self) {
+        if matches!(self.dialog, Dialog::Rename(_)) && self.app.rename_tab.is_none() {
+            self.set_dialog(Dialog::None);
+        }
+    }
+}
+
+fn offset(r: [f32; 4], (x, y): (f32, f32)) -> [f32; 4] {
+    [r[0] + x, r[1] + y, r[2], r[3]]
+}
+
+/// Edit the rename field. The caret is a char index, never a byte offset.
+fn rename_key(field: &mut RenameField, key: PlatformKey, text: Option<&str>) {
+    let len = field.text.chars().count();
+    field.caret = field.caret.min(len);
+    let byte = |s: &str, chars: usize| s.char_indices().nth(chars).map_or(s.len(), |(i, _)| i);
+    match key {
+        PlatformKey::ArrowLeft => field.caret = field.caret.saturating_sub(1),
+        PlatformKey::ArrowRight => field.caret = (field.caret + 1).min(len),
+        PlatformKey::Home => field.caret = 0,
+        PlatformKey::End => field.caret = len,
+        PlatformKey::Backspace if field.caret > 0 => {
+            let start = byte(&field.text, field.caret - 1);
+            let end = byte(&field.text, field.caret);
+            field.text.replace_range(start..end, "");
+            field.caret -= 1;
+        }
+        PlatformKey::Delete if field.caret < len => {
+            let start = byte(&field.text, field.caret);
+            let end = byte(&field.text, field.caret + 1);
+            field.text.replace_range(start..end, "");
+        }
+        _ => {
+            if let Some(text) = text.filter(|t| t.chars().all(|c| !c.is_control())) {
+                insert(field, text);
+            }
+        }
+    }
+}
+
+fn insert(field: &mut RenameField, text: &str) {
+    let at = field
+        .text
+        .char_indices()
+        .nth(field.caret)
+        .map_or(field.text.len(), |(i, _)| i);
+    field.text.insert_str(at, text);
+    field.caret += text.chars().count();
+}
+
+impl Application for Host {
+    fn window_config(&self) -> WindowConfig {
+        self.config.clone()
+    }
+
+    fn on_waker(&mut self, waker: Waker) {
+        if let Ok(mut slot) = self.remote.waker.lock() {
+            *slot = Some(waker);
+        }
+    }
+
+    fn wake(&mut self) -> bool {
+        let mut changed = false;
+        if self.remote.activate.swap(false, Ordering::SeqCst) {
+            self.requests.push(WindowRequest::Focus);
+        }
+        while let Ok((target, result)) = self.images.1.try_recv() {
+            self.app.image_saved(target, result);
+            changed = true;
+        }
+        changed |= self.app.poll();
+        self.sync_rename();
+        self.serve_clipboard();
+        changed
+    }
+
+    fn take_window_requests(&mut self, _window: WindowId) -> Vec<WindowRequest> {
+        std::mem::take(&mut self.requests)
+    }
+
+    fn event(&mut self, event: PlatformEvent) -> bool {
+        let redraw = match event {
+            PlatformEvent::Resized { .. } => true,
+            PlatformEvent::PointerMoved { x, y, .. } => self.pointer_moved((x, y)),
+            PlatformEvent::PointerButton {
+                pressed,
+                x,
+                y,
+                button,
+                shift,
+                ..
+            } => {
+                self.shift = shift;
+                self.pointer_button(pressed, (x, y), button)
+            }
+            PlatformEvent::Scroll {
+                delta_y,
+                x,
+                y,
+                lines,
+                ..
+            } => self.scroll((x, y), delta_y, lines),
+            PlatformEvent::Key {
+                key,
+                pressed: true,
+                shift,
+                ctrl,
+                alt,
+                repeat,
+                text,
+                character,
+                ..
+            } => {
+                self.shift = shift;
+                if self.modal() {
+                    self.dialog_key(key, text.as_deref(), ctrl);
+                } else {
+                    let had = self.app.selection.is_some();
+                    self.terminal_key(
+                        key,
+                        text.as_deref(),
+                        character.as_deref(),
+                        (ctrl, alt, shift),
+                        repeat,
+                    );
+                    let _ = had;
+                }
+                true
+            }
+            PlatformEvent::Key { shift, .. } => {
+                self.shift = shift;
+                false
+            }
+            PlatformEvent::ImePreedit { text, .. } => {
+                match &mut self.dialog {
+                    Dialog::Rename(field) => field.preedit = text,
+                    _ => self.preedit = text,
+                }
+                true
+            }
+            PlatformEvent::ImeCommit { text, .. } => {
+                match &mut self.dialog {
+                    Dialog::Rename(field) => {
+                        field.preedit.clear();
+                        insert(field, &text);
+                    }
+                    Dialog::None => {
+                        self.preedit.clear();
+                        self.app.text(&text);
+                    }
+                    _ => {}
+                }
+                true
+            }
+            PlatformEvent::CursorLeft { .. } => {
+                self.pointer.pos = None;
+                true
+            }
+            // A composition never survives the IME turning off or the window losing focus.
+            PlatformEvent::ImeDisabled(_) | PlatformEvent::FocusChanged { gained: false, .. } => {
+                self.clear_preedit();
+                true
+            }
+            PlatformEvent::FocusChanged { .. } => true,
+            _ => false,
+        };
+        self.serve_clipboard();
+        redraw
+    }
+
+    fn ime_cursor_area(&self, _window: WindowId) -> Option<[f32; 4]> {
+        self.ime_rect
+    }
+
+    fn on_gpu_recovered(&mut self, _window: WindowId) {
+        self.painter.reset_atlas();
+    }
+
+    fn background_poll_interval(&self) -> Option<Duration> {
+        self.app.blink.running().then_some(CARET_PERIOD)
+    }
+
+    fn background_tick(&mut self) -> bool {
+        self.app.caret_tick()
+    }
+
+    fn frame(&mut self, context: FrameContext) -> Scene {
+        if self.window.is_none() {
+            self.window = Some(context.window);
+            self.requests.push(WindowRequest::SetImeAllowed(true));
+        }
+        self.size = (context.logical_width, context.logical_height);
+        self.painter.begin_frame(context.scale_factor);
+        self.paint(context.logical_width, context.logical_height)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(text: &str) -> RenameField {
+        RenameField {
+            text: text.into(),
+            caret: text.chars().count(),
+            ..RenameField::default()
+        }
+    }
+
+    #[test]
+    fn rename_edits_by_char_not_byte() {
+        let mut f = field("注音ab");
+        rename_key(&mut f, PlatformKey::Backspace, None);
+        assert_eq!((f.text.as_str(), f.caret), ("注音a", 3));
+        rename_key(&mut f, PlatformKey::Home, None);
+        rename_key(&mut f, PlatformKey::Delete, None);
+        assert_eq!((f.text.as_str(), f.caret), ("音a", 0));
+        rename_key(&mut f, PlatformKey::ArrowRight, None);
+        rename_key(&mut f, PlatformKey::Other, Some("新"));
+        assert_eq!((f.text.as_str(), f.caret), ("音新a", 2));
+        rename_key(&mut f, PlatformKey::Other, Some("\u{3}"));
+        assert_eq!(f.text, "音新a", "control characters are not inserted");
+        rename_key(&mut f, PlatformKey::End, None);
+        rename_key(&mut f, PlatformKey::ArrowRight, None);
+        assert_eq!(f.caret, 3);
+    }
+
+    #[test]
+    fn named_keys_cover_navigation_and_function_keys() {
+        assert_eq!(Host::named(PlatformKey::ArrowUp), Some(TerminalKey::Up));
+        assert_eq!(
+            Host::named(PlatformKey::Function(12)),
+            Some(TerminalKey::Function(12))
+        );
+        assert_eq!(Host::named(PlatformKey::Insert), Some(TerminalKey::Insert));
+        assert_eq!(Host::named(PlatformKey::Space), None);
+        assert_eq!(Host::named(PlatformKey::Other), None);
+    }
+}

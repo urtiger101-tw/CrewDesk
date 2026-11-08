@@ -4,7 +4,9 @@ use acme_core::{
     AtlasUpload, Color, DrawCommand, GlyphDraw, GlyphFormat, Point, QuadPrimitive, Rect, Scene,
     TextPrimitive,
 };
-use acme_text::{AtlasFormat, FontSystem, GlyphAtlas, TextConstraints, TextLayout, TextStyle, TextWrap};
+use acme_text::{
+    AtlasFormat, FontSystem, GlyphAtlas, TextConstraints, TextLayout, TextStyle, TextWrap,
+};
 use std::collections::HashMap;
 
 /// Shaped strings kept across frames. Terminal rows repeat, so a few thousand is plenty.
@@ -63,7 +65,11 @@ impl Fonts {
     pub fn platform(zh: bool) -> Self {
         let (ui, mono, symbol) = if cfg!(windows) {
             (
-                if zh { "Microsoft JhengHei UI" } else { "Segoe UI" },
+                if zh {
+                    "Microsoft JhengHei UI"
+                } else {
+                    "Segoe UI"
+                },
                 "Consolas",
                 "Segoe UI Symbol",
             )
@@ -134,7 +140,11 @@ impl Painter {
 
     /// Start a frame at `scale`. Stale atlas pages may be recycled between frames.
     pub fn begin_frame(&mut self, scale: f32) {
-        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
         if (scale - self.scale).abs() > f32::EPSILON {
             self.shapes.clear();
         }
@@ -293,13 +303,7 @@ pub fn quad(scene: &mut Scene, r: [f32; 4], color: Color, radius: f32) {
     }));
 }
 
-pub fn framed(
-    scene: &mut Scene,
-    r: [f32; 4],
-    color: Color,
-    radius: f32,
-    border: (f32, Color),
-) {
+pub fn framed(scene: &mut Scene, r: [f32; 4], color: Color, radius: f32, border: (f32, Color)) {
     scene.push(DrawCommand::Quad(QuadPrimitive {
         rect: rect(r),
         color,
@@ -328,11 +332,21 @@ mod tests {
         let m = painter.measure("CrewDesk", TextSpec::ui(13.0));
         assert!(m.width > 20.0 && m.height > 10.0 && m.baseline > 0.0);
         let mut scene = Scene::new();
-        let w = painter.text(&mut scene, "CrewDesk", TextSpec::ui(13.0), (4.0, 4.0), Color::rgba(1.0, 1.0, 1.0, 1.0));
+        let w = painter.text(
+            &mut scene,
+            "CrewDesk",
+            TextSpec::ui(13.0),
+            (4.0, 4.0),
+            Color::rgba(1.0, 1.0, 1.0, 1.0),
+        );
         assert_eq!(w, m.width);
         assert_eq!(scene.commands().len(), 1);
         assert!(scene.validate().is_ok());
-        assert_eq!(painter.shapes.len(), 1, "the second request reuses the shaped layout");
+        assert_eq!(
+            painter.shapes.len(),
+            1,
+            "the second request reuses the shaped layout"
+        );
     }
 
     #[test]
@@ -340,7 +354,9 @@ mod tests {
         let mut painter = Painter::new(Fonts::platform(false));
         painter.begin_frame(1.0);
         let spec = TextSpec::ui(13.0);
-        let full = painter.measure("a long window title that does not fit", spec).width;
+        let full = painter
+            .measure("a long window title that does not fit", spec)
+            .width;
         let mut scene = Scene::new();
         let drawn = painter.text_elided(
             &mut scene,

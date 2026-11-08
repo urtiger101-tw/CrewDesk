@@ -606,7 +606,9 @@ mod tests {
         let up = KeyInput::Named(crate::desktop_protocol::TerminalKey::Up);
         assert!(app.key(up, false, false, false, false));
         let sent = sent.lock().unwrap();
-        assert!(matches!(&sent[0], GuiAction::Key { key, .. } if *key == crate::desktop_protocol::TerminalKey::Up));
+        assert!(
+            matches!(&sent[0], GuiAction::Key { key, .. } if *key == crate::desktop_protocol::TerminalKey::Up)
+        );
     }
 
     #[test]

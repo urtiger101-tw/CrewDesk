@@ -21,10 +21,11 @@ pub enum UiAction {
     QuitAll,
     SubmitRename,
     SwitchTab(u64),
-    /// Double click on a tab.
-    BeginRename(u64),
     Layout(&'static str),
-    FocusAgent { tab_id: u64, pane_id: u64 },
+    FocusAgent {
+        tab_id: u64,
+        pane_id: u64,
+    },
     Resume(String),
     RefreshSessions,
     /// The terminal body of a pane: pointer events map to cells.
@@ -123,10 +124,21 @@ impl Canvas<'_> {
     }
 
     /// Text centred both ways in `rect`.
-    pub fn label_centered(&mut self, rect: [f32; 4], text: &str, spec: TextSpec, color: ThemeColor) {
+    pub fn label_centered(
+        &mut self,
+        rect: [f32; 4],
+        text: &str,
+        spec: TextSpec,
+        color: ThemeColor,
+    ) {
         let m = self.painter.measure(text, spec);
         let x = rect[0] + ((rect[2] - m.width) / 2.0).max(0.0);
-        self.label([x, rect[1], rect[2] - (x - rect[0]), rect[3]], text, spec, color);
+        self.label(
+            [x, rect[1], rect[2] - (x - rect[0]), rect[3]],
+            text,
+            spec,
+            color,
+        );
     }
 
     /// Natural width of a button showing `text`.
@@ -197,7 +209,10 @@ impl Canvas<'_> {
     }
 
     pub fn chip_width(&mut self, text: &str) -> f32 {
-        self.painter.measure(text, TextSpec::ui(TINY_SIZE + 1.0)).width + 26.0
+        self.painter
+            .measure(text, TextSpec::ui(TINY_SIZE + 1.0))
+            .width
+            + 26.0
     }
 }
 
@@ -208,8 +223,8 @@ pub fn hit_at(hits: &[Hit], point: (f32, f32)) -> Option<&Hit> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::paint::Fonts;
+    use super::*;
 
     #[test]
     fn topmost_hit_wins() {
@@ -223,10 +238,19 @@ mod tests {
                 action: UiAction::NewTab,
             },
         ];
-        assert_eq!(hit_at(&hits, (15.0, 15.0)).unwrap().action, UiAction::NewTab);
-        assert_eq!(hit_at(&hits, (50.0, 50.0)).unwrap().action, UiAction::CloseDialog);
+        assert_eq!(
+            hit_at(&hits, (15.0, 15.0)).unwrap().action,
+            UiAction::NewTab
+        );
+        assert_eq!(
+            hit_at(&hits, (50.0, 50.0)).unwrap().action,
+            UiAction::CloseDialog
+        );
         assert!(hit_at(&hits, (150.0, 50.0)).is_none());
-        assert!(!contains([0.0, 0.0, 10.0, 10.0], (10.0, 5.0)), "right edge is exclusive");
+        assert!(
+            !contains([0.0, 0.0, 10.0, 10.0], (10.0, 5.0)),
+            "right edge is exclusive"
+        );
     }
 
     #[test]
@@ -244,7 +268,12 @@ mod tests {
             hits: Vec::new(),
         };
         let w = canvas.button_width("+ 分頁", ButtonKind::Metal);
-        canvas.button([0.0, 0.0, w, 28.0], "+ 分頁", ButtonKind::Metal, UiAction::NewTab);
+        canvas.button(
+            [0.0, 0.0, w, 28.0],
+            "+ 分頁",
+            ButtonKind::Metal,
+            UiAction::NewTab,
+        );
         assert_eq!(canvas.t("Tab", "分頁"), "分頁");
         assert_eq!(canvas.hits.len(), 1);
         assert!(scene.commands().len() >= 2, "frame quad and label");
