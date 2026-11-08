@@ -1,13 +1,13 @@
 //! Pane frames and terminal grids. See docs/team/acme-shell/TASK-terminal.md.
 //! Paints one pane (glow, glass frame, metal header, terminal body with its cell runs,
 //! selection, caret and IME preedit) and maps window pixels back to grid cells.
-use super::canvas::{Canvas, MONO_SIZE, SMALL_SIZE, UiAction};
+use super::canvas::{Canvas, MONO_SIZE, SMALL_SIZE, UI_SIZE, UiAction};
 use super::caret::Caret;
 use super::geometry::{PAD_X, PAD_Y};
 use super::grid::Run;
 use super::paint::{self, Face, TextSpec};
 use super::theme;
-use super::view::{self, PaneView};
+use super::view::{self, PaneDrag, PaneView};
 use crate::desktop_protocol::PaneState;
 use acme_core::Color;
 
@@ -36,6 +36,15 @@ const CARET_DIM_ALPHA: f32 = 0.25;
 const CARET_RING_ALPHA: f32 = 0.45;
 /// Autofocus marker drawn in the header.
 const AUTOFOCUS_GLYPH: &str = "◎";
+/// Header close button: a square at the right end of the header, centred vertically.
+const CLOSE_SIZE: f32 = 18.0;
+const CLOSE_GLYPH: &str = "×";
+/// Drag visuals: a dragged source is dimmed under `background`; a drop target gets an
+/// `accent` tint and outline.
+const SOURCE_DIM_ALPHA: f32 = 0.45;
+const SOURCE_EDGE_ALPHA: f32 = 0.6;
+const TARGET_FILL_ALPHA: f32 = 0.12;
+const TARGET_EDGE_W: f32 = 2.0;
 
 /// Grid rect inside a pane frame (window coords): x + 8, y + 30, width cols*cell_w,
 /// height rows*cell_h. The insets must equal geometry::PAD_X / 2 and PAD_Y - 6.
@@ -63,9 +72,11 @@ pub fn caret_rect(body: [f32; 4], view: &PaneView, cell: (f32, f32)) -> [f32; 4]
 }
 
 /// Draw one pane whose frame is `view.frame` offset by `origin` (pane-area top-left).
-/// Registers `UiAction::FocusPane` over the whole frame, then `UiAction::PaneBody` over the
+/// Registers `UiAction::FocusPane` over the whole frame, then `UiAction::ClosePane` over the
+/// header's close button (topmost of the header), then `UiAction::PaneBody` over the
 /// terminal grid only, so header and border clicks never reach the PTY as cells.
 /// `preedit` is IME composition for the focused pane: draw it at the caret, underlined.
+/// The drag-to-move overlay is drawn last so it covers the whole frame.
 pub fn pane(
     canvas: &mut Canvas<'_>,
     origin: (f32, f32),
@@ -75,6 +86,7 @@ pub fn pane(
 ) {
     let frame = window_rect(view.frame, origin);
     canvas.hit(frame, UiAction::FocusPane(view.pane_id));
+    canvas.hit(close_rect(frame), UiAction::ClosePane(view.pane_id));
     canvas.hit(
         body_rect(frame, view, cell),
         UiAction::PaneBody(view.pane_id),
@@ -92,10 +104,21 @@ pub fn pane(
         draw_preedit(canvas, grid, view, cell, text);
     }
     paint::pop_clip(canvas.scene);
+    draw_drag(canvas, frame, view);
 }
 
 fn window_rect([x, y, w, h]: [f32; 4], (ox, oy): (f32, f32)) -> [f32; 4] {
     [x + ox, y + oy, w, h]
+}
+
+/// Close button box: a square at the right end of the header band, inside the frame.
+fn close_rect([x, y, w, _]: [f32; 4]) -> [f32; 4] {
+    [
+        x + w - STRIP_GAP - CLOSE_SIZE,
+        y + (HEADER_H - CLOSE_SIZE) / 2.0,
+        CLOSE_SIZE,
+        CLOSE_SIZE,
+    ]
 }
 
 /// Top-left of cell (`row`, `col`) for a grid rect.
@@ -147,7 +170,9 @@ fn draw_frame(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
     canvas.panel(frame, colors.surface, edge, radius);
 }
 
-/// Header strip, title, autofocus marker and state chip, laid out right to left.
+/// Header strip, title, autofocus marker, state chip and close button. The close button sits
+/// at the right end; the chip, marker and title are laid out to its left, so the elided
+/// title never runs under the button.
 fn draw_header(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
     let colors = canvas.theme.colors;
     let radius = canvas.theme.radii.md;
@@ -161,7 +186,7 @@ fn draw_header(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
 
     let state_text = view::state_name(view.state);
     let chip_w = canvas.chip_width(state_text);
-    let chip_x = x + w - STRIP_GAP - chip_w;
+    let chip_x = close_rect(frame)[0] - STRIP_GAP - chip_w;
     let state_color = theme::state_color(canvas.theme, view.state);
     let chip_rect = [chip_x, y + (HEADER_H - CHIP_H) / 2.0, chip_w, CHIP_H];
     canvas.chip(chip_rect, state_color, state_text);
@@ -178,6 +203,31 @@ fn draw_header(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
         TextSpec::ui(SMALL_SIZE).bold(),
         colors.foreground,
     );
+    draw_close(canvas, frame);
+}
+
+/// The `×` close button. Hover fills it with `ghost_hover` and turns the glyph `danger`;
+/// a press on it darkens the fill to `ghost_pressed`. The hit is registered by `pane`.
+fn draw_close(canvas: &mut Canvas<'_>, frame: [f32; 4]) {
+    let colors = canvas.theme.colors;
+    let radius = canvas.theme.radii.sm;
+    let rect = close_rect(frame);
+    let hover = canvas.hovered(rect);
+    if hover {
+        let pressed = canvas.pointer.pressed;
+        let fill = if pressed {
+            colors.ghost_pressed
+        } else {
+            colors.ghost_hover
+        };
+        canvas.fill(rect, fill, radius);
+    }
+    let ink = if hover {
+        colors.danger
+    } else {
+        colors.muted_foreground
+    };
+    canvas.label_centered(rect, CLOSE_GLYPH, TextSpec::ui(SMALL_SIZE), ink);
 }
 
 /// Draws the "◎" marker ending at `right` and returns the new right edge for the title.
@@ -295,9 +345,42 @@ fn draw_preedit(
     );
 }
 
+/// Drag-to-move overlay over the whole frame: a source is dimmed with a ring edge, a target
+/// gets an accent outline, tint and a "Move here" label.
+fn draw_drag(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
+    match view.drag {
+        PaneDrag::None => {}
+        PaneDrag::Source => draw_drag_source(canvas, frame),
+        PaneDrag::Target => draw_drag_target(canvas, frame),
+    }
+}
+
+fn draw_drag_source(canvas: &mut Canvas<'_>, frame: [f32; 4]) {
+    let colors = canvas.theme.colors;
+    let fill = canvas.color(colors.background.with_alpha(SOURCE_DIM_ALPHA));
+    let edge = canvas.color(colors.ring.with_alpha(SOURCE_EDGE_ALPHA));
+    let radius = canvas.theme.radii.md;
+    paint::framed(canvas.scene, frame, fill, radius, (1.0, edge));
+}
+
+fn draw_drag_target(canvas: &mut Canvas<'_>, frame: [f32; 4]) {
+    let colors = canvas.theme.colors;
+    let fill = canvas.color(colors.accent.with_alpha(TARGET_FILL_ALPHA));
+    let edge = canvas.color(colors.accent);
+    let radius = canvas.theme.radii.md;
+    paint::framed(canvas.scene, frame, fill, radius, (TARGET_EDGE_W, edge));
+    let label = canvas.t("Move here", "移到這裡");
+    canvas.label_centered(
+        frame,
+        label,
+        TextSpec::ui(UI_SIZE).bold(),
+        colors.foreground,
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::canvas::{Hit, Pointer};
+    use super::super::canvas::{Hit, Pointer, hit_at};
     use super::super::paint::{Fonts, Painter};
     use super::super::snapshot::sample_frame;
     use super::super::view::panes;
@@ -320,6 +403,15 @@ mod tests {
     }
 
     fn painted(view: &PaneView, origin: (f32, f32), preedit: Option<&str>) -> (Scene, Vec<Hit>) {
+        painted_with(view, origin, preedit, Pointer::default())
+    }
+
+    fn painted_with(
+        view: &PaneView,
+        origin: (f32, f32),
+        preedit: Option<&str>,
+        pointer: Pointer,
+    ) -> (Scene, Vec<Hit>) {
         let mut scene = Scene::new();
         let mut painter = Painter::new(Fonts::platform(false));
         painter.begin_frame(1.0);
@@ -329,7 +421,7 @@ mod tests {
                 scene: &mut scene,
                 painter: &mut painter,
                 theme: &theme,
-                pointer: Pointer::default(),
+                pointer,
                 zh: false,
                 hits: Vec::new(),
             };
@@ -337,6 +429,19 @@ mod tests {
             canvas.hits
         };
         (scene, hits)
+    }
+
+    /// Window-space frame of `view` painted at `ORIGIN`.
+    fn frame_of(view: &PaneView) -> [f32; 4] {
+        window_rect(view.frame, ORIGIN)
+    }
+
+    fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    }
+
+    fn centre(rect: [f32; 4]) -> (f32, f32) {
+        (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0)
     }
 
     fn quad_count(scene: &Scene) -> usize {
@@ -440,18 +545,100 @@ mod tests {
     fn pane_registers_focus_then_grid_hits_and_validates() {
         let view = focused_view();
         let (scene, hits) = painted(&view, ORIGIN, None);
-        assert_eq!(hits.len(), 2, "{hits:?}");
-        let frame = [
-            view.frame[0] + ORIGIN.0,
-            view.frame[1] + ORIGIN.1,
-            view.frame[2],
-            view.frame[3],
-        ];
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        let frame = frame_of(&view);
         assert_eq!(hits[0].action, UiAction::FocusPane(view.pane_id));
         assert_eq!(hits[0].rect, frame);
-        assert_eq!(hits[1].action, UiAction::PaneBody(view.pane_id));
-        assert_eq!(hits[1].rect, body_rect(frame, &view, CELL));
+        assert_eq!(hits[1].action, UiAction::ClosePane(view.pane_id));
+        assert_eq!(hits[1].rect, close_rect(frame));
+        assert_eq!(hits[2].action, UiAction::PaneBody(view.pane_id));
+        assert_eq!(hits[2].rect, body_rect(frame, &view, CELL));
         assert!(scene.validate().is_ok(), "{:?}", scene.validate());
+    }
+
+    #[test]
+    fn close_hit_sits_in_the_header_above_focus_and_off_the_body() {
+        let view = focused_view();
+        let (_, hits) = painted(&view, ORIGIN, None);
+        let frame = frame_of(&view);
+        let close = hits
+            .iter()
+            .position(|h| h.action == UiAction::ClosePane(view.pane_id))
+            .expect("close hit is registered");
+        let focus = hits
+            .iter()
+            .position(|h| h.action == UiAction::FocusPane(view.pane_id))
+            .expect("focus hit is registered");
+        assert!(close > focus, "close must be above the frame's focus hit");
+        let rect = hits[close].rect;
+        assert!(
+            rect[1] >= frame[1] && rect[1] + rect[3] <= frame[1] + HEADER_H,
+            "{rect:?}"
+        );
+        assert!(
+            rect[0] >= frame[0] && rect[0] + rect[2] <= frame[0] + frame[2],
+            "{rect:?}"
+        );
+        assert!(
+            !overlaps(rect, body_rect(frame, &view, CELL)),
+            "{rect:?} hits the grid"
+        );
+        let top = hit_at(&hits, centre(rect)).expect("centre is hit");
+        assert_eq!(top.action, UiAction::ClosePane(view.pane_id));
+    }
+
+    #[test]
+    fn hovering_the_close_button_adds_its_hover_fill() {
+        let view = focused_view();
+        let (idle, _) = painted(&view, ORIGIN, None);
+        let pointer = Pointer {
+            pos: Some(centre(close_rect(frame_of(&view)))),
+            pressed: false,
+        };
+        let (hover, _) = painted_with(&view, ORIGIN, None, pointer);
+        assert_eq!(quad_count(&hover), quad_count(&idle) + 1);
+        assert!(hover.validate().is_ok());
+    }
+
+    #[test]
+    fn drag_source_and_target_draw_overlay_quads_and_none_does_not() {
+        let base = focused_view();
+        let (plain, _) = painted(&base, ORIGIN, None);
+        let source = PaneView {
+            drag: PaneDrag::Source,
+            ..base.clone()
+        };
+        let target = PaneView {
+            drag: PaneDrag::Target,
+            ..base
+        };
+        let (source_scene, _) = painted(&source, ORIGIN, None);
+        let (target_scene, _) = painted(&target, ORIGIN, None);
+        assert_eq!(
+            quad_count(&source_scene),
+            quad_count(&plain) + 1,
+            "dim overlay"
+        );
+        assert_eq!(
+            quad_count(&target_scene),
+            quad_count(&plain) + 1,
+            "tint and outline"
+        );
+        assert_eq!(
+            target_scene.commands().len(),
+            plain.commands().len() + 2,
+            "outline quad and the Move here label"
+        );
+        assert!(
+            source_scene.validate().is_ok(),
+            "{:?}",
+            source_scene.validate()
+        );
+        assert!(
+            target_scene.validate().is_ok(),
+            "{:?}",
+            target_scene.validate()
+        );
     }
 
     #[test]

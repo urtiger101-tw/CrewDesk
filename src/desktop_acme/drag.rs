@@ -29,6 +29,7 @@ impl HeaderDrag {
         self.live
     }
 
+    #[cfg(test)]
     pub fn target(&self) -> Option<u64> {
         self.target
     }

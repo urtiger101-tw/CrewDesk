@@ -10,13 +10,6 @@ pub struct TabModel {
     pub active: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct WorkspaceModel {
-    pub workspace_id: u64,
-    pub name: String,
-    pub active: bool,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentModel {
     pub pane_id: u64,
@@ -124,16 +117,15 @@ pub struct ChromeModel {
     /// Notice text for the status bar (empty = none).
     pub notice: String,
     pub tabs: Vec<TabModel>,
-    pub workspaces: Vec<WorkspaceModel>,
-    /// Workspace ▸ tab ▸ pane tree (replaces the flat workspace/agent lists).
+    /// Workspace ▸ tab ▸ pane tree.
     pub tree: Vec<WorkspaceNode>,
-    /// Recent sessions grouped by project (replaces the flat `recent` list).
+    /// Recent sessions grouped by project.
     pub recent_groups: Vec<RecentGroup>,
     pub agents: Vec<AgentModel>,
-    /// At most 12 entries.
-    pub recent: Vec<RecentModel>,
     /// Vertical scroll offset of the recent list, in pixels (>= 0).
     pub recent_scroll: f32,
+    /// Vertical scroll offset of the session tree, in pixels (>= 0).
+    pub tree_scroll: f32,
     /// No panes are visible in the active tab.
     pub no_panes: bool,
     pub dialog: Dialog,

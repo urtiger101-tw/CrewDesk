@@ -1796,7 +1796,11 @@ fn action(
                     let pane = usize::try_from(pane_id).map_err(|_| GridError::StaleTarget)?;
                     let (si, _) = state.locate(pane).ok_or(GridError::StaleTarget)?;
                     let workspace = state.desktop.clients[&id].workspace;
-                    if state.sessions[si].id != workspace || !state.kill_pane(pane) {
+                    // A live pane is killed; an orphan leaf (its process already gone) is unlinked,
+                    // like kill-window does, so the GUI can always clear it.
+                    if state.sessions[si].id != workspace
+                        || !(state.kill_pane(pane) || state.remove_orphan_leaf(pane))
+                    {
                         return Err(GridError::StaleTarget);
                     }
                     target_pane = retarget_after_close(&mut state, id, workspace);

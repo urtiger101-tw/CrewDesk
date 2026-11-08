@@ -5,10 +5,7 @@ use super::canvas::{self, Canvas, Hit, MONO_SIZE, Pointer, UiAction};
 use super::chrome;
 use super::drag::HeaderDrag;
 use super::input::KeyInput;
-use super::model::{
-    AgentModel, ChromeModel, Dialog, NodeKey, RecentGroup, RecentModel, RenameField, TabModel,
-    WorkspaceModel,
-};
+use super::model::{AgentModel, ChromeModel, Dialog, NodeKey, RecentGroup, RenameField, TabModel};
 use super::paint::{Fonts, Painter, TextSpec};
 use super::sidebar;
 use super::terminal;
@@ -32,7 +29,6 @@ use std::time::{Duration, Instant};
 
 const CARET_PERIOD: Duration = Duration::from_millis(530);
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
-const RECENT_ROW: f32 = 46.0;
 
 type ImageResult = (GridTarget, Result<Option<PathBuf>, String>);
 
@@ -82,8 +78,8 @@ pub struct Host {
     hits: Vec<Hit>,
     /// Grid rects of the panes painted last frame, for pointer -> cell mapping.
     bodies: Vec<(u64, [f32; 4])>,
-    /// Sidebar rect painted last frame; the wheel scrolls its recent list.
-    sidebar: Option<[f32; 4]>,
+    /// Sidebar scroll areas painted last frame; the wheel scrolls the one it is over.
+    sidebar: Option<sidebar::SidebarMetrics>,
     press: Option<Press>,
     last_tab_click: Option<(u64, Instant)>,
     sidebar_open: bool,
@@ -91,6 +87,7 @@ pub struct Host {
     preedit: String,
     ime_rect: Option<[f32; 4]>,
     recent_scroll: f32,
+    tree_scroll: f32,
     /// Sidebar tree nodes the user collapsed; everything else is expanded.
     collapsed: BTreeSet<NodeKey>,
     requests: Vec<WindowRequest>,
@@ -122,6 +119,7 @@ impl Host {
             preedit: String::new(),
             ime_rect: None,
             recent_scroll: 0.0,
+            tree_scroll: 0.0,
             collapsed: BTreeSet::new(),
             requests: Vec::new(),
             clipboard: Clipboard::new().ok(),
@@ -189,16 +187,6 @@ impl Host {
                     })
                     .collect()
             }),
-            workspaces: frame.map_or_else(Vec::new, |f| {
-                f.workspaces
-                    .iter()
-                    .map(|w| WorkspaceModel {
-                        workspace_id: w.workspace_id,
-                        name: w.name.clone(),
-                        active: f.active_workspace == Some(w.workspace_id),
-                    })
-                    .collect()
-            }),
             agents: s
                 .agents
                 .iter()
@@ -209,20 +197,10 @@ impl Host {
                     state: a.state,
                 })
                 .collect(),
-            recent: s
-                .recent
-                .iter()
-                .take(12)
-                .map(|r| RecentModel {
-                    id: r.id.clone(),
-                    title: r.title.clone(),
-                    detail: format!("{} · {}", r.agent, r.project),
-                    pending: s.pending_resumes.contains(&r.id) || r.resume_unavailable.is_some(),
-                })
-                .collect(),
             tree: tree::workspaces(frame, &s.agents, &self.collapsed),
             recent_groups: self.recent_groups(),
             recent_scroll: self.recent_scroll,
+            tree_scroll: self.tree_scroll,
             no_panes,
             dialog,
         }
@@ -230,7 +208,7 @@ impl Host {
 
     fn recent_groups(&self) -> Vec<RecentGroup> {
         let s = &self.app.state;
-        tree::recent_groups(&s.recent, &s.pending_resumes, &self.collapsed, self.app.zh)
+        tree::recent_groups(&s.recent, &s.pending_resumes, &self.collapsed)
     }
 
     fn header_drag(&self) -> Option<&HeaderDrag> {
@@ -284,10 +262,9 @@ impl Host {
             hits: Vec::new(),
         };
         chrome::titlebar(&mut canvas, layout.titlebar, &model);
-        if let Some(rect) = layout.sidebar {
-            sidebar::sidebar(&mut canvas, rect, &model);
-        }
-        self.sidebar = layout.sidebar;
+        let metrics = layout
+            .sidebar
+            .map(|rect| sidebar::sidebar(&mut canvas, rect, &model));
         let origin = (layout.panes[0], layout.panes[1]);
         let mut bodies = Vec::with_capacity(panes.len());
         let mut ime = None;
@@ -310,6 +287,18 @@ impl Host {
             ime = Some(rect);
         }
         self.hits = canvas.hits;
+        self.sidebar = metrics;
+        if let Some(m) = metrics {
+            // Content can shrink (a collapsed group, a refresh): keep offsets in range so
+            // the next frame never scrolls everything out of view.
+            let tree = self.tree_scroll.min(m.tree_max());
+            let recent = self.recent_scroll.min(m.recent_max());
+            if (tree, recent) != (self.tree_scroll, self.recent_scroll) {
+                self.tree_scroll = tree;
+                self.recent_scroll = recent;
+                self.remote.wake();
+            }
+        }
         self.bodies = bodies;
         self.ime_rect = ime;
         scene
@@ -361,6 +350,16 @@ impl Host {
         }
     }
 
+    /// Drop a header drag without moving anything (Escape, focus loss, second button).
+    fn cancel_drag(&mut self) -> bool {
+        if !matches!(self.press, Some(Press::Header(_))) {
+            return false;
+        }
+        self.press = None;
+        self.set_cursor(CursorIcon::Default);
+        true
+    }
+
     fn ask_close_pane(&mut self, pane_id: u64) {
         let title = self
             .app
@@ -368,7 +367,13 @@ impl Host {
             .agents
             .iter()
             .find(|a| a.pane_id == pane_id)
-            .map_or_else(|| format!("p{pane_id}"), |a| a.title.clone());
+            .map_or_else(
+                || {
+                    let word = if self.app.zh { "窗格" } else { "Pane" };
+                    format!("{word} {pane_id}")
+                },
+                |a| a.title.clone(),
+            );
         self.set_dialog(Dialog::ClosePane { pane_id, title });
     }
 
@@ -454,8 +459,8 @@ impl Host {
                     self.run_action(action);
                 }
             }
-            Some(Press::Header(drag)) => {
-                if let Some((pane_id, other_pane_id)) = drag.release() {
+            Some(Press::Header(drag)) if button == 0 => {
+                if let Some((pane_id, other_pane_id)) = drag.release().filter(|_| !self.modal()) {
                     self.app.send(GuiAction::SwapPanes {
                         pane_id,
                         other_pane_id,
@@ -463,12 +468,20 @@ impl Host {
                 }
                 self.sync_cursor((x, y));
             }
+            // Another button released mid-drag: keep the drag.
+            Some(Press::Header(drag)) => self.press = Some(Press::Header(drag)),
             Some(Press::Chrome(_)) | None => {}
         }
         true
     }
 
     fn press_at(&mut self, point: (f32, f32), button: u16, name: &'static str) {
+        // A second button during a header drag cancels the drag instead of starting
+        // something new under the pointer.
+        if matches!(self.press, Some(Press::Header(_))) {
+            self.cancel_drag();
+            return;
+        }
         let action = canvas::hit_at(&self.hits, point).map(|h| h.action.clone());
         self.press = match action {
             Some(UiAction::PaneBody(pane_id)) if !self.modal() => {
@@ -568,16 +581,19 @@ impl Host {
             self.app.scroll(pane_id, if delta_y > 0.0 { 3 } else { -3 });
             return false;
         }
-        let over_sidebar = self.sidebar.is_some_and(|r| canvas::contains(r, point));
-        if !over_sidebar {
+        let Some(m) = self.sidebar else {
             return false;
-        }
-        // Keep at least the last row in view.
-        let rows = tree::recent_rows(&self.recent_groups()).saturating_sub(1);
-        let max = rows as f32 * RECENT_ROW;
-        let next = (self.recent_scroll - delta_y).clamp(0.0, max);
-        let changed = next != self.recent_scroll;
-        self.recent_scroll = next;
+        };
+        let (offset, max) = if canvas::contains(m.tree, point) {
+            (&mut self.tree_scroll, m.tree_max())
+        } else if canvas::contains(m.recent, point) {
+            (&mut self.recent_scroll, m.recent_max())
+        } else {
+            return false;
+        };
+        let next = (*offset - delta_y).clamp(0.0, max);
+        let changed = next != *offset;
+        *offset = next;
         changed
     }
 
@@ -661,9 +677,8 @@ impl Host {
             }
             Dialog::Quit if key == PlatformKey::Enter => self.run_action(UiAction::QuitAll),
             Dialog::About if key == PlatformKey::Enter => self.run_action(UiAction::CloseDialog),
-            Dialog::ClosePane { pane_id, .. } if key == PlatformKey::Enter => {
-                let pane_id = *pane_id;
-                self.run_action(UiAction::ConfirmClosePane(pane_id));
+            Dialog::ClosePane { .. } if key == PlatformKey::Enter => {
+                self.run_action(UiAction::CloseDialog);
             }
             _ => {}
         }
@@ -826,7 +841,9 @@ impl Application for Host {
                 ..
             } => {
                 self.shift = shift;
-                if self.modal() {
+                if key == PlatformKey::Escape && self.cancel_drag() {
+                    // Escape only cancels the drag; it does not reach the terminal.
+                } else if self.modal() {
                     self.dialog_key(key, text.as_deref(), character.as_deref(), ctrl);
                 } else {
                     let had = self.app.selection.is_some();
@@ -871,8 +888,14 @@ impl Application for Host {
                 true
             }
             // A composition never survives the IME turning off or the window losing focus.
-            PlatformEvent::ImeDisabled(_) | PlatformEvent::FocusChanged { gained: false, .. } => {
+            PlatformEvent::ImeDisabled(_) => {
                 self.clear_preedit();
+                true
+            }
+            // Losing focus also drops a header drag whose release may never arrive.
+            PlatformEvent::FocusChanged { gained: false, .. } => {
+                self.clear_preedit();
+                self.cancel_drag();
                 true
             }
             PlatformEvent::FocusChanged { .. } => true,
@@ -907,6 +930,17 @@ impl Application for Host {
         self.painter.begin_frame(context.scale_factor);
         self.paint(context.logical_width, context.logical_height)
     }
+}
+
+/// The pane whose frame is under `point` (header or grid), if any.
+fn pane_under(hits: &[Hit], point: (f32, f32)) -> Option<u64> {
+    hits.iter()
+        .rev()
+        .filter(|h| canvas::contains(h.rect, point))
+        .find_map(|h| match h.action {
+            UiAction::FocusPane(id) | UiAction::PaneBody(id) => Some(id),
+            _ => None,
+        })
 }
 
 #[cfg(test)]
@@ -950,15 +984,4 @@ mod tests {
         assert_eq!(Host::named(PlatformKey::Space), None);
         assert_eq!(Host::named(PlatformKey::Other), None);
     }
-}
-
-/// The pane whose frame is under `point` (header or grid), if any.
-fn pane_under(hits: &[Hit], point: (f32, f32)) -> Option<u64> {
-    hits.iter()
-        .rev()
-        .filter(|h| canvas::contains(h.rect, point))
-        .find_map(|h| match h.action {
-            UiAction::FocusPane(id) | UiAction::PaneBody(id) => Some(id),
-            _ => None,
-        })
 }

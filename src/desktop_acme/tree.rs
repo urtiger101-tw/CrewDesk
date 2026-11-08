@@ -52,6 +52,11 @@ pub fn workspaces(
         .collect()
 }
 
+/// Group key for sessions without a project. It cannot collide with a real project
+/// name (project names never start with a control character) and does not change with
+/// the language, so a collapsed group stays collapsed.
+pub const NO_PROJECT: &str = "\u{1}no-project";
+
 /// Group label for a session without a project.
 pub fn no_project(zh: bool) -> &'static str {
     if zh {
@@ -61,17 +66,25 @@ pub fn no_project(zh: bool) -> &'static str {
     }
 }
 
+/// What a group header shows for `key`.
+pub fn group_label(key: &str, zh: bool) -> &str {
+    if key == NO_PROJECT {
+        no_project(zh)
+    } else {
+        key
+    }
+}
+
 /// Recent sessions grouped by project, groups in order of their newest session.
 pub fn recent_groups(
     recent: &[RecentRow],
     pending: &HashSet<String>,
     collapsed: &BTreeSet<NodeKey>,
-    zh: bool,
 ) -> Vec<RecentGroup> {
     let mut groups: Vec<RecentGroup> = Vec::new();
     for r in recent.iter().take(RECENT_LIMIT) {
         let key = if r.project.trim().is_empty() {
-            no_project(zh).to_owned()
+            NO_PROJECT.to_owned()
         } else {
             r.project.clone()
         };
@@ -91,14 +104,6 @@ pub fn recent_groups(
         }
     }
     groups
-}
-
-/// Rows the recent list draws (group headers plus rows of expanded groups).
-pub fn recent_rows(groups: &[RecentGroup]) -> usize {
-    groups
-        .iter()
-        .map(|g| 1 + if g.expanded { g.items.len() } else { 0 })
-        .sum()
 }
 
 /// Flip one node between expanded and collapsed.
@@ -138,19 +143,20 @@ mod tests {
             row("d", ""),
         ];
         let pending: HashSet<String> = ["c".to_owned()].into();
-        let groups = recent_groups(&rows, &pending, &BTreeSet::new(), false);
+        let groups = recent_groups(&rows, &pending, &BTreeSet::new());
         let keys: Vec<_> = groups.iter().map(|g| g.key.as_str()).collect();
-        assert_eq!(keys, ["crew", "acme", "(no project)"]);
+        assert_eq!(keys, ["crew", "acme", NO_PROJECT]);
+        assert_eq!(group_label(NO_PROJECT, false), "(no project)");
+        assert_eq!(group_label(NO_PROJECT, true), "（無專案）");
+        assert_eq!(group_label("crew", true), "crew");
         assert_eq!(groups[0].items.len(), 2);
         assert!(groups[0].items[1].pending);
         assert!(groups.iter().all(|g| g.expanded));
-        assert_eq!(recent_rows(&groups), 3 + 4);
 
         let mut collapsed = BTreeSet::new();
         toggle(&mut collapsed, NodeKey::RecentGroup("crew".into()));
-        let groups = recent_groups(&rows, &pending, &collapsed, false);
+        let groups = recent_groups(&rows, &pending, &collapsed);
         assert!(!groups[0].expanded);
-        assert_eq!(recent_rows(&groups), 3 + 2);
         toggle(&mut collapsed, NodeKey::RecentGroup("crew".into()));
         assert!(collapsed.is_empty());
     }
