@@ -25,7 +25,10 @@ const MAX_FILES: usize = 256;
 const LINE_LIMIT: usize = 64 * 1024;
 const TICK_MS: u64 = 250;
 pub const BURST_MS: u64 = 500;
-pub const POLL_MS: u64 = 10_000;
+/// Background re-walk of the conversation stores. The list is history, so a minute of
+/// latency is fine (the refresh button walks at once); a walk of a large store costs
+/// most of a CPU-second.
+pub const POLL_MS: u64 = 60_000;
 /// Walk steps per tick. Reused sources and discovery pages spend steps, not parse budget.
 const MAX_STEPS: usize = MAX_FILES * 32;
 /// Hard bound on cached source results; complete generations also prune it.

@@ -82,8 +82,7 @@ impl IndexWorker {
                 } else {
                     // A complete walk that changed nothing doubles the next wait (up to
                     // IDLE_MAX); any change or an explicit refresh returns to POLL_MS. An
-                    // idle machine then re-walks the stores every two minutes, not every
-                    // ten seconds.
+                    // unchanged store is then re-walked every five minutes at most.
                     let quiet = !forced && last_rows.as_ref() == Some(&summary);
                     last_rows = Some(summary);
                     next_poll(quiet, wait)
@@ -103,7 +102,7 @@ impl IndexWorker {
 }
 
 /// Longest wait between idle walks of the conversation stores.
-const IDLE_MAX: Duration = Duration::from_secs(120);
+const IDLE_MAX: Duration = Duration::from_secs(300);
 
 /// The wait after a complete walk: back off while nothing changes.
 fn next_poll(quiet: bool, previous: Duration) -> Duration {
@@ -127,7 +126,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idle_walks_back_off_to_two_minutes_and_reset_on_change() {
+    fn idle_walks_back_off_to_five_minutes_and_reset_on_change() {
         let base = Duration::from_millis(crate::desktop_sessions::POLL_MS);
         assert_eq!(next_poll(false, Duration::ZERO), base);
         let mut wait = Duration::from_millis(crate::desktop_sessions::BURST_MS);
@@ -136,7 +135,7 @@ mod tests {
             wait = next_poll(true, wait);
             seen.push(wait.as_secs());
         }
-        assert_eq!(seen, [20, 40, 80, 120, 120, 120]);
+        assert_eq!(seen, [120, 240, 300, 300, 300, 300]);
         assert_eq!(next_poll(false, wait), base, "a change polls quickly again");
     }
 }
