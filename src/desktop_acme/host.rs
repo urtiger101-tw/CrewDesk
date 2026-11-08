@@ -526,7 +526,7 @@ impl Host {
             let over = pane_under(&self.hits, point);
             let changed = drag.moved(point, over);
             let icon = if drag.live() {
-                CursorIcon::Pointer
+                CursorIcon::Grabbing
             } else {
                 CursorIcon::Default
             };
