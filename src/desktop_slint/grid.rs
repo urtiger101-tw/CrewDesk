@@ -14,6 +14,24 @@ pub struct Run {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// Drawn with the symbol family: the mono family has no glyph for it (see
+    /// [`needs_symbol_font`]).
+    pub symbol: bool,
+}
+
+/// Symbol blocks (arrows, technical, geometric, dingbats, misc symbols/arrows) that
+/// Consolas and the other mono families mostly lack. Slint falls back by script, and these
+/// codepoints are script "Common", so without an explicit family they render as tofu
+/// (e.g. Claude Code's `⏺ ⎿ ✻`). Box drawing and block elements stay mono so frames line up.
+const SYMBOL_BLOCKS: (u32, u32) = (0x2190, 0x2BFF);
+const MONO_BOX_BLOCKS: (u32, u32) = (0x2500, 0x259F);
+
+pub(crate) fn needs_symbol_font(text: &str) -> bool {
+    text.chars().any(|c| {
+        let c = c as u32;
+        (SYMBOL_BLOCKS.0..=SYMBOL_BLOCKS.1).contains(&c)
+            && !(MONO_BOX_BLOCKS.0..=MONO_BOX_BLOCKS.1).contains(&c)
+    })
 }
 
 #[derive(PartialEq)]
@@ -65,10 +83,13 @@ pub fn runs(pane: &PaneGrid) -> Vec<Run> {
                 cell.text.as_str()
             };
             let blank = text == " " && s.bg.is_none() && !s.underline;
-            let joinable = width == 1 && !blank;
+            let symbol = needs_symbol_font(text);
+            // Symbol cells stand alone: their family has other advances than the mono one.
+            let joinable = width == 1 && !blank && !symbol;
             match &mut current {
                 Some((run, rs))
                     if joinable
+                        && !run.symbol
                         && *rs == s
                         && run.col + run.cols == col
                         && !run.text.is_empty() =>
@@ -91,8 +112,9 @@ pub fn runs(pane: &PaneGrid) -> Vec<Run> {
                             bold: s.bold,
                             italic: s.italic,
                             underline: s.underline,
+                            symbol,
                         };
-                        if width == 2 {
+                        if width == 2 || symbol {
                             out.push(run);
                         } else {
                             current = Some((run, s));
@@ -152,6 +174,43 @@ mod tests {
         assert_eq!((r[0].col, r[0].cols, r[0].text.as_str()), (0, 2, "ab"));
         assert_eq!((r[1].col, r[1].cols, r[1].text.as_str()), (3, 2, "你"));
         assert_eq!((r[2].col, r[2].text.as_str()), (5, "c"));
+    }
+
+    #[test]
+    fn symbol_cells_get_their_own_symbol_run() {
+        // Claude Code's status line: "⏺ ok" and "  ⎿ done" — Consolas has neither glyph.
+        let cells = vec![
+            cell("⏺", 1, GridColor::Default),
+            cell(" ", 1, GridColor::Default),
+            cell("o", 1, GridColor::Default),
+            cell("k", 1, GridColor::Default),
+            cell("⎿", 1, GridColor::Default),
+            cell("✻", 1, GridColor::Default),
+        ];
+        let r = runs(&pane(cells));
+        let got: Vec<_> = r
+            .iter()
+            .map(|r| (r.col, r.cols, r.text.as_str(), r.symbol))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, 1, "⏺", true),
+                (2, 2, "ok", false),
+                (4, 1, "⎿", true),
+                (5, 1, "✻", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn box_drawing_and_text_stay_in_the_mono_font() {
+        for c in ['─', '│', '█', 'a', '你', '…'] {
+            assert!(!needs_symbol_font(&c.to_string()), "{c:?}");
+        }
+        for c in ['⏺', '⎿', '✻', '✽', '◧', '☰', '↻'] {
+            assert!(needs_symbol_font(&c.to_string()), "{c:?}");
+        }
     }
 
     #[test]

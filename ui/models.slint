@@ -10,6 +10,8 @@ export struct RunVm {
     bold: bool,
     italic: bool,
     underline: bool,
+    // The mono family has no glyph for this cell; draw it with Theme.icon-font.
+    symbol: bool,
 }
 
 export struct PaneVm {

@@ -17,7 +17,7 @@ export component TerminalView inherits Rectangle {
             x: 0;
             text: run.text;
             color: run.fg;
-            font-family: Theme.mono-font;
+            font-family: run.symbol ? Theme.icon-font : Theme.mono-font;
             font-size: Theme.mono-size;
             font-weight: run.bold ? 700 : 400;
             font-italic: run.italic;
