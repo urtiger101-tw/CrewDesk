@@ -1,12 +1,14 @@
 //! B v1 acceptance through the real CLI and JSON-lines bridge on isolated daemons.
 mod common;
+#[path = "common/unique_temp.rs"]
+mod unique_temp;
 
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 struct Server {
     root: PathBuf,
@@ -21,16 +23,8 @@ impl Server {
     }
 
     fn with_persistence(persist: bool) -> Self {
-        let suffix = format!(
-            "{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let root = std::env::temp_dir().join(format!("crewdesk-inbox-{suffix}"));
-        fs::create_dir_all(&root).unwrap();
+        let root = unique_temp::create("crewdesk-inbox");
+        let socket = format!("{}.sock", root.file_name().unwrap().to_string_lossy());
         let shell = if cfg!(windows) {
             format!(
                 "'{}' -NoLogo -NoProfile",
@@ -49,7 +43,7 @@ impl Server {
         let inbox_store = Some(root.join("inbox.json"));
         Self {
             root,
-            socket: format!("crewdesk-inbox-{suffix}.sock"),
+            socket,
             inbox_store,
             artifact_links: Vec::new(),
         }

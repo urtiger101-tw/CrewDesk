@@ -7,6 +7,11 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Cold hosted Windows runners can take well over 15 seconds to start the pane shell.
+const PANE_DONE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bounded tail of server.log included in timeout diagnostics.
+const SERVER_LOG_TAIL_LINES: usize = 80;
+
 struct Server {
     root: PathBuf,
     socket: String,
@@ -75,16 +80,36 @@ impl Server {
             quote(&done),
         );
         self.run(&["pane", "run", "p1", &line]);
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + PANE_DONE_TIMEOUT;
         while !done.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "pane did not finish: {}",
-                self.run(&["pane", "read", "p1"])
-            );
+            if Instant::now() >= deadline {
+                // Build the diagnostics without asserting, so the report shows the real state.
+                panic!(
+                    "pane did not finish within {PANE_DONE_TIMEOUT:?} (tag {tag}):\n{}",
+                    self.diagnostics()
+                );
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
         std::fs::read_to_string(output).unwrap()
+    }
+
+    /// Non-asserting snapshot of the daemon's view of pane p1 and the server log tail.
+    fn diagnostics(&self) -> String {
+        let pane = match self.command().args(["pane", "read", "p1"]).output() {
+            Ok(output) => format!(
+                "exit={:?}\nstdout={}\nstderr={}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) => format!("pane read could not start: {error}"),
+        };
+        let log = std::fs::read_to_string(self.root.join("server.log"))
+            .unwrap_or_else(|error| format!("server.log unreadable: {error}"));
+        let lines: Vec<&str> = log.lines().collect();
+        let tail = lines[lines.len().saturating_sub(SERVER_LOG_TAIL_LINES)..].join("\n");
+        format!("pane read p1: {pane}\nserver.log (last {SERVER_LOG_TAIL_LINES} lines):\n{tail}")
     }
 }
 
