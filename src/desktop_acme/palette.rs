@@ -32,13 +32,13 @@ pub fn rgb(color: GridColor) -> Option<(u8, u8, u8)> {
     }
 }
 
-/// Resolve a cell *background*. A **blank** cell with ANSI black (index 0) is drawn as the
-/// terminal background: ConPTY/PSReadLine paint the empty cell at the cursor with an
-/// explicit black background, which otherwise shows as a box over the input cell. Cells
-/// with text keep their black background, so meters and status lines still read.
-pub fn background(color: GridColor, blank: bool) -> Option<(u8, u8, u8)> {
+/// Resolve a cell *background*. ANSI black (index 0) is drawn as the terminal background,
+/// as in Windows Terminal's default scheme where black and the background are the same
+/// colour. ConPTY/PSReadLine paint the cursor cell and freshly typed text with an explicit
+/// black background, which otherwise shows as boxes over the input line.
+pub fn background(color: GridColor) -> Option<(u8, u8, u8)> {
     match color {
-        GridColor::Indexed(0) if blank => None,
+        GridColor::Indexed(0) => None,
         other => rgb(other),
     }
 }
@@ -74,16 +74,11 @@ mod tests {
         assert_eq!(rgb(GridColor::Rgb(1, 2, 3)), Some((1, 2, 3)));
         assert_eq!(dim((100, 50, 0)), (60, 30, 0));
         assert_eq!(
-            background(GridColor::Indexed(0), true),
+            background(GridColor::Indexed(0)),
             None,
-            "blank black cell"
+            "black is the pane bg"
         );
-        assert_eq!(
-            background(GridColor::Indexed(0), false),
-            Some(ANSI[0]),
-            "black behind text stays"
-        );
-        assert_eq!(background(GridColor::Indexed(1), true), Some(ANSI[1]));
+        assert_eq!(background(GridColor::Indexed(1)), Some(ANSI[1]));
         assert_eq!(
             rgb(GridColor::Indexed(0)),
             Some(ANSI[0]),

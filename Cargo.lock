@@ -21,12 +21,12 @@ checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 [[package]]
 name = "acme-core"
 version = "0.2.0"
-source = "git+https://github.com/stevenke1981/AcmeUI-Native.git?rev=12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9#12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9"
+source = "git+https://github.com/stevenke1981/AcmeUI-Native.git?rev=99e8b160da10d7e69f247c438a3ca0cd4cee0ee5#99e8b160da10d7e69f247c438a3ca0cd4cee0ee5"
 
 [[package]]
 name = "acme-platform"
 version = "0.2.0"
-source = "git+https://github.com/stevenke1981/AcmeUI-Native.git?rev=12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9#12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9"
+source = "git+https://github.com/stevenke1981/AcmeUI-Native.git?rev=99e8b160da10d7e69f247c438a3ca0cd4cee0ee5#99e8b160da10d7e69f247c438a3ca0cd4cee0ee5"
 dependencies = [
  "acme-core",
  "acme-render-cpu",
@@ -42,7 +42,7 @@ dependencies = [
 [[package]]
 name = "acme-render-cpu"
 version = "0.2.0"
-source = "git+https://github.com/stevenke1981/AcmeUI-Native.git?rev=12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9#12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9"
+source = "git+https://github.com/stevenke1981/AcmeUI-Native.git?rev=99e8b160da10d7e69f247c438a3ca0cd4cee0ee5#99e8b160da10d7e69f247c438a3ca0cd4cee0ee5"
 dependencies = [
  "acme-core",
 ]
@@ -50,7 +50,7 @@ dependencies = [
 [[package]]
 name = "acme-render-wgpu"
 version = "0.2.0"
-source = "git+https://github.com/stevenke1981/AcmeUI-Native.git?rev=12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9#12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9"
+source = "git+https://github.com/stevenke1981/AcmeUI-Native.git?rev=99e8b160da10d7e69f247c438a3ca0cd4cee0ee5#99e8b160da10d7e69f247c438a3ca0cd4cee0ee5"
 dependencies = [
  "acme-core",
  "acme-text",
@@ -65,7 +65,7 @@ dependencies = [
 [[package]]
 name = "acme-text"
 version = "0.2.0"
-source = "git+https://github.com/stevenke1981/AcmeUI-Native.git?rev=12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9#12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9"
+source = "git+https://github.com/stevenke1981/AcmeUI-Native.git?rev=99e8b160da10d7e69f247c438a3ca0cd4cee0ee5#99e8b160da10d7e69f247c438a3ca0cd4cee0ee5"
 dependencies = [
  "cosmic-text",
 ]
@@ -73,7 +73,7 @@ dependencies = [
 [[package]]
 name = "acme-theme"
 version = "0.2.0"
-source = "git+https://github.com/stevenke1981/AcmeUI-Native.git?rev=12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9#12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9"
+source = "git+https://github.com/stevenke1981/AcmeUI-Native.git?rev=99e8b160da10d7e69f247c438a3ca0cd4cee0ee5#99e8b160da10d7e69f247c438a3ca0cd4cee0ee5"
 dependencies = [
  "acme-core",
 ]
