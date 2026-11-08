@@ -201,6 +201,8 @@ impl Host {
             recent_groups: self.recent_groups(),
             recent_scroll: self.recent_scroll,
             tree_scroll: self.tree_scroll,
+            attention: 0,
+            font_size: super::prefs::FONT_DEFAULT,
             no_panes,
             dialog,
         }
@@ -346,6 +348,11 @@ impl Host {
                     confirmed: true,
                 });
             }
+            UiAction::NextAttention
+            | UiAction::FontZoom(_)
+            | UiAction::FocusDirection(_)
+            | UiAction::CloseFocusedPane
+            | UiAction::CycleTab(_) => {}
             UiAction::PaneBody(_) | UiAction::Swallow => {}
         }
     }

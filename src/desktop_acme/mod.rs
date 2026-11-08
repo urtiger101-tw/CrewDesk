@@ -17,6 +17,8 @@ mod model;
 mod paint;
 mod palette;
 mod selection;
+mod prefs;
+mod shortcuts;
 mod sidebar;
 #[cfg(test)]
 mod snapshot;

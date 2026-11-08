@@ -38,8 +38,27 @@ pub enum UiAction {
     ClosePane(u64),
     /// Confirmed close from the dialog.
     ConfirmClosePane(u64),
+    /// Jump to the next pane whose agent is waiting for the user.
+    NextAttention,
+    /// Terminal font zoom: +1 larger, -1 smaller, 0 reset.
+    FontZoom(i8),
+    /// Move keyboard focus to the neighbouring pane.
+    FocusDirection(Direction),
+    /// Ask to close the focused pane (keyboard shortcut; same dialog as the × button).
+    CloseFocusedPane,
+    /// Next (`true`) or previous tab of the workspace.
+    CycleTab(bool),
     /// A dialog card swallows clicks so they do not reach the backdrop.
     Swallow,
+}
+
+/// A direction for keyboard pane navigation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
 }
 
 #[derive(Clone, Debug, PartialEq)]

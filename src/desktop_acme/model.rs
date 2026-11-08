@@ -126,6 +126,10 @@ pub struct ChromeModel {
     pub recent_scroll: f32,
     /// Vertical scroll offset of the session tree, in pixels (>= 0).
     pub tree_scroll: f32,
+    /// Panes and tabs whose agent is blocked on the user (drives the "needs you" chip).
+    pub attention: usize,
+    /// Terminal font size in logical points (shown in the status bar when not default).
+    pub font_size: f32,
     /// No panes are visible in the active tab.
     pub no_panes: bool,
     pub dialog: Dialog,
