@@ -1,32 +1,32 @@
 #![cfg(windows)]
 
 mod common;
+#[path = "common/unique_temp.rs"]
+mod unique_temp;
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-struct ProbeFile(PathBuf);
+struct ProbeFile {
+    root: PathBuf,
+    path: PathBuf,
+}
 
 impl Drop for ProbeFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_dir_all(self.0.with_extension("home"));
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
 fn write_probe() -> ProbeFile {
-    let path = std::env::temp_dir().join(format!(
-        "crew-p3-probe-{}-{}.ps1",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let probe = ProbeFile(path);
+    let root = unique_temp::create("crewdesk-p3-probe");
+    let probe = ProbeFile {
+        path: root.join("probe.ps1"),
+        root,
+    };
     let text = r#"
 Write-Output ('P3INPUT=' + [Console]::InputEncoding.CodePage)
 Write-Output ('P3OUTPUT=' + [Console]::OutputEncoding.CodePage)
@@ -41,14 +41,14 @@ Write-Output 'P3TEST_DONE'
 "#;
     let mut bytes = vec![0xef, 0xbb, 0xbf];
     bytes.extend_from_slice(text.as_bytes());
-    std::fs::write(&probe.0, bytes).unwrap();
+    std::fs::write(&probe.path, bytes).unwrap();
     probe
 }
 
 #[test]
 fn bootstrap_preserves_shell_commands_and_child_console_encoding() {
     let probe = write_probe();
-    let path = probe.0.to_string_lossy();
+    let path = probe.path.to_string_lossy();
 
     for shell in ["powershell.exe", "pwsh.exe", "cmd.exe"] {
         if shell == "pwsh.exe"
@@ -118,10 +118,10 @@ fn bootstrap_preserves_shell_commands_and_child_console_encoding() {
             command.arg(arg);
         }
         command.env("CREWDESK_PANE_ID", "p1");
-        command.env("CREWDESK_HOME", probe.0.with_extension("home"));
+        command.env("CREWDESK_HOME", probe.path.with_extension("home"));
         command.env(
             "CREWDESK_SOCKET",
-            format!("crewdesk-bootstrap-{}.sock", std::process::id()),
+            format!("{}.sock", probe.root.file_name().unwrap().to_string_lossy()),
         );
         command.env("P3_TEST_VALUE", "retained");
         let mut child = pair.slave.spawn_command(command).unwrap();
@@ -175,23 +175,15 @@ struct IsolatedServer {
 
 impl IsolatedServer {
     fn new() -> Self {
-        let suffix = format!(
-            "{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let root = std::env::temp_dir().join(format!("crewdesk-p3-{suffix}"));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = unique_temp::create("crewdesk-p3");
+        let socket = format!("{}.sock", root.file_name().unwrap().to_string_lossy());
         std::fs::write(
             root.join("config.toml"),
             "shell = 'powershell.exe -NoLogo -NoProfile'\n",
         )
         .unwrap();
         Self {
-            socket: format!("crewdesk-p3-test-{suffix}.sock"),
+            socket,
             state: root.join("state.json"),
             config: root.join("config.toml"),
             root,
@@ -248,7 +240,7 @@ impl Drop for IsolatedServer {
 fn isolated_server_default_and_startup_commands_use_utf8() {
     let mut server = IsolatedServer::new();
     let probe = write_probe();
-    let script = format!("& '{}'", probe.0.to_string_lossy().replace('\'', "''"));
+    let script = format!("& '{}'", probe.path.to_string_lossy().replace('\'', "''"));
     server.run(&[
         "workspace",
         "create",
@@ -352,7 +344,7 @@ fn isolated_server_default_and_startup_commands_use_utf8() {
 #[test]
 fn bootstrap_rejects_use_outside_a_pane() {
     let probe = write_probe();
-    let output = common::command(&probe.0.with_extension("home"))
+    let output = common::command(&probe.path.with_extension("home"))
         .env_remove("CREWDESK_PANE_ID")
         .arg("__pane_utf8")
         .arg("cmd.exe")

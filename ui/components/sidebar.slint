@@ -38,9 +38,9 @@ export component Sidebar inherits GlassPanel {
             SectionTitle { text: Strings.t(AppState.zh, "LAYOUT", "版面"); }
             HorizontalLayout {
                 spacing: 6px;
-                MetalButton { text: "▥"; horizontal-stretch: 1; clicked => { AppLogic.layout("even-horizontal"); } }
-                MetalButton { text: "▤"; horizontal-stretch: 1; clicked => { AppLogic.layout("even-vertical"); } }
-                MetalButton { text: "▦"; horizontal-stretch: 1; clicked => { AppLogic.layout("tiled"); } }
+                MetalButton { text: "▥"; icon: true; horizontal-stretch: 1; clicked => { AppLogic.layout("even-horizontal"); } }
+                MetalButton { text: "▤"; icon: true; horizontal-stretch: 1; clicked => { AppLogic.layout("even-vertical"); } }
+                MetalButton { text: "▦"; icon: true; horizontal-stretch: 1; clicked => { AppLogic.layout("tiled"); } }
             }
         }
         AgentList { }

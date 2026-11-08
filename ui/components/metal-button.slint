@@ -6,6 +6,8 @@ export component MetalButton inherits Rectangle {
     in property <string> tooltip;
     in property <bool> active: false;
     in property <bool> accent: false;
+    // Icon buttons set this so the label uses the symbol family (see `Theme.icon-font`).
+    in property <bool> icon: false;
     in property <length> radius: Theme.radius-md;
     callback clicked();
     min-width: label.preferred-width + 22px;

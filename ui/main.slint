@@ -32,11 +32,20 @@ export component MainWindow inherits Window {
     }
     property <length> measured-width: probe.preferred-width / 10;
     property <length> measured-height: max(16px, probe.preferred-height + 2px);
-    changed measured-width => { AppState.cell-width = self.measured-width; }
-    changed measured-height => { AppState.cell-height = self.measured-height; }
+    changed measured-width => {
+        AppState.cell-width = self.measured-width;
+        AppState.cell-height = self.measured-height;
+        AppLogic.cell-changed(self.measured-width, self.measured-height);
+    }
+    changed measured-height => {
+        AppState.cell-width = self.measured-width;
+        AppState.cell-height = self.measured-height;
+        AppLogic.cell-changed(self.measured-width, self.measured-height);
+    }
     init => {
         AppState.cell-width = self.measured-width;
         AppState.cell-height = self.measured-height;
+        AppLogic.cell-changed(self.measured-width, self.measured-height);
     }
 
     // Soft ambient glows behind the glass.
@@ -49,6 +58,13 @@ export component MainWindow inherits Window {
         background: @radial-gradient(circle, #9aa3b022 0%, #9aa3b000 70%);
     }
 
+    // Caret blink. The host stops the phase when no pane holds the keyboard, and the timer
+    // then asks for a repaint only while it is running.
+    caret-timer := Timer {
+        interval: 530ms;
+        running: AppState.caret-on || AppState.keyboard-focus;
+        triggered => { AppLogic.caret-tick(); }
+    }
     input := TerminalInput {
         VerticalLayout {
             padding: 10px;

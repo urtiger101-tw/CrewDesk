@@ -16,6 +16,7 @@ export component TitleBar inherits GlassPanel {
         alignment: stretch;
         MetalButton {
             text: AppState.sidebar-open ? "◧" : "☰";
+            icon: true;
             width: 34px;
             y: (parent.height - self.height) / 2;
             clicked => { AppState.sidebar-open = !AppState.sidebar-open; }
@@ -53,12 +54,16 @@ export component TitleBar inherits GlassPanel {
         }
         MetalButton {
             text: "ⓘ";
+            icon: true;
             width: 34px;
             y: (parent.height - self.height) / 2;
             clicked => { AppState.about-open = true; }
         }
         MetalButton {
-            text: "⏻";
+            // U+23FB has no glyph in the Windows symbol fonts; U+23CF (eject) does and
+            // reads as "stop and close" next to the quit confirmation.
+            text: "⏏";
+            icon: true;
             width: 34px;
             y: (parent.height - self.height) / 2;
             clicked => { AppState.confirm-quit = true; }

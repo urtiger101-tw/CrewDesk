@@ -39,6 +39,10 @@ export global Theme {
     // CJK glyphs come from the system font fallback.
     in-out property <string> ui-font: "Segoe UI";
     in-out property <string> mono-font: "Consolas";
+    // Chrome icons are single non-ASCII codepoints. `Segoe UI` and `Consolas` carry none of
+    // them, so without a dedicated family the chrome renders tofu boxes. The host picks the
+    // platform's symbol family (see `desktop_slint::apply_fonts`).
+    in-out property <string> icon-font: "Segoe UI Symbol";
     out property <length> ui-size: 13px;
     out property <length> mono-size: 14px;
 

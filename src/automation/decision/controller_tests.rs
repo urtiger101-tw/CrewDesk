@@ -47,9 +47,14 @@ fn controller_fixture(model: &str, effort: &str, claim: bool) -> Vec<String> {
     }
     #[cfg(not(windows))]
     {
-        let expected = format!("\"controller\":{{\"model\":\"{model}\",\"effort\":\"{effort}\"}}");
+        // serde_json sorts object keys, so accept either key order but still
+        // require both values inside the same `controller` object.
+        let model_first =
+            format!("\"controller\":{{\"model\":\"{model}\",\"effort\":\"{effort}\"}}");
+        let effort_first =
+            format!("\"controller\":{{\"effort\":\"{effort}\",\"model\":\"{model}\"}}");
         let script = format!(
-            "input=$(cat); case \"$input\" in *'{expected}'*) ;; *) exit 8;; esac; printf '%s' '{response}'",
+            "input=$(cat); case \"$input\" in *'{model_first}'*|*'{effort_first}'*) ;; *) exit 8;; esac; printf '%s' '{response}'",
             response = response.replace('\'', "'\\''")
         );
         fixture(&script)

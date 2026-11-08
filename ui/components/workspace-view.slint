@@ -2,22 +2,34 @@ import { Theme } from "../theme.slint";
 import { AppState, AppLogic, Strings } from "../models.slint";
 import { PaneFrame } from "pane-frame.slint";
 
-// Places the daemon's pane rectangles proportionally inside the available area and
-// reports the cell viewport that fits, so the daemon keeps owning layout.
+// Places the daemon's pane rectangles. The host computes every pixel box from the same
+// geometry it derives the PTY viewport from, so a pane's painted body is always at least as
+// large as the cell grid the PTY was sized to and the last rows never fall off the window.
 export component WorkspaceView inherits Rectangle {
-    property <length> sx: root.width / max(1, AppState.viewport-cols);
-    property <length> sy: root.height / max(1, AppState.viewport-rows);
-    property <int> fit-cols: max(20, ((root.width - 16px) / AppState.cell-width).floor());
-    property <int> fit-rows: max(5, ((root.height - 36px) / AppState.cell-height).floor());
-    changed fit-cols => { AppLogic.viewport-changed(root.fit-cols, root.fit-rows); }
-    changed fit-rows => { AppLogic.viewport-changed(root.fit-cols, root.fit-rows); }
-    init => { AppLogic.viewport-changed(root.fit-cols, root.fit-rows); }
+    // The area the panes may use, reported so the host can size the viewport.
+    property <length> area-width: root.width;
+    property <length> area-height: root.height;
+    changed area-width => {
+        AppState.area-width = root.area-width;
+        AppState.area-height = root.area-height;
+        AppLogic.area-changed(root.area-width, root.area-height);
+    }
+    changed area-height => {
+        AppState.area-width = root.area-width;
+        AppState.area-height = root.area-height;
+        AppLogic.area-changed(root.area-width, root.area-height);
+    }
+    init => {
+        AppState.area-width = root.area-width;
+        AppState.area-height = root.area-height;
+        AppLogic.area-changed(root.area-width, root.area-height);
+    }
 
     for pane in AppState.panes: PaneFrame {
-        x: pane.col * root.sx + 3px;
-        y: pane.row * root.sy + 3px;
-        width: max(40px, pane.cols * root.sx - 6px);
-        height: max(40px, pane.rows * root.sy - 6px);
+        x: pane.px;
+        y: pane.py;
+        width: max(40px, pane.pw);
+        height: max(40px, pane.ph);
         pane: pane;
     }
     if AppState.panes.length == 0: Text {

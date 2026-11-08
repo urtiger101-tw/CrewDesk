@@ -52,6 +52,13 @@ jobs:
         uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: '3.12'
+      - name: Linux native build dependencies
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        # yeslogic-fontconfig-sys (via clippy and build) needs fontconfig.pc from pkg-config.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev pkg-config
       - name: Rust toolchain
         shell: bash
         run: rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy
