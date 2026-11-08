@@ -35,7 +35,7 @@ export component MetalButton inherits Rectangle {
     label := Text {
         text: root.text;
         color: root.accent || root.active ? Theme.text-on-metal : Theme.text;
-        font-family: Theme.ui-font;
+        font-family: root.icon ? Theme.icon-font : Theme.ui-font;
         font-size: Theme.ui-size;
         font-weight: 600;
         horizontal-alignment: center;

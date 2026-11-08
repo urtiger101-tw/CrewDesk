@@ -19,6 +19,7 @@ struct Fake {
     sent: Arc<Mutex<Vec<GuiAction>>>,
     next: Option<GuiState>,
     frame: GridFrame,
+    recent: Vec<crate::desktop_model::RecentRow>,
 }
 
 impl Fake {
@@ -46,6 +47,7 @@ impl Fake {
         self.next = Some(GuiState {
             frame: Some(Arc::new(frame)),
             connection: ConnectionState::Connected,
+            recent: self.recent.clone(),
             ..Default::default()
         });
     }
@@ -82,6 +84,10 @@ struct Harness {
 
 impl Harness {
     fn new(width: u32, height: u32) -> Self {
+        Self::with_recent(width, height, Vec::new())
+    }
+
+    fn with_recent(width: u32, height: u32, recent: Vec<crate::desktop_model::RecentRow>) -> Self {
         let sent: Sent = Arc::new(Mutex::new(Vec::new()));
         let frame = super::snapshot::sample_frame();
         let backend = Fake {
@@ -89,9 +95,11 @@ impl Harness {
             next: Some(GuiState {
                 frame: Some(Arc::new(frame.clone())),
                 connection: ConnectionState::Connected,
+                recent: recent.clone(),
                 ..Default::default()
             }),
             frame,
+            recent,
         };
         let shell = Shell::new(Box::new(backend), false).expect("shell");
         let window = test_support::window();
@@ -441,5 +449,81 @@ fn dialogs_take_and_return_the_keyboard() {
         );
         h.key("x");
         assert_eq!(h.take(), vec!["text:x".to_string()]);
+    });
+}
+
+/// Regression: once several agents had run, the recent-session list made the sidebar taller
+/// than the window. The whole layout grew with it, pushing the status bar and the pane
+/// bottoms (and the PTY rows sized from them) below the window.
+#[test]
+fn many_recent_sessions_do_not_push_the_layout_off_the_window() {
+    test_support::on_ui_thread(|| {
+        let area = |recent: Vec<crate::desktop_model::RecentRow>| {
+            let mut h = Harness::with_recent(1280, 800, recent);
+            for _ in 0..4 {
+                h.advance();
+            }
+            let state = h.shell.ui.global::<AppState>();
+            (
+                state.get_area_height(),
+                slint::Model::row_count(&state.get_recent()),
+            )
+        };
+        let sessions = (0..40)
+            .map(|i| crate::desktop_model::RecentRow {
+                id: format!("s{i}"),
+                title: "Conversation".into(),
+                agent: "Claude".into(),
+                project: "Crew".into(),
+                activity: String::new(),
+                activity_source: crate::desktop_sessions::ActivitySource::Unknown,
+                message_count: None,
+                resume_unavailable: None,
+                generic_title: false,
+                activity_at: None,
+                stale: false,
+            })
+            .collect();
+        let (before, _) = area(Vec::new());
+        let (after, shown) = area(sessions);
+        // The bridge shows the newest 12; that alone is taller than an 800px window's rail.
+        assert_eq!(shown, 12, "the sessions reached the sidebar");
+        assert!(before > 0.0, "the pane area was measured");
+        assert!(
+            (after - before).abs() < 0.5,
+            "12 recent sessions changed the pane area from {before} to {after}px"
+        );
+    });
+}
+
+/// Regression: the hidden IME field sat at the window origin, so Zhuyin/Pinyin candidate
+/// windows opened in the corner instead of at the terminal caret.
+#[test]
+fn the_ime_field_follows_the_focused_caret() {
+    test_support::on_ui_thread(|| {
+        let mut h = Harness::new(1280, 800);
+        for _ in 0..4 {
+            h.advance();
+        }
+        let state = h.shell.ui.global::<AppState>();
+        let model = state.get_panes();
+        let focused = (0..slint::Model::row_count(&model))
+            .filter_map(|i| slint::Model::row_data(&model, i))
+            .find(|p| p.focused)
+            .expect("the sample frame has a focused pane");
+        let (x, y) = (state.get_ime_x(), state.get_ime_y());
+        let cell = (state.get_cell_width(), state.get_cell_height());
+        // The sidebar and title bar sit before the pane, so the caret is well inside.
+        assert!(
+            x > 280.0 && y > 40.0,
+            "IME anchor ({x}, {y}) is not at a caret"
+        );
+        // Moving the cursor by whole cells moves the anchor by the same distance.
+        let x0 = x - focused.cursor_col as f32 * cell.0;
+        let y0 = y - focused.cursor_row as f32 * cell.1;
+        assert!(
+            x0 > 0.0 && y0 > 0.0,
+            "pane origin ({x0}, {y0}) is outside the window"
+        );
     });
 }

@@ -43,7 +43,9 @@ pub fn sample_frame() -> GridFrame {
         "panes": [
             pane(1, vec![row(0, "$ cargo test collab", green.clone()), row(1, "running 18 tests", json!("default")),
                          row(2, "test result: ok. 18 passed", green), row(3, "$ ", json!("default"))]),
-            pane(2, vec![row(0, "> review src/collab/lease.rs", blue), row(1, "等待你的核准 (blocked)", json!({"indexed": 11}))])]
+            pane(2, vec![row(0, "> review src/collab/lease.rs", blue), row(1, "等待你的核准 (blocked)", json!({"indexed": 11})),
+                         // Claude Code chrome glyphs that Consolas lacks (symbol runs).
+                         row(2, "⏺ Bash(cargo test)", json!("default")), row(3, "  ⎿ ok ✻ Brewing…", json!("default"))])]
     }))
     .expect("sample frame matches the grid schema")
 }

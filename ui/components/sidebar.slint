@@ -13,8 +13,10 @@ export component Sidebar inherits GlassPanel {
     VerticalLayout {
         padding: 12px;
         spacing: 14px;
-        alignment: start;
+        // Fixed sections keep their size; the recent list takes (and scrolls in) the rest,
+        // so the sidebar never asks for more height than the window has.
         VerticalLayout {
+            vertical-stretch: 0;
             spacing: 6px;
             SectionTitle { text: Strings.t(AppState.zh, "WORKSPACES", "工作區"); }
             for ws in AppState.workspaces: Rectangle {
@@ -34,6 +36,7 @@ export component Sidebar inherits GlassPanel {
             }
         }
         VerticalLayout {
+            vertical-stretch: 0;
             spacing: 6px;
             SectionTitle { text: Strings.t(AppState.zh, "LAYOUT", "版面"); }
             HorizontalLayout {
@@ -43,7 +46,7 @@ export component Sidebar inherits GlassPanel {
                 MetalButton { text: "▦"; icon: true; horizontal-stretch: 1; clicked => { AppLogic.layout("tiled"); } }
             }
         }
-        AgentList { }
-        RecentList { }
+        AgentList { vertical-stretch: 0; }
+        RecentList { vertical-stretch: 1; }
     }
 }

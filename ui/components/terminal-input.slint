@@ -1,4 +1,5 @@
 import { AppState, AppLogic } from "../models.slint";
+import { Theme } from "../theme.slint";
 
 // Keyboard path for the focused pane. Special keys and Ctrl/Alt chords are forwarded
 // before any child sees them; printable text and IME commits land in a hidden TextInput
@@ -59,11 +60,16 @@ export component TerminalInput inherits FocusScope {
     ime := TextInput {
         // While a dialog is open the field must not accumulate or emit terminal text.
         enabled: !root.modal;
-        x: 0;
-        y: 0;
+        // At the terminal caret: the platform IME anchors its candidate window to this
+        // field's cursor rectangle, so a field parked at (0,0) put the Zhuyin candidates
+        // in the window corner. Invisible; the composition is drawn by `preedit` below.
+        x: AppState.ime-x;
+        y: AppState.ime-y;
         width: 1px;
-        height: 1px;
+        height: AppState.cell-height;
         opacity: 0;
+        font-family: Theme.mono-font;
+        font-size: Theme.mono-size;
         single-line: true;
         edited => {
             if self.text != "" {
@@ -73,4 +79,28 @@ export component TerminalInput inherits FocusScope {
         }
     }
     @children
+    // Live composition (e.g. "ㄓㄨˋ") drawn over the terminal at the caret, after the
+    // children so nothing covers it. Plain Rectangle/Text do not take pointer events.
+    if ime.preedit-text != "": Rectangle {
+        x: AppState.ime-x;
+        y: AppState.ime-y;
+        width: preedit.preferred-width + 4px;
+        height: AppState.cell-height;
+        background: Theme.terminal-bg.with-alpha(1);
+        border-width: 1px;
+        border-color: Theme.accent;
+        preedit := Text {
+            x: 2px;
+            text: ime.preedit-text;
+            color: Theme.terminal-fg;
+            font-family: Theme.mono-font;
+            font-size: Theme.mono-size;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            y: parent.height - 2px;
+            height: 1px;
+            background: Theme.accent;
+        }
+    }
 }

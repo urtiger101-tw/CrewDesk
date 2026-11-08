@@ -36,6 +36,7 @@ fn run_vm(run: grid::Run) -> RunVm {
         bold: run.bold,
         italic: run.italic,
         underline: run.underline,
+        symbol: run.symbol,
     }
 }
 

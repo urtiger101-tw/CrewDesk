@@ -112,6 +112,29 @@ fn chrome_icons_stay_inside_covered_blocks() {
     );
 }
 
+/// Setting `icon: true` is useless unless `MetalButton` actually switches its label to the
+/// symbol family. It once declared the property and ignored it, so every icon stayed tofu.
+#[test]
+fn metal_button_honours_the_icon_flag() {
+    let src = std::fs::read_to_string(ui_dir().join("components").join("metal-button.slint"))
+        .expect("metal-button.slint");
+    assert!(
+        src.contains("font-family: root.icon ? Theme.icon-font : Theme.ui-font"),
+        "MetalButton must draw its label with Theme.icon-font when `icon` is set"
+    );
+}
+
+/// Terminal cells with symbols the mono family lacks must be drawn in the symbol family.
+#[test]
+fn terminal_symbol_runs_use_the_symbol_family() {
+    let src = std::fs::read_to_string(ui_dir().join("components").join("terminal-view.slint"))
+        .expect("terminal-view.slint");
+    assert!(
+        src.contains("font-family: run.symbol ? Theme.icon-font : Theme.mono-font"),
+        "TerminalView must switch symbol runs to Theme.icon-font"
+    );
+}
+
 /// A dedicated icon family must exist in the theme, otherwise the icon buttons would again
 /// fall back to a family without the glyphs.
 #[test]
