@@ -158,7 +158,23 @@ fn user_key() -> io::Result<String> {
     }
     // SAFETY: GetLengthSid reports the length of the valid SID in the still-live token buffer.
     let bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), len) };
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    Ok(instance_key(
+        bytes,
+        crate::brand::env_os("SOCKET").as_deref(),
+    ))
+}
+
+/// One desktop per user and daemon endpoint. Without an explicit `CREWDESK_SOCKET` the
+/// key is the SID digest alone (unchanged); a separate endpoint is a separate workspace,
+/// so it gets its own window instead of raising the default one.
+fn instance_key(sid: &[u8], socket: Option<&std::ffi::OsStr>) -> String {
+    let mut digest = Sha256::new();
+    digest.update(sid);
+    if let Some(socket) = socket.filter(|s| !s.is_empty()) {
+        digest.update(b"|socket|");
+        digest.update(socket.to_string_lossy().as_bytes());
+    }
+    format!("{:x}", digest.finalize())
 }
 
 pub enum Instance {
@@ -286,5 +302,26 @@ pub fn show_error(error: &str) {
             caption.as_ptr(),
             MB_OK | MB_ICONERROR,
         );
+    }
+}
+
+#[cfg(test)]
+mod instance_key_tests {
+    use super::*;
+
+    #[test]
+    fn default_key_is_the_sid_digest_and_a_socket_separates_instances() {
+        let sid = b"sid-bytes";
+        let plain = format!("{:x}", Sha256::digest(sid));
+        assert_eq!(
+            instance_key(sid, None),
+            plain,
+            "unchanged without CREWDESK_SOCKET"
+        );
+        assert_eq!(instance_key(sid, Some(std::ffi::OsStr::new(""))), plain);
+        let a = instance_key(sid, Some(std::ffi::OsStr::new("crewdesk-a")));
+        let b = instance_key(sid, Some(std::ffi::OsStr::new("crewdesk-b")));
+        assert_ne!(a, plain);
+        assert_ne!(a, b);
     }
 }

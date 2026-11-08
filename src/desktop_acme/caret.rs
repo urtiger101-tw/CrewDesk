@@ -199,20 +199,4 @@ mod tests {
         assert!(blink.on());
         assert!(!blink.restart(), "restarting while already on is free");
     }
-
-    /// The phase can only blink if the view really drives it: a 530 ms timer must call the
-    /// tick callback, or the caret stays on one frame forever.
-    #[test]
-    fn the_view_drives_the_blink_timer() {
-        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/main.slint");
-        let source = std::fs::read_to_string(ui).expect("ui/main.slint");
-        assert!(
-            source.contains("interval: 530ms"),
-            "the caret timer must blink every half period"
-        );
-        assert!(
-            source.contains("AppLogic.caret-tick()"),
-            "the caret timer must ask the host to flip the phase"
-        );
-    }
 }

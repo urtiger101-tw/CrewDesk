@@ -17,7 +17,8 @@ vt100 = { path = "vendor/vt100" }
 
 [features]
 default = ["desktop"]
-desktop = ["dep:slint", "dep:slint-build"]
+# AcmeUI-Native desktop shell.
+desktop = ["dep:acme-core", "dep:acme-text", "dep:acme-theme", "dep:acme-platform"]
 
 [[bin]]
 name = "crewdesk"
@@ -46,11 +47,14 @@ toml = "1.1.8"
 unicode-width = "0.2.2"
 vt100 = "0.16.2"
 crewdesk-sessions = { path = "crates/crewdesk-sessions" }
-# Desktop shell. Software and FemtoVG renderers; no bundled fonts (system fonts only).
-slint = { version = "=1.18.1", optional = true, default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility"] }
 
-[build-dependencies]
-slint-build = { version = "=1.18.1", optional = true }
+# Desktop shell: AcmeUI-Native (wgpu with a CPU fallback; system fonts only).
+# Sibling checkout during development; pin a git rev before CI.
+acme-core = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9", optional = true }
+acme-text = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9", optional = true }
+acme-theme = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9", optional = true }
+acme-platform = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "12bc73faf26fcb59517a06d62bc6b84c1f1cf9d9", optional = true }
+
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

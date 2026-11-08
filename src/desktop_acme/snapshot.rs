@@ -1,4 +1,4 @@
-//! Headless render of the shell with a sample frame, using Slint's software renderer.
+//! Sample daemon frame for headless shell tests.
 //! Set `CREWDESK_SNAPSHOT_OUT=/path/file.ppm` to keep the image for visual review.
 use crate::desktop_protocol::GridFrame;
 use serde_json::{Value, json};
@@ -48,81 +48,4 @@ pub fn sample_frame() -> GridFrame {
                          row(2, "⏺ Bash(cargo test)", json!("default")), row(3, "  ⎿ ok ✻ Brewing…", json!("default"))])]
     }))
     .expect("sample frame matches the grid schema")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::{Shell, test_support, ui::AppState};
-    use crate::desktop_model::{AgentRow, DesktopBackend, GuiAction, GuiState};
-    use crate::desktop_protocol::PaneState;
-    use slint::ComponentHandle;
-    use std::sync::Arc;
-
-    struct Once(Option<GuiState>);
-    impl DesktopBackend for Once {
-        fn poll(&mut self) -> Option<GuiState> {
-            self.0.take()
-        }
-        fn send(&mut self, _: GuiAction) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn shell_renders_sample_frame_headless() {
-        test_support::on_ui_thread(|| {
-            let (w, h) = (1280u32, 800u32);
-            let state = GuiState {
-                frame: Some(Arc::new(super::sample_frame())),
-                connection: crate::desktop_model::ConnectionState::Connected,
-                autofocus: "blocked".into(),
-                agents: vec![
-                    AgentRow {
-                        pane_id: 1,
-                        title: "builder".into(),
-                        state: PaneState::Working,
-                        tab_id: 1,
-                    },
-                    AgentRow {
-                        pane_id: 2,
-                        title: "reviewer".into(),
-                        state: PaneState::Blocked,
-                        tab_id: 1,
-                    },
-                ],
-                ..Default::default()
-            };
-            let zh = std::env::var("CREWDESK_SNAPSHOT_ZH").is_ok();
-            let shell = Shell::new(Box::new(Once(Some(state))), zh).unwrap();
-            let window = test_support::window();
-            window.set_size(slint::PhysicalSize::new(w, h));
-            shell.ui.show().unwrap();
-            // `Shell::new` already pulled the published state.
-            super::super::bridge::apply(&shell.ui, &shell.app.borrow());
-            assert_eq!(
-                slint::Model::row_count(&shell.ui.global::<AppState>().get_panes()),
-                2
-            );
-            if std::env::var("CREWDESK_SNAPSHOT_ABOUT").is_ok() {
-                shell.ui.global::<AppState>().set_about_open(true);
-            }
-            let mut buffer = vec![slint::Rgb8Pixel::default(); (w * h) as usize];
-            test_support::settle(&window, &mut buffer, w);
-            let distinct: std::collections::HashSet<_> =
-                buffer.iter().map(|p| (p.r, p.g, p.b)).collect();
-            assert!(
-                distinct.len() > 50,
-                "render looks empty: {} colours",
-                distinct.len()
-            );
-            if let Ok(path) = std::env::var("CREWDESK_SNAPSHOT_OUT") {
-                let bytes: Vec<u8> = buffer.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
-                std::fs::write(
-                    path,
-                    [format!("P6 {w} {h} 255\n").into_bytes(), bytes].concat(),
-                )
-                .unwrap();
-            }
-        });
-    }
 }

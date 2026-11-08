@@ -25,6 +25,8 @@ mod commands;
 mod config;
 mod copy;
 #[cfg(feature = "desktop")]
+mod desktop_acme;
+#[cfg(feature = "desktop")]
 mod desktop_backend;
 #[cfg(feature = "desktop")]
 mod desktop_index_worker;
@@ -36,8 +38,6 @@ pub mod desktop_protocol;
 #[cfg(test)]
 mod desktop_reflow_tests;
 pub mod desktop_sessions;
-#[cfg(feature = "desktop")]
-mod desktop_slint;
 #[cfg(test)]
 mod desktop_snapshot_budget;
 mod doctor;
@@ -68,7 +68,7 @@ mod worktree;
 use i18n::tr;
 use proto::Command;
 
-/// Open the Slint desktop shell. On Windows `instance` is the single-instance guard;
+/// Open the AcmeUI-Native desktop shell. On Windows `instance` is the single-instance guard;
 /// a second launch raises this window through it.
 #[cfg(feature = "desktop")]
 pub fn desktop_run(
@@ -81,22 +81,17 @@ pub fn desktop_run(
     let index = desktop_index_worker::IndexWorker::start(backend.sessions_handle());
     backend.set_session_refresh_callback(index.refresh_callback());
     let zh = i18n::Lang::detect() == Some(i18n::Lang::ZhTw);
-    let shell = desktop_slint::Shell::new(Box::new(backend), zh)
-        .map_err(|error| anyhow::anyhow!("could not open the native desktop: {error}"))?;
-    #[cfg(windows)]
-    {
-        let (position, size) = desktop_lifecycle::initial_window_bounds()?;
-        shell
-            .window()
-            .set_position(slint::LogicalPosition::new(position[0], position[1]));
-        shell
-            .window()
-            .set_size(slint::LogicalSize::new(size[0], size[1]));
-        instance.start(shell.activator())?;
-    }
-    let result = shell
-        .run()
-        .map_err(|error| anyhow::anyhow!("could not open the native desktop: {error}"));
+    let result = {
+        #[allow(unused_mut)]
+        let mut shell = desktop_acme::Shell::new(Box::new(backend), zh)?;
+        #[cfg(windows)]
+        {
+            let (position, size) = desktop_lifecycle::initial_window_bounds()?;
+            shell.set_bounds(position, size);
+            instance.start(shell.activator())?;
+        }
+        shell.run()
+    };
     drop(index);
     result
 }

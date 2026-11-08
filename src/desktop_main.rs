@@ -49,7 +49,7 @@ fn main() {
     }
     #[cfg(not(windows))]
     {
-        // Slint is portable; non-Windows builds open the same shell without the
+        // The AcmeUI shell is portable; non-Windows builds open the same shell without the
         // Windows single-instance guard.
         if let Err(error) = crew::desktop_run() {
             eprintln!("crewdesk: {error}");

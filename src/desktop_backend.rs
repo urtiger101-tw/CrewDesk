@@ -579,6 +579,8 @@ impl Backend {
                     "resume",
                     "quit_all",
                     "controls",
+                    "close_pane",
+                    "move_pane",
                 ]
                 .map(str::to_owned)
                 .to_vec(),
@@ -683,6 +685,8 @@ impl DesktopBackend for Backend {
             GuiAction::History { .. } => "scroll",
             GuiAction::NewPane => "new_pane",
             GuiAction::NewTab => "new_tab",
+            GuiAction::ClosePane { .. } => "close_pane",
+            GuiAction::SwapPanes { .. } => "move_pane",
             GuiAction::RenameTab { .. } | GuiAction::RenameWorkspace { .. } => "rename",
             GuiAction::Layout { .. } => "layout",
             GuiAction::ToggleAutofocus => "autofocus",
@@ -847,6 +851,45 @@ impl DesktopBackend for Backend {
                     workspace_id: frame.active_workspace.ok_or("No active workspace")?,
                 },
             },
+            GuiAction::ClosePane { pane_id, confirmed } => {
+                if !confirmed {
+                    return Err("Closing a pane needs confirmation".into());
+                }
+                if !frame.layouts.iter().any(|p| p.pane_id == pane_id) {
+                    return Err("Stale pane".into());
+                }
+                Message::Action {
+                    request_id: id,
+                    daemon_epoch: frame.daemon_epoch.clone(),
+                    action: GridAction::ClosePane { pane_id, confirmed },
+                }
+            }
+            GuiAction::SwapPanes {
+                pane_id,
+                other_pane_id,
+            } => {
+                let tab = |pane: u64| {
+                    frame
+                        .layouts
+                        .iter()
+                        .find(|p| p.pane_id == pane)
+                        .map(|p| p.tab_id)
+                };
+                if pane_id == other_pane_id
+                    || tab(pane_id).is_none()
+                    || tab(pane_id) != tab(other_pane_id)
+                {
+                    return Err("Panes are not in the same tab".into());
+                }
+                Message::Action {
+                    request_id: id,
+                    daemon_epoch: frame.daemon_epoch.clone(),
+                    action: GridAction::SwapPanes {
+                        pane_id,
+                        other_pane_id,
+                    },
+                }
+            }
             GuiAction::RenameTab { tab_id, name } => {
                 if !frame.tabs.iter().any(|t| t.tab_id == tab_id) {
                     return Err("Stale tab".into());

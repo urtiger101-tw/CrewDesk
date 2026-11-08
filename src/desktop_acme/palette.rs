@@ -1,6 +1,5 @@
-//! Terminal colours: xterm 256-colour palette mapped to Slint colours.
+//! Terminal colours: the xterm 256-colour palette as RGB tuples.
 use crate::desktop_protocol::GridColor;
-use slint::Color;
 
 pub const DEFAULT_FG: (u8, u8, u8) = (0xd7, 0xdd, 0xe8);
 pub const DEFAULT_BG: (u8, u8, u8) = (0x0d, 0x13, 0x1d);
@@ -44,10 +43,6 @@ fn indexed(index: u8) -> (u8, u8, u8) {
         let v = 8 + (index - 232) * 10;
         (v, v, v)
     }
-}
-
-pub fn color((r, g, b): (u8, u8, u8)) -> Color {
-    Color::from_rgb_u8(r, g, b)
 }
 
 pub fn dim((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {

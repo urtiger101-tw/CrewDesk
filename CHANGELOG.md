@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Desktop: copy, paste and mouse selection in terminal panes. Drag selects text
+  (double click a word, triple click a line; soft-wrapped URLs stay whole), Shift
+  forces selection inside mouse-aware TUIs, Ctrl+C copies when text is selected and
+  otherwise stays the interrupt, Ctrl+Shift+C always copies, Ctrl+V / Ctrl+Shift+V /
+  Shift+Insert paste, right click copies the selection or pastes. Multi-line text is
+  sent as one bracketed paste with its line breaks; a clipboard image (e.g. a
+  screenshot) is saved as PNG off the UI thread and pasted as its quoted path, like
+  the terminal client.
+
 - Crew CAR P0-P2 (docs/design/crew-car.md): the daemon now hosts an agent
   registry with heartbeats, a durable task store with exclusive leases, claim /
   accept / progress / complete / fail, independent review, human pause / take

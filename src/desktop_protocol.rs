@@ -705,6 +705,18 @@ pub enum GridAction {
         workspace_id: u64,
         name: String,
     },
+    /// Close one pane of the viewer's workspace by stable ID. Closing kills the
+    /// pane's process, so the daemon refuses it unless the user confirmed.
+    ClosePane {
+        pane_id: u64,
+        confirmed: bool,
+    },
+    /// Swap two panes of the same tab (move a pane to another pane's slot). PTYs,
+    /// buffers and agent identities move with their pane.
+    SwapPanes {
+        pane_id: u64,
+        other_pane_id: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3122,6 +3134,14 @@ mod tests {
             },
             GridAction::SetCopyBuffer {
                 text: "explicit selection".into(),
+            },
+            GridAction::ClosePane {
+                pane_id: 3,
+                confirmed: true,
+            },
+            GridAction::SwapPanes {
+                pane_id: 3,
+                other_pane_id: 4,
             },
         ] {
             let message = GridClientMessage::Action {

@@ -1,0 +1,132 @@
+//! Plain data the chrome draws, built once per frame from the controller. Chrome painting
+//! depends only on this, so it is unit tested without a daemon or a window.
+use crate::desktop_protocol::PaneState;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabModel {
+    pub tab_id: u64,
+    pub title: String,
+    pub state: Option<PaneState>,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentModel {
+    pub pane_id: u64,
+    pub tab_id: u64,
+    pub title: String,
+    pub state: PaneState,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecentModel {
+    pub id: String,
+    pub title: String,
+    /// "agent · project"
+    pub detail: String,
+    /// A resume is pending or unavailable: drawn dimmed and not clickable.
+    pub pending: bool,
+}
+
+/// Stable key of a collapsible sidebar tree node. Nodes are expanded unless their key
+/// is in the shell's collapsed set, so new workspaces and groups start open.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum NodeKey {
+    Workspace(u64),
+    Tab(u64),
+    /// A recent-session group, keyed by its project label.
+    RecentGroup(String),
+}
+
+/// A pane leaf under its tab. Only the active tab's panes are known to the shell.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaneNode {
+    pub pane_id: u64,
+    pub tab_id: u64,
+    pub title: String,
+    pub state: PaneState,
+    pub focused: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabNode {
+    pub tab_id: u64,
+    pub title: String,
+    pub state: Option<PaneState>,
+    pub active: bool,
+    pub expanded: bool,
+    /// Empty for tabs other than the active one (the daemon sends no metadata).
+    pub panes: Vec<PaneNode>,
+}
+
+/// Workspace ▸ tab ▸ pane tree drawn at the top of the sidebar.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkspaceNode {
+    pub workspace_id: u64,
+    pub name: String,
+    pub active: bool,
+    pub expanded: bool,
+    pub tabs: Vec<TabNode>,
+}
+
+/// Recent sessions grouped by project, in first-seen (most recent) order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecentGroup {
+    /// Project label; also the `NodeKey::RecentGroup` key.
+    pub key: String,
+    pub expanded: bool,
+    pub items: Vec<RecentModel>,
+}
+
+/// Which modal dialog is open, if any.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Dialog {
+    #[default]
+    None,
+    Quit,
+    About,
+    Rename(RenameField),
+    /// Confirm closing one pane (its process is killed).
+    ClosePane {
+        pane_id: u64,
+        title: String,
+    },
+}
+
+/// The rename dialog's single-line field.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RenameField {
+    /// Committed text.
+    pub text: String,
+    /// Caret position in chars (never bytes) within `text`.
+    pub caret: usize,
+    /// IME composition shown at the caret, not yet committed.
+    pub preedit: String,
+    /// Validation or daemon error, shown under the field.
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChromeModel {
+    pub zh: bool,
+    pub sidebar_open: bool,
+    /// "connecting" | "connected" | "disconnected" | "unavailable"
+    pub connection: &'static str,
+    /// AutoFocus mode label; "off" when disabled.
+    pub autofocus: String,
+    /// Notice text for the status bar (empty = none).
+    pub notice: String,
+    pub tabs: Vec<TabModel>,
+    /// Workspace ▸ tab ▸ pane tree.
+    pub tree: Vec<WorkspaceNode>,
+    /// Recent sessions grouped by project.
+    pub recent_groups: Vec<RecentGroup>,
+    pub agents: Vec<AgentModel>,
+    /// Vertical scroll offset of the recent list, in pixels (>= 0).
+    pub recent_scroll: f32,
+    /// Vertical scroll offset of the session tree, in pixels (>= 0).
+    pub tree_scroll: f32,
+    /// No panes are visible in the active tab.
+    pub no_panes: bool,
+    pub dialog: Dialog,
+}
