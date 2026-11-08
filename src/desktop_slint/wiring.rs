@@ -1,5 +1,5 @@
 //! Connect `AppLogic` callbacks to the controller. All handlers run on the UI thread.
-use super::app::App;
+use super::app::{App, SlintKeys};
 use super::bridge;
 use super::ui::{AppLogic, AppState, MainWindow};
 use crate::desktop_model::GuiAction;

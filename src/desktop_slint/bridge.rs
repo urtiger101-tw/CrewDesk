@@ -3,20 +3,10 @@ use super::app::App;
 use super::grid;
 use super::palette;
 use super::ui::{AgentVm, AppState, MainWindow, PaneVm, RecentVm, RunVm, TabVm, WorkspaceVm};
-use crate::desktop_model::ConnectionState;
-use crate::desktop_protocol::{GridFrame, PaneState};
+use crate::desktop_protocol::PaneState;
+use crate::desktop_view::panes::{PaneView, connection_name, panes, state_name};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
-
-pub fn state_name(state: PaneState) -> &'static str {
-    match state {
-        PaneState::Idle => "idle",
-        PaneState::Working => "working",
-        PaneState::Blocked => "blocked",
-        PaneState::Done => "done",
-        PaneState::Unknown => "unknown",
-    }
-}
 
 fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(rows)))
@@ -37,52 +27,21 @@ fn run_vm(run: grid::Run) -> RunVm {
     }
 }
 
-/// Visible panes of the active tab, with their layout rectangle.
-pub fn panes(frame: &GridFrame) -> Vec<PaneVm> {
-    frame
-        .layouts
-        .iter()
-        .filter(|rect| frame.active_tab.is_none_or(|t| rect.tab_id == t))
-        .filter_map(|rect| {
-            let pane = frame.panes.iter().find(|p| p.pane_id == rect.pane_id)?;
-            let meta = frame
-                .pane_metadata
-                .iter()
-                .find(|m| m.pane_id == rect.pane_id);
-            let title = meta.map_or_else(
-                || format!("p{}", rect.pane_id),
-                |m| match &m.agent {
-                    Some(agent) if !m.title.contains(agent.as_str()) => {
-                        format!("{} · {agent}", m.title)
-                    }
-                    _ => m.title.clone(),
-                },
-            );
-            Some(PaneVm {
-                pane_id: rect.pane_id as i32,
-                row: i32::from(rect.row),
-                col: i32::from(rect.col),
-                rows: i32::from(rect.rows),
-                cols: i32::from(rect.cols),
-                title: title.into(),
-                state: state_name(meta.map_or(PaneState::Unknown, |m| m.state)).into(),
-                focused: frame.active_pane == Some(rect.pane_id),
-                autofocus: meta.is_some_and(|m| m.autofocus),
-                cursor_row: i32::from(pane.cursor.row),
-                cursor_col: i32::from(pane.cursor.col),
-                cursor_visible: pane.cursor.visible,
-                runs: model(grid::runs(pane).into_iter().map(run_vm).collect()),
-            })
-        })
-        .collect()
-}
-
-fn connection(c: ConnectionState) -> &'static str {
-    match c {
-        ConnectionState::Connecting => "connecting",
-        ConnectionState::Connected => "connected",
-        ConnectionState::Disconnected => "disconnected",
-        ConnectionState::Unavailable => "unavailable",
+fn pane_vm(p: PaneView) -> PaneVm {
+    PaneVm {
+        pane_id: p.pane_id as i32,
+        row: i32::from(p.row),
+        col: i32::from(p.col),
+        rows: i32::from(p.rows),
+        cols: i32::from(p.cols),
+        title: p.title.into(),
+        state: p.state.into(),
+        focused: p.focused,
+        autofocus: p.autofocus,
+        cursor_row: i32::from(p.cursor_row),
+        cursor_col: i32::from(p.cursor_col),
+        cursor_visible: p.cursor_visible,
+        runs: model(p.runs.into_iter().map(run_vm).collect()),
     }
 }
 
@@ -90,7 +49,7 @@ pub fn apply(ui: &MainWindow, app: &App) {
     let g = ui.global::<AppState>();
     let s = &app.state;
     g.set_zh(app.zh);
-    g.set_connection(connection(s.connection).into());
+    g.set_connection(connection_name(s.connection).into());
     g.set_autofocus(if s.autofocus.is_empty() {
         "off".into()
     } else {
@@ -159,5 +118,5 @@ pub fn apply(ui: &MainWindow, app: &App) {
             })
             .collect(),
     ));
-    g.set_panes(model(panes(frame)));
+    g.set_panes(model(panes(frame).into_iter().map(pane_vm).collect()));
 }
