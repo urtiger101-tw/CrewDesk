@@ -1,0 +1,2992 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 47bbddd..52ce31a 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -2,6 +2,24 @@
+ 
+ - For implementation, debugging, and other work in this project that needs collaboration, dispatch **GPT-6.1 Sol xhigh** and **GPT-6.1 Terra xhigh** by default to assist the lead agent (主代理).
+ - Tool settings use `model: "gpt-6.1-sol"` and `model: "gpt-6.1-terra"` respectively. Both set `reasoning_effort: "xhigh"`. If a specified model is unavailable, report (回報) it explicitly first. Do not silently substitute the model or the reasoning level.
++- When the lead agent's own sub-agent tool cannot select these models (for example Claude Code, whose sub-agents run Claude models only), run them through the Codex CLI in a new CrewDesk pane instead:
++  - Open the pane with `crewdesk-cli pane split <lead-pane> --direction down --no-focus --cwd <repo> --command "codex -m gpt-6.1-sol -c model_reasoning_effort=xhigh -s danger-full-access -a never"` (use `gpt-6.1-terra` for the second agent).
++  - The owner chose full access (`-s danger-full-access -a never`) so that the pane does not stop on approval prompts. For review work, the brief must still say read-only: no edits, no commit, no stash, no branch switch.
++  - Send the task with `crewdesk-cli pane submit <pane> <text>`. Point it to a written brief under `docs/team/<task>/` that names the scope, the owned files, the checks to run, and the report format.
++  - Read the result with `crewdesk-cli pane read <pane>`. The pane is a separate agent: give it its own file ownership, and do not let it commit, push, stash, or switch branches.
++  - Other agents running in CrewDesk panes (for example Antigravity `agy`) count as separate agents too. They may do independent review of work they did not write.
++- Owner's role split, from 2026-11-09:
++  - Antigravity (`agy`) plans and implements.
++  - The lead agent supervises only: it writes the task brief, keeps file ownership, accepts or rejects results against the brief, integrates shared files, runs the final checks, and commits after the owner's go-ahead. It does not write the implementation.
++  - Codex (`gpt-6.1-sol`, xhigh) does the independent review and uses its Odin MCP server (code intelligence) to inspect symbols, references, and diagnostics.
++  - Backup implementer when agy's model quota runs out: Sigma with DeepSeek V4.1 Flash 1017 at high effort, through the owner's Alibaba token plan. Start it in a CrewDesk pane with `sigma --provider token-plan -m deepseek-v4.1-flash-1017 --effort high --cwd <repo>`. Give it the same brief, file ownership, and hard rules as agy.
++- Antigravity CLI (`agy`) in a shared working tree:
++  - Interactive pane: start it with `agy --mode=accept-edits`. Workspace file edits are then approved without a diff prompt, and commands follow the `permissions` rules in `~/.gemini/antigravity-cli/settings.json`.
++  - `--mode=auto` is unavailable on Windows 10, because it needs the Windows 11 24H2 terminal sandbox.
++  - Keep `ask` rules for operations that move other agents' uncommitted work, such as `git push`, `stash`, `checkout`, `switch`, `reset`, `rebase`, `clean`, and `restore`. `ask` beats `allow`, even under `--dangerously-skip-permissions`.
++  - Scripted dispatch from another agent: run `agy -p "<task>" --output-format json`, and continue the same conversation with `--conversation <conversation_id>`.
++    - The JSON result carries `conversation_id`, `status`, and `response`.
++    - In print mode, any permission that is not pre-approved is soft-denied, and stderr names the tool. The run never blocks on a prompt.
+ - Assign only work that is necessary, independent, and has clear file ownership (所有權). The lead agent handles integration, fixes, and final verification. Avoid duplicate implementation, duplicate review (審查), and overwriting the changes of other agents.
+ - An author must not review their own change (作者不得自審). When an independent review (獨立審查) is needed, have an agent that did not write that part perform it.
+ - Keep to the current task's authorization (授權) boundaries for testing, commit (提交), push (推送), and restart (重啟). The collaboration preferences above do not, by themselves, authorize restarting services or changing global settings.
+diff --git a/src/copy.rs b/src/copy.rs
+index 2f31233..c736a86 100644
+--- a/src/copy.rs
++++ b/src/copy.rs
+@@ -101,6 +101,43 @@ pub fn osc52(text: &str) -> String {
+     format!("\x1b]52;c;{}\x07", base64(text.as_bytes()))
+ }
+ 
++/// Standard base64 (padding optional). `None` for any byte outside the alphabet or a
++/// dangling 6-bit group.
++pub fn base64_decode(data: &[u8]) -> Option<Vec<u8>> {
++    let value = |c: u8| -> Option<u32> {
++        Some(match c {
++            b'A'..=b'Z' => c - b'A',
++            b'a'..=b'z' => c - b'a' + 26,
++            b'0'..=b'9' => c - b'0' + 52,
++            b'+' => 62,
++            b'/' => 63,
++            _ => return None,
++        } as u32)
++    };
++    let body = data
++        .strip_suffix(b"==")
++        .or_else(|| data.strip_suffix(b"="))
++        .unwrap_or(data);
++    let mut out = Vec::with_capacity(body.len() * 3 / 4);
++    for chunk in body.chunks(4) {
++        if chunk.len() == 1 {
++            return None;
++        }
++        let mut n = 0u32;
++        for (i, &c) in chunk.iter().enumerate() {
++            n |= value(c)? << (18 - 6 * i);
++        }
++        out.push((n >> 16) as u8);
++        if chunk.len() > 2 {
++            out.push((n >> 8) as u8);
++        }
++        if chunk.len() > 3 {
++            out.push(n as u8);
++        }
++    }
++    Some(out)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -113,6 +150,19 @@ mod tests {
+         assert_eq!(osc52("hi"), "\x1b]52;c;aGk=\x07");
+     }
+ 
++    #[test]
++    fn b64_decode_round_trips_and_rejects_garbage() {
++        for s in ["", "f", "fo", "foo", "foobar", "中文 ✓\n"] {
++            assert_eq!(
++                base64_decode(base64(s.as_bytes()).as_bytes()).unwrap(),
++                s.as_bytes()
++            );
++        }
++        assert_eq!(base64_decode(b"Zm8").unwrap(), b"fo");
++        assert_eq!(base64_decode(b"Z"), None);
++        assert_eq!(base64_decode(b"Zm9v!"), None);
++    }
++
+     #[test]
+     fn selection_and_extract() {
+         assert!(in_selection((0, 5), (1, 2), false, (0, 7)));
+diff --git a/src/desktop_acme/app.rs b/src/desktop_acme/app.rs
+index d7a83db..ceab653 100644
+--- a/src/desktop_acme/app.rs
++++ b/src/desktop_acme/app.rs
+@@ -55,6 +55,22 @@ pub struct App {
+     /// Whether the clipboard holds an image; replaced in tests so the host clipboard
+     /// cannot change their outcome.
+     pub image_probe: fn() -> bool,
++    /// A button press forwarded to a mouse-aware app: (pane, button, last reported cell).
++    /// Drag motion is reported to the app until the release, as xterm and Windows Terminal do.
++    mouse_drag: Option<(u64, PointerButton, (u16, u16))>,
++    /// Last hover cell reported to an any-motion (1003) app, so a still pointer sends nothing.
++    mouse_hover: Option<(u64, (u16, u16))>,
++    /// A left press that started a local selection in this pane. Its release finishes
++    /// the selection locally even if Shift or the app's mouse mode changed meanwhile.
++    local_drag: Option<u64>,
++    /// `seq` of the last app clipboard copy this UI handled.
++    app_clipboard_seq: u64,
++    /// Snap (magnetic) pane mode: frames touch, with no empty strip between panes.
++    pub snap: bool,
++    /// The pane area for which the viewport was last requested.
++    viewport_area: Option<(f32, f32)>,
++    /// The active tab and pane set for which the viewport was last requested.
++    viewport_layout: Option<(Option<u64>, Vec<u64>)>,
+ }
+ 
+ impl App {
+@@ -80,6 +96,13 @@ impl App {
+             paste_armed: false,
+             last_click: None,
+             image_probe: crate::clipboard::image_available,
++            mouse_drag: None,
++            mouse_hover: None,
++            local_drag: None,
++            app_clipboard_seq: 0,
++            snap: true,
++            viewport_area: None,
++            viewport_layout: None,
+         }
+     }
+ 
+@@ -101,6 +124,7 @@ impl App {
+                 RenameReply::Uncertain => self.rename_error = "uncertain".into(),
+             }
+         }
++        self.take_app_clipboard();
+         // A new frame can change the layout, so re-derive the viewport before painting.
+         self.refit_if_needed();
+         // Focus can arrive or leave with a frame; keep the caret phase in step.
+@@ -108,6 +132,30 @@ impl App {
+         true
+     }
+ 
++    /// An app copied text with OSC 52. Like Windows Terminal, only a focused window may
++    /// change the clipboard, and only for a pane that is on screen; anything else is
++    /// dropped, never queued for later.
++    fn take_app_clipboard(&mut self) {
++        let Some(copy) = self.state.app_clipboard.clone() else {
++            return;
++        };
++        if copy.seq == self.app_clipboard_seq {
++            return;
++        }
++        self.app_clipboard_seq = copy.seq;
++        if self.window_focused && self.pane_on_screen(copy.pane_id) {
++            self.copy_request = Some(copy.text.clone());
++        }
++    }
++
++    fn pane_on_screen(&self, pane_id: u64) -> bool {
++        self.state.frame.as_ref().is_some_and(|frame| {
++            frame.layouts.iter().any(|rect| {
++                rect.pane_id == pane_id && frame.active_tab.is_none_or(|tab| rect.tab_id == tab)
++            })
++        })
++    }
++
+     /// Whether a pane holds the keyboard, which is what makes the caret blink. A modal
+     /// dialog owns the keyboard while it is open, so the caret stops then.
+     fn focused(&self) -> bool {
+@@ -239,6 +287,14 @@ impl App {
+         self.wake_caret();
+     }
+ 
++    /// An IME composition opened (`true`) or closed in the active pane. The daemon holds
++    /// AutoFocus while it is open, so the pane is not switched away mid-word.
++    pub fn composition(&mut self, active: bool) {
++        if let Some(target) = self.active() {
++            self.send(GuiAction::Composition { target, active });
++        }
++    }
++
+     /// Copy the selection to the clipboard and clear it. False when nothing is selected.
+     pub fn copy_selection(&mut self) -> bool {
+         let Some(sel) = self.selection.take() else {
+@@ -342,7 +398,15 @@ impl App {
+             return false;
+         };
+         let cell = Self::cell_of(pane, row, col);
+-        if pane.modes.mouse_protocol == MouseProtocol::None || shift {
++        // The press decides who owns the gesture. A release always goes to the owner,
++        // even if Shift changed or the app switched mouse modes mid-drag.
++        let releasing = kind != "press";
++        let app_owns_release =
++            releasing && self.mouse_drag.is_some_and(|(drag, ..)| drag == pane_id);
++        let local_owns_release = releasing && button == "left" && self.local_drag == Some(pane_id);
++        if local_owns_release
++            || (!app_owns_release && (pane.modes.mouse_protocol == MouseProtocol::None || shift))
++        {
+             return match (button, kind) {
+                 ("left", "press") => {
+                     self.selection = Some(match clicks {
+@@ -350,9 +414,13 @@ impl App {
+                         n if n >= 3 => Selection::line(pane, pane_id, cell.0),
+                         _ => Selection::start(pane_id, cell),
+                     });
++                    // A release lost outside the window must not leave a stale app drag.
++                    self.mouse_drag = None;
++                    self.local_drag = Some(pane_id);
+                     true
+                 }
+                 ("left", _) => {
++                    self.local_drag = None;
+                     if let Some(sel) = self.selection.as_mut()
+                         && sel.dragging
+                     {
+@@ -367,6 +435,7 @@ impl App {
+                     true
+                 }
+                 ("right", "press") => {
++                    self.mouse_drag = None;
+                     if !self.copy_selection() {
+                         self.request_paste(target);
+                     }
+@@ -380,9 +449,23 @@ impl App {
+             "right" => PointerButton::Right,
+             _ => PointerButton::Middle,
+         };
++        let motion = Self::reports_motion(pane.modes.mouse_protocol);
++        // The app has now seen the pointer at this cell; hover dedupe must start here.
++        self.mouse_hover = Some((pane_id, cell));
+         let kind = if kind == "press" {
++            self.mouse_drag = Some((pane_id, button, cell));
++            self.local_drag = None;
+             PointerKind::Press
+         } else {
++            // A fast drag can end on a cell the app never heard about; report it first
++            // so the app's selection ends where the button was released.
++            if let Some((drag_pane, drag_button, last)) = self.mouse_drag.take()
++                && drag_pane == pane_id
++                && last != cell
++                && motion
++            {
++                self.send_motion(target.clone(), cell, drag_button);
++            }
+             PointerKind::Release
+         };
+         let (row, col) = cell;
+@@ -397,12 +480,24 @@ impl App {
+         false
+     }
+ 
+-    /// Pointer motion while a button is down: extend a drag selection.
++    /// Pointer motion while a button is down: report the drag to a mouse-aware app that
++    /// asked for motion (1002/1003), so its own selection works; otherwise extend the
++    /// local drag selection.
+     pub fn pointer_move(&mut self, pane_id: u64, row: i32, col: i32) -> bool {
+-        let Some((_, pane)) = self.pane(pane_id) else {
++        let Some((target, pane)) = self.pane(pane_id) else {
+             return false;
+         };
+         let cell = Self::cell_of(pane, row, col);
++        if let Some((drag_pane, button, last)) = self.mouse_drag
++            && drag_pane == pane_id
++        {
++            if last != cell && Self::reports_motion(pane.modes.mouse_protocol) {
++                self.mouse_drag = Some((pane_id, button, cell));
++                self.mouse_hover = Some((pane_id, cell));
++                self.send_motion(target, cell, button);
++            }
++            return false;
++        }
+         match self.selection.as_mut() {
+             Some(sel) if sel.dragging && sel.pane_id == pane_id && sel.head != cell => {
+                 sel.head = cell;
+@@ -412,6 +507,41 @@ impl App {
+         }
+     }
+ 
++    /// Pointer motion with no button down: only any-motion (1003) apps want hover.
++    pub fn pointer_hover(&mut self, pane_id: u64, row: i32, col: i32) {
++        let Some((target, pane)) = self.pane(pane_id) else {
++            return;
++        };
++        if pane.modes.mouse_protocol != MouseProtocol::AnyMotion {
++            self.mouse_hover = None;
++            return;
++        }
++        let cell = Self::cell_of(pane, row, col);
++        if self.mouse_hover == Some((pane_id, cell)) {
++            return;
++        }
++        self.mouse_hover = Some((pane_id, cell));
++        self.send_motion(target, cell, PointerButton::None);
++    }
++
++    fn reports_motion(protocol: MouseProtocol) -> bool {
++        matches!(
++            protocol,
++            MouseProtocol::ButtonMotion | MouseProtocol::AnyMotion
++        )
++    }
++
++    fn send_motion(&mut self, target: GridTarget, (row, col): (u16, u16), button: PointerButton) {
++        self.send(GuiAction::Pointer {
++            target,
++            row,
++            col,
++            button,
++            kind: PointerKind::Move,
++            modifiers: Default::default(),
++        });
++    }
++
+     /// Wheel: forward to mouse-aware apps, otherwise scroll daemon history.
+     pub fn scroll(&mut self, pane_id: u64, lines: i32) {
+         let Some((target, pane)) = self.pane(pane_id) else {
+@@ -464,6 +594,8 @@ impl App {
+     /// The measured cell size, from the UI's font probe.
+     pub fn cell_changed(&mut self, width: f32, height: f32) {
+         self.cell = Some((width.max(0.1), height.max(0.1)));
++        self.viewport_area = None;
++        self.viewport_layout = None;
+         self.refit();
+     }
+ 
+@@ -481,9 +613,17 @@ impl App {
+         else {
+             return false;
+         };
+-        let (cols, rows) = super::view::viewport(&frame, area, cell);
+-        let changed = self.viewport != Some((cols, rows));
+-        self.viewport(i32::from(cols), i32::from(rows));
++        let layout_key = tab_pane_key(&frame);
++        let area_or_layout_changed =
++            self.viewport_area != Some(area) || self.viewport_layout.as_ref() != Some(&layout_key);
++        let candidate = super::view::viewport(&frame, area, cell, self.snap);
++        let Some(target) = next_viewport(self.viewport, candidate, area_or_layout_changed) else {
++            return false;
++        };
++        self.viewport_area = Some(area);
++        self.viewport_layout = Some(layout_key);
++        let changed = self.viewport != Some(target);
++        self.viewport(i32::from(target.0), i32::from(target.1));
+         changed
+     }
+ 
+@@ -521,6 +661,43 @@ impl App {
+     }
+ }
+ 
++/// Key identifying the active tab and its sorted set of panes.
++pub fn tab_pane_key(frame: &crate::desktop_protocol::GridFrame) -> (Option<u64>, Vec<u64>) {
++    let mut panes: Vec<u64> = frame
++        .layouts
++        .iter()
++        .filter(|rect| frame.active_tab.is_none_or(|t| rect.tab_id == t))
++        .map(|r| r.pane_id)
++        .collect();
++    panes.sort_unstable();
++    panes.dedup();
++    (frame.active_tab, panes)
++}
++
++/// Decide whether to request a new viewport given the current size, candidate size,
++/// and whether the window area changed since the last request.
++///
++/// When the area is unchanged, a new viewport is requested only if it is strictly
++/// smaller on some axis than the current one (meaning the current layout would overflow),
++/// and the new viewport per axis is `min(current, candidate)`. This ensures monotonicity
++/// and guaranteed termination without resize cycling.
++pub fn next_viewport(
++    current: Option<(u16, u16)>,
++    candidate: (u16, u16),
++    area_changed: bool,
++) -> Option<(u16, u16)> {
++    match current {
++        Some(cur) if !area_changed => {
++            if candidate.0 < cur.0 || candidate.1 < cur.1 {
++                Some((candidate.0.min(cur.0), candidate.1.min(cur.1)))
++            } else {
++                None
++            }
++        }
++        _ => Some(candidate),
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -637,6 +814,224 @@ mod tests {
+         assert!(sent.lock().unwrap().is_empty());
+     }
+ 
++    fn set_mouse(app: &mut App, protocol: MouseProtocol) {
++        let frame = Arc::make_mut(app.state.frame.as_mut().unwrap());
++        frame.panes[0].modes.mouse_protocol = protocol;
++    }
++
++    fn pointer_kinds(sent: &Mutex<Vec<GuiAction>>) -> Vec<(PointerKind, PointerButton, u16, u16)> {
++        sent.lock()
++            .unwrap()
++            .iter()
++            .filter_map(|a| match a {
++                GuiAction::Pointer {
++                    kind,
++                    button,
++                    row,
++                    col,
++                    ..
++                } => Some((*kind, *button, *row, *col)),
++                _ => None,
++            })
++            .collect()
++    }
++
++    #[test]
++    fn a_drag_in_a_motion_app_reports_each_new_cell_then_release() {
++        let (mut app, sent) = app();
++        set_mouse(&mut app, MouseProtocol::ButtonMotion);
++        app.pointer(1, 0, 0, "left", "press", false, 1);
++        app.pointer_move(1, 0, 0); // same cell: nothing
++        app.pointer_move(1, 0, 2);
++        app.pointer_move(1, 0, 2); // still the same cell
++        app.pointer_move(1, 1, 3);
++        app.pointer(1, 1, 3, "left", "release", false, 1);
++        app.pointer_move(1, 1, 4); // after release: no drag report
++        use PointerButton::Left;
++        assert_eq!(
++            pointer_kinds(&sent),
++            vec![
++                (PointerKind::Press, Left, 0, 0),
++                (PointerKind::Move, Left, 0, 2),
++                (PointerKind::Move, Left, 1, 3),
++                (PointerKind::Release, Left, 1, 3),
++            ]
++        );
++        assert!(app.selection.is_none(), "the app owns the selection");
++    }
++
++    #[test]
++    fn the_press_owns_the_gesture_through_shift_and_mode_changes() {
++        let (mut app, sent) = app();
++        set_mouse(&mut app, MouseProtocol::ButtonMotion);
++        app.pointer(1, 0, 0, "left", "press", false, 1);
++        // Shift pressed and the app dropped mouse reporting before the release:
++        // the release still belongs to the app, and no local selection starts.
++        set_mouse(&mut app, MouseProtocol::None);
++        app.pointer(1, 0, 0, "left", "release", true, 1);
++        assert!(matches!(
++            pointer_kinds(&sent).last(),
++            Some((PointerKind::Release, PointerButton::Left, 0, 0))
++        ));
++        assert!(app.selection.is_none());
++        // The next drag is local and selects normally.
++        sent.lock().unwrap().clear();
++        assert!(app.pointer(1, 0, 0, "left", "press", false, 1));
++        assert!(app.pointer_move(1, 0, 3));
++        assert!(app.pointer(1, 0, 3, "left", "release", false, 1));
++        assert!(app.selection.is_some());
++        assert!(sent.lock().unwrap().is_empty());
++    }
++
++    fn app_copy(app: &mut App, seq: u64, pane_id: u64, text: &str) {
++        app.state.app_clipboard = Some(Arc::new(crate::desktop_model::AppClipboard {
++            seq,
++            pane_id,
++            text: text.into(),
++        }));
++        app.take_app_clipboard();
++    }
++
++    #[test]
++    fn an_app_copy_reaches_the_clipboard_only_when_focused_and_on_screen() {
++        let (mut app, _) = app();
++        app_copy(&mut app, 1, 1, "visible");
++        assert_eq!(app.copy_request.take().as_deref(), Some("visible"));
++        // The same copy is handled once.
++        app.take_app_clipboard();
++        assert_eq!(app.copy_request, None);
++        // A pane that is not on screen cannot write.
++        app_copy(&mut app, 2, 999, "hidden pane");
++        assert_eq!(app.copy_request, None);
++        // An unfocused window cannot write, and the copy is dropped, not deferred.
++        app.window_focused = false;
++        app_copy(&mut app, 3, 1, "window in background");
++        assert_eq!(app.copy_request, None);
++        app.window_focused = true;
++        app.take_app_clipboard();
++        assert_eq!(app.copy_request, None);
++    }
++
++    #[test]
++    fn a_local_drag_finishes_locally_after_shift_is_released() {
++        let (mut app, sent) = app();
++        set_mouse(&mut app, MouseProtocol::ButtonMotion);
++        assert!(app.pointer(1, 0, 0, "left", "press", true, 1));
++        assert!(app.pointer_move(1, 0, 2));
++        // Shift released before the button: the release still ends the local selection.
++        assert!(app.pointer(1, 0, 4, "left", "release", false, 1));
++        let sel = app.selection.as_ref().expect("local selection kept");
++        assert!(!sel.dragging);
++        assert_eq!(sel.head, (0, 4));
++        assert!(
++            sent.lock().unwrap().is_empty(),
++            "the app never saw this gesture"
++        );
++    }
++
++    #[test]
++    fn a_local_drag_stays_local_when_the_app_turns_on_mouse_mode() {
++        let (mut app, sent) = app();
++        assert!(app.pointer(1, 0, 0, "left", "press", false, 1));
++        set_mouse(&mut app, MouseProtocol::ButtonMotion);
++        assert!(app.pointer_move(1, 0, 3));
++        assert!(app.pointer(1, 0, 3, "left", "release", false, 1));
++        let sel = app.selection.as_ref().expect("local selection kept");
++        assert!(!sel.dragging);
++        assert_eq!(sel.head, (0, 3));
++        assert!(sent.lock().unwrap().is_empty());
++    }
++
++    #[test]
++    fn a_lost_app_release_does_not_hijack_the_next_local_drag() {
++        let (mut app, sent) = app();
++        set_mouse(&mut app, MouseProtocol::ButtonMotion);
++        app.pointer(1, 0, 0, "left", "press", false, 1); // release never arrives
++        sent.lock().unwrap().clear();
++        assert!(app.pointer(1, 0, 0, "left", "press", true, 1));
++        assert!(app.pointer_move(1, 0, 3));
++        assert!(app.selection.is_some());
++        assert!(
++            sent.lock().unwrap().is_empty(),
++            "no app motion for a local drag"
++        );
++    }
++
++    #[test]
++    fn hover_after_a_drag_reports_a_return_to_the_old_cell() {
++        let (mut app, sent) = app();
++        set_mouse(&mut app, MouseProtocol::AnyMotion);
++        app.pointer_hover(1, 0, 1);
++        app.pointer(1, 0, 1, "left", "press", false, 1);
++        app.pointer_move(1, 0, 4);
++        app.pointer(1, 0, 4, "left", "release", false, 1);
++        sent.lock().unwrap().clear();
++        app.pointer_hover(1, 0, 1);
++        assert_eq!(
++            pointer_kinds(&sent),
++            vec![(PointerKind::Move, PointerButton::None, 0, 1)]
++        );
++    }
++
++    #[test]
++    fn a_release_on_an_unreported_cell_is_preceded_by_a_motion_report() {
++        let (mut app, sent) = app();
++        set_mouse(&mut app, MouseProtocol::ButtonMotion);
++        app.pointer(1, 0, 0, "left", "press", false, 1);
++        app.pointer_move(1, 0, 2);
++        app.pointer(1, 0, 5, "left", "release", false, 1);
++        use PointerButton::Left;
++        assert_eq!(
++            pointer_kinds(&sent),
++            vec![
++                (PointerKind::Press, Left, 0, 0),
++                (PointerKind::Move, Left, 0, 2),
++                (PointerKind::Move, Left, 0, 5),
++                (PointerKind::Release, Left, 0, 5),
++            ]
++        );
++    }
++
++    #[test]
++    fn press_only_apps_get_no_motion_and_shift_drag_still_selects_locally() {
++        let (mut app, sent) = app();
++        set_mouse(&mut app, MouseProtocol::PressRelease);
++        app.pointer(1, 0, 0, "left", "press", false, 1);
++        app.pointer_move(1, 0, 3);
++        app.pointer(1, 0, 3, "left", "release", false, 1);
++        assert!(
++            pointer_kinds(&sent)
++                .iter()
++                .all(|(kind, ..)| *kind != PointerKind::Move)
++        );
++        sent.lock().unwrap().clear();
++        set_mouse(&mut app, MouseProtocol::ButtonMotion);
++        assert!(app.pointer(1, 0, 0, "left", "press", true, 1));
++        assert!(app.pointer_move(1, 0, 3));
++        assert!(app.pointer(1, 0, 3, "left", "release", true, 1));
++        assert!(app.selection.is_some());
++        assert!(sent.lock().unwrap().is_empty());
++    }
++
++    #[test]
++    fn hover_reaches_only_any_motion_apps_once_per_cell() {
++        let (mut app, sent) = app();
++        set_mouse(&mut app, MouseProtocol::ButtonMotion);
++        app.pointer_hover(1, 0, 1);
++        assert!(sent.lock().unwrap().is_empty());
++        set_mouse(&mut app, MouseProtocol::AnyMotion);
++        app.pointer_hover(1, 0, 1);
++        app.pointer_hover(1, 0, 1);
++        app.pointer_hover(1, 0, 2);
++        assert_eq!(
++            pointer_kinds(&sent),
++            vec![
++                (PointerKind::Move, PointerButton::None, 0, 1),
++                (PointerKind::Move, PointerButton::None, 0, 2),
++            ]
++        );
++    }
++
+     fn frame_pane(app: &App) -> PaneGrid {
+         app.state.frame.as_ref().unwrap().panes[0].clone()
+     }
+@@ -738,4 +1133,249 @@ mod tests {
+             "right click without selection pastes"
+         );
+     }
++
++    #[test]
++    fn next_viewport_handles_area_change_and_monotonicity() {
++        // Area changed -> candidate is requested
++        assert_eq!(
++            next_viewport(Some((80, 24)), (85, 26), true),
++            Some((85, 26))
++        );
++        assert_eq!(
++            next_viewport(Some((80, 24)), (75, 22), true),
++            Some((75, 22))
++        );
++        assert_eq!(next_viewport(None, (80, 24), false), Some((80, 24)));
++
++        // Same area, candidate smaller on some axis -> per-axis min
++        assert_eq!(
++            next_viewport(Some((87, 34)), (87, 32), false),
++            Some((87, 32))
++        );
++        assert_eq!(
++            next_viewport(Some((87, 34)), (83, 34), false),
++            Some((83, 34))
++        );
++        assert_eq!(
++            next_viewport(Some((87, 32)), (83, 34), false),
++            Some((83, 32))
++        );
++
++        // Same area, candidate equal or larger -> None
++        assert_eq!(next_viewport(Some((83, 32)), (83, 34), false), None);
++        assert_eq!(next_viewport(Some((83, 32)), (87, 32), false), None);
++        assert_eq!(next_viewport(Some((83, 32)), (87, 34), false), None);
++        assert_eq!(next_viewport(Some((83, 32)), (83, 32), false), None);
++    }
++
++    #[test]
++    fn closing_a_pane_in_the_same_area_grows_the_viewport_again() {
++        let (mut app, _sent) = app();
++        app.cell = Some((10.0, 18.0));
++        app.area = Some((1000.0, 600.0));
++        assert!(app.refit());
++        let initial_viewport = app.viewport.unwrap();
++
++        // Initially tab 1 has 2 panes side-by-side (from sample_frame), deepest is (2, 1)
++        // Now pane 2 is closed, leaving only pane 1 in tab 1
++        let mut frame = super::super::snapshot::sample_frame();
++        frame.layouts.retain(|r| r.pane_id == 1);
++        frame.panes.retain(|p| p.pane_id == 1);
++        app.state.frame = Some(Arc::new(frame));
++
++        // Refit in the same window area must allow growth because the pane set changed
++        assert!(app.refit());
++        let new_viewport = app.viewport.unwrap();
++        assert!(
++            new_viewport.0 > initial_viewport.0,
++            "viewport columns must grow when a pane is closed: {} > {}",
++            new_viewport.0,
++            initial_viewport.0
++        );
++    }
++
++    #[test]
++    fn switching_to_a_tab_with_fewer_panes_grows_the_viewport() {
++        let (mut app, _sent) = app();
++        app.cell = Some((10.0, 18.0));
++        app.area = Some((1000.0, 600.0));
++
++        // In sample_frame, tab 1 has 2 panes (pane 1 and pane 2)
++        // Add tab 2 layout with only 1 pane (pane 3)
++        let mut frame = super::super::snapshot::sample_frame();
++        frame.layouts.push(crate::desktop_protocol::PaneRect {
++            pane_id: 3,
++            tab_id: 2,
++            row: 0,
++            col: 0,
++            rows: 36,
++            cols: 120,
++        });
++        app.state.frame = Some(Arc::new(frame.clone()));
++        assert!(app.refit());
++        let tab1_viewport = app.viewport.unwrap();
++
++        // Switch to tab 2 (which has only 1 pane instead of 2 side-by-side)
++        frame.active_tab = Some(2);
++        app.state.frame = Some(Arc::new(frame));
++
++        // Refit in the same window area must allow growth because the active tab changed
++        assert!(app.refit());
++        let tab2_viewport = app.viewport.unwrap();
++        assert!(
++            tab2_viewport.0 > tab1_viewport.0,
++            "viewport columns must grow when switching to tab with fewer panes: {} > {}",
++            tab2_viewport.0,
++            tab1_viewport.0
++        );
++    }
++
++    #[test]
++    fn snap_and_plain_refit_converge_for_seven_pane_tree() {
++        use crate::layout::{Dir, Node, Rect};
++        // Review round 6: H(0.49, H(0.40, p1, V(0.20, H(0.33,p2,p3), H(0.25,p4,p5))), V(0.25,p6,p7))
++        // with area (967, 707) and cell (10, 18).
++        let inner_v = Node::Split {
++            dir: Dir::V,
++            ratio: 0.20,
++            a: Box::new(Node::Split {
++                dir: Dir::H,
++                ratio: 0.33,
++                a: Box::new(Node::Leaf(2)),
++                b: Box::new(Node::Leaf(3)),
++            }),
++            b: Box::new(Node::Split {
++                dir: Dir::H,
++                ratio: 0.25,
++                a: Box::new(Node::Leaf(4)),
++                b: Box::new(Node::Leaf(5)),
++            }),
++        };
++        let left = Node::Split {
++            dir: Dir::H,
++            ratio: 0.40,
++            a: Box::new(Node::Leaf(1)),
++            b: Box::new(inner_v),
++        };
++        let right = Node::Split {
++            dir: Dir::V,
++            ratio: 0.25,
++            a: Box::new(Node::Leaf(6)),
++            b: Box::new(Node::Leaf(7)),
++        };
++        let tree = Node::Split {
++            dir: Dir::H,
++            ratio: 0.49,
++            a: Box::new(left),
++            b: Box::new(right),
++        };
++
++        let cell = (10.0, 18.0);
++        let area = (967.0, 707.0);
++
++        for snap in [false, true] {
++            for start in [(87, 34), (80, 30), (120, 40)] {
++                let mut current = start;
++                let mut requested = vec![current];
++                // Run loop driving Node::layout -> view::viewport -> next_viewport
++                for _ in 0..16 {
++                    let mut out = Vec::new();
++                    tree.layout(
++                        Rect {
++                            x: 0,
++                            y: 0,
++                            w: current.0,
++                            h: current.1,
++                        },
++                        &mut out,
++                    );
++                    let layouts: Vec<_> = out
++                        .into_iter()
++                        .map(|(id, r)| crate::desktop_protocol::PaneRect {
++                            pane_id: id as u64,
++                            tab_id: 1,
++                            row: r.y,
++                            col: r.x,
++                            rows: r.h,
++                            cols: r.w,
++                        })
++                        .collect();
++                    let dummy_frame = crate::desktop_protocol::GridFrame {
++                        daemon_epoch: "test".into(),
++                        view_revision: 1,
++                        viewport: crate::desktop_protocol::Viewport {
++                            cols: current.0,
++                            rows: current.1,
++                        },
++                        workspaces: vec![],
++                        tabs: vec![],
++                        pane_metadata: vec![],
++                        active_workspace: None,
++                        active_tab: None,
++                        active_pane: None,
++                        focus: Default::default(),
++                        layouts,
++                        panes: vec![],
++                    };
++                    let candidate =
++                        crate::desktop_acme::view::viewport(&dummy_frame, area, cell, snap);
++                    if let Some(next) = next_viewport(Some(current), candidate, false) {
++                        current = next;
++                        requested.push(current);
++                    } else {
++                        break;
++                    }
++                }
++                let fixed = *requested.last().unwrap();
++                // Drive 8 more steps to assert it stays firmly at the fixed point
++                for _ in 0..8 {
++                    let mut out = Vec::new();
++                    tree.layout(
++                        Rect {
++                            x: 0,
++                            y: 0,
++                            w: fixed.0,
++                            h: fixed.1,
++                        },
++                        &mut out,
++                    );
++                    let layouts: Vec<_> = out
++                        .into_iter()
++                        .map(|(id, r)| crate::desktop_protocol::PaneRect {
++                            pane_id: id as u64,
++                            tab_id: 1,
++                            row: r.y,
++                            col: r.x,
++                            rows: r.h,
++                            cols: r.w,
++                        })
++                        .collect();
++                    let dummy_frame = crate::desktop_protocol::GridFrame {
++                        daemon_epoch: "test".into(),
++                        view_revision: 1,
++                        viewport: crate::desktop_protocol::Viewport {
++                            cols: fixed.0,
++                            rows: fixed.1,
++                        },
++                        workspaces: vec![],
++                        tabs: vec![],
++                        pane_metadata: vec![],
++                        active_workspace: None,
++                        active_tab: None,
++                        active_pane: None,
++                        focus: Default::default(),
++                        layouts,
++                        panes: vec![],
++                    };
++                    let candidate =
++                        crate::desktop_acme::view::viewport(&dummy_frame, area, cell, snap);
++                    assert_eq!(
++                        next_viewport(Some(fixed), candidate, false),
++                        None,
++                        "must stay at fixed point for snap={snap}, start={start:?}"
++                    );
++                }
++            }
++        }
++    }
+ }
+diff --git a/src/desktop_acme/canvas.rs b/src/desktop_acme/canvas.rs
+index 5ee22fa..5da33be 100644
+--- a/src/desktop_acme/canvas.rs
++++ b/src/desktop_acme/canvas.rs
+@@ -22,6 +22,8 @@ pub enum UiAction {
+     SubmitRename,
+     SwitchTab(u64),
+     Layout(&'static str),
++    /// Snap (magnetic) pane mode: frames touch, with no empty strip between panes.
++    ToggleSnap,
+     FocusAgent {
+         tab_id: u64,
+         pane_id: u64,
+@@ -97,6 +99,8 @@ pub enum ButtonKind {
+     Accent,
+     /// Icon glyph drawn with the symbol face.
+     Icon,
++    /// An icon toggle that is on: accent fill, symbol face.
++    IconOn,
+ }
+ 
+ pub const UI_SIZE: f32 = 13.0;
+@@ -171,7 +175,7 @@ impl Canvas<'_> {
+     /// Natural width of a button showing `text`.
+     pub fn button_width(&mut self, text: &str, kind: ButtonKind) -> f32 {
+         match kind {
+-            ButtonKind::Icon => 34.0,
++            ButtonKind::Icon | ButtonKind::IconOn => 34.0,
+             _ => self.painter.measure(text, TextSpec::ui(UI_SIZE)).width + 24.0,
+         }
+     }
+@@ -182,7 +186,7 @@ impl Canvas<'_> {
+         let hover = self.hovered(rect);
+         let pressed = hover && self.pointer.pressed;
+         let (fill, fg, edge) = match kind {
+-            ButtonKind::Accent => (
++            ButtonKind::Accent | ButtonKind::IconOn => (
+                 if pressed {
+                     c.primary_pressed
+                 } else if hover {
+@@ -207,7 +211,7 @@ impl Canvas<'_> {
+         };
+         self.panel(rect, fill, edge, self.theme.radii.md.min(rect[3] / 2.0));
+         let spec = match kind {
+-            ButtonKind::Icon => TextSpec {
++            ButtonKind::Icon | ButtonKind::IconOn => TextSpec {
+                 face: super::paint::Face::Symbol,
+                 ..TextSpec::ui(15.0)
+             },
+diff --git a/src/desktop_acme/geometry.rs b/src/desktop_acme/geometry.rs
+index 22b0107..4e0059a 100644
+--- a/src/desktop_acme/geometry.rs
++++ b/src/desktop_acme/geometry.rs
+@@ -94,6 +94,229 @@ pub fn pane_box(pane: &PaneRect, lanes: Lanes, cell: (f32, f32)) -> (f32, f32, f
+     (x, y, width, height)
+ }
+ 
++/// The `(start, length)` of a pane on one axis.
++type Span = fn(&PaneRect) -> (u16, u16);
++
++fn row_span(pane: &PaneRect) -> (u16, u16) {
++    (pane.row, pane.rows)
++}
++
++fn col_span(pane: &PaneRect) -> (u16, u16) {
++    (pane.col, pane.cols)
++}
++
++/// Split panes into strips along one axis at every full-length cut: a cut is a line that
++/// no pane crosses, so every pane lies wholly before or after it. The daemon lays panes
++/// out as a binary split tree, so its splits are such cuts whatever the cell rounding.
++fn strips(panes: &[PaneRect], span: Span) -> Vec<Vec<PaneRect>> {
++    let mut sorted = panes.to_vec();
++    sorted.sort_by_key(span);
++    let mut out: Vec<Vec<PaneRect>> = Vec::new();
++    let mut end = 0u16;
++    for pane in sorted {
++        let (start, len) = span(&pane);
++        match out.last_mut() {
++            Some(strip) if start < end => strip.push(pane),
++            _ => out.push(vec![pane]),
++        }
++        end = end.max(start.saturating_add(len));
++    }
++    out
++}
++
++/// One level of the split tree recovered from the cell rectangles.
++enum Cut {
++    Leaf(PaneRect),
++    /// Stacked strips, top to bottom (full-width cuts).
++    Rows(Vec<Vec<PaneRect>>),
++    /// Side-by-side strips, left to right (full-height cuts).
++    Cols(Vec<Vec<PaneRect>>),
++    /// No full-length cut: not a split-tree layout. Kept only so nothing panics.
++    Tangle,
++}
++
++fn cut(panes: &[PaneRect]) -> Cut {
++    if let [pane] = panes {
++        return Cut::Leaf(*pane);
++    }
++    // Full-width cuts first. Two adjacent rows whose inner splits happen to line up also
++    // have a full-height cut, and taking the row cut keeps those splits independent, so a
++    // one-cell rounding difference between the rows never changes the reserve.
++    let rows = strips(panes, row_span);
++    if rows.len() > 1 {
++        return Cut::Rows(rows);
++    }
++    let cols = strips(panes, col_span);
++    if cols.len() > 1 {
++        return Cut::Cols(cols);
++    }
++    Cut::Tangle
++}
++
++/// Frames each axis must reserve so `panes` fit as a snapped tile: a leaf needs one frame,
++/// strips side by side add up, strips stacked across the axis need their widest.
++fn reserve(panes: &[PaneRect]) -> (u32, u32) {
++    match cut(panes) {
++        Cut::Leaf(_) => (1, 1),
++        Cut::Rows(strips) => strips
++            .iter()
++            .map(|s| reserve(s))
++            .fold((1, 0), |a, r| (a.0.max(r.0), a.1 + r.1)),
++        Cut::Cols(strips) => strips
++            .iter()
++            .map(|s| reserve(s))
++            .fold((0, 1), |a, r| (a.0 + r.0, a.1.max(r.1))),
++        Cut::Tangle => deepest(panes),
++    }
++}
++
++fn first(panes: &[PaneRect], span: Span) -> u16 {
++    panes.iter().map(|p| span(p).0).min().unwrap_or(0)
++}
++
++/// Lay `panes` out inside `region` (`[x, y, width, height]`, pixels). Each strip but the
++/// last gets its own cells up to the next strip, plus one frame reserve per frame it
++/// stacks; the last strip takes the rest, so neighbouring strips share one edge.
++fn place(panes: &[PaneRect], region: [f32; 4], cell: (f32, f32), out: &mut HashMap<u64, [f32; 4]>) {
++    let [x, y, w, h] = region;
++    match cut(panes) {
++        Cut::Leaf(pane) => {
++            let need_w = f32::from(pane.cols) * cell.0 + PAD_X;
++            let need_h = f32::from(pane.rows) * cell.1 + PAD_Y;
++            out.insert(pane.pane_id, [x, y, w.max(need_w), h.max(need_h)]);
++        }
++        Cut::Rows(strips) => {
++            let mut top = y;
++            for (i, strip) in strips.iter().enumerate() {
++                let height = match strips.get(i + 1) {
++                    Some(next) => {
++                        let cells = first(next, row_span) - first(strip, row_span);
++                        f32::from(cells) * cell.1 + reserve(strip).1 as f32 * (PAD_Y + GAP)
++                    }
++                    None => y + h - top,
++                };
++                place(strip, [x, top, w, height], cell, out);
++                top += height;
++            }
++        }
++        Cut::Cols(strips) => {
++            let mut left = x;
++            for (i, strip) in strips.iter().enumerate() {
++                let width = match strips.get(i + 1) {
++                    Some(next) => {
++                        let cells = first(next, col_span) - first(strip, col_span);
++                        f32::from(cells) * cell.0 + reserve(strip).0 as f32 * (PAD_X + GAP)
++                    }
++                    None => x + w - left,
++                };
++                place(strip, [left, y, width, h], cell, out);
++                left += width;
++            }
++        }
++        Cut::Tangle => {
++            let lanes = lanes(panes);
++            let (col0, row0) = (first(panes, col_span), first(panes, row_span));
++            for pane in panes {
++                let shifted = PaneRect {
++                    col: pane.col - col0,
++                    row: pane.row - row0,
++                    ..*pane
++                };
++                let (bx, by, bw, bh) = pane_box(&shifted, lanes[&pane.pane_id], cell);
++                out.insert(
++                    pane.pane_id,
++                    [x + bx - GAP / 2.0, y + by - GAP / 2.0, bw, bh],
++                );
++            }
++        }
++    }
++}
++
++fn drawn(rects: &[PaneRect]) -> Vec<PaneRect> {
++    rects
++        .iter()
++        .filter(|r| r.cols > 0 && r.rows > 0)
++        .copied()
++        .collect()
++}
++
++/// Frames each axis must reserve in snap mode. It comes from the split structure (which
++/// strips sit side by side, which are stacked), not from where the rounded cell
++/// boundaries fall, so the viewport it yields does not change the reserve it was sized
++/// with: the refit converges.
++pub fn snap_stack(rects: &[PaneRect]) -> (u32, u32) {
++    deepest(rects)
++}
++
++/// Snap ("magnetic") layout: pane frames tile the pane area with no empty strip between
++/// them. The area is cut along the daemon's own split lines, recovered from the cell
++/// rectangles, so a pane's far edge is exactly where its actual neighbour across the
++/// separator begins, and the last panes reach the area edge (inset by half a gap). Every
++/// frame keeps room for its whole grid: the cell grids, and so the PTY sizes, are those
++/// the daemon laid out.
++///
++/// If the snapped placement would overflow the available area on an axis or violate minimum
++/// cell extents, that axis falls back to the plain (unsnapped) layout boxes.
++pub fn snap_boxes(rects: &[PaneRect], cell: (f32, f32), area: (f32, f32)) -> Vec<[f32; 4]> {
++    let mut boxes = HashMap::new();
++    let shown = drawn(rects);
++    if !shown.is_empty() {
++        let region = [GAP / 2.0, GAP / 2.0, area.0 - GAP, area.1 - GAP];
++        place(&shown, region, cell, &mut boxes);
++    }
++    let lanes = lanes(rects);
++    let plain: Vec<[f32; 4]> = rects
++        .iter()
++        .map(|pane| {
++            let (x, y, w, h) = pane_box(
++                pane,
++                lanes.get(&pane.pane_id).copied().unwrap_or_default(),
++                cell,
++            );
++            [x, y, w, h]
++        })
++        .collect();
++
++    let candidate: Vec<[f32; 4]> = rects
++        .iter()
++        .map(|r| {
++            boxes
++                .get(&r.pane_id)
++                .copied()
++                .unwrap_or([GAP / 2.0, GAP / 2.0, 0.0, 0.0])
++        })
++        .collect();
++
++    // Check if the snapped candidate fits within the area on each axis.
++    let fit_x = rects.iter().zip(&candidate).all(|(pane, b)| {
++        let need_w = f32::from(pane.cols) * cell.0 + PAD_X;
++        b[0] >= GAP / 2.0 - 0.5 && b[0] + b[2] <= area.0 - GAP / 2.0 + 0.5 && b[2] >= need_w - 0.5
++    });
++    let fit_y = rects.iter().zip(&candidate).all(|(pane, b)| {
++        let need_h = f32::from(pane.rows) * cell.1 + PAD_Y;
++        b[1] >= GAP / 2.0 - 0.5 && b[1] + b[3] <= area.1 - GAP / 2.0 + 0.5 && b[3] >= need_h - 0.5
++    });
++
++    // Check pairwise overlap among candidate boxes (positive-area intersection).
++    let no_overlaps = (0..candidate.len()).all(|i| {
++        ((i + 1)..candidate.len()).all(|j| {
++            let a = candidate[i];
++            let b = candidate[j];
++            let overlap_x = (a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0]);
++            let overlap_y = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
++            overlap_x <= 0.001 || overlap_y <= 0.001
++        })
++    });
++
++    // Never mix axes: if either axis overflows or any candidate frames overlap, fall back
++    // to plain boxes for both axes.
++    if fit_x && fit_y && no_overlaps {
++        candidate
++    } else {
++        plain
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -237,4 +460,341 @@ mod tests {
+     fn a_tiny_area_still_reports_the_daemon_minimum() {
+         assert_eq!(fit((10.0, 10.0), CELL, (1, 1)), (MIN_COLS, MIN_ROWS));
+     }
++
++    /// Every point of the area must lie in exactly one snapped frame: no gap, no overlap.
++    fn assert_tiles(layout: &[PaneRect], area: (f32, f32)) {
++        assert_tiles_with(layout, CELL, area);
++    }
++
++    fn assert_tiles_with(layout: &[PaneRect], cell: (f32, f32), area: (f32, f32)) {
++        let boxes = snap_boxes(layout, cell, area);
++        for (pane, b) in layout.iter().zip(&boxes) {
++            assert!(
++                b[2] >= f32::from(pane.cols) * cell.0 + PAD_X,
++                "grid fits across"
++            );
++            assert!(
++                b[3] >= f32::from(pane.rows) * cell.1 + PAD_Y,
++                "grid fits down"
++            );
++            assert!(
++                b[0] + b[2] <= area.0 && b[1] + b[3] <= area.1,
++                "inside the area"
++            );
++        }
++        for i in 0..boxes.len() {
++            for j in (i + 1)..boxes.len() {
++                let a = boxes[i];
++                let b = boxes[j];
++                let overlap_x = (a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0]);
++                let overlap_y = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
++                assert!(
++                    overlap_x <= 0.001 || overlap_y <= 0.001,
++                    "boxes {i} and {j} overlap: x [{:.1}, {:.1}) vs [{:.1}, {:.1}), y [{:.1}, {:.1}) vs [{:.1}, {:.1})",
++                    a[0],
++                    a[0] + a[2],
++                    b[0],
++                    b[0] + b[2],
++                    a[1],
++                    a[1] + a[3],
++                    b[1],
++                    b[1] + b[3],
++                );
++            }
++        }
++        let lo = GAP / 2.0 + 0.5;
++        let mut y = lo;
++        while y < area.1 - GAP / 2.0 {
++            let mut x = lo;
++            while x < area.0 - GAP / 2.0 {
++                let covering = boxes
++                    .iter()
++                    .filter(|b| x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3])
++                    .count();
++                assert_eq!(covering, 1, "point ({x}, {y}) is covered {covering} times");
++                x += 3.0;
++            }
++            y += 3.0;
++        }
++    }
++
++    /// The pane area a snapped layout of `cols x rows` cells needs, as `fit` reserves it.
++    fn snap_area(layout: &[PaneRect], cols: u16, rows: u16) -> (f32, f32) {
++        let (sx, sy) = snap_stack(layout);
++        (
++            f32::from(cols) * CELL.0 + sx as f32 * (PAD_X + GAP) + 0.5,
++            f32::from(rows) * CELL.1 + sy as f32 * (PAD_Y + GAP) + 0.5,
++        )
++    }
++
++    #[test]
++    fn snapped_side_by_side_panes_touch_and_fill_the_area() {
++        let layout = [rect(1, 0, 0, 30, 60), rect(2, 0, 61, 30, 60)];
++        let area = snap_area(&layout, 121, 30);
++        let boxes = snap_boxes(&layout, CELL, area);
++        assert_eq!(boxes[0][0] + boxes[0][2], boxes[1][0], "left meets right");
++        assert_tiles(&layout, area);
++    }
++
++    #[test]
++    fn snapped_tiles_close_every_inner_gap() {
++        // Left column of two panes, one tall pane on the right.
++        let layout = [
++            rect(1, 0, 0, 14, 60),
++            rect(2, 15, 0, 15, 60),
++            rect(3, 0, 61, 30, 60),
++        ];
++        assert_tiles(&layout, snap_area(&layout, 121, 30));
++    }
++
++    #[test]
++    fn snapped_staggered_splits_leave_no_strip() {
++        // The reviewer's case: the two columns split at different rows, so a per-pane
++        // "grow to the nearest neighbour" left a strip; shared boundaries do not.
++        let layout = [
++            rect(1, 0, 0, 14, 60),
++            rect(2, 15, 0, 15, 60),
++            rect(3, 0, 61, 9, 60),
++            rect(4, 10, 61, 20, 60),
++        ];
++        assert_tiles(&layout, snap_area(&layout, 121, 30));
++    }
++
++    #[test]
++    fn snap_reserves_frames_match_deepest() {
++        let layout = [
++            rect(1, 0, 0, 14, 60),
++            rect(2, 15, 0, 15, 60),
++            rect(3, 0, 61, 9, 60),
++            rect(4, 10, 61, 20, 60),
++        ];
++        // Snap uses the same deepest reserve as plain mode so turning snap on never
++        // resizes a PTY.
++        assert_eq!(snap_stack(&layout), (3, 2));
++        assert_eq!(deepest(&layout), (3, 2));
++    }
++
++    #[test]
++    fn snapped_one_cell_offset_splits_leave_no_strip() {
++        // Review round 4: the rows split at columns 40 and 41. A's right neighbour is B,
++        // not D, whose start lies on A's separator cell.
++        let cell = (8.0, 18.0);
++        let area = (1034.0, 624.0);
++        let layout = [
++            rect(1, 0, 0, 14, 40),
++            rect(2, 0, 41, 14, 80),
++            rect(3, 15, 0, 15, 39),
++            rect(4, 15, 40, 15, 81),
++        ];
++        assert_eq!(snap_stack(&layout), (2, 2));
++        let boxes = snap_boxes(&layout, cell, area);
++        assert_eq!(boxes[0][0] + boxes[0][2], boxes[1][0], "A meets B");
++        assert_eq!(boxes[2][0] + boxes[2][2], boxes[3][0], "C meets D");
++        assert_eq!(boxes[0][1] + boxes[0][3], boxes[2][1], "A meets C");
++        assert_tiles_with(&layout, cell, area);
++    }
++
++    #[test]
++    fn snapped_aligned_and_offset_splits_both_tile() {
++        // The same two rows with their splits on one column, and one cell apart.
++        for (top, bottom) in [(40, 40), (40, 41), (41, 40)] {
++            let layout = [
++                rect(1, 0, 0, 14, top),
++                rect(2, 0, top + 1, 14, 120 - top),
++                rect(3, 15, 0, 15, bottom),
++                rect(4, 15, bottom + 1, 15, 120 - bottom),
++            ];
++            assert_eq!(snap_stack(&layout), (2, 2), "{top}/{bottom}");
++            assert_tiles(&layout, snap_area(&layout, 121, 30));
++        }
++    }
++
++    /// The daemon's layout for a viewport, as the frame carries it.
++    fn daemon_layout(tree: &crate::layout::Node, cols: u16, rows: u16) -> Vec<PaneRect> {
++        let mut out = Vec::new();
++        let area = crate::layout::Rect {
++            x: 0,
++            y: 0,
++            w: cols,
++            h: rows,
++        };
++        tree.layout(area, &mut out);
++        out.into_iter()
++            .map(|(id, r)| rect(id as u64, r.y, r.x, r.h, r.w))
++            .collect()
++    }
++
++    #[test]
++    fn snap_refit_converges_for_rows_split_one_cell_apart() {
++        use crate::layout::{Dir, Node};
++        // Review round 4: two stacked rows, split side by side at 0.50 and 0.49, in a
++        // 544px-wide area with 10px cells. Counting rounded boundaries asked for 47 and
++        // 50 columns in turn; the reserve from the split structure does not move.
++        let row = |ratio, a, b| Node::Split {
++            dir: Dir::H,
++            ratio,
++            a: Box::new(Node::Leaf(a)),
++            b: Box::new(Node::Leaf(b)),
++        };
++        let tree = Node::Split {
++            dir: Dir::V,
++            ratio: 0.5,
++            a: Box::new(row(0.50, 1, 2)),
++            b: Box::new(row(0.49, 3, 4)),
++        };
++        let cell = (10.0, 18.0);
++        let area = (544.0, 600.0);
++        // Both one-cell-apart (50 columns) and lined-up (47 columns) layouts occur.
++        let starts = |layout: &[PaneRect]| {
++            let mut cols: Vec<u16> = layout.iter().map(|r| r.col).collect();
++            cols.sort_unstable();
++            cols.dedup();
++            cols.len()
++        };
++        assert_eq!(starts(&daemon_layout(&tree, 50, 30)), 3);
++        assert_eq!(starts(&daemon_layout(&tree, 47, 30)), 2);
++        for start in [(50, 30), (47, 30), (80, 24)] {
++            let mut size = start;
++            let mut seen = vec![size];
++            for _ in 0..6 {
++                let layout = daemon_layout(&tree, size.0, size.1);
++                size = fit(area, cell, snap_stack(&layout));
++                seen.push(size);
++            }
++            let last = *seen.last().unwrap();
++            assert_eq!(seen[2..], vec![last; seen.len() - 2][..], "from {start:?}");
++            assert_eq!(last, (50, 28), "one stable viewport from {start:?}");
++            // That viewport's layout fits and tiles the area.
++            let layout = daemon_layout(&tree, last.0, last.1);
++            assert_tiles_with(&layout, cell, area);
++        }
++    }
++
++    #[test]
++    fn snap_refit_converges_for_six_pane_tree() {
++        use crate::layout::{Dir, Node};
++        // Review round 5: H(0.49, V(0.33, p1, V(0.50, p2, p3)), V(0.40, V(0.51, p4, p5), p6))
++        // with pane area 1034x624 and cell 10x18.
++        let left = Node::Split {
++            dir: Dir::V,
++            ratio: 0.33,
++            a: Box::new(Node::Leaf(1)),
++            b: Box::new(Node::Split {
++                dir: Dir::V,
++                ratio: 0.50,
++                a: Box::new(Node::Leaf(2)),
++                b: Box::new(Node::Leaf(3)),
++            }),
++        };
++        let right = Node::Split {
++            dir: Dir::V,
++            ratio: 0.40,
++            a: Box::new(Node::Split {
++                dir: Dir::V,
++                ratio: 0.51,
++                a: Box::new(Node::Leaf(4)),
++                b: Box::new(Node::Leaf(5)),
++            }),
++            b: Box::new(Node::Leaf(6)),
++        };
++        let tree = Node::Split {
++            dir: Dir::H,
++            ratio: 0.49,
++            a: Box::new(left),
++            b: Box::new(right),
++        };
++        let cell = (10.0, 18.0);
++        let area = (1034.0, 624.0);
++
++        for start in [(99, 27), (99, 25), (80, 24), (120, 40), (50, 15)] {
++            let mut size = start;
++            let mut seen = vec![size];
++            for _ in 0..6 {
++                let layout = daemon_layout(&tree, size.0, size.1);
++                size = fit(area, cell, snap_stack(&layout));
++                seen.push(size);
++            }
++            let last = *seen.last().unwrap();
++            // Reaches a fixed point within 3 iterations and stays there.
++            assert_eq!(seen[3..], vec![last; seen.len() - 3][..], "from {start:?}");
++            assert_eq!(last, (96, 27), "one stable viewport from {start:?}");
++            let layout = daemon_layout(&tree, last.0, last.1);
++            let boxes = snap_boxes(&layout, cell, area);
++            for (pane, b) in layout.iter().zip(&boxes) {
++                assert!(b[0] + b[2] <= area.0 + 0.5, "inside area width");
++                assert!(b[1] + b[3] <= area.1 + 0.5, "inside area height");
++                assert!(b[2] >= f32::from(pane.cols) * cell.0 + PAD_X - 0.5);
++                assert!(b[3] >= f32::from(pane.rows) * cell.1 + PAD_Y - 0.5);
++            }
++        }
++    }
++
++    #[test]
++    fn snap_boxes_fall_back_without_overlap_when_y_overflows() {
++        use crate::layout::{Dir, Node};
++        // Review round 6: V(0.49, H(0.49,p1,V(0.67,p2,p3)), H(0.51,V(0.51,p4,p5),p6))
++        // with area (810, 788) and cell (10, 18).
++        let top = Node::Split {
++            dir: Dir::H,
++            ratio: 0.49,
++            a: Box::new(Node::Leaf(1)),
++            b: Box::new(Node::Split {
++                dir: Dir::V,
++                ratio: 0.67,
++                a: Box::new(Node::Leaf(2)),
++                b: Box::new(Node::Leaf(3)),
++            }),
++        };
++        let bottom = Node::Split {
++            dir: Dir::H,
++            ratio: 0.51,
++            a: Box::new(Node::Split {
++                dir: Dir::V,
++                ratio: 0.51,
++                a: Box::new(Node::Leaf(4)),
++                b: Box::new(Node::Leaf(5)),
++            }),
++            b: Box::new(Node::Leaf(6)),
++        };
++        let tree = Node::Split {
++            dir: Dir::V,
++            ratio: 0.49,
++            a: Box::new(top),
++            b: Box::new(bottom),
++        };
++        let cell = (10.0, 18.0);
++        let area = (810.0, 788.0);
++        let layout = daemon_layout(&tree, 74, 36);
++        let boxes = snap_boxes(&layout, cell, area);
++
++        // Every grid fits its own frame, and every frame stays inside the area.
++        for (pane, b) in layout.iter().zip(&boxes) {
++            assert!(
++                b[2] >= f32::from(pane.cols) * cell.0 + PAD_X,
++                "grid fits across"
++            );
++            assert!(
++                b[3] >= f32::from(pane.rows) * cell.1 + PAD_Y,
++                "grid fits down"
++            );
++            assert!(
++                b[0] + b[2] <= area.0 + 0.001 && b[1] + b[3] <= area.1 + 0.001,
++                "inside area"
++            );
++        }
++
++        // No two returned frames intersect (positive-area intersection).
++        for i in 0..boxes.len() {
++            for j in (i + 1)..boxes.len() {
++                let a = boxes[i];
++                let b = boxes[j];
++                let overlap_x = (a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0]);
++                let overlap_y = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
++                assert!(
++                    overlap_x <= 0.001 || overlap_y <= 0.001,
++                    "boxes {i} and {j} overlap"
++                );
++            }
++        }
++    }
+ }
+diff --git a/src/desktop_acme/grid.rs b/src/desktop_acme/grid.rs
+index d9520f6..36f1a34 100644
+--- a/src/desktop_acme/grid.rs
++++ b/src/desktop_acme/grid.rs
+@@ -34,6 +34,26 @@ pub(crate) fn needs_symbol_font(text: &str) -> bool {
+     })
+ }
+ 
++/// Narrow (`width == 1`) characters whose glyph comes from a proportional fallback font
++/// (Zhuyin spacing tone marks, narrow Bopomofo, general punctuation like `•`, `›`, `…`).
++/// Giving each its own cell-positioned run prevents its proportional advance from shifting
++/// subsequent columns on the same row.
++fn needs_standalone_cell(text: &str, symbol: bool) -> bool {
++    symbol
++        || text.chars().any(|c| {
++            matches!(
++                c as u32,
++                0x02C7
++                    | 0x02CA
++                    | 0x02CB
++                    | 0x02D9
++                    | 0x2000..=0x218F
++                    | 0x3100..=0x312F
++                    | 0x31A0..=0x31BF
++            )
++        })
++}
++
+ #[derive(PartialEq)]
+ struct Style {
+     fg: (u8, u8, u8),
+@@ -84,8 +104,10 @@ pub fn runs(pane: &PaneGrid) -> Vec<Run> {
+             };
+             let blank = text == " " && s.bg.is_none() && !s.underline;
+             let symbol = needs_symbol_font(text);
+-            // Symbol cells stand alone: their family has other advances than the mono one.
+-            let joinable = width == 1 && !blank && !symbol;
++            let standalone = width == 2 || needs_standalone_cell(text, symbol);
++            // Standalone cells (wide CJK, symbols, tone marks, proportional punctuation) get
++            // their own run so fallback font advances never shift subsequent columns.
++            let joinable = !blank && !standalone;
+             match &mut current {
+                 Some((run, rs))
+                     if joinable
+@@ -114,7 +136,7 @@ pub fn runs(pane: &PaneGrid) -> Vec<Run> {
+                             underline: s.underline,
+                             symbol,
+                         };
+-                        if width == 2 || symbol {
++                        if standalone {
+                             out.push(run);
+                         } else {
+                             current = Some((run, s));
+@@ -221,4 +243,29 @@ mod tests {
+         assert_eq!(r[0].bg, Some(DEFAULT_FG));
+         assert_eq!(r[0].fg, DEFAULT_BG);
+     }
++
++    #[test]
++    fn tone_marks_and_proportional_punctuation_stay_cell_aligned() {
++        let cells = vec![
++            cell("•", 1, GridColor::Default),
++            cell("o", 1, GridColor::Default),
++            cell("k", 1, GridColor::Default),
++            cell("ˋ", 1, GridColor::Default),
++            cell("a", 1, GridColor::Default),
++        ];
++        let r = runs(&pane(cells));
++        let got: Vec<_> = r
++            .iter()
++            .map(|r| (r.col, r.cols, r.text.as_str(), r.symbol))
++            .collect();
++        assert_eq!(
++            got,
++            vec![
++                (0, 1, "•", false),
++                (1, 2, "ok", false),
++                (3, 1, "ˋ", false),
++                (4, 1, "a", false),
++            ]
++        );
++    }
+ }
+diff --git a/src/desktop_acme/host.rs b/src/desktop_acme/host.rs
+index ec8a3ee..10d65fc 100644
+--- a/src/desktop_acme/host.rs
++++ b/src/desktop_acme/host.rs
+@@ -141,6 +141,7 @@ impl Host {
+         if let Some(path) = &path {
+             let saved = Prefs::load(path);
+             self.sidebar_open = saved.sidebar_open;
++            self.app.snap = saved.snap;
+             if let Some(zh) = saved.zh {
+                 self.zh_chosen = true;
+                 self.app.zh = zh;
+@@ -163,6 +164,7 @@ impl Host {
+         };
+         let current = Prefs {
+             sidebar_open: self.sidebar_open,
++            snap: self.app.snap,
+             zh: self.zh_chosen.then_some(self.app.zh),
+             font_size: self.painter.mono_size,
+             collapsed_groups: self
+@@ -191,6 +193,9 @@ impl Host {
+     }
+ 
+     fn clear_preedit(&mut self) {
++        if !self.preedit.is_empty() {
++            self.app.composition(false);
++        }
+         self.preedit.clear();
+         if let Dialog::Rename(field) = &mut self.dialog {
+             field.preedit.clear();
+@@ -225,6 +230,7 @@ impl Host {
+         ChromeModel {
+             zh: self.app.zh,
+             sidebar_open: self.sidebar_open,
++            snap: self.app.snap,
+             connection: view::connection_name(s.connection),
+             autofocus: if s.autofocus.is_empty() {
+                 "off".into()
+@@ -304,7 +310,8 @@ impl Host {
+         // A stopped phase reads "on": idle and unfocused carets are steady, not dimmed.
+         let on = self.app.blink.on();
+         let mut panes: Vec<PaneView> = self.app.state.frame.as_deref().map_or_else(Vec::new, |f| {
+-            view::panes(f, cell, on, self.app.selection.as_ref())
++            let snap = self.app.snap.then_some((layout.panes[2], layout.panes[3]));
++            view::panes(f, cell, on, self.app.selection.as_ref(), snap)
+         });
+         if let Some(drag) = self.header_drag() {
+             for pane in &mut panes {
+@@ -396,6 +403,12 @@ impl Host {
+             UiAction::SubmitRename => self.submit_rename(),
+             UiAction::SwitchTab(tab_id) => self.switch_tab(tab_id),
+             UiAction::Layout(name) => self.app.send(GuiAction::Layout { name: name.into() }),
++            UiAction::ToggleSnap => {
++                self.app.snap = !self.app.snap;
++                // Snapped frames share consistent edges, which can need a different grid.
++                self.app.refit_if_needed();
++                self.save_prefs();
++            }
+             UiAction::FocusAgent { tab_id, pane_id } => {
+                 self.app.send(GuiAction::SwitchTab { tab_id });
+                 self.app.send(GuiAction::FocusPane { pane_id });
+@@ -720,6 +733,14 @@ impl Host {
+         {
+             return true;
+         }
++        if self.press.is_none()
++            && !self.modal()
++            && let Some(UiAction::PaneBody(pane_id)) =
++                canvas::hit_at(&self.hits, point).map(|h| h.action.clone())
++            && let Some((row, col)) = self.cell_at(pane_id, point)
++        {
++            self.app.pointer_hover(pane_id, row, col);
++        }
+         before != self.hovered()
+     }
+ 
+@@ -822,8 +843,11 @@ impl Host {
+             }
+             return;
+         }
+-        if let Some(text) = text.filter(|t| !t.is_empty()) {
+-            self.app.text(text);
++        // winit can drop `text` when another key message is queued ahead of WM_CHAR;
++        // `character` still names the key, so the typed character is not lost.
++        let space = (key == PlatformKey::Space && self.preedit.is_empty()).then_some(" ");
++        if let Some(text) = super::input::fallback_text(text, character.or(space), shift) {
++            self.app.text(&text);
+         }
+     }
+ 
+@@ -1053,7 +1077,15 @@ impl Application for Host {
+             PlatformEvent::ImePreedit { text, .. } => {
+                 match &mut self.dialog {
+                     Dialog::Rename(field) => field.preedit = text,
+-                    _ => self.preedit = text,
++                    _ => {
++                        // Tell the daemon while a composition is open, so AutoFocus does
++                        // not move the pane away mid-word.
++                        let composing = !text.is_empty();
++                        if composing == self.preedit.is_empty() && self.dialog == Dialog::None {
++                            self.app.composition(composing);
++                        }
++                        self.preedit = text;
++                    }
+                 }
+                 true
+             }
+@@ -1064,6 +1096,9 @@ impl Application for Host {
+                         insert(field, &text);
+                     }
+                     Dialog::None => {
++                        if !self.preedit.is_empty() {
++                            self.app.composition(false);
++                        }
+                         self.preedit.clear();
+                         self.app.text(&text);
+                     }
+diff --git a/src/desktop_acme/input.rs b/src/desktop_acme/input.rs
+index 4803a0c..d0cb241 100644
+--- a/src/desktop_acme/input.rs
++++ b/src/desktop_acme/input.rs
+@@ -104,6 +104,52 @@ pub fn control_key(text: &str) -> Option<TerminalKey> {
+     single(text).and_then(|c| control(c, false))
+ }
+ 
++fn shifted_char(c: char) -> char {
++    match c {
++        '`' => '~',
++        '1' => '!',
++        '2' => '@',
++        '3' => '#',
++        '4' => '$',
++        '5' => '%',
++        '6' => '^',
++        '7' => '&',
++        '8' => '*',
++        '9' => '(',
++        '0' => ')',
++        '-' => '_',
++        '=' => '+',
++        '[' => '{',
++        ']' => '}',
++        '\\' => '|',
++        ';' => ':',
++        '\'' => '"',
++        ',' => '<',
++        '.' => '>',
++        '/' => '?',
++        _ => c.to_uppercase().next().unwrap_or(c),
++    }
++}
++
++/// Recover printable key text when the platform event lost `text` (for example on Windows
++/// when `winit` processes `WM_KEYDOWN` while another keyboard message is already queued
++/// ahead of `WM_CHAR`, leaving `text: None` while `key_without_modifiers` still provides
++/// `character`).
++///
++/// Returns `None` for empty strings, control characters, or IME-handled keys (`VK_PROCESSKEY`
++/// maps to `NamedKey::Process`, which has `character: None`).
++pub fn fallback_text(text: Option<&str>, character: Option<&str>, shift: bool) -> Option<String> {
++    if let Some(t) = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
++        return Some(t.to_owned());
++    }
++    let raw = character.filter(|c| !c.is_empty() && !c.chars().any(char::is_control))?;
++    if shift {
++        Some(raw.chars().map(shifted_char).collect())
++    } else {
++        Some(raw.to_owned())
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -193,4 +239,27 @@ mod tests {
+         assert_eq!(control_key("a"), None);
+         assert_eq!(control_key("注音"), None);
+     }
++
++    #[test]
++    fn fallback_text_recovers_missing_winit_text_without_leaking_ime_or_controls() {
++        assert_eq!(
++            fallback_text(Some("a"), Some("a"), false).as_deref(),
++            Some("a")
++        );
++        assert_eq!(
++            fallback_text(Some("A"), Some("a"), true).as_deref(),
++            Some("A")
++        );
++        // When winit drops `text` (`None`) on Windows because `WM_KEYUP` or the next
++        // `WM_KEYDOWN` raced ahead of `WM_CHAR`, `character` recovers the keystroke.
++        assert_eq!(fallback_text(None, Some("a"), false).as_deref(), Some("a"));
++        assert_eq!(fallback_text(None, Some("a"), true).as_deref(), Some("A"));
++        assert_eq!(fallback_text(None, Some("1"), true).as_deref(), Some("!"));
++        assert_eq!(fallback_text(None, Some("-"), true).as_deref(), Some("_"));
++        assert_eq!(fallback_text(None, Some(" "), true).as_deref(), Some(" "));
++        // IME `VK_PROCESSKEY` / modifier keys have `character: None`, and control chars are ignored.
++        assert_eq!(fallback_text(None, None, false), None);
++        assert_eq!(fallback_text(Some("\r"), Some("\r"), false), None);
++        assert_eq!(fallback_text(Some(""), None, false), None);
++    }
+ }
+diff --git a/src/desktop_acme/model.rs b/src/desktop_acme/model.rs
+index 8f39341..40cdd70 100644
+--- a/src/desktop_acme/model.rs
++++ b/src/desktop_acme/model.rs
+@@ -132,5 +132,7 @@ pub struct ChromeModel {
+     pub font_size: f32,
+     /// No panes are visible in the active tab.
+     pub no_panes: bool,
++    /// Snap (magnetic) pane mode is on.
++    pub snap: bool,
+     pub dialog: Dialog,
+ }
+diff --git a/src/desktop_acme/paint.rs b/src/desktop_acme/paint.rs
+index db9fc0b..9f4356b 100644
+--- a/src/desktop_acme/paint.rs
++++ b/src/desktop_acme/paint.rs
+@@ -94,6 +94,26 @@ impl Fonts {
+     }
+ }
+ 
++/// Characters that `Consolas`, `Segoe UI`, and `cosmic-text`'s Windows `script_fallback`
++/// table cannot resolve without an explicit CJK UI family (notably Bopomofo `ㄅㄆㄇㄈ` and
++/// Zhuyin spacing tone marks `ˇˊˋ˙`, plus CJK ideographs and fullwidth forms).
++fn needs_cjk_fallback(text: &str) -> bool {
++    text.chars().any(|c| {
++        matches!(
++            c as u32,
++            0x02C7
++                | 0x02CA
++                | 0x02CB
++                | 0x02D9
++                | 0x3000..=0x30FF
++                | 0x3100..=0x31BF
++                | 0x3400..=0x9FFF
++                | 0xF900..=0xFAFF
++                | 0xFF00..=0xFFEF
++        )
++    })
++}
++
+ /// Size of a shaped string.
+ #[derive(Clone, Copy, Debug, Default, PartialEq)]
+ pub struct Metrics {
+@@ -173,18 +193,43 @@ impl Painter {
+             scale: self.scale.to_bits(),
+         };
+         if !self.shapes.contains_key(&key) {
++            let cjk = cfg!(windows) && needs_cjk_fallback(text);
++            let family = if cjk && spec.face != Face::Symbol {
++                "Microsoft JhengHei UI".to_owned()
++            } else {
++                self.families.family(spec.face).to_owned()
++            };
++            // On Windows, `Segoe UI Symbol` only ships a regular (400) upright face, and CJK
++            // system fonts have no Italic face; `cosmic-text` rejects fallback faces whose
++            // style/weight do not match `TextStyle`, which would drop glyphs to tofu.
++            let bold = spec.bold && !(cfg!(windows) && spec.face == Face::Symbol);
++            let italic =
++                (text.is_ascii() || !cfg!(windows)) && spec.face != Face::Symbol && spec.italic;
+             let style = TextStyle {
+                 font_size: spec.size,
+                 line_height: (spec.size * 1.3).ceil(),
+-                family: self.families.family(spec.face).to_owned(),
+-                bold: spec.bold,
+-                italic: spec.italic,
++                family,
++                bold,
++                italic,
+             };
+             let constraints = TextConstraints {
+                 max_width: None,
+                 wrap: TextWrap::None,
+             };
+-            let layout = self.fonts.shape(text, &style, constraints, self.scale);
++            let mut layout = self.fonts.shape(text, &style, constraints, self.scale);
++            if (style.bold || style.italic)
++                && text.chars().any(|c| !c.is_whitespace())
++                && layout.glyphs.is_empty()
++            {
++                let fallback_style = TextStyle {
++                    bold: false,
++                    italic: false,
++                    ..style
++                };
++                layout = self
++                    .fonts
++                    .shape(text, &fallback_style, constraints, self.scale);
++            }
+             self.shapes.insert(key.clone(), layout);
+         }
+         &self.shapes[&key]
+@@ -381,4 +426,48 @@ mod tests {
+         let ten = painter.measure("MMMMMMMMMM", TextSpec::mono(14.0)).width;
+         assert!((ten - one * 10.0).abs() < 1.0, "{one} * 10 != {ten}");
+     }
++
++    #[test]
++    fn shapes_and_rasterizes_bopomofo_italic_cjk_and_bold_italic_symbols() {
++        let mut painter = Painter::new(Fonts::platform(false));
++        painter.begin_frame(1.0);
++        for (sample, spec) in [
++            ("ㄅㄆㄇㄈㄓㄨˋㄧㄣ", TextSpec::mono(14.0)),
++            (
++                "測試繁體中文",
++                TextSpec {
++                    face: Face::Mono,
++                    size: 14.0,
++                    bold: true,
++                    italic: true,
++                },
++            ),
++            (
++                "⏺",
++                TextSpec {
++                    face: Face::Symbol,
++                    size: 14.0,
++                    bold: true,
++                    italic: true,
++                },
++            ),
++        ] {
++            let mut scene = Scene::new();
++            let width = painter.text(
++                &mut scene,
++                sample,
++                spec,
++                (0.0, 0.0),
++                Color::rgba(1.0, 1.0, 1.0, 1.0),
++            );
++            assert!(width > 0.0, "expected positive width for {sample:?}");
++            let Some(DrawCommand::Text(primitive)) = scene.commands().first() else {
++                panic!("expected text command for {sample:?}");
++            };
++            assert!(
++                !primitive.glyphs.is_empty(),
++                "expected rasterized glyphs for {sample:?}"
++            );
++        }
++    }
+ }
+diff --git a/src/desktop_acme/prefs.rs b/src/desktop_acme/prefs.rs
+index 8d6e8ad..3a8681b 100644
+--- a/src/desktop_acme/prefs.rs
++++ b/src/desktop_acme/prefs.rs
+@@ -14,6 +14,8 @@ const FILE_NAME: &str = "desktop-prefs.json";
+ #[serde(default)]
+ pub struct Prefs {
+     pub sidebar_open: bool,
++    /// Snap (magnetic) pane mode; on unless the user turned it off.
++    pub snap: bool,
+     /// `None` keeps the launch default (system language).
+     pub zh: Option<bool>,
+     #[serde(deserialize_with = "font_from_json")]
+@@ -26,6 +28,7 @@ impl Default for Prefs {
+     fn default() -> Self {
+         Self {
+             sidebar_open: true,
++            snap: true,
+             zh: None,
+             font_size: FONT_DEFAULT,
+             collapsed_groups: Vec::new(),
+@@ -155,6 +158,7 @@ mod tests {
+         let path = dir.file("nested/deeper/desktop-prefs.json");
+         let saved = Prefs {
+             sidebar_open: false,
++            snap: false,
+             zh: Some(true),
+             font_size: 17.0,
+             collapsed_groups: vec!["recent:alpha".into(), "recent:beta".into()],
+diff --git a/src/desktop_acme/sidebar.rs b/src/desktop_acme/sidebar.rs
+index 7393546..1e954b0 100644
+--- a/src/desktop_acme/sidebar.rs
++++ b/src/desktop_acme/sidebar.rs
+@@ -18,6 +18,8 @@ use acme_theme::ThemeColor;
+ 
+ /// Indent per tree level: workspace 0, tab 1, pane 2.
+ const INDENT: f32 = 14.0;
++/// Snap (magnetic) pane mode toggle in the layout row: two panes joined edge to edge.
++const SNAP_GLYPH: &str = "◫";
+ /// Chevron slot at the left of a collapsible row, and the gap after it.
+ const CHEVRON_W: f32 = 16.0;
+ const CHEVRON_PAD: f32 = 4.0;
+@@ -78,7 +80,7 @@ pub fn sidebar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) ->
+     let tree_bottom = (bottom - BELOW_TREE_H).max(rect[1] + SIDEBAR_PAD);
+     let top = rect[1] + SIDEBAR_PAD;
+     let (y, tree, tree_content) = tree_section(canvas, col, top, tree_bottom, model);
+-    let y = layout_section(canvas, col, y);
++    let y = layout_section(canvas, col, y, model);
+     let (recent, recent_content) = recent_section(canvas, col, y, bottom, model);
+     paint::pop_clip(canvas.scene);
+     SidebarMetrics {
+@@ -308,7 +310,7 @@ fn pane_row(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], pane: &PaneNod
+     );
+ }
+ 
+-fn layout_section(canvas: &mut Canvas<'_>, col: Column, y: f32) -> f32 {
++fn layout_section(canvas: &mut Canvas<'_>, col: Column, y: f32, model: &ChromeModel) -> f32 {
+     let title = canvas.t("LAYOUT", "版面");
+     let y = section_header(canvas, col, y, title);
+     let modes = [
+@@ -316,18 +318,31 @@ fn layout_section(canvas: &mut Canvas<'_>, col: Column, y: f32) -> f32 {
+         ("▤", "even-vertical"),
+         ("▦", "tiled"),
+     ];
+-    let button_w = ((col.w - 2.0 * ROW_GAP) / 3.0).max(0.0);
+-    for (i, (glyph, mode)) in modes.into_iter().enumerate() {
+-        let r = [
++    let button_w = ((col.w - 3.0 * ROW_GAP) / 4.0).max(0.0);
++    let slot = |i: usize| {
++        [
+             col.x + i as f32 * (button_w + ROW_GAP),
+             y,
+             button_w,
+             CONTROL_H,
+-        ];
++        ]
++    };
++    for (i, (glyph, mode)) in modes.into_iter().enumerate() {
++        let r = slot(i);
+         if fits(r, col.clip) {
+             canvas.button(r, glyph, ButtonKind::Icon, UiAction::Layout(mode));
+         }
+     }
++    // Snap toggle: accent while on, so the state is visible at a glance.
++    let r = slot(modes.len());
++    if fits(r, col.clip) {
++        let kind = if model.snap {
++            ButtonKind::IconOn
++        } else {
++            ButtonKind::Icon
++        };
++        canvas.button(r, SNAP_GLYPH, kind, UiAction::ToggleSnap);
++    }
+     end_section(y + CONTROL_H + ROW_GAP)
+ }
+ 
+diff --git a/src/desktop_acme/terminal.rs b/src/desktop_acme/terminal.rs
+index d80e5a4..6df1e0c 100644
+--- a/src/desktop_acme/terminal.rs
++++ b/src/desktop_acme/terminal.rs
+@@ -1,7 +1,7 @@
+ //! Pane frames and terminal grids. See docs/team/acme-shell/TASK-terminal.md.
+ //! Paints one pane (glow, glass frame, metal header, terminal body with its cell runs,
+ //! selection, caret and IME preedit) and maps window pixels back to grid cells.
+-use super::canvas::{Canvas, SMALL_SIZE, UI_SIZE, UiAction};
++use super::canvas::{Canvas, SMALL_SIZE, TINY_SIZE, UI_SIZE, UiAction};
+ use super::caret::Caret;
+ use super::geometry::{PAD_X, PAD_Y};
+ use super::grid::Run;
+@@ -19,6 +19,9 @@ const STRIP_GAP: f32 = 6.0;
+ const TITLE_PAD: f32 = 10.0;
+ /// Status chip height (`status-chip.slint`: `height: 20px`).
+ const CHIP_H: f32 = 20.0;
++/// Pane number badge height and horizontal padding.
++const BADGE_H: f32 = 18.0;
++const BADGE_PAD_X: f32 = 6.0;
+ /// Terminal body inset from the frame: x 4px, y header + 2px, bottom 6px.
+ const BODY_INSET_X: f32 = 4.0;
+ const BODY_TOP: f32 = HEADER_H + 2.0;
+@@ -94,7 +97,7 @@ pub fn pane(
+     draw_glow(canvas, frame, view);
+     draw_frame(canvas, frame, view);
+     draw_header(canvas, frame, view);
+-    draw_body_background(canvas, frame);
++    draw_body_background(canvas, frame, view);
+     let grid = body_rect(frame, view, cell);
+     paint::push_clip(canvas.scene, grid);
+     draw_runs(canvas, grid, view, cell);
+@@ -146,7 +149,7 @@ fn draw_glow(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
+         colors.ring
+     };
+     let edge = canvas.color(edge.with_alpha(0.5));
+-    let radius = canvas.theme.radii.md + GLOW_OUTSET;
++    let radius = frame_radius(canvas, view) + if view.snapped { 0.0 } else { GLOW_OUTSET };
+     let [x, y, w, h] = frame;
+     let outset = [
+         x - GLOW_OUTSET,
+@@ -166,8 +169,17 @@ fn draw_frame(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
+     } else {
+         colors.border
+     };
+-    let radius = canvas.theme.radii.md;
+-    canvas.panel(frame, colors.surface, edge, radius);
++    canvas.panel(frame, colors.surface, edge, frame_radius(canvas, view));
++}
++
++/// Snapped frames touch their neighbours, so they are square: rounded corners would leave
++/// notches where four panes meet.
++fn frame_radius(canvas: &Canvas<'_>, view: &PaneView) -> f32 {
++    if view.snapped {
++        0.0
++    } else {
++        canvas.theme.radii.md
++    }
+ }
+ 
+ /// Header strip, title, autofocus marker, state chip and close button. The close button sits
+@@ -175,7 +187,7 @@ fn draw_frame(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
+ /// title never runs under the button.
+ fn draw_header(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
+     let colors = canvas.theme.colors;
+-    let radius = canvas.theme.radii.md;
++    let radius = frame_radius(canvas, view);
+     let [x, y, w, _] = frame;
+     let alpha = if view.focused { 1.0 } else { 0.75 };
+     canvas.fill(
+@@ -195,7 +207,7 @@ fn draw_header(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
+     if view.autofocus {
+         right = draw_autofocus_marker(canvas, y, right);
+     }
+-    let title_x = x + TITLE_PAD;
++    let title_x = draw_pane_badge(canvas, x + TITLE_PAD, y, view);
+     let title_rect = [title_x, y, (right - title_x).max(0.0), HEADER_H];
+     canvas.label(
+         title_rect,
+@@ -206,6 +218,33 @@ fn draw_header(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
+     draw_close(canvas, frame);
+ }
+ 
++/// The pane's number badge (`p2`), the same id `crewdesk-cli pane …` takes, so a person
++/// can name a pane to an agent and an agent can name it back. Returns the title's left edge.
++fn draw_pane_badge(canvas: &mut Canvas<'_>, x: f32, y: f32, view: &PaneView) -> f32 {
++    let colors = canvas.theme.colors;
++    let text = pane_label(view.pane_id);
++    let spec = TextSpec::ui(TINY_SIZE + 1.0).bold();
++    let w = canvas.painter.measure(&text, spec).width + 2.0 * BADGE_PAD_X;
++    let rect = [x, y + (HEADER_H - BADGE_H) / 2.0, w, BADGE_H];
++    let (fill, edge, ink) = if view.focused {
++        (
++            colors.accent.with_alpha(0.22),
++            colors.accent,
++            colors.foreground,
++        )
++    } else {
++        (colors.muted, colors.border, colors.muted_foreground)
++    };
++    canvas.panel(rect, fill, edge, canvas.theme.radii.sm);
++    canvas.label_centered(rect, &text, spec, ink);
++    x + w + STRIP_GAP
++}
++
++/// The automation id of a pane, as `crewdesk-cli pane list` prints it.
++pub fn pane_label(pane_id: u64) -> String {
++    format!("p{pane_id}")
++}
++
+ /// The `×` close button. Hover fills it with `ghost_hover` and turns the glyph `danger`;
+ /// a press on it darkens the fill to `ghost_pressed`. The hit is registered by `pane`.
+ fn draw_close(canvas: &mut Canvas<'_>, frame: [f32; 4]) {
+@@ -249,7 +288,7 @@ fn draw_autofocus_marker(canvas: &mut Canvas<'_>, y: f32, right: f32) -> f32 {
+ }
+ 
+ /// Terminal body background at the inset below the header.
+-fn draw_body_background(canvas: &mut Canvas<'_>, frame: [f32; 4]) {
++fn draw_body_background(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
+     let [x, y, w, h] = frame;
+     let rect = [
+         x + BODY_INSET_X,
+@@ -258,7 +297,11 @@ fn draw_body_background(canvas: &mut Canvas<'_>, frame: [f32; 4]) {
+         h - BODY_TOP - BODY_BOTTOM,
+     ];
+     let fill = theme::terminal_bg(canvas.theme);
+-    let radius = canvas.theme.radii.sm;
++    let radius = if view.snapped {
++        0.0
++    } else {
++        canvas.theme.radii.sm
++    };
+     canvas.fill(rect, fill, radius);
+ }
+ 
+@@ -396,7 +439,7 @@ mod tests {
+ 
+     fn focused_view() -> PaneView {
+         let frame = sample_frame();
+-        panes(&frame, CELL, true, None)
++        panes(&frame, CELL, true, None, None)
+             .into_iter()
+             .find(|view| view.focused)
+             .expect("sample frame has a focused pane")
+diff --git a/src/desktop_acme/view.rs b/src/desktop_acme/view.rs
+index f8561a5..3403867 100644
+--- a/src/desktop_acme/view.rs
++++ b/src/desktop_acme/view.rs
+@@ -46,6 +46,8 @@ pub struct PaneView {
+     pub selection: Vec<(u16, u16, u16)>,
+     /// Role of this pane in a header drag-to-move gesture.
+     pub drag: PaneDrag,
++    /// Snap mode: the frame was grown to touch its neighbours, so it is drawn square.
++    pub snapped: bool,
+ }
+ 
+ /// Header drag-to-move: the dragged pane and the pane it would swap with on release.
+@@ -94,15 +96,18 @@ fn pane_title(frame: &GridFrame, pane_id: u64) -> (String, PaneState, bool) {
+     (title, state, meta.is_some_and(|m| m.autofocus))
+ }
+ 
++/// `snap` is the pane area size when snap (magnetic) mode is on: frames then grow to
++/// touch each other and the area edges, leaving no empty strip between panes.
+ pub fn panes(
+     frame: &GridFrame,
+     cell: (f32, f32),
+     on: bool,
+     selection: Option<&Selection>,
++    snap: Option<(f32, f32)>,
+ ) -> Vec<PaneView> {
+     let rects = tab_rects(frame);
+     let lanes = geometry::lanes(&rects);
+-    rects
++    let mut views: Vec<PaneView> = rects
+         .iter()
+         .filter_map(|rect| {
+             let pane = frame.panes.iter().find(|p| p.pane_id == rect.pane_id)?;
+@@ -127,14 +132,38 @@ pub fn panes(
+                     .map(|s| s.spans(pane.cols))
+                     .unwrap_or_default(),
+                 drag: PaneDrag::None,
++                snapped: false,
+             })
+         })
+-        .collect()
++        .collect();
++    if let Some(area) = snap {
++        // Only panes that are drawn take part, so the rects and boxes stay aligned.
++        let shown: Vec<_> = views
++            .iter()
++            .filter_map(|v| rects.iter().find(|r| r.pane_id == v.pane_id).copied())
++            .collect();
++        for (view, frame) in views
++            .iter_mut()
++            .zip(geometry::snap_boxes(&shown, cell, area))
++        {
++            view.frame = frame;
++            view.snapped = true;
++        }
++    }
++    views
+ }
+ 
+ /// The cell grid that fits the given pixel area for the current layout.
+-pub fn viewport(frame: &GridFrame, area: (f32, f32), cell: (f32, f32)) -> (u16, u16) {
+-    geometry::fit(area, cell, geometry::deepest(&tab_rects(frame)))
++/// Snap mode uses the same `deepest` viewport reserve as plain mode so turning snap on
++/// never resizes a PTY. Monotonic refitting in `App` prevents resize cycles.
++pub fn viewport(frame: &GridFrame, area: (f32, f32), cell: (f32, f32), snap: bool) -> (u16, u16) {
++    let rects = tab_rects(frame);
++    let stack = if snap {
++        geometry::snap_stack(&rects)
++    } else {
++        geometry::deepest(&rects)
++    };
++    geometry::fit(area, cell, stack)
+ }
+ 
+ #[cfg(test)]
+@@ -144,7 +173,7 @@ mod tests {
+     #[test]
+     fn sample_frame_yields_painted_panes_with_runs() {
+         let frame = super::super::snapshot::sample_frame();
+-        let views = panes(&frame, (8.0, 18.0), true, None);
++        let views = panes(&frame, (8.0, 18.0), true, None, None);
+         assert!(!views.is_empty());
+         for view in &views {
+             assert!(view.frame[2] >= 40.0 && view.frame[3] >= 40.0);
+@@ -157,8 +186,22 @@ mod tests {
+     #[test]
+     fn viewport_fits_the_area() {
+         let frame = super::super::snapshot::sample_frame();
+-        let (cols, rows) = viewport(&frame, (1000.0, 600.0), (8.0, 18.0));
++        let (cols, rows) = viewport(&frame, (1000.0, 600.0), (8.0, 18.0), false);
+         assert!(cols > 20 && rows > 5);
+         assert!(f32::from(cols) * 8.0 <= 1000.0);
+     }
++
++    #[test]
++    fn snap_mode_grows_frames_and_marks_them_square() {
++        let frame = super::super::snapshot::sample_frame();
++        let plain = panes(&frame, (8.0, 18.0), true, None, None);
++        let snapped = panes(&frame, (8.0, 18.0), true, None, Some((1600.0, 900.0)));
++        assert_eq!(plain.len(), snapped.len());
++        for (a, b) in plain.iter().zip(&snapped) {
++            assert!(!a.snapped && b.snapped);
++            assert!(b.frame[2] >= f32::from(b.cols) * 8.0 + geometry::PAD_X);
++            assert!(b.frame[3] >= f32::from(b.rows) * 18.0 + geometry::PAD_Y);
++            assert_eq!((a.rows, a.cols), (b.rows, b.cols), "the grid is unchanged");
++        }
++    }
+ }
+diff --git a/src/desktop_backend.rs b/src/desktop_backend.rs
+index 118fa82..7a57104 100644
+--- a/src/desktop_backend.rs
++++ b/src/desktop_backend.rs
+@@ -1,7 +1,7 @@
+ //! Private native-grid client. All socket operations run on worker threads.
+ use crate::desktop_model::{
+-    AgentRow, ConnectionState, DesktopBackend, GuiAction, GuiState, RecentRow, RenameAttempt,
+-    RenameOutcome, RenameReply, SessionIndexState,
++    AgentRow, AppClipboard, ConnectionState, DesktopBackend, GuiAction, GuiState, RecentRow,
++    RenameAttempt, RenameOutcome, RenameReply, SessionIndexState,
+ };
+ use crate::desktop_protocol::{self as grid, GridAction, GridClientMessage as Message};
+ use crate::proto::{ClientMsg, Command, ServerMsg};
+@@ -466,6 +466,25 @@ fn reader(
+                     wake(&shared);
+                 }
+             }
++            grid::GridServerMessage::Clipboard(copy) => {
++                if !welcome
++                    .enabled_capabilities
++                    .iter()
++                    .any(|value| value == "clipboard")
++                {
++                    break;
++                }
++                {
++                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
++                    let seq = s.state.app_clipboard.as_ref().map_or(0, |c| c.seq) + 1;
++                    s.state.app_clipboard = Some(Arc::new(AppClipboard {
++                        seq,
++                        pane_id: copy.pane_id,
++                        text: copy.text,
++                    }));
++                }
++                wake(&shared);
++            }
+             grid::GridServerMessage::HistoryPage(_) => {}
+             grid::GridServerMessage::ResyncRequired(reason) => {
+                 let _ = assembler.finish_eof();
+@@ -581,6 +600,7 @@ impl Backend {
+                     "controls",
+                     "close_pane",
+                     "move_pane",
++                    "clipboard",
+                 ]
+                 .map(str::to_owned)
+                 .to_vec(),
+diff --git a/src/desktop_model.rs b/src/desktop_model.rs
+index 20c4abe..e636274 100644
+--- a/src/desktop_model.rs
++++ b/src/desktop_model.rs
+@@ -46,6 +46,16 @@ pub struct GuiState {
+     /// The daemon's answer to the latest rename request. The backend clears it
+     /// whenever a new rename is sent, so an old answer never settles a prompt.
+     pub rename_outcome: Option<RenameOutcome>,
++    /// Latest OSC 52 copy an app made in a pane. `seq` grows with each one, so the UI
++    /// handles every copy once even when two carry the same text.
++    pub app_clipboard: Option<Arc<AppClipboard>>,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct AppClipboard {
++    pub seq: u64,
++    pub pane_id: u64,
++    pub text: String,
+ }
+ 
+ #[derive(Clone, Debug)]
+diff --git a/src/desktop_protocol.rs b/src/desktop_protocol.rs
+index 54d9eab..878e755 100644
+--- a/src/desktop_protocol.rs
++++ b/src/desktop_protocol.rs
+@@ -863,6 +863,17 @@ pub enum GridServerMessage {
+     Reply(GridReply),
+     HistoryPage(HistoryPage),
+     ResyncRequired(GridError),
++    /// Sent only to clients that enabled the `clipboard` capability.
++    Clipboard(GridClipboard),
++}
++
++/// An app in a pane copied text with OSC 52. The daemon never writes the system
++/// clipboard itself: the frontend writes it only while its window has focus and the
++/// pane is on screen, as Windows Terminal does.
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct GridClipboard {
++    pub pane_id: u64,
++    pub text: String,
+ }
+ 
+ /// Diagnostics deliberately contain no terminal/session content.
+@@ -971,6 +982,12 @@ fn encoded_size<T: Serialize>(value: &T, limit: usize) -> Result<usize, GridErro
+     Ok(writer.count)
+ }
+ 
++/// Whether `value` serializes within one frame of `frame_bytes`, measured exactly as
++/// [`write_frame`] measures it, so a message that passes never fails to be written.
++pub fn fits_frame<T: Serialize>(value: &T, frame_bytes: u32) -> bool {
++    encoded_size(value, frame_bytes.min(MAX_FRAME_BYTES) as usize).is_ok()
++}
++
+ /// Length is checked before any allocation based on the untrusted header.
+ pub fn read_frame<T: DeserializeOwned>(reader: &mut dyn Read, frame_bytes: u32) -> io::Result<T> {
+     let cap = frame_bytes.min(MAX_FRAME_BYTES);
+@@ -3232,4 +3249,52 @@ mod tests {
+         model.bindings = vec![model.bindings[0].clone(); 257];
+         assert_eq!(model.validate(), Err(GridError::LimitExceeded));
+     }
++
++    #[test]
++    fn fits_frame_measures_json_escaping_exactly() {
++        let small = GridServerMessage::Clipboard(GridClipboard {
++            pane_id: 1,
++            text: "copied".into(),
++        });
++        assert!(fits_frame(&small, 1 << 20));
++        // 200 000 U+0001 are 200 000 bytes of text but 1 200 000 bytes as JSON.
++        let escaped = GridServerMessage::Clipboard(GridClipboard {
++            pane_id: 1,
++            text: "\u{1}".repeat(200_000),
++        });
++        assert!(!fits_frame(&escaped, 1 << 20));
++        let mut out = Vec::new();
++        assert!(write_frame(&mut out, &escaped, 1 << 20).is_err());
++    }
++
++    /// `fits_frame` agrees with `write_frame` byte for byte at the limit, including the
++    /// `ServerMsg::Grid` envelope the daemon wraps every grid message in.
++    #[test]
++    fn fits_frame_matches_write_frame_at_the_limit_for_the_wrapped_message() {
++        let clipboard = |count: usize| {
++            GridServerMessage::Clipboard(GridClipboard {
++                pane_id: 1,
++                text: "\u{1}".repeat(count),
++            })
++        };
++        let wrapped = |count| crate::proto::ServerMsg::Grid(Box::new(clipboard(count)));
++        for count in [10, 174_752, 174_753, 174_754] {
++            let size = serde_json::to_vec(&wrapped(count)).unwrap().len();
++            for limit in [size as u32 - 1, size as u32] {
++                let mut out = Vec::new();
++                let written = write_frame(&mut out, &wrapped(count), limit).is_ok();
++                assert_eq!(
++                    fits_frame(&wrapped(count), limit),
++                    written,
++                    "{count}@{limit}"
++                );
++                let cap = limit.min(MAX_FRAME_BYTES) as usize;
++                assert_eq!(written, cap >= size, "{count}@{limit}");
++            }
++        }
++        // The review's counterexample: the bare message fits 1 MiB, the wrapped one not.
++        assert!(fits_frame(&clipboard(174_754), MAX_FRAME_BYTES));
++        assert!(!fits_frame(&wrapped(174_754), MAX_FRAME_BYTES));
++        assert!(fits_frame(&wrapped(174_752), MAX_FRAME_BYTES));
++    }
+ }
+diff --git a/src/server.rs b/src/server.rs
+index 7683f0e..fdd2de5 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -648,6 +648,7 @@ impl State {
+                             return;
+                         };
+                         let reset = p.vt(scrollback, |vt| vt.process(&buf[..n])).is_none();
++                        let app_clipboard = p.parser.callbacks_mut().clipboard.take();
+                         // Answer terminal queries (ConPTY and many apps block waiting for these).
+                         let replies = crate::keys::query_replies(
+                             &buf[..n],
+@@ -668,6 +669,9 @@ impl State {
+                         let size = p.parser.screen().size();
+                         let alternate = p.parser.screen().alternate_screen();
+                         st.desktop.pane_changed(id, size, alternate, reset);
++                        if let Some(text) = app_clipboard {
++                            st.app_clipboard(id, text);
++                        }
+                         st.events
+                             .record("pane.output", Some(id), serde_json::json!({"bytes": n}));
+                         st.autofocus_update(Instant::now());
+@@ -1288,6 +1292,27 @@ impl State {
+         self.write_pane_checked(pid, data.as_bytes())
+     }
+ 
++    /// An app in a pane copied text with OSC 52 (e.g. a TUI's own mouse selection).
++    /// The daemon never writes the system clipboard and does no client I/O here, under
++    /// the server lock. Desktop clients showing the pane's workspace get the text through
++    /// their own worker and write it only while their window has focus and the pane is on
++    /// screen, as Windows Terminal does. Only the active pane of its window may copy, and
++    /// `osc52 = false` turns app copies off. Terminal clients are not forwarded OSC 52:
++    /// their writes run under this lock, so that needs a per-client writer first.
++    pub(crate) fn app_clipboard(&mut self, pane: usize, text: String) -> usize {
++        if text.is_empty() || !self.cfg.osc52 {
++            return 0;
++        }
++        let Some((si, _)) = self.locate(pane) else {
++            return 0;
++        };
++        if self.active_pane(si) != pane {
++            return 0;
++        }
++        let workspace = self.sessions[si].id;
++        self.desktop.app_clipboard(workspace, pane, &text)
++    }
++
+     pub(crate) fn set_clipboard(&mut self, cid: usize, text: String) {
+         let n = text.chars().count();
+         if self.cfg.osc52 {
+diff --git a/src/server/desktop.rs b/src/server/desktop.rs
+index 41c158b..90fb4b3 100644
+--- a/src/server/desktop.rs
++++ b/src/server/desktop.rs
+@@ -35,6 +35,7 @@ const CAPABILITIES: &[&str] = &[
+     "rename",
+     "close_pane",
+     "move_pane",
++    "clipboard",
+ ];
+ const METADATA_ITEMS: usize = 256;
+ const METADATA_BYTES: usize = 256;
+@@ -82,6 +83,8 @@ enum Wake {
+     Dirty,
+     Message(Box<GridClientMessage>),
+     Closed,
++    /// An app's OSC 52 copy, written by the client's own worker outside the state lock.
++    Clipboard(Box<GridClipboard>),
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -199,6 +202,35 @@ impl Hub {
+         self.invalidate();
+     }
+ 
++    /// Hand an app's OSC 52 copy to every desktop client showing `workspace` that enabled
++    /// the `clipboard` capability. No I/O here: each client's worker writes it outside the
++    /// state lock, and the client itself decides (window focus, pane on screen). A copy
++    /// that does not fit the client's frame limit, measured exactly as it will be written,
++    /// or a full wake queue drops it; the client stays connected. Returns how many got it.
++    pub(crate) fn app_clipboard(&self, workspace: usize, pane: usize, text: &str) -> usize {
++        let copy = GridClipboard {
++            pane_id: pane as u64,
++            text: text.to_owned(),
++        };
++        // Measure the complete value `Connection::write` sends, the `ServerMsg::Grid`
++        // envelope included, with the same cap `write_frame` applies.
++        let wire = ServerMsg::Grid(Box::new(GridServerMessage::Clipboard(copy.clone())));
++        self.clients
++            .values()
++            .filter(|client| {
++                client.workspace == workspace
++                    && client.capabilities.iter().any(|c| c == "clipboard")
++                    && grid::fits_frame(&wire, client.limits.frame_bytes)
++            })
++            .filter(|client| {
++                client
++                    .wake
++                    .try_send(Wake::Clipboard(Box::new(copy.clone())))
++                    .is_ok()
++            })
++            .count()
++    }
++
+     pub(crate) fn clear_native_viewport(&mut self, workspace: usize) {
+         self.native.remove(&workspace);
+     }
+@@ -852,10 +884,9 @@ fn capture(shared: &Shared, id: u64) -> Result<Capture, GridError> {
+     if client.composition.as_ref().is_some_and(|target| {
+         usize::try_from(target.pane_id).ok().is_none_or(|pane| {
+             !panes.contains_key(&pane)
+-                || desktop
+-                    .panes
+-                    .get(&pane)
+-                    .is_none_or(|version| version.grid != target.grid_epoch)
++                || desktop.panes.get(&pane).is_none_or(|version| {
++                    target.grid_epoch == 0 || target.grid_epoch > version.grid
++                })
+         })
+     }) {
+         client.composition = None;
+@@ -1139,6 +1170,49 @@ fn validate_target(state: &State, client: u64, target: &GridTarget) -> Result<us
+     Ok(pane)
+ }
+ 
++/// Validate a pane-addressed text/key/paste/composition target. Unlike coordinate-based
++/// `Pointer` or `HistoryPage` requests, character input remains valid for an existing
++/// acknowledged pane even when `grid_epoch` advanced (e.g. during a viewport resize or
++/// alternate-screen toggle) before the client has acknowledged the next snapshot.
++fn validate_input_target(
++    state: &State,
++    client: u64,
++    target: &GridTarget,
++) -> Result<usize, GridError> {
++    if target.daemon_epoch != state.events.epoch() {
++        return Err(GridError::WrongEpoch);
++    }
++    let pane = usize::try_from(target.pane_id).map_err(|_| GridError::StaleTarget)?;
++    if !state.panes.contains_key(&pane) || state.locate(pane).is_none() {
++        return Err(GridError::StaleTarget);
++    }
++    let subscription = state
++        .desktop
++        .clients
++        .get(&client)
++        .ok_or(GridError::StaleTarget)?;
++    let current = state
++        .desktop
++        .panes
++        .get(&pane)
++        .ok_or(GridError::StaleTarget)?;
++    if target.grid_epoch == 0
++        || target.grid_epoch > current.grid
++        || subscription
++            .acknowledged
++            .get(&pane)
++            .is_none_or(|v| v.grid == 0 || v.grid > current.grid)
++    {
++        return Err(GridError::StaleTarget);
++    }
++    if subscription.composition.as_ref().is_some_and(|pinned| {
++        pinned.daemon_epoch != target.daemon_epoch || pinned.pane_id != target.pane_id
++    }) {
++        return Err(GridError::StaleTarget);
++    }
++    Ok(pane)
++}
++
+ fn request_id(message: &GridClientMessage) -> u64 {
+     match message {
+         GridClientMessage::Ack { request_id, .. }
+@@ -1322,7 +1396,7 @@ fn action(
+             text,
+             ..
+         } => {
+-            let pane = validate_target(&state, id, target)?;
++            let pane = validate_input_target(&state, id, target)?;
+             Some((pane, *input_seq, grid::committed_text_bytes(text, &limits)?))
+         }
+         GridClientMessage::Paste {
+@@ -1331,7 +1405,7 @@ fn action(
+             text,
+             ..
+         } => {
+-            let pane = validate_target(&state, id, target)?;
++            let pane = validate_input_target(&state, id, target)?;
+             Some((
+                 pane,
+                 *input_seq,
+@@ -1349,7 +1423,7 @@ fn action(
+             modifiers,
+             ..
+         } => {
+-            let pane = validate_target(&state, id, target)?;
++            let pane = validate_input_target(&state, id, target)?;
+             Some((
+                 pane,
+                 *input_seq,
+@@ -1440,7 +1514,7 @@ fn action(
+     }
+     match message {
+         GridClientMessage::Composition { target, active, .. } => {
+-            let pane = validate_target(&state, id, &target)?;
++            let pane = validate_input_target(&state, id, &target)?;
+             target_pane = Some(pane as u64);
+             let client = state.desktop.clients.get_mut(&id).unwrap();
+             client.composition = active.then_some(target);
+@@ -2642,6 +2716,14 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared) {
+         match event {
+             Wake::Closed => break,
+             Wake::Dirty => {}
++            Wake::Clipboard(copy) => {
++                if connection
++                    .write(GridServerMessage::Clipboard(*copy), limits.frame_bytes)
++                    .is_err()
++                {
++                    break;
++                }
++            }
+             Wake::Message(message) => {
+                 let request = request_id(&message);
+                 let quit = matches!(*message, GridClientMessage::QuitAll { .. });
+@@ -4819,4 +4901,249 @@ mod tests {
+             "the republished controls carry the applied prefix"
+         );
+     }
++
++    #[test]
++    fn stale_grid_epoch_rejects_pointer_and_history_but_delivers_text_key_paste_and_composition() {
++        use crate::desktop_protocol::{KeyModifiers, PointerButton, PointerKind, TerminalKey};
++        let (mut state, input, _) = super::super::arrangements::tests::mock_pane_state();
++        let size = state.panes[&9].parser.screen().size();
++        state.desktop.pane_changed(9, size, false, false);
++        let stale_version = state.desktop.panes[&9];
++        let mut client =
++            subscription(&["pointer", "history", "composition", "text", "key", "paste"]);
++        client.acknowledged.insert(9, stale_version);
++        state.desktop.clients.insert(1, client);
++        // Simulate a resize / alternate-screen toggle advancing `grid` before the viewer
++        // acknowledges the next snapshot.
++        state
++            .desktop
++            .pane_changed(9, (size.0, size.1 + 4), false, true);
++        let current_version = state.desktop.panes[&9];
++        assert!(current_version.grid > stale_version.grid);
++        let epoch = state.events.epoch().to_owned();
++        let stale_target = GridTarget {
++            daemon_epoch: epoch.clone(),
++            pane_id: 9,
++            grid_epoch: stale_version.grid,
++        };
++        let shared = Arc::new(Mutex::new(state));
++
++        // Coordinate- and history-indexed requests still reject a stale `grid_epoch`.
++        assert_eq!(
++            action(
++                &shared,
++                1,
++                GridClientMessage::Pointer {
++                    request_id: 1,
++                    target: stale_target.clone(),
++                    input_seq: 1,
++                    row: 0,
++                    col: 0,
++                    button: PointerButton::Left,
++                    kind: PointerKind::Press,
++                    modifiers: KeyModifiers::default(),
++                }
++            ),
++            Err(GridError::StaleTarget)
++        );
++        assert_eq!(
++            action(
++                &shared,
++                1,
++                GridClientMessage::HistoryPage {
++                    request_id: 2,
++                    target: stale_target.clone(),
++                    history_epoch: current_version.history,
++                    offset_from_live_rows: 1,
++                    count: 1,
++                }
++            ),
++            Err(GridError::StaleTarget)
++        );
++        assert_eq!(input.load(Ordering::SeqCst), 0);
++
++        // IME composition and committed text on the existing acknowledged pane succeed
++        // across the grid_epoch bump, while still enforcing pane existence and input_seq.
++        assert!(
++            action(
++                &shared,
++                1,
++                GridClientMessage::Composition {
++                    request_id: 3,
++                    target: stale_target.clone(),
++                    active: true,
++                }
++            )
++            .is_ok()
++        );
++        // Capture keeps the active composition across a grid_epoch advance on the same pane.
++        let captured = capture(&shared, 1).unwrap();
++        assert_eq!(captured.frame.focus.composition_pane, Some(9));
++
++        let commit = |target: GridTarget, seq: u64, text: &str| GridClientMessage::TextCommit {
++            request_id: 10 + seq,
++            target,
++            input_seq: seq,
++            text: text.into(),
++        };
++        // While composition is pinned to pane 9, another pane is rejected.
++        assert_eq!(
++            action(
++                &shared,
++                1,
++                commit(
++                    GridTarget {
++                        daemon_epoch: epoch.clone(),
++                        pane_id: 3,
++                        grid_epoch: stale_version.grid,
++                    },
++                    1,
++                    "x"
++                )
++            ),
++            Err(GridError::StaleTarget)
++        );
++        // Non-existent pane or future grid_epoch is rejected.
++        assert_eq!(
++            action(
++                &shared,
++                1,
++                commit(
++                    GridTarget {
++                        daemon_epoch: epoch.clone(),
++                        pane_id: 999,
++                        grid_epoch: stale_version.grid,
++                    },
++                    1,
++                    "x"
++                )
++            ),
++            Err(GridError::StaleTarget)
++        );
++        assert_eq!(
++            action(
++                &shared,
++                1,
++                commit(
++                    GridTarget {
++                        daemon_epoch: epoch,
++                        pane_id: 9,
++                        grid_epoch: current_version.grid + 1,
++                    },
++                    1,
++                    "x"
++                )
++            ),
++            Err(GridError::StaleTarget)
++        );
++
++        // Old-epoch TextCommit delivers and clears the composition lock.
++        let GridServerMessage::Reply(reply_msg) =
++            action(&shared, 1, commit(stale_target.clone(), 1, "測試")).unwrap()
++        else {
++            panic!("expected reply");
++        };
++        assert_eq!(reply_msg.status, DeliveryStatus::Delivered);
++        assert_eq!(input.load(Ordering::SeqCst), "測試".len());
++        assert_eq!(shared.lock().unwrap().desktop.clients[&1].composition, None);
++
++        // Duplicate input_seq is still rejected.
++        assert_eq!(
++            action(&shared, 1, commit(stale_target.clone(), 1, "a")),
++            Err(GridError::WrongSequence)
++        );
++
++        // Old-epoch Key and Paste with strictly increasing input_seq also deliver.
++        assert!(
++            action(
++                &shared,
++                1,
++                GridClientMessage::Key {
++                    request_id: 20,
++                    target: stale_target.clone(),
++                    input_seq: 2,
++                    key: TerminalKey::Character('a'),
++                    modifiers: KeyModifiers::default(),
++                    repeat: false,
++                }
++            )
++            .is_ok()
++        );
++        assert!(
++            action(
++                &shared,
++                1,
++                GridClientMessage::Paste {
++                    request_id: 21,
++                    target: stale_target,
++                    input_seq: 3,
++                    text: "ok".into(),
++                }
++            )
++            .is_ok()
++        );
++        assert_eq!(input.load(Ordering::SeqCst), "測試".len() + 1 + 2);
++    }
++
++    /// Review round 4: the size check must measure the `ServerMsg::Grid` envelope that is
++    /// actually written. 174,754 U+0001 fit as a bare clipboard message (1,048,575 bytes)
++    /// but not once wrapped (1,048,584 bytes); 174,752 fit wrapped (1,048,572 bytes).
++    #[test]
++    fn app_clipboard_measures_the_wrapped_frame_and_drops_an_oversized_copy() {
++        let limit = GridLimits::default().frame_bytes;
++        assert_eq!(limit, 1 << 20);
++        let wrapped = |count: usize| {
++            ServerMsg::Grid(Box::new(GridServerMessage::Clipboard(GridClipboard {
++                pane_id: 1,
++                text: "\u{1}".repeat(count),
++            })))
++        };
++        let bare = GridServerMessage::Clipboard(GridClipboard {
++            pane_id: 1,
++            text: "\u{1}".repeat(174_754),
++        });
++        assert_eq!(serde_json::to_vec(&bare).unwrap().len(), 1_048_575);
++        assert!(
++            grid::fits_frame(&bare, limit),
++            "the bare message alone fits"
++        );
++        let over = wrapped(174_754);
++        assert_eq!(serde_json::to_vec(&over).unwrap().len(), 1_048_584);
++        assert!(!grid::fits_frame(&over, limit));
++        let mut out = Vec::new();
++        assert!(grid::write_frame(&mut out, &over, limit).is_err());
++        assert!(out.is_empty(), "nothing partial is written");
++        let under = wrapped(174_752);
++        assert_eq!(serde_json::to_vec(&under).unwrap().len(), 1_048_572);
++        assert!(grid::fits_frame(&under, limit));
++        let mut out = Vec::new();
++        grid::write_frame(&mut out, &under, limit).unwrap();
++        assert_eq!(out.len(), 4 + 1_048_572);
++
++        let mut hub = Hub::default();
++        let (wake, receiver) = mpsc::sync_channel(4);
++        let mut client = subscription(&["clipboard"]);
++        client.wake = wake;
++        hub.clients.insert(1, client);
++        let closed = hub.clients[&1].closed.clone();
++        // Oversized once wrapped: dropped, nothing queued, the viewer stays connected.
++        assert_eq!(hub.app_clipboard(1, 1, &"\u{1}".repeat(174_754)), 0);
++        assert!(receiver.try_recv().is_err());
++        assert!(!closed.load(Ordering::Acquire));
++        assert!(hub.clients.contains_key(&1));
++        // Just fitting: queued for the worker, which writes it with the same cap.
++        assert_eq!(hub.app_clipboard(1, 1, &"\u{1}".repeat(174_752)), 1);
++        let Ok(Wake::Clipboard(copy)) = receiver.try_recv() else {
++            panic!("expected a queued clipboard copy");
++        };
++        let mut out = Vec::new();
++        grid::write_frame(
++            &mut out,
++            &ServerMsg::Grid(Box::new(GridServerMessage::Clipboard(*copy))),
++            limit,
++        )
++        .unwrap();
++        // A later small copy still reaches the same viewer.
++        assert_eq!(hub.app_clipboard(1, 1, "ok"), 1);
++    }
+ }
+diff --git a/src/server/model.rs b/src/server/model.rs
+index b713a13..89cc2c3 100644
+--- a/src/server/model.rs
++++ b/src/server/model.rs
+@@ -19,9 +19,25 @@ pub(crate) struct Launch {
+ #[derive(Default)]
+ pub struct PaneCallbacks {
+     pub terminal_title: Option<String>,
++    /// Latest OSC 52 clipboard write from the app, waiting for the server to deliver it.
++    pub clipboard: Option<String>,
+ }
+ 
++/// Largest OSC 52 payload accepted from an app (base64 bytes), about 768 KiB of text.
++/// Kept small because it is also forwarded to attached terminal clients.
++pub const OSC52_MAX_ENCODED: usize = 1 << 20;
++
+ impl vt100::Callbacks for PaneCallbacks {
++    /// OSC 52 write, as Windows Terminal and xterm allow. Reads (`?`) are never answered.
++    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
++        if data.len() > OSC52_MAX_ENCODED {
++            return;
++        }
++        if let Some(bytes) = crate::copy::base64_decode(data) {
++            self.clipboard = Some(String::from_utf8_lossy(&bytes).into_owned());
++        }
++    }
++
+     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+         let title: String = String::from_utf8_lossy(title)
+             .chars()
+diff --git a/src/server/tests.rs b/src/server/tests.rs
+index c321ed6..3e18996 100644
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -460,6 +460,57 @@ fn terminal_title_callbacks_sanitize_and_bound_untrusted_display_text() {
+     assert_eq!(callbacks.terminal_title, None);
+ }
+ 
++#[test]
++fn osc52_writes_are_captured_for_the_clipboard_and_reads_are_ignored() {
++    let mut parser =
++        super::PaneParser::new_with_callbacks(4, 80, 0, super::PaneCallbacks::default());
++    let encoded = crate::copy::base64("選取 text\n".as_bytes());
++    // Split across reads, as a pane reader may deliver it.
++    let seq = format!("before\x1b]52;c;{encoded}\x07after");
++    let (head, tail) = seq.split_at(12);
++    parser.process(head.as_bytes());
++    assert_eq!(parser.callbacks().clipboard, None);
++    parser.process(tail.as_bytes());
++    assert_eq!(
++        parser.callbacks_mut().clipboard.take().as_deref(),
++        Some("選取 text\n")
++    );
++    assert_eq!(parser.screen().contents(), "beforeafter");
++    // A read request never produces clipboard text.
++    parser.process(b"\x1b]52;c;?\x07");
++    assert_eq!(parser.callbacks().clipboard, None);
++    // An oversized payload is dropped.
++    let huge = "A".repeat(super::model::OSC52_MAX_ENCODED + 4);
++    parser.process(format!("\x1b]52;c;{huge}\x07").as_bytes());
++    assert_eq!(parser.callbacks().clipboard, None);
++}
++
++#[test]
++fn app_clipboard_never_reaches_terminal_clients_or_background_panes() {
++    let mut st = super::test_state();
++    let mut shown = super::test_session("shown", 80, 24, 1);
++    // A second, inactive window holds pane 2.
++    shown.windows.push(super::Window {
++        id: 2,
++        name: "w2".into(),
++        manual_name: true,
++        layout: crate::layout::Node::Leaf(2),
++        active: 2,
++        zoomed: false,
++        layout_preset: None,
++    });
++    st.sessions.push(shown);
++    st.clients.insert(1, super::test_client("shown"));
++
++    // No desktop client is subscribed, and terminal clients are never written from
++    // here (that would be I/O under the server lock), so nobody receives it.
++    assert_eq!(st.app_clipboard(1, "active pane".into()), 0);
++    assert_eq!(st.app_clipboard(2, "inactive window".into()), 0);
++    assert_eq!(st.app_clipboard(99, "unknown pane".into()), 0);
++    st.cfg.osc52 = false;
++    assert_eq!(st.app_clipboard(1, "osc52 is off".into()), 0);
++}
++
+ #[test]
+ fn agent_session_vars_are_not_inherited_by_panes() {
+     for name in [
