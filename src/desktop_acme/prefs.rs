@@ -14,6 +14,8 @@ const FILE_NAME: &str = "desktop-prefs.json";
 #[serde(default)]
 pub struct Prefs {
     pub sidebar_open: bool,
+    /// Snap (magnetic) pane mode; on unless the user turned it off.
+    pub snap: bool,
     /// `None` keeps the launch default (system language).
     pub zh: Option<bool>,
     #[serde(deserialize_with = "font_from_json")]
@@ -26,6 +28,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             sidebar_open: true,
+            snap: true,
             zh: None,
             font_size: FONT_DEFAULT,
             collapsed_groups: Vec::new(),
@@ -155,6 +158,7 @@ mod tests {
         let path = dir.file("nested/deeper/desktop-prefs.json");
         let saved = Prefs {
             sidebar_open: false,
+            snap: false,
             zh: Some(true),
             font_size: 17.0,
             collapsed_groups: vec!["recent:alpha".into(), "recent:beta".into()],

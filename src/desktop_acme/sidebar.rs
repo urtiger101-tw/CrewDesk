@@ -18,6 +18,8 @@ use acme_theme::ThemeColor;
 
 /// Indent per tree level: workspace 0, tab 1, pane 2.
 const INDENT: f32 = 14.0;
+/// Snap (magnetic) pane mode toggle in the layout row: two panes joined edge to edge.
+const SNAP_GLYPH: &str = "◫";
 /// Chevron slot at the left of a collapsible row, and the gap after it.
 const CHEVRON_W: f32 = 16.0;
 const CHEVRON_PAD: f32 = 4.0;
@@ -78,7 +80,7 @@ pub fn sidebar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) -> 
     let tree_bottom = (bottom - BELOW_TREE_H).max(rect[1] + SIDEBAR_PAD);
     let top = rect[1] + SIDEBAR_PAD;
     let (y, tree, tree_content) = tree_section(canvas, col, top, tree_bottom, model);
-    let y = layout_section(canvas, col, y);
+    let y = layout_section(canvas, col, y, model);
     let (recent, recent_content) = recent_section(canvas, col, y, bottom, model);
     paint::pop_clip(canvas.scene);
     SidebarMetrics {
@@ -308,7 +310,7 @@ fn pane_row(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], pane: &PaneNod
     );
 }
 
-fn layout_section(canvas: &mut Canvas<'_>, col: Column, y: f32) -> f32 {
+fn layout_section(canvas: &mut Canvas<'_>, col: Column, y: f32, model: &ChromeModel) -> f32 {
     let title = canvas.t("LAYOUT", "版面");
     let y = section_header(canvas, col, y, title);
     let modes = [
@@ -316,17 +318,30 @@ fn layout_section(canvas: &mut Canvas<'_>, col: Column, y: f32) -> f32 {
         ("▤", "even-vertical"),
         ("▦", "tiled"),
     ];
-    let button_w = ((col.w - 2.0 * ROW_GAP) / 3.0).max(0.0);
-    for (i, (glyph, mode)) in modes.into_iter().enumerate() {
-        let r = [
+    let button_w = ((col.w - 3.0 * ROW_GAP) / 4.0).max(0.0);
+    let slot = |i: usize| {
+        [
             col.x + i as f32 * (button_w + ROW_GAP),
             y,
             button_w,
             CONTROL_H,
-        ];
+        ]
+    };
+    for (i, (glyph, mode)) in modes.into_iter().enumerate() {
+        let r = slot(i);
         if fits(r, col.clip) {
             canvas.button(r, glyph, ButtonKind::Icon, UiAction::Layout(mode));
         }
+    }
+    // Snap toggle: accent while on, so the state is visible at a glance.
+    let r = slot(modes.len());
+    if fits(r, col.clip) {
+        let kind = if model.snap {
+            ButtonKind::IconOn
+        } else {
+            ButtonKind::Icon
+        };
+        canvas.button(r, SNAP_GLYPH, kind, UiAction::ToggleSnap);
     }
     end_section(y + CONTROL_H + ROW_GAP)
 }

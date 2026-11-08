@@ -648,6 +648,7 @@ impl State {
                             return;
                         };
                         let reset = p.vt(scrollback, |vt| vt.process(&buf[..n])).is_none();
+                        let app_clipboard = p.parser.callbacks_mut().clipboard.take();
                         // Answer terminal queries (ConPTY and many apps block waiting for these).
                         let replies = crate::keys::query_replies(
                             &buf[..n],
@@ -668,6 +669,9 @@ impl State {
                         let size = p.parser.screen().size();
                         let alternate = p.parser.screen().alternate_screen();
                         st.desktop.pane_changed(id, size, alternate, reset);
+                        if let Some(text) = app_clipboard {
+                            st.app_clipboard(id, text);
+                        }
                         st.events
                             .record("pane.output", Some(id), serde_json::json!({"bytes": n}));
                         st.autofocus_update(Instant::now());
@@ -1286,6 +1290,27 @@ impl State {
     ) -> std::io::Result<input_writer::Receipt> {
         let data = self.paste_data(pid, text);
         self.write_pane_checked(pid, data.as_bytes())
+    }
+
+    /// An app in a pane copied text with OSC 52 (e.g. a TUI's own mouse selection).
+    /// The daemon never writes the system clipboard and does no client I/O here, under
+    /// the server lock. Desktop clients showing the pane's workspace get the text through
+    /// their own worker and write it only while their window has focus and the pane is on
+    /// screen, as Windows Terminal does. Only the active pane of its window may copy, and
+    /// `osc52 = false` turns app copies off. Terminal clients are not forwarded OSC 52:
+    /// their writes run under this lock, so that needs a per-client writer first.
+    pub(crate) fn app_clipboard(&mut self, pane: usize, text: String) -> usize {
+        if text.is_empty() || !self.cfg.osc52 {
+            return 0;
+        }
+        let Some((si, _)) = self.locate(pane) else {
+            return 0;
+        };
+        if self.active_pane(si) != pane {
+            return 0;
+        }
+        let workspace = self.sessions[si].id;
+        self.desktop.app_clipboard(workspace, pane, &text)
     }
 
     pub(crate) fn set_clipboard(&mut self, cid: usize, text: String) {

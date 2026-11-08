@@ -46,6 +46,16 @@ pub struct GuiState {
     /// The daemon's answer to the latest rename request. The backend clears it
     /// whenever a new rename is sent, so an old answer never settles a prompt.
     pub rename_outcome: Option<RenameOutcome>,
+    /// Latest OSC 52 copy an app made in a pane. `seq` grows with each one, so the UI
+    /// handles every copy once even when two carry the same text.
+    pub app_clipboard: Option<Arc<AppClipboard>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppClipboard {
+    pub seq: u64,
+    pub pane_id: u64,
+    pub text: String,
 }
 
 #[derive(Clone, Debug)]

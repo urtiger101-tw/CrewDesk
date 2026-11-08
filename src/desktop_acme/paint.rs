@@ -94,6 +94,26 @@ impl Fonts {
     }
 }
 
+/// Characters that `Consolas`, `Segoe UI`, and `cosmic-text`'s Windows `script_fallback`
+/// table cannot resolve without an explicit CJK UI family (notably Bopomofo `ㄅㄆㄇㄈ` and
+/// Zhuyin spacing tone marks `ˇˊˋ˙`, plus CJK ideographs and fullwidth forms).
+fn needs_cjk_fallback(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x02C7
+                | 0x02CA
+                | 0x02CB
+                | 0x02D9
+                | 0x3000..=0x30FF
+                | 0x3100..=0x31BF
+                | 0x3400..=0x9FFF
+                | 0xF900..=0xFAFF
+                | 0xFF00..=0xFFEF
+        )
+    })
+}
+
 /// Size of a shaped string.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Metrics {
@@ -173,18 +193,43 @@ impl Painter {
             scale: self.scale.to_bits(),
         };
         if !self.shapes.contains_key(&key) {
+            let cjk = cfg!(windows) && needs_cjk_fallback(text);
+            let family = if cjk && spec.face != Face::Symbol {
+                "Microsoft JhengHei UI".to_owned()
+            } else {
+                self.families.family(spec.face).to_owned()
+            };
+            // On Windows, `Segoe UI Symbol` only ships a regular (400) upright face, and CJK
+            // system fonts have no Italic face; `cosmic-text` rejects fallback faces whose
+            // style/weight do not match `TextStyle`, which would drop glyphs to tofu.
+            let bold = spec.bold && !(cfg!(windows) && spec.face == Face::Symbol);
+            let italic =
+                (text.is_ascii() || !cfg!(windows)) && spec.face != Face::Symbol && spec.italic;
             let style = TextStyle {
                 font_size: spec.size,
                 line_height: (spec.size * 1.3).ceil(),
-                family: self.families.family(spec.face).to_owned(),
-                bold: spec.bold,
-                italic: spec.italic,
+                family,
+                bold,
+                italic,
             };
             let constraints = TextConstraints {
                 max_width: None,
                 wrap: TextWrap::None,
             };
-            let layout = self.fonts.shape(text, &style, constraints, self.scale);
+            let mut layout = self.fonts.shape(text, &style, constraints, self.scale);
+            if (style.bold || style.italic)
+                && text.chars().any(|c| !c.is_whitespace())
+                && layout.glyphs.is_empty()
+            {
+                let fallback_style = TextStyle {
+                    bold: false,
+                    italic: false,
+                    ..style
+                };
+                layout = self
+                    .fonts
+                    .shape(text, &fallback_style, constraints, self.scale);
+            }
             self.shapes.insert(key.clone(), layout);
         }
         &self.shapes[&key]
@@ -380,5 +425,49 @@ mod tests {
         let one = painter.measure("M", TextSpec::mono(14.0)).width;
         let ten = painter.measure("MMMMMMMMMM", TextSpec::mono(14.0)).width;
         assert!((ten - one * 10.0).abs() < 1.0, "{one} * 10 != {ten}");
+    }
+
+    #[test]
+    fn shapes_and_rasterizes_bopomofo_italic_cjk_and_bold_italic_symbols() {
+        let mut painter = Painter::new(Fonts::platform(false));
+        painter.begin_frame(1.0);
+        for (sample, spec) in [
+            ("ㄅㄆㄇㄈㄓㄨˋㄧㄣ", TextSpec::mono(14.0)),
+            (
+                "測試繁體中文",
+                TextSpec {
+                    face: Face::Mono,
+                    size: 14.0,
+                    bold: true,
+                    italic: true,
+                },
+            ),
+            (
+                "⏺",
+                TextSpec {
+                    face: Face::Symbol,
+                    size: 14.0,
+                    bold: true,
+                    italic: true,
+                },
+            ),
+        ] {
+            let mut scene = Scene::new();
+            let width = painter.text(
+                &mut scene,
+                sample,
+                spec,
+                (0.0, 0.0),
+                Color::rgba(1.0, 1.0, 1.0, 1.0),
+            );
+            assert!(width > 0.0, "expected positive width for {sample:?}");
+            let Some(DrawCommand::Text(primitive)) = scene.commands().first() else {
+                panic!("expected text command for {sample:?}");
+            };
+            assert!(
+                !primitive.glyphs.is_empty(),
+                "expected rasterized glyphs for {sample:?}"
+            );
+        }
     }
 }

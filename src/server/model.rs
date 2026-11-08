@@ -19,9 +19,25 @@ pub(crate) struct Launch {
 #[derive(Default)]
 pub struct PaneCallbacks {
     pub terminal_title: Option<String>,
+    /// Latest OSC 52 clipboard write from the app, waiting for the server to deliver it.
+    pub clipboard: Option<String>,
 }
 
+/// Largest OSC 52 payload accepted from an app (base64 bytes), about 768 KiB of text.
+/// Kept small because it is also forwarded to attached terminal clients.
+pub const OSC52_MAX_ENCODED: usize = 1 << 20;
+
 impl vt100::Callbacks for PaneCallbacks {
+    /// OSC 52 write, as Windows Terminal and xterm allow. Reads (`?`) are never answered.
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        if data.len() > OSC52_MAX_ENCODED {
+            return;
+        }
+        if let Some(bytes) = crate::copy::base64_decode(data) {
+            self.clipboard = Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         let title: String = String::from_utf8_lossy(title)
             .chars()

@@ -132,5 +132,7 @@ pub struct ChromeModel {
     pub font_size: f32,
     /// No panes are visible in the active tab.
     pub no_panes: bool,
+    /// Snap (magnetic) pane mode is on.
+    pub snap: bool,
     pub dialog: Dialog,
 }

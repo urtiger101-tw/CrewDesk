@@ -863,6 +863,17 @@ pub enum GridServerMessage {
     Reply(GridReply),
     HistoryPage(HistoryPage),
     ResyncRequired(GridError),
+    /// Sent only to clients that enabled the `clipboard` capability.
+    Clipboard(GridClipboard),
+}
+
+/// An app in a pane copied text with OSC 52. The daemon never writes the system
+/// clipboard itself: the frontend writes it only while its window has focus and the
+/// pane is on screen, as Windows Terminal does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridClipboard {
+    pub pane_id: u64,
+    pub text: String,
 }
 
 /// Diagnostics deliberately contain no terminal/session content.
@@ -969,6 +980,12 @@ fn encoded_size<T: Serialize>(value: &T, limit: usize) -> Result<usize, GridErro
     };
     serde_json::to_writer(&mut writer, value).map_err(|_| GridError::LimitExceeded)?;
     Ok(writer.count)
+}
+
+/// Whether `value` serializes within one frame of `frame_bytes`, measured exactly as
+/// [`write_frame`] measures it, so a message that passes never fails to be written.
+pub fn fits_frame<T: Serialize>(value: &T, frame_bytes: u32) -> bool {
+    encoded_size(value, frame_bytes.min(MAX_FRAME_BYTES) as usize).is_ok()
 }
 
 /// Length is checked before any allocation based on the untrusted header.
@@ -3231,5 +3248,53 @@ mod tests {
         model.buttons.clear();
         model.bindings = vec![model.bindings[0].clone(); 257];
         assert_eq!(model.validate(), Err(GridError::LimitExceeded));
+    }
+
+    #[test]
+    fn fits_frame_measures_json_escaping_exactly() {
+        let small = GridServerMessage::Clipboard(GridClipboard {
+            pane_id: 1,
+            text: "copied".into(),
+        });
+        assert!(fits_frame(&small, 1 << 20));
+        // 200 000 U+0001 are 200 000 bytes of text but 1 200 000 bytes as JSON.
+        let escaped = GridServerMessage::Clipboard(GridClipboard {
+            pane_id: 1,
+            text: "\u{1}".repeat(200_000),
+        });
+        assert!(!fits_frame(&escaped, 1 << 20));
+        let mut out = Vec::new();
+        assert!(write_frame(&mut out, &escaped, 1 << 20).is_err());
+    }
+
+    /// `fits_frame` agrees with `write_frame` byte for byte at the limit, including the
+    /// `ServerMsg::Grid` envelope the daemon wraps every grid message in.
+    #[test]
+    fn fits_frame_matches_write_frame_at_the_limit_for_the_wrapped_message() {
+        let clipboard = |count: usize| {
+            GridServerMessage::Clipboard(GridClipboard {
+                pane_id: 1,
+                text: "\u{1}".repeat(count),
+            })
+        };
+        let wrapped = |count| crate::proto::ServerMsg::Grid(Box::new(clipboard(count)));
+        for count in [10, 174_752, 174_753, 174_754] {
+            let size = serde_json::to_vec(&wrapped(count)).unwrap().len();
+            for limit in [size as u32 - 1, size as u32] {
+                let mut out = Vec::new();
+                let written = write_frame(&mut out, &wrapped(count), limit).is_ok();
+                assert_eq!(
+                    fits_frame(&wrapped(count), limit),
+                    written,
+                    "{count}@{limit}"
+                );
+                let cap = limit.min(MAX_FRAME_BYTES) as usize;
+                assert_eq!(written, cap >= size, "{count}@{limit}");
+            }
+        }
+        // The review's counterexample: the bare message fits 1 MiB, the wrapped one not.
+        assert!(fits_frame(&clipboard(174_754), MAX_FRAME_BYTES));
+        assert!(!fits_frame(&wrapped(174_754), MAX_FRAME_BYTES));
+        assert!(fits_frame(&wrapped(174_752), MAX_FRAME_BYTES));
     }
 }
