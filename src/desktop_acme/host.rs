@@ -15,8 +15,8 @@ use crate::desktop_model::GuiAction;
 use crate::desktop_protocol::{GridTarget, TerminalKey};
 use acme_core::Scene;
 use acme_platform::{
-    Application, Clipboard, FrameContext, PlatformEvent, PlatformKey, Waker, WindowConfig,
-    WindowId, WindowRequest,
+    Application, Clipboard, CursorIcon, FrameContext, PlatformEvent, PlatformKey,
+    RenderBackendPreference, Waker, WindowConfig, WindowId, WindowRequest,
 };
 use acme_theme::Theme;
 use std::path::PathBuf;
@@ -57,7 +57,8 @@ impl Remote {
 /// A pointer press waiting for its release.
 enum Press {
     Chrome(UiAction),
-    Pane(u64),
+    /// Pane id and the button name that was pressed.
+    Pane(u64, &'static str),
 }
 
 pub struct Host {
@@ -69,10 +70,13 @@ pub struct Host {
     window: Option<WindowId>,
     size: (f32, f32),
     pointer: Pointer,
+    cursor: CursorIcon,
     shift: bool,
     hits: Vec<Hit>,
     /// Grid rects of the panes painted last frame, for pointer -> cell mapping.
     bodies: Vec<(u64, [f32; 4])>,
+    /// Sidebar rect painted last frame; the wheel scrolls its recent list.
+    sidebar: Option<[f32; 4]>,
     press: Option<Press>,
     last_tab_click: Option<(u64, Instant)>,
     sidebar_open: bool,
@@ -97,9 +101,11 @@ impl Host {
             window: None,
             size: (0.0, 0.0),
             pointer: Pointer::default(),
+            cursor: CursorIcon::Default,
             shift: false,
             hits: Vec::new(),
             bodies: Vec::new(),
+            sidebar: None,
             press: None,
             last_tab_click: None,
             sidebar_open: true,
@@ -252,6 +258,7 @@ impl Host {
         if let Some(rect) = layout.sidebar {
             chrome::sidebar(&mut canvas, rect, &model);
         }
+        self.sidebar = layout.sidebar;
         let origin = (layout.panes[0], layout.panes[1]);
         let mut bodies = Vec::with_capacity(panes.len());
         let mut ime = None;
@@ -311,6 +318,7 @@ impl Host {
             }
             UiAction::Resume(id) => self.app.send(GuiAction::Resume { id, new_tab: true }),
             UiAction::RefreshSessions => self.app.send(GuiAction::RefreshSessions),
+            UiAction::FocusPane(pane_id) => self.focus_pane(pane_id),
             UiAction::PaneBody(_) | UiAction::Swallow => {}
         }
     }
@@ -370,42 +378,55 @@ impl Host {
     fn pointer_button(&mut self, pressed: bool, (x, y): (f32, f32), button: u16) -> bool {
         self.pointer.pos = Some((x, y));
         self.pointer.pressed = pressed && button == 0;
-        let name = match button {
-            0 => "left",
-            1 => "right",
-            _ => "middle",
+        // Back/forward (3, 4) and anything else are not terminal buttons.
+        let Some(name) = (match button {
+            0 => Some("left"),
+            1 => Some("right"),
+            2 => Some("middle"),
+            _ => None,
+        }) else {
+            return false;
         };
         if pressed {
-            let action = canvas::hit_at(&self.hits, (x, y)).map(|h| h.action.clone());
-            match action {
-                Some(UiAction::PaneBody(pane_id)) if !self.modal() => {
-                    self.pane_press(pane_id, (x, y), name);
-                    self.press = Some(Press::Pane(pane_id));
-                }
-                Some(action) => self.press = Some(Press::Chrome(action)),
-                None => self.press = None,
-            }
+            self.press_at((x, y), button, name);
             return true;
         }
         match self.press.take() {
-            Some(Press::Pane(pane_id)) => {
+            Some(Press::Pane(pane_id, pressed_name)) => {
                 if let Some((row, col)) = self.cell_at(pane_id, (x, y)) {
                     self.app
-                        .pointer(pane_id, row, col, name, "release", self.shift, 1);
+                        .pointer(pane_id, row, col, pressed_name, "release", self.shift, 1);
                 }
             }
-            Some(Press::Chrome(action)) => {
+            // Chrome controls are clicked with the left button only, like Slint's `clicked`.
+            Some(Press::Chrome(action)) if button == 0 => {
                 let still = canvas::hit_at(&self.hits, (x, y)).map(|h| &h.action) == Some(&action);
                 if still {
                     self.run_action(action);
                 }
             }
-            None => {}
+            Some(Press::Chrome(_)) | None => {}
         }
         true
     }
 
-    fn pane_press(&mut self, pane_id: u64, point: (f32, f32), button: &str) {
+    fn press_at(&mut self, point: (f32, f32), button: u16, name: &'static str) {
+        let action = canvas::hit_at(&self.hits, point).map(|h| h.action.clone());
+        self.press = match action {
+            Some(UiAction::PaneBody(pane_id)) if !self.modal() => {
+                self.pane_press(pane_id, point, name);
+                Some(Press::Pane(pane_id, name))
+            }
+            Some(UiAction::FocusPane(pane_id)) if !self.modal() => {
+                self.focus_pane(pane_id);
+                None
+            }
+            Some(action) if button == 0 => Some(Press::Chrome(action)),
+            _ => None,
+        };
+    }
+
+    fn focus_pane(&mut self, pane_id: u64) {
         let focused = self
             .app
             .state
@@ -416,6 +437,10 @@ impl Host {
             self.app.send(GuiAction::FocusPane { pane_id });
         }
         self.app.wake_caret();
+    }
+
+    fn pane_press(&mut self, pane_id: u64, point: (f32, f32), button: &str) {
+        self.focus_pane(pane_id);
         if let Some((row, col)) = self.cell_at(pane_id, point) {
             let clicks = self.app.clicks(pane_id, row, col, button, "press");
             self.app
@@ -426,7 +451,8 @@ impl Host {
     fn pointer_moved(&mut self, point: (f32, f32)) -> bool {
         let before = self.hovered();
         self.pointer.pos = Some(point);
-        if let Some(Press::Pane(pane_id)) = self.press
+        self.sync_cursor(point);
+        if let Some(Press::Pane(pane_id, _)) = self.press
             && let Some((row, col)) = self.cell_at(pane_id, point)
             && self.app.pointer_move(pane_id, row, col)
         {
@@ -435,28 +461,51 @@ impl Host {
         before != self.hovered()
     }
 
+    /// I-beam over a terminal grid (selection works there), arrow elsewhere.
+    fn sync_cursor(&mut self, point: (f32, f32)) {
+        let over_grid = !self.modal()
+            && self
+                .bodies
+                .iter()
+                .any(|(_, body)| canvas::contains(*body, point));
+        let icon = if over_grid {
+            CursorIcon::Text
+        } else {
+            CursorIcon::Default
+        };
+        if self.cursor != icon {
+            self.cursor = icon;
+            self.requests.push(WindowRequest::SetCursor(icon));
+        }
+    }
+
     fn hovered(&self) -> Option<usize> {
         let p = self.pointer.pos?;
         self.hits.iter().rposition(|h| canvas::contains(h.rect, p))
     }
 
-    fn scroll(&mut self, point: (f32, f32), delta_y: f32, lines: bool) -> bool {
-        let steps = if lines { delta_y } else { delta_y / 40.0 };
-        if steps == 0.0 {
+    /// `delta_y` is in logical pixels for both line and pixel wheels (a line is 32 px).
+    fn scroll(&mut self, point: (f32, f32), delta_y: f32) -> bool {
+        if delta_y == 0.0 || self.modal() {
             return false;
         }
-        match canvas::hit_at(&self.hits, point).map(|h| h.action.clone()) {
-            Some(UiAction::PaneBody(pane_id)) if !self.modal() => {
-                self.app.scroll(pane_id, if steps > 0.0 { 3 } else { -3 });
-                false
-            }
-            Some(UiAction::Resume(_) | UiAction::RefreshSessions) => {
-                let max = (self.app.state.recent.len().min(12) as f32 * RECENT_ROW).max(0.0);
-                self.recent_scroll = (self.recent_scroll - steps * RECENT_ROW).clamp(0.0, max);
-                true
-            }
-            _ => false,
+        if let Some(UiAction::PaneBody(pane_id)) =
+            canvas::hit_at(&self.hits, point).map(|h| h.action.clone())
+        {
+            self.app.scroll(pane_id, if delta_y > 0.0 { 3 } else { -3 });
+            return false;
         }
+        let over_sidebar = self.sidebar.is_some_and(|r| canvas::contains(r, point));
+        if !over_sidebar {
+            return false;
+        }
+        // Keep at least the last row in view.
+        let rows = self.app.state.recent.len().min(12).saturating_sub(1);
+        let max = rows as f32 * RECENT_ROW;
+        let next = (self.recent_scroll - delta_y).clamp(0.0, max);
+        let changed = next != self.recent_scroll;
+        self.recent_scroll = next;
+        changed
     }
 
     // ── Keyboard ────────────────────────────────────────────────────────────────────
@@ -509,7 +558,22 @@ impl Host {
         }
     }
 
-    fn dialog_key(&mut self, key: PlatformKey, text: Option<&str>, ctrl: bool) {
+    fn dialog_key(
+        &mut self,
+        key: PlatformKey,
+        text: Option<&str>,
+        character: Option<&str>,
+        ctrl: bool,
+    ) {
+        let paste = ctrl && character.is_some_and(|c| c.eq_ignore_ascii_case("v"));
+        if paste {
+            let clip = self.clipboard.as_ref().and_then(|c| c.get_text().ok());
+            if let (Dialog::Rename(field), Some(clip)) = (&mut self.dialog, clip) {
+                let line = clip.lines().next().unwrap_or_default().to_owned();
+                insert(field, &line);
+            }
+            return;
+        }
         if key == PlatformKey::Escape {
             self.run_action(UiAction::CloseDialog);
             return;
@@ -531,11 +595,14 @@ impl Host {
     // ── Clipboard and background work ───────────────────────────────────────────────
 
     fn serve_clipboard(&mut self) {
-        if let Some(text) = self.app.copy_request.take()
-            && let Some(clipboard) = &self.clipboard
-            && let Err(error) = clipboard.set_text(&text)
-        {
-            self.app.local_notice = Some(format!("clipboard: {error}"));
+        if let Some(text) = self.app.copy_request.take() {
+            let result = match &self.clipboard {
+                Some(clipboard) => clipboard.set_text(&text),
+                None => Err("unavailable".into()),
+            };
+            if let Err(error) = result {
+                self.app.local_notice = Some(format!("clipboard: {error}"));
+            }
         }
         match self.app.paste_request.take() {
             Some(PasteRequest::Text) => {
@@ -621,7 +688,15 @@ impl Application for Host {
         self.config.clone()
     }
 
+    /// The owner prefers the CPU renderer; `ACME_RENDER_BACKEND` still overrides it.
+    fn render_backend(&self) -> RenderBackendPreference {
+        RenderBackendPreference::Cpu
+    }
+
     fn on_waker(&mut self, waker: Waker) {
+        // A backend publish or second launch that raced ahead of the waker is pending;
+        // one wake makes the UI thread poll it as soon as the loop runs.
+        waker.wake();
         if let Ok(mut slot) = self.remote.waker.lock() {
             *slot = Some(waker);
         }
@@ -661,13 +736,7 @@ impl Application for Host {
                 self.shift = shift;
                 self.pointer_button(pressed, (x, y), button)
             }
-            PlatformEvent::Scroll {
-                delta_y,
-                x,
-                y,
-                lines,
-                ..
-            } => self.scroll((x, y), delta_y, lines),
+            PlatformEvent::Scroll { delta_y, x, y, .. } => self.scroll((x, y), delta_y),
             PlatformEvent::Key {
                 key,
                 pressed: true,
@@ -681,7 +750,7 @@ impl Application for Host {
             } => {
                 self.shift = shift;
                 if self.modal() {
-                    self.dialog_key(key, text.as_deref(), ctrl);
+                    self.dialog_key(key, text.as_deref(), character.as_deref(), ctrl);
                 } else {
                     let had = self.app.selection.is_some();
                     self.terminal_key(

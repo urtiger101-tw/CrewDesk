@@ -63,7 +63,8 @@ pub fn caret_rect(body: [f32; 4], view: &PaneView, cell: (f32, f32)) -> [f32; 4]
 }
 
 /// Draw one pane whose frame is `view.frame` offset by `origin` (pane-area top-left).
-/// Registers exactly one `UiAction::PaneBody(view.pane_id)` hit over the whole frame.
+/// Registers `UiAction::FocusPane` over the whole frame, then `UiAction::PaneBody` over the
+/// terminal grid only, so header and border clicks never reach the PTY as cells.
 /// `preedit` is IME composition for the focused pane: draw it at the caret, underlined.
 pub fn pane(
     canvas: &mut Canvas<'_>,
@@ -73,7 +74,11 @@ pub fn pane(
     preedit: Option<&str>,
 ) {
     let frame = window_rect(view.frame, origin);
-    canvas.hit(frame, UiAction::PaneBody(view.pane_id));
+    canvas.hit(frame, UiAction::FocusPane(view.pane_id));
+    canvas.hit(
+        body_rect(frame, view, cell),
+        UiAction::PaneBody(view.pane_id),
+    );
     draw_glow(canvas, frame, view);
     draw_frame(canvas, frame, view);
     draw_header(canvas, frame, view);
@@ -432,18 +437,20 @@ mod tests {
     }
 
     #[test]
-    fn pane_registers_one_body_hit_and_validates() {
+    fn pane_registers_focus_then_grid_hits_and_validates() {
         let view = focused_view();
         let (scene, hits) = painted(&view, ORIGIN, None);
-        assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(hits[0].action, UiAction::PaneBody(view.pane_id));
-        let expected = [
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        let frame = [
             view.frame[0] + ORIGIN.0,
             view.frame[1] + ORIGIN.1,
             view.frame[2],
             view.frame[3],
         ];
-        assert_eq!(hits[0].rect, expected);
+        assert_eq!(hits[0].action, UiAction::FocusPane(view.pane_id));
+        assert_eq!(hits[0].rect, frame);
+        assert_eq!(hits[1].action, UiAction::PaneBody(view.pane_id));
+        assert_eq!(hits[1].rect, body_rect(frame, &view, CELL));
         assert!(scene.validate().is_ok(), "{:?}", scene.validate());
     }
 

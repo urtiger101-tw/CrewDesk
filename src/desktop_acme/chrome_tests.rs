@@ -411,3 +411,34 @@ fn dialog_labels_follow_the_language() {
         DialogPart::Line("Rename tab".into(), Tone::Title)
     );
 }
+
+#[test]
+fn overflowing_tabs_shrink_and_keep_the_active_tab() {
+    let mut tabs: Vec<TabModel> = (0..40)
+        .map(|i| tab(i, &format!("a long tab title number {i}"), false))
+        .collect();
+    tabs[39].active = true;
+    let model = ChromeModel {
+        tabs,
+        ..Default::default()
+    };
+    let (_, hits) = run(false, |c| titlebar(c, [10.0, 10.0, 900.0, 46.0], &model));
+    assert!(
+        hits.iter().any(|h| h.action == UiAction::SwitchTab(39)),
+        "active tab hidden"
+    );
+    let few: Vec<TabModel> = (0..3).map(|i| tab(i, &"x".repeat(80), i == 0)).collect();
+    let model = ChromeModel {
+        tabs: few,
+        ..Default::default()
+    };
+    let (_, hits) = run(false, |c| titlebar(c, [10.0, 10.0, 900.0, 46.0], &model));
+    let switches = hits
+        .iter()
+        .filter(|h| matches!(h.action, UiAction::SwitchTab(_)))
+        .count();
+    assert_eq!(
+        switches, 3,
+        "three long tabs shrink instead of being dropped"
+    );
+}

@@ -27,6 +27,7 @@ const TAB_GAP: f32 = 6.0;
 const TAB_TEXT_X: f32 = 22.0;
 const TAB_PAD: f32 = 30.0;
 const TAB_MAX_W: f32 = 240.0;
+const TAB_MIN_W: f32 = 72.0;
 const TAB_DOT: f32 = 6.0;
 const CHIP_H: f32 = 20.0;
 const CHIP_GAP: f32 = 10.0;
@@ -213,24 +214,61 @@ pub fn titlebar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) {
     paint::pop_clip(canvas.scene);
 }
 
-/// Capsule tabs from the left edge; a tab that does not fit ends the strip.
+/// Capsule tabs from the left edge. Tabs shrink (titles elide) to share the strip; when
+/// even the minimum width overflows, trailing tabs are dropped but the active tab stays.
 fn tab_strip(canvas: &mut Canvas<'_>, area: [f32; 4], tabs: &[TabModel]) {
     let y = area[1] + (area[3] - TAB_H) / 2.0;
-    let right = area[0] + area[2];
+    let widths = tab_widths(canvas, area[2], tabs);
     let mut x = area[0];
-    for tab in tabs {
-        let natural = canvas
-            .painter
-            .measure(&tab.title, TextSpec::ui(UI_SIZE))
-            .width
-            + TAB_PAD;
-        let w = natural.min(TAB_MAX_W);
-        if x + w > right {
-            break;
+    for (tab, w) in tabs.iter().zip(widths) {
+        if let Some(w) = w {
+            draw_tab(canvas, [x, y, w, TAB_H], tab);
+            x += w + TAB_GAP;
         }
-        draw_tab(canvas, [x, y, w, TAB_H], tab);
-        x += w + TAB_GAP;
     }
+}
+
+/// Width per tab, `None` for a tab that is hidden because nothing smaller fits.
+fn tab_widths(canvas: &mut Canvas<'_>, available: f32, tabs: &[TabModel]) -> Vec<Option<f32>> {
+    let natural: Vec<f32> = tabs
+        .iter()
+        .map(|t| {
+            let w = canvas
+                .painter
+                .measure(&t.title, TextSpec::ui(UI_SIZE))
+                .width;
+            (w + TAB_PAD).min(TAB_MAX_W)
+        })
+        .collect();
+    let gaps = TAB_GAP * tabs.len().saturating_sub(1) as f32;
+    if natural.iter().sum::<f32>() + gaps <= available {
+        return natural.into_iter().map(Some).collect();
+    }
+    let fit = (available + TAB_GAP) / (TAB_MIN_W + TAB_GAP);
+    let shown = (fit.floor() as usize).min(tabs.len());
+    if shown == tabs.len() {
+        let share = (available - gaps) / tabs.len() as f32;
+        return natural.into_iter().map(|w| Some(w.min(share))).collect();
+    }
+    if shown == 0 {
+        return tabs
+            .iter()
+            .map(|t| t.active.then_some(available.max(0.0)))
+            .collect();
+    }
+    let active = tabs.iter().position(|t| t.active).unwrap_or(0);
+    // The first tabs that fit, with the last slot given to the active tab if it is beyond.
+    let keep = |i: usize| {
+        if active < shown {
+            i < shown
+        } else {
+            i + 1 < shown || i == active
+        }
+    };
+    let share = (available - TAB_GAP * (shown - 1) as f32) / shown as f32;
+    (0..tabs.len())
+        .map(|i| keep(i).then_some(natural[i].min(share)))
+        .collect()
 }
 
 fn draw_tab(canvas: &mut Canvas<'_>, r: [f32; 4], tab: &TabModel) {

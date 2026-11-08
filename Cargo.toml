@@ -50,10 +50,10 @@ crewdesk-sessions = { path = "crates/crewdesk-sessions" }
 
 # Desktop shell: AcmeUI-Native (wgpu with a CPU fallback; system fonts only).
 # Sibling checkout during development; pin a git rev before CI.
-acme-core = { path = "../AcmeUI-016-host/crates/acme-core", optional = true }
-acme-text = { path = "../AcmeUI-016-host/crates/acme-text", optional = true }
-acme-theme = { path = "../AcmeUI-016-host/crates/acme-theme", optional = true }
-acme-platform = { path = "../AcmeUI-016-host/crates/acme-platform", optional = true }
+acme-core = { path = "../AcmeUI-crewdesk-pin/crates/acme-core", optional = true }
+acme-text = { path = "../AcmeUI-crewdesk-pin/crates/acme-text", optional = true }
+acme-theme = { path = "../AcmeUI-crewdesk-pin/crates/acme-theme", optional = true }
+acme-platform = { path = "../AcmeUI-crewdesk-pin/crates/acme-platform", optional = true }
 
 
 [target.'cfg(unix)'.dependencies]

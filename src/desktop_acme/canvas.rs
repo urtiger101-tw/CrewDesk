@@ -28,7 +28,9 @@ pub enum UiAction {
     },
     Resume(String),
     RefreshSessions,
-    /// The terminal body of a pane: pointer events map to cells.
+    /// Pane frame outside the grid (header, border): focus only.
+    FocusPane(u64),
+    /// The terminal grid of a pane: pointer events map to cells.
     PaneBody(u64),
     /// A dialog card swallows clicks so they do not reach the backdrop.
     Swallow,
