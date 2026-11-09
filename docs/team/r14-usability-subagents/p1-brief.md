@@ -1,0 +1,6 @@
+# P1 agy assignment
+Read D:/CrewDesk/agents/implementer/AGENTS.md, D:/CrewDesk/docs/team/r14-usability-subagents/brief.md, docs/principles.md and docs/team/roadmap/ui-plan.md.
+Work exclusively in D:/CrewDesk/target/r14-p1. You are Implementer. Implement now.
+Own src/desktop_acme/sidebar.rs and sidebar_tests.rs only. Improve compact-height sidebar allocation and reduce pinned footer space (Settings/Add machine side-by-side where readable), retain existing scroll actions and hit clipping. Add clear bilingual Recent empty-state guidance. Use current model/actions, no new host/model fields. Verify 720x440-related sidebar bounds, accessible footer actions, populated list scrolling, both languages, normal-height regression using existing test infrastructure. Do not claim four readable agent rows if existing three-section layout cannot provide them; report limitation.
+Run cargo +1.96.1 fmt --all --check and focused pure sidebar tests (clear inherited CREW* vars for tests; do not change OS USERPROFILE). Do not run full tests or touch live daemon. No git add/commit/switch/stash/push. No edits outside scope; request ownership changes in report. You are not alone in the repository.
+Write D:/CrewDesk/docs/team/r14-usability-subagents/p1-report.md with progress and final evidence. Begin implementation immediately.
