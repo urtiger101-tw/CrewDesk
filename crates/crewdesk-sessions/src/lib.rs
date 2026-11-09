@@ -75,6 +75,7 @@ fn make_key(agent: Agent, store: &[u8], id: &str) -> SessionKey {
 }
 
 /// No Debug implementation: paths, IDs and display titles are sensitive.
+#[derive(Clone)]
 pub struct Entry {
     pub key: SessionKey,
     pub agent: Agent,

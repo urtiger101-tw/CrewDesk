@@ -37,7 +37,16 @@ const MAX_CACHED_FILES: usize = MAX_ROOTS * MAX_FILES;
 thread_local! {
     /// Test seam: counts parser invocations on the calling thread.
     static PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test seam: counts directory tree enumerations on the calling thread.
+    static ENUM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(test)]
+fn note_enumeration() {
+    ENUM_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+#[cfg(not(test))]
+fn note_enumeration() {}
 
 /// Fixed categories only: never format parser errors, paths, IDs or raw titles.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -294,10 +303,99 @@ impl Cancel for NeverCancel {
 struct SourceScan {
     cursor: Option<DiscoveryCursor>,
     pending: VecDeque<PathBuf>,
+    discovered_files: Vec<PathBuf>,
+    discovered_dirs: Vec<(PathBuf, SystemTime)>,
+    /// A cached listing still being validated, a bounded chunk per walk step.
+    checking: Option<ListingCheck>,
+    /// The validated listing this walk reused; restored to the cache on completion.
+    reused: Option<CachedListing>,
+    /// This walk's listing cannot be cached: too many files, or untracked directories.
+    uncacheable: bool,
     done: bool,
     partial: bool,
     reason: Option<SafeReason>,
 }
+impl SourceScan {
+    fn idle() -> Self {
+        Self {
+            cursor: None,
+            pending: VecDeque::new(),
+            discovered_files: Vec::new(),
+            discovered_dirs: Vec::new(),
+            checking: None,
+            reused: None,
+            uncacheable: false,
+            done: false,
+            partial: false,
+            reason: None,
+        }
+    }
+    fn walk(root: &Path) -> Self {
+        note_enumeration();
+        Self {
+            cursor: Some(DiscoveryCursor::new(
+                std::slice::from_ref(&root.to_path_buf()),
+                5,
+                MAX_FILES,
+            )),
+            ..Self::idle()
+        }
+    }
+}
+
+/// A complete walk's directory mtimes and candidate files. Only a walk that
+/// finished without any partial result is cached.
+struct CachedListing {
+    dirs: Vec<(PathBuf, SystemTime)>,
+    files: Vec<PathBuf>,
+}
+
+struct ListingCheck {
+    listing: CachedListing,
+    next: usize,
+}
+
+enum ListingState {
+    Unchanged,
+    Changed,
+    Pending,
+}
+
+/// Directories validated between deadline checks.
+const CHECK_CHUNK: usize = 32;
+/// Bound on the candidate paths one cached listing holds.
+const MAX_LISTING_FILES: usize = MAX_CACHED_FILES;
+
+fn dir_unchanged(dir: &Path, cached: SystemTime) -> bool {
+    discovery::approved_local(dir)
+        && std::fs::metadata(dir)
+            .ok()
+            .filter(std::fs::Metadata::is_dir)
+            .and_then(|meta| meta.modified().ok())
+            == Some(cached)
+}
+
+/// Validates the next chunk of cached directories, stopping at the tick deadline.
+fn check_listing(check: &mut ListingCheck, deadline: u64, clock: &dyn Clock) -> ListingState {
+    for _ in 0..CHECK_CHUNK {
+        let Some((dir, cached)) = check.listing.dirs.get(check.next) else {
+            break;
+        };
+        if !dir_unchanged(dir, *cached) {
+            return ListingState::Changed;
+        }
+        check.next += 1;
+        if clock.now_ms() >= deadline {
+            break;
+        }
+    }
+    if check.next >= check.listing.dirs.len() {
+        ListingState::Unchanged
+    } else {
+        ListingState::Pending
+    }
+}
+
 pub struct SessionService {
     config: SessionConfig,
     resolver: Box<dyn NativeResolver>,
@@ -307,6 +405,7 @@ pub struct SessionService {
     availability: HashMap<SessionKey, Option<SafeReason>>,
     owners: HashMap<SessionKey, Owner>,
     files: HashMap<(usize, PathBuf), CachedFile>,
+    listings: HashMap<usize, CachedListing>,
     generation: u64,
     next_source: usize,
     last_tick: Option<u64>,
@@ -331,6 +430,7 @@ impl SessionService {
             availability: HashMap::new(),
             owners: HashMap::new(),
             files: HashMap::new(),
+            listings: HashMap::new(),
             generation: 0,
             next_source: 0,
             last_tick: None,
@@ -441,11 +541,11 @@ impl SessionService {
                 self.partial = false;
                 self.diagnostics.clear();
                 self.scans.clear();
-                for root in &self.config.roots {
+                for (i, root) in self.config.roots.iter().enumerate() {
+                    // A walk that starts from a cached listing owns it until completion.
+                    let cached = self.listings.remove(&i).filter(|l| !l.dirs.is_empty());
                     if !discovery::approved_local(&root.path) {
                         self.scans.push(SourceScan {
-                            cursor: None,
-                            pending: VecDeque::new(),
                             done: true,
                             partial: true,
                             reason: Some(if root.path.exists() {
@@ -453,27 +553,20 @@ impl SessionService {
                             } else {
                                 SafeReason::Unavailable
                             }),
+                            ..SourceScan::idle()
                         });
                     } else if root.path.is_file() {
                         self.scans.push(SourceScan {
-                            cursor: None,
                             pending: VecDeque::from([root.path.clone()]),
-                            done: false,
-                            partial: false,
-                            reason: None,
+                            ..SourceScan::idle()
+                        });
+                    } else if let Some(listing) = cached {
+                        self.scans.push(SourceScan {
+                            checking: Some(ListingCheck { listing, next: 0 }),
+                            ..SourceScan::idle()
                         });
                     } else {
-                        self.scans.push(SourceScan {
-                            cursor: Some(DiscoveryCursor::new(
-                                std::slice::from_ref(&root.path),
-                                5,
-                                MAX_FILES,
-                            )),
-                            pending: VecDeque::new(),
-                            done: false,
-                            partial: false,
-                            reason: None,
-                        });
+                        self.scans.push(SourceScan::walk(&root.path));
                     }
                 }
                 let unavailable: Vec<_> = self.scans.iter().filter_map(|s| s.reason).collect();
@@ -482,26 +575,18 @@ impl SessionService {
                 }
                 self.scanning = true;
             }
-            let mut budget = Budget {
-                bytes_left: MAX_BYTES,
-                records_left: MAX_RECORDS,
-                line_limit: LINE_LIMIT,
-                deadline_ms: now.saturating_add(TICK_MS),
-                clock,
-                cancel,
-            };
+            let tick_deadline = now.saturating_add(TICK_MS);
             let mut parses = 0;
             for _ in 0..MAX_STEPS {
                 if parses >= MAX_FILES || self.scans.is_empty() || self.scans.iter().all(|s| s.done)
                 {
                     break;
                 }
-                if let Err(reason) = budget.check() {
-                    // Continuation after a normal tick boundary is not a
-                    // permanently incomplete generation; no candidate was lost.
-                    if reason != Diagnostic::Budget {
-                        self.record(reason.into());
-                    }
+                if clock.now_ms() >= tick_deadline {
+                    break;
+                }
+                if cancel.cancelled() {
+                    self.record(Diagnostic::Cancelled.into());
                     break;
                 }
                 let index = self.next_source % self.scans.len();
@@ -509,24 +594,39 @@ impl SessionService {
                 if self.scans[index].done {
                     continue;
                 }
+                if let Some(check) = self.scans[index].checking.as_mut() {
+                    match check_listing(check, tick_deadline, clock) {
+                        ListingState::Pending => continue,
+                        ListingState::Unchanged => {
+                            let scan = &mut self.scans[index];
+                            if let Some(check) = scan.checking.take() {
+                                scan.pending = check.listing.files.iter().cloned().collect();
+                                scan.reused = Some(check.listing);
+                            }
+                        }
+                        ListingState::Changed => {
+                            let root = self.config.roots[index].path.clone();
+                            self.scans[index] = SourceScan::walk(&root);
+                        }
+                    }
+                }
                 if self.scans[index].pending.is_empty()
                     && let Some(cursor) = self.scans[index].cursor.as_mut()
                 {
-                    let allotment = budget.records_left.min(64);
                     let mut quantum = Budget {
-                        bytes_left: budget.bytes_left,
-                        records_left: allotment,
+                        bytes_left: MAX_BYTES,
+                        records_left: 64,
                         line_limit: LINE_LIMIT,
-                        deadline_ms: budget.deadline_ms,
+                        deadline_ms: tick_deadline,
                         clock,
                         cancel,
                     };
                     let page = cursor.next_page(&mut quantum, 1);
-                    budget.records_left -= allotment - quantum.records_left;
                     for reason in page.diagnostics {
                         // Quantum exhaustion is normal continuation, not a source failure.
                         if reason != Diagnostic::Budget || !page.has_more {
                             self.scans[index].partial = true;
+                            self.scans[index].uncacheable = true;
                             self.scans[index].reason = Some(reason.into());
                             self.record(reason.into());
                         }
@@ -534,21 +634,53 @@ impl SessionService {
                     if page.completeness == Completeness::Partial && !page.has_more {
                         self.partial = true;
                         self.scans[index].partial = true;
+                        self.scans[index].uncacheable = true;
                     }
-                    self.scans[index]
-                        .pending
-                        .extend(page.candidates.into_iter().map(|c| c.path().to_owned()));
-                    if !page.has_more {
-                        self.scans[index].cursor = None;
+                    let candidate_paths: Vec<PathBuf> = page
+                        .candidates
+                        .into_iter()
+                        .map(|c| c.path().to_owned())
+                        .collect();
+                    let scan = &mut self.scans[index];
+                    if !scan.uncacheable {
+                        if scan.discovered_files.len() + candidate_paths.len() > MAX_LISTING_FILES {
+                            scan.uncacheable = true;
+                            scan.discovered_files = Vec::new();
+                        } else {
+                            scan.discovered_files
+                                .extend(candidate_paths.iter().cloned());
+                        }
+                    }
+                    scan.pending.extend(candidate_paths);
+                    if !page.has_more
+                        && let Some(cursor) = scan.cursor.take()
+                    {
+                        match cursor.into_visited_dirs() {
+                            Some(dirs) => scan.discovered_dirs = dirs,
+                            None => scan.uncacheable = true,
+                        }
                     }
                 }
-                if let Some(path) = self.scans[index].pending.pop_front()
-                    && self.visit(index, path, &mut budget, clock)
-                {
-                    parses += 1;
+                if let Some(path) = self.scans[index].pending.pop_front() {
+                    let mut file_budget = Budget {
+                        bytes_left: MAX_BYTES,
+                        records_left: MAX_RECORDS,
+                        line_limit: LINE_LIMIT,
+                        deadline_ms: tick_deadline,
+                        clock,
+                        cancel,
+                    };
+                    let key = (index, path.clone());
+                    if self.visit(index, path.clone(), &mut file_budget, clock) {
+                        parses += 1;
+                        if clock.now_ms() >= tick_deadline && !self.files.contains_key(&key) {
+                            self.scans[index].pending.push_front(path);
+                        }
+                    }
                 }
-                self.scans[index].done =
-                    self.scans[index].cursor.is_none() && self.scans[index].pending.is_empty();
+                let scan = &mut self.scans[index];
+                scan.done =
+                    scan.cursor.is_none() && scan.pending.is_empty() && scan.checking.is_none();
             }
             if self.scans.iter().all(|s| s.done) {
                 // Only a complete walk may remove unseen entries. A partial walk
@@ -564,6 +696,26 @@ impl SessionService {
                 // Cache only paths that the last complete generation still reached.
                 self.files
                     .retain(|_, cached| cached.visited == self.generation);
+                // Cache a listing only from a traversal that saw the whole tree: a walk
+                // stopped by the depth limit, an unreadable directory or a discovery
+                // diagnostic must re-walk. A malformed session file makes the source
+                // partial but says nothing about the tree, so it does not block caching.
+                for (index, scan) in self.scans.iter_mut().enumerate() {
+                    let listing = match scan.reused.take() {
+                        Some(listing) => Some(listing),
+                        None if !scan.uncacheable && !scan.discovered_dirs.is_empty() => {
+                            Some(CachedListing {
+                                dirs: std::mem::take(&mut scan.discovered_dirs),
+                                files: std::mem::take(&mut scan.discovered_files),
+                            })
+                        }
+                        None => None,
+                    };
+                    match listing {
+                        Some(listing) => self.listings.insert(index, listing),
+                        None => self.listings.remove(&index),
+                    };
+                }
                 self.scanning = false;
                 self.last_completed = Some(now);
             }
@@ -660,8 +812,6 @@ impl SessionService {
         for reason in &parsed.errors {
             self.report(index, *reason);
         }
-        let keys: Vec<SessionKey> = parsed.entries.iter().map(|e| e.key).collect();
-        self.apply_entries(index, &key.1, parsed.entries);
         if let Some((len, modified)) = identity
             && parsed.reusable
             && cacheable(&parsed.errors, len, full_tick)
@@ -670,50 +820,56 @@ impl SessionService {
             let cached = CachedFile {
                 len,
                 modified,
-                keys,
-                diagnostics: parsed.errors,
+                entries: parsed.entries.clone(),
+                diagnostics: parsed.errors.clone(),
                 visited: self.generation,
             };
-            self.files.insert(key, cached);
+            self.files.insert(key.clone(), cached);
         }
+        self.apply_entries(index, &key.1, parsed.entries);
         true
     }
 
     /// Re-applies an unchanged source's cached result through the same bookkeeping
     /// as a fresh parse. Returns false when the caller must parse the source.
     fn reuse(&mut self, key: &(usize, PathBuf), identity: (u64, SystemTime)) -> bool {
-        let Some(cached) = self.files.get(key) else {
-            return false;
+        let (entries, diagnostics) = {
+            let Some(cached) = self.files.get(key) else {
+                return false;
+            };
+            if (cached.len, cached.modified) != identity {
+                return false;
+            }
+            (cached.entries.clone(), cached.diagnostics.clone())
         };
-        if (cached.len, cached.modified) != identity || !self.owns_all(key, &cached.keys) {
-            return false;
-        }
-        let keys = cached.keys.clone();
-        let diagnostics = cached.diagnostics.clone();
         for reason in diagnostics {
             self.report(key.0, reason);
         }
-        for id in &keys {
-            if let Some(entry) = self.entries.iter().find(|e| e.key == *id) {
-                self.availability.insert(*id, availability_for(entry));
+        if entries.is_empty() {
+            if let Some(cached) = self.files.get_mut(key) {
+                cached.visited = self.generation;
             }
-            self.seen.insert(*id, self.generation);
+            return true;
         }
-        self.settle();
+        let all_present_and_owned = entries.iter().all(|e| {
+            self.owners
+                .get(&e.key)
+                .is_some_and(|owner| owner.source == key.0 && owner.path == key.1)
+                && self.entries.iter().any(|existing| existing.key == e.key)
+        });
+        if all_present_and_owned {
+            for entry in &entries {
+                self.availability.insert(entry.key, availability_for(entry));
+                self.seen.insert(entry.key, self.generation);
+            }
+            self.settle();
+        } else {
+            self.apply_entries(key.0, &key.1, entries);
+        }
         if let Some(cached) = self.files.get_mut(key) {
             cached.visited = self.generation;
         }
         true
-    }
-
-    /// A cached source is reusable only while each row it produced is still owned by it.
-    fn owns_all(&self, key: &(usize, PathBuf), keys: &[SessionKey]) -> bool {
-        keys.iter().all(|id| {
-            self.owners
-                .get(id)
-                .is_some_and(|owner| owner.source == key.0 && owner.path == key.1)
-                && self.entries.iter().any(|e| e.key == *id)
-        })
     }
 
     /// Applies a freshly parsed source: a same-key row is replaced, then rows are re-sorted.
@@ -972,7 +1128,7 @@ fn filename_id(agent: Agent, path: &Path) -> Option<String> {
 struct CachedFile {
     len: u64,
     modified: SystemTime,
-    keys: Vec<SessionKey>,
+    entries: Vec<Entry>,
     diagnostics: Vec<Diagnostic>,
     /// Generation that last reached this path; complete generations prune older ones.
     visited: u64,
@@ -2200,13 +2356,31 @@ mod tests {
     fn parses() -> usize {
         PARSE_CALLS.with(Cell::get)
     }
+    fn enums() -> usize {
+        ENUM_CALLS.with(Cell::get)
+    }
     fn synthetic_id(i: u32) -> String {
         format!("00000000-0000-4000-8000-{i:012}")
     }
     fn set_mtime(path: &Path, secs: u64) {
-        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
-        file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
-            .unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        }
     }
 
     #[test]
@@ -2412,6 +2586,415 @@ mod tests {
         assert_eq!(
             counts[1], counts[2],
             "the last generations must reuse everything"
+        );
+    }
+
+    #[test]
+    fn unchanged_tree_causes_zero_parses() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        for i in 0..10 {
+            jsonl(
+                Agent::Claude,
+                &store,
+                &cwd,
+                &synthetic_id(i),
+                "Synthetic topic",
+            );
+        }
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store)], &f);
+        let p_start = parses();
+        let e_start = enums();
+        let first = finish(&mut service, &clock);
+        assert_eq!(first.rows.len(), 10);
+        let first_parses = parses() - p_start;
+        let first_enums = enums() - e_start;
+        assert_eq!(first_parses, 10);
+        assert_eq!(first_enums, 1);
+
+        clock.0.set(POLL_MS);
+        let p_idle = parses();
+        let e_idle = enums();
+        let second = service.refresh(
+            RefreshRequest {
+                force: true,
+                privacy: false,
+            },
+            &clock,
+            &clock,
+        );
+        assert!(!second.scanning);
+        assert_eq!(parses() - p_idle, 0, "an unchanged tree causes zero parses");
+        assert_eq!(
+            enums() - e_idle,
+            0,
+            "an unchanged tree causes zero enumerations"
+        );
+        assert_eq!(second.rows, first.rows);
+    }
+
+    #[test]
+    fn changed_file_is_reparsed() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        let id = "00000000-0000-4000-8000-000000000001";
+        let source = jsonl(Agent::Claude, &store, &cwd, id, "Original topic");
+        set_mtime(&source, 1_000);
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store.clone())], &f);
+        let first = finish(&mut service, &clock);
+        assert_eq!(first.rows[0].title, "Original topic");
+
+        let p_before = parses();
+        jsonl(Agent::Claude, &store, &cwd, id, "Updated topic");
+        set_mtime(&source, 2_000);
+        clock.0.set(POLL_MS);
+        let second = finish(&mut service, &clock);
+        assert_eq!(parses() - p_before, 1, "a changed file must be reparsed");
+        assert_eq!(second.rows[0].title, "Updated topic");
+    }
+
+    #[test]
+    fn new_file_is_discovered() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        for i in 0..3 {
+            jsonl(
+                Agent::Claude,
+                &store,
+                &cwd,
+                &synthetic_id(i),
+                "Initial topic",
+            );
+        }
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store.clone())], &f);
+        let first = finish(&mut service, &clock);
+        assert_eq!(first.rows.len(), 3);
+
+        // Add a new file to the directory (this updates store mtime on disk)
+        let p_before = parses();
+        let e_before = enums();
+        let new_id = "00000000-0000-4000-8000-000000000099";
+        jsonl(
+            Agent::Claude,
+            &store,
+            &cwd,
+            new_id,
+            "Newly discovered topic",
+        );
+        set_mtime(&store, 5_000);
+
+        clock.0.set(POLL_MS);
+        let second = finish(&mut service, &clock);
+        assert_eq!(
+            enums() - e_before,
+            1,
+            "new file addition triggers re-enumeration"
+        );
+        assert_eq!(
+            parses() - p_before,
+            1,
+            "only the new file is parsed, existing files are reused"
+        );
+        assert_eq!(second.rows.len(), 4);
+        assert!(
+            second
+                .rows
+                .iter()
+                .any(|r| r.title == "Newly discovered topic")
+        );
+    }
+
+    #[test]
+    fn deleted_file_is_removed() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        let mut files = Vec::new();
+        for i in 0..3 {
+            files.push(jsonl(
+                Agent::Claude,
+                &store,
+                &cwd,
+                &synthetic_id(i),
+                "Topic",
+            ));
+        }
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store.clone())], &f);
+        let first = finish(&mut service, &clock);
+        assert_eq!(first.rows.len(), 3);
+
+        // Remove one file
+        let p_before = parses();
+        let e_before = enums();
+        fs::remove_file(&files[0]).unwrap();
+        set_mtime(&store, 6_000);
+
+        clock.0.set(POLL_MS);
+        let second = finish(&mut service, &clock);
+        assert_eq!(
+            enums() - e_before,
+            1,
+            "file deletion triggers re-enumeration"
+        );
+        assert_eq!(
+            parses() - p_before,
+            0,
+            "remaining files are reused, zero parses"
+        );
+        assert_eq!(second.rows.len(), 2);
+        assert_eq!(second.removed_ids.len(), 1);
+    }
+
+    #[test]
+    fn changed_directory_mtime_triggers_re_enumeration() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        for i in 0..3 {
+            jsonl(Agent::Claude, &store, &cwd, &synthetic_id(i), "Topic");
+        }
+        set_mtime(&store, 1_000);
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store.clone())], &f);
+        let first = finish(&mut service, &clock);
+        assert_eq!(first.rows.len(), 3);
+
+        // Touch the directory mtime without touching any files
+        let p_before = parses();
+        let e_before = enums();
+        set_mtime(&store, 2_000);
+
+        clock.0.set(POLL_MS);
+        let second = finish(&mut service, &clock);
+        assert_eq!(
+            enums() - e_before,
+            1,
+            "changed directory mtime triggers re-enumeration"
+        );
+        assert_eq!(
+            parses() - p_before,
+            0,
+            "unchanged files are reused, zero parses"
+        );
+        assert_eq!(second.rows.len(), 3);
+        assert_eq!(second.rows, first.rows);
+    }
+
+    /// Review finding 1: a walk cut short by the depth limit must not become a
+    /// cached "complete" listing, or the next walk would drop unseen sessions.
+    #[test]
+    fn partial_walk_is_never_cached_as_complete() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        jsonl(Agent::Claude, &store, &cwd, &synthetic_id(0), "Topic");
+        fs::create_dir_all(store.join("a/b/c/d/e/f/g")).unwrap();
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store.clone())], &f);
+        let first = finish(&mut service, &clock);
+        assert!(first.partial, "the depth limit makes the walk partial");
+        assert!(service.listings.is_empty(), "a partial walk is not cached");
+
+        let e_before = enums();
+        clock.0.set(POLL_MS);
+        let second = finish(&mut service, &clock);
+        assert_eq!(enums() - e_before, 1, "the next walk enumerates again");
+        assert!(second.partial, "an incomplete source stays partial");
+    }
+
+    /// Review 2 finding 4: one malformed session file must not disable the
+    /// listing cache for the whole source.
+    #[test]
+    fn malformed_file_does_not_disable_the_listing_cache() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        for i in 0..3 {
+            jsonl(Agent::Claude, &store, &cwd, &synthetic_id(i), "Topic");
+        }
+        fs::write(store.join("broken.jsonl"), b"{not json\n").unwrap();
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store.clone())], &f);
+        finish(&mut service, &clock);
+        assert_eq!(
+            service.listings.len(),
+            1,
+            "the complete traversal is cached"
+        );
+
+        let e_before = enums();
+        clock.0.set(POLL_MS);
+        let second = finish(&mut service, &clock);
+        assert_eq!(enums() - e_before, 0, "an idle walk reuses the listing");
+        assert_eq!(second.rows.len(), 3);
+    }
+
+    /// Review finding 2: validating a large cached listing yields at the tick
+    /// deadline instead of checking every directory in one call.
+    #[test]
+    fn listing_validation_yields_at_the_tick_deadline() {
+        struct Step(Cell<u64>);
+        impl Clock for Step {
+            fn now_ms(&self) -> u64 {
+                let now = self.0.get();
+                self.0.set(now + 10);
+                now
+            }
+        }
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        jsonl(Agent::Claude, &store, &cwd, &synthetic_id(0), "Topic");
+        for i in 0..200 {
+            fs::create_dir_all(store.join(format!("dir-{i:03}"))).unwrap();
+        }
+        let fixed = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store.clone())], &f);
+        finish(&mut service, &fixed);
+        let dirs = service.listings.get(&0).map_or(0, |l| l.dirs.len());
+        assert!(dirs > 200, "the complete walk cached every directory");
+
+        let e_before = enums();
+        let step = Step(Cell::new(POLL_MS));
+        let request = RefreshRequest {
+            force: true,
+            privacy: false,
+        };
+        let first = service.refresh(request, &step, &NeverCancel);
+        assert!(
+            first.scanning,
+            "validation stops at the deadline and resumes"
+        );
+        let mut last = first;
+        for _ in 0..64 {
+            if !last.scanning {
+                break;
+            }
+            last = service.refresh(request, &step, &NeverCancel);
+        }
+        assert!(!last.scanning);
+        assert_eq!(enums() - e_before, 0, "the validated listing is reused");
+        assert_eq!(last.rows.len(), 1);
+    }
+
+    /// Review finding 3: a tree with more candidates than the listing bound is
+    /// walked normally but never cached.
+    #[test]
+    fn listing_over_the_bound_is_not_cached() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        for i in 0..=MAX_LISTING_FILES {
+            fs::write(store.join(format!("entry-{i:05}.txt")), b"").unwrap();
+        }
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store.clone())], &f);
+        let request = RefreshRequest {
+            force: true,
+            privacy: false,
+        };
+        let mut done = false;
+        for _ in 0..512 {
+            if !service.refresh(request, &clock, &clock).scanning {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "the walk completes");
+        assert!(
+            service.listings.is_empty(),
+            "an oversized listing is not cached"
+        );
+    }
+
+    #[test]
+    #[ignore = "measurement on real stores per agy-r10-index-cache brief"]
+    fn real_store_baseline_measurement() {
+        let Ok(config) = SessionConfig::from_environment() else {
+            eprintln!("SessionConfig::from_environment() failed");
+            return;
+        };
+        for r in &config.roots {
+            eprintln!("Root: {:?} {:?} {:?}", r.agent, r.profile, r.path);
+        }
+        let mut service = SessionService::new(config);
+        let clock = SystemClock::default();
+        let start = std::time::Instant::now();
+        let initial_parses_start = parses();
+        let mut first = service.refresh(
+            RefreshRequest {
+                force: true,
+                privacy: false,
+            },
+            &clock,
+            &NeverCancel,
+        );
+        while first.scanning {
+            first = service.refresh(
+                RefreshRequest {
+                    force: false,
+                    privacy: false,
+                },
+                &clock,
+                &NeverCancel,
+            );
+        }
+        let initial_elapsed = start.elapsed();
+        let initial_parses = parses() - initial_parses_start;
+        for (i, s) in first.sources.iter().enumerate() {
+            eprintln!(
+                "Source {i}: {} partial={} reason={:?}",
+                s.agent, s.partial, s.reason
+            );
+        }
+        for d in &first.diagnostics {
+            eprintln!("Diagnostic: {:?} count={}", d.reason, d.count);
+        }
+        eprintln!(
+            "INITIAL: {:?}, parses: {}, rows: {}",
+            initial_elapsed,
+            initial_parses,
+            first.rows.len()
+        );
+        eprintln!(
+            "AFTER INITIAL: files={}, listings={}",
+            service.files.len(),
+            service.listings.len()
+        );
+
+        let start_idle = std::time::Instant::now();
+        let idle_parses_start = parses();
+        let mut idle = service.refresh(
+            RefreshRequest {
+                force: true,
+                privacy: false,
+            },
+            &clock,
+            &NeverCancel,
+        );
+        while idle.scanning {
+            idle = service.refresh(
+                RefreshRequest {
+                    force: false,
+                    privacy: false,
+                },
+                &clock,
+                &NeverCancel,
+            );
+        }
+        let idle_elapsed = start_idle.elapsed();
+        let idle_parses = parses() - idle_parses_start;
+        eprintln!(
+            "IDLE: {:?}, parses: {}, rows: {}",
+            idle_elapsed,
+            idle_parses,
+            idle.rows.len()
         );
     }
 }
