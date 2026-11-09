@@ -314,6 +314,7 @@ impl Host {
                         title: t.title.clone(),
                         state: t.state,
                         active: f.active_tab == Some(t.tab_id),
+                        host: None,
                     })
                     .collect()
             }),
@@ -326,6 +327,13 @@ impl Host {
             tree_scroll: self.tree_scroll,
             attention: self.attention_targets().len(),
             font_size: self.painter.mono_size,
+            // r11 titlebar: wired by implementer B (spec-titlebar.md C2).
+            maximized: false,
+            window_focused: true,
+            custom_caption: false,
+            can_close_tab: false,
+            menu: None,
+            new_tab_menu: super::model::NewTabMenu::placeholder(),
             no_panes,
             dialog,
         }
@@ -555,6 +563,18 @@ impl Host {
                 self.cycle_tab(forward);
             }
             UiAction::PaneBody(_) | UiAction::Swallow => {}
+            // r11 titlebar: implemented by B (spec-titlebar.md B4).
+            UiAction::WindowMinimize
+            | UiAction::WindowToggleMaximize
+            | UiAction::WindowClose
+            | UiAction::TitleDrag
+            | UiAction::CloseTab(_)
+            | UiAction::ConfirmCloseTab(_)
+            | UiAction::ToggleNewTabMenu
+            | UiAction::ToggleOverflowMenu
+            | UiAction::CloseMenu
+            | UiAction::NewTabFrom(_)
+            | UiAction::SelectMenuItem(_) => {}
         }
     }
 

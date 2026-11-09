@@ -57,6 +57,29 @@ pub enum UiAction {
     CycleTab(bool),
     /// A dialog card swallows clicks so they do not reach the backdrop.
     Swallow,
+    // r11 WT-style titlebar (docs/team/r11-hub-titlebar/spec-titlebar.md B4).
+    /// Caption button: minimize the window.
+    WindowMinimize,
+    /// Caption button or titlebar double-click: maximize or restore.
+    WindowToggleMaximize,
+    /// Caption button: close the window (the daemon keeps running).
+    WindowClose,
+    /// Empty titlebar area: drag to move. Never dispatched through `run_action`.
+    TitleDrag,
+    /// Ask to close a tab (tab × or middle click; opens the confirmation dialog).
+    CloseTab(u64),
+    /// Confirmed close from the dialog.
+    ConfirmCloseTab(u64),
+    /// `▾` next to `+`: open or close the new-tab menu.
+    ToggleNewTabMenu,
+    /// `⋯`: open or close the overflow menu.
+    ToggleOverflowMenu,
+    /// Invisible backdrop behind an open menu.
+    CloseMenu,
+    /// New-tab menu entry, by `NewTabEntry::id`.
+    NewTabFrom(String),
+    /// Menu row by index (keyboard Enter or click).
+    SelectMenuItem(usize),
 }
 
 /// A direction for keyboard pane navigation.

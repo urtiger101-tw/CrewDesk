@@ -581,6 +581,8 @@ fn part_height(part: &DialogPart) -> f32 {
 fn dialog_parts(zh: bool, dialog: &Dialog) -> Vec<DialogPart> {
     match dialog {
         Dialog::None => Vec::new(),
+        // r11: real dialog body by implementer B.
+        Dialog::CloseTab { .. } => Vec::new(),
         Dialog::Quit => quit_parts(zh),
         Dialog::About => about_parts(zh),
         Dialog::Settings => vec![

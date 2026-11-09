@@ -43,6 +43,7 @@ fn tab(id: u64, title: &str, active: bool) -> TabModel {
         title: title.into(),
         state: Some(PaneState::Working),
         active,
+        host: None,
     }
 }
 
