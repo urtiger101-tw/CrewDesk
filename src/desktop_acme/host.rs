@@ -12,6 +12,7 @@ use super::model::{
     RecentGroup, RenameField, TabModel,
 };
 use super::paint::{Fonts, Painter, TextSpec};
+use super::pane_resize::{ResizeDrag, ResizeState};
 use super::prefs::{self, Prefs};
 use super::shortcuts;
 use super::sidebar;
@@ -75,6 +76,8 @@ enum Press {
     Pane(u64, &'static str),
     /// Left press on a pane frame outside its grid: focus, and maybe a drag to move it.
     Header(HeaderDrag),
+    /// Captured divider press, independent of later hit-test/daemon frames.
+    Resize(ResizeDrag),
     /// Left press on the titlebar's drag area: a click (maximize on double click) or, once
     /// the pointer travels past the threshold, a window move.
     Caption(frame::TitlePress),
@@ -97,6 +100,7 @@ pub struct Host {
     /// Sidebar scroll areas painted last frame; the wheel scrolls the one it is over.
     sidebar: Option<sidebar::SidebarMetrics>,
     press: Option<Press>,
+    pane_resize: ResizeState,
     last_tab_click: Option<(u64, Instant)>,
     sidebar_open: bool,
     dialog: Dialog,
@@ -150,6 +154,7 @@ impl Host {
             bodies: Vec::new(),
             sidebar: None,
             press: None,
+            pane_resize: ResizeState::default(),
             last_tab_click: None,
             sidebar_open: true,
             dialog: Dialog::None,
@@ -257,6 +262,7 @@ impl Host {
     }
 
     fn set_dialog(&mut self, dialog: Dialog) {
+        self.cancel_drag();
         self.clear_preedit();
         self.lan_jobs.close();
         if matches!(self.dialog, Dialog::Lan(_) | Dialog::Machines(_)) {
@@ -493,8 +499,25 @@ impl Host {
                 self.remote.wake();
             }
         }
+        let frames: Vec<_> = panes
+            .iter()
+            .map(|p| (p.pane_id, offset(p.frame, origin)))
+            .collect();
+        let buttons = self
+            .hits
+            .iter()
+            .filter(|h| matches!(h.action, UiAction::ClosePane(_)))
+            .map(|h| h.rect)
+            .collect();
+        self.pane_resize
+            .refresh(&self.app.state, &frames, buttons, cell);
         self.bodies = bodies;
         self.ime_rect = ime;
+        if let Some(point) = self.pointer.pos
+            && self.press.is_none()
+        {
+            self.sync_cursor(point);
+        }
         scene
     }
 
@@ -630,6 +653,9 @@ impl Host {
             UiAction::FocusDirection(dir) => {
                 self.focus_direction(dir);
             }
+            UiAction::ResizeDirection(dir) => {
+                self.resize_direction(dir, false, Instant::now());
+            }
             UiAction::CloseFocusedPane => {
                 if let Some(pane_id) = self.active_pane() {
                     self.ask_close_pane(pane_id);
@@ -692,13 +718,73 @@ impl Host {
         }
     }
 
-    /// Drop a header drag without moving anything (Escape, focus loss, second button).
+    /// Drop a pane drag (Escape, focus loss, second button); never dispatch a swap/reset.
     fn cancel_drag(&mut self) -> bool {
-        if !matches!(self.press, Some(Press::Header(_))) {
+        self.pane_resize.cancel();
+        if !matches!(self.press, Some(Press::Header(_) | Press::Resize(_))) {
             return false;
         }
         self.press = None;
+        self.pointer.pressed = false;
         self.set_cursor(CursorIcon::Default);
+        true
+    }
+
+    fn resize_blocked(&self) -> bool {
+        self.modal() || self.menu.is_some() || !self.preedit.is_empty()
+    }
+
+    fn send_final_resize(&mut self, action: GuiAction) {
+        self.pane_resize.clear_pending();
+        self.app.send(action.clone());
+        if self.app.local_notice.as_deref() == Some(crate::desktop_model::RESIZE_QUEUE_FULL) {
+            self.pane_resize.defer(&self.app.state, action);
+            self.app.local_notice = None;
+        }
+    }
+
+    fn retry_resize(&mut self) {
+        let Some(action) = self.pane_resize.take_pending(&self.app.state) else {
+            return;
+        };
+        let GuiAction::ResizePane {
+            tab_id,
+            pane_id,
+            other_pane_id,
+            dir,
+            ..
+        } = &action
+        else {
+            return;
+        };
+        let Some(frame) = self.app.state.frame.as_deref() else {
+            return;
+        };
+        let find = |id| {
+            frame
+                .layouts
+                .iter()
+                .find(|r| r.tab_id == *tab_id && r.pane_id == id)
+        };
+        if find(*pane_id)
+            .zip(find(*other_pane_id))
+            .is_some_and(|(a, b)| super::pane_resize::adjacent(a, b, *dir))
+        {
+            self.send_final_resize(action);
+        }
+    }
+
+    fn resize_direction(&mut self, dir: Direction, repeat: bool, now: Instant) -> bool {
+        let Some(action) = self
+            .pane_resize
+            .keyboard(&self.app.state, self.resize_blocked(), dir)
+        else {
+            return false;
+        };
+        // A valid but throttled repeat is still handled, not typed into the terminal.
+        if self.pane_resize.allow_key(repeat, now) {
+            self.send_final_resize(action);
+        }
         true
     }
 
@@ -779,13 +865,17 @@ impl Host {
     fn shortcut_key(&mut self, action: UiAction, repeat: bool) -> bool {
         let repeatable = matches!(
             action,
-            UiAction::FontZoom(_) | UiAction::FocusDirection(_) | UiAction::CycleTab(_)
+            UiAction::FontZoom(_)
+                | UiAction::FocusDirection(_)
+                | UiAction::ResizeDirection(_)
+                | UiAction::CycleTab(_)
         );
         if repeat && !repeatable {
             return true;
         }
         match action {
             UiAction::FocusDirection(dir) => self.focus_direction(dir),
+            UiAction::ResizeDirection(dir) => self.resize_direction(dir, repeat, Instant::now()),
             UiAction::CycleTab(forward) => self.cycle_tab(forward),
             other => {
                 self.run_action(other);
@@ -839,6 +929,7 @@ impl Host {
 
     /// `▾` and `⋯` toggle their own menu; pressing the other one switches to it.
     fn toggle_menu(&mut self, kind: MenuKind) {
+        self.cancel_drag();
         self.menu = match self.menu {
             Some(open) if open.kind == kind => None,
             _ => Some(MenuState { kind, selected: 0 }),
@@ -997,6 +1088,17 @@ impl Host {
                 }
                 self.sync_cursor((x, y));
             }
+            Some(Press::Resize(drag)) if button == 0 => {
+                if drag.valid(&self.app.state, self.resize_blocked()) {
+                    if let Some(action) = self.pane_resize.release(drag, (x, y), Instant::now()) {
+                        self.send_final_resize(action);
+                    }
+                } else {
+                    self.pane_resize.cancel();
+                }
+                self.sync_cursor((x, y));
+            }
+            Some(Press::Resize(drag)) => self.press = Some(Press::Resize(drag)),
             // Another button released mid-drag: keep the drag.
             Some(Press::Header(drag)) => self.press = Some(Press::Header(drag)),
             // Released before the pointer travelled far enough to move the window: a click.
@@ -1014,9 +1116,9 @@ impl Host {
     }
 
     fn press_at(&mut self, point: (f32, f32), button: u16, name: &'static str) {
-        // A second button during a header drag cancels the drag instead of starting
+        // A second button during a pane drag cancels it instead of starting
         // something new under the pointer.
-        if matches!(self.press, Some(Press::Header(_))) {
+        if matches!(self.press, Some(Press::Header(_) | Press::Resize(_))) {
             self.cancel_drag();
             return;
         }
@@ -1030,6 +1132,16 @@ impl Host {
             self.pointer.pressed = false;
             return;
         }
+        if button == 0
+            && let Some(boundary) =
+                self.pane_resize
+                    .hit(&self.app.state, self.resize_blocked(), point)
+        {
+            self.press = self.pane_resize.begin(boundary, point).map(Press::Resize);
+            self.set_cursor(boundary.cursor());
+            return;
+        }
+        self.pane_resize.cancel();
         let action = canvas::hit_at(&self.hits, point).map(|h| h.action.clone());
         self.press = match action {
             Some(UiAction::PaneBody(pane_id)) if !self.modal() => {
@@ -1110,6 +1222,27 @@ impl Host {
         if let Some(Press::Caption(press)) = self.press {
             self.caption_moved(press, point);
         }
+        if matches!(self.press, Some(Press::Resize(_))) {
+            let blocked = self.resize_blocked();
+            if let Some(Press::Resize(mut drag)) = self.press.take() {
+                if !drag.valid(&self.app.state, blocked) {
+                    self.pane_resize.cancel();
+                    self.pointer.pressed = false;
+                    self.set_cursor(CursorIcon::Default);
+                    return true;
+                }
+                if let Some(action) = drag.moved(point, Instant::now()) {
+                    self.app.send(action);
+                    // Only a delivered newer motion supersedes an older final position.
+                    if self.app.local_notice.is_none() {
+                        self.pane_resize.clear_pending();
+                    }
+                }
+                self.set_cursor(drag.boundary.cursor());
+                self.press = Some(Press::Resize(drag));
+            }
+            return false; // Daemon frames drive painting; no speculative local layout.
+        }
         if let Some(Press::Header(drag)) = &mut self.press {
             let over = pane_under(&self.hits, point);
             let changed = drag.moved(point, over);
@@ -1152,6 +1285,13 @@ impl Host {
     fn sync_cursor(&mut self, point: (f32, f32)) {
         if let Some(edge) = self.resize_edge(point) {
             self.set_cursor(frame::edge_cursor(edge));
+            return;
+        }
+        if let Some(boundary) = self
+            .pane_resize
+            .hit(&self.app.state, self.resize_blocked(), point)
+        {
+            self.set_cursor(boundary.cursor());
             return;
         }
         let over_grid = !self.modal()
@@ -1511,6 +1651,12 @@ impl Application for Host {
         }
         changed |= lan_changed;
         changed |= self.app.poll();
+        self.retry_resize();
+        if let Some(Press::Resize(drag)) = &self.press
+            && !drag.valid(&self.app.state, self.resize_blocked())
+        {
+            changed |= self.cancel_drag();
+        }
         self.sync_rename();
         self.serve_clipboard();
         changed
@@ -1521,6 +1667,11 @@ impl Application for Host {
     }
 
     fn event(&mut self, event: PlatformEvent) -> bool {
+        let mut changed = false;
+        if self.pane_resize.has_pending() {
+            changed |= self.app.poll();
+            self.retry_resize();
+        }
         let redraw = match event {
             PlatformEvent::Resized { .. } => true,
             PlatformEvent::MaximizedChanged { maximized, .. } => {
@@ -1653,7 +1804,7 @@ impl Application for Host {
             _ => false,
         };
         self.serve_clipboard();
-        redraw
+        changed | redraw
     }
 
     fn ime_cursor_area(&self, _window: WindowId) -> Option<[f32; 4]> {
@@ -1740,6 +1891,418 @@ mod tests {
             Host::new(app, Remote::default(), WindowConfig::default()),
             sent,
         )
+    }
+
+    fn resize_host(snap: bool) -> (Host, Arc<Mutex<Vec<GuiAction>>>, (f32, f32)) {
+        let (mut host, sent) = host();
+        host.app.snap = snap;
+        host.app.state.connection = crate::desktop_model::ConnectionState::Connected;
+        host.app.state.pane_resize = true;
+        host.size = (1800.0, 1200.0); // `frame` normally sets this before painting.
+        host.paint(1800.0, 1200.0);
+        let frame = |id| {
+            host.hits
+                .iter()
+                .find_map(|h| (h.action == UiAction::FocusPane(id)).then_some(h.rect))
+                .expect("painted pane frame")
+        };
+        let left = frame(1);
+        let right = frame(2);
+        let gap = right[0] - (left[0] + left[2]);
+        if snap {
+            assert!(gap.abs() < 0.01, "snap fixture must use touching frames");
+        } else {
+            assert!(gap > 0.0, "plain fixture must have a gap");
+        }
+        let point = ((left[0] + left[2] + right[0]) / 2.0, left[1] + 50.0);
+        sent.lock().unwrap().clear(); // Ignore the viewport request from initial paint.
+        (host, sent, point)
+    }
+
+    struct QueueBackend {
+        outgoing: std::sync::mpsc::SyncSender<GuiAction>,
+        next: Arc<Mutex<Option<crate::desktop_model::GuiState>>>,
+        switch_to: Arc<Mutex<Option<crate::desktop_model::GuiState>>>,
+    }
+
+    impl DesktopBackend for QueueBackend {
+        fn poll(&mut self) -> Option<crate::desktop_model::GuiState> {
+            self.next.lock().unwrap().take()
+        }
+        fn send(&mut self, action: GuiAction) -> Result<(), String> {
+            if let GuiAction::SwitchHub { hub } = &action {
+                let next = self.switch_to.lock().unwrap().take().ok_or("Unknown hub")?;
+                if next.active_hub != *hub {
+                    return Err("Unknown hub".into());
+                }
+                *self.next.lock().unwrap() = Some(next);
+                return Ok(());
+            }
+            let resize = matches!(action, GuiAction::ResizePane { .. });
+            self.outgoing.try_send(action).map_err(|error| match error {
+                std::sync::mpsc::TrySendError::Full(_) if resize => {
+                    crate::desktop_model::RESIZE_QUEUE_FULL.into()
+                }
+                _ => "Desktop action queue unavailable".into(),
+            })
+        }
+    }
+
+    struct QueueFixture {
+        host: Host,
+        sender: std::sync::mpsc::SyncSender<GuiAction>,
+        receiver: Receiver<GuiAction>,
+        next: Arc<Mutex<Option<crate::desktop_model::GuiState>>>,
+        switch_to: Arc<Mutex<Option<crate::desktop_model::GuiState>>>,
+        point: (f32, f32),
+        cell: f32,
+    }
+
+    impl QueueFixture {
+        fn new() -> Self {
+            let (mut host, _, point) = resize_host(false);
+            let cell = host.app.cell.unwrap().0;
+            let state = std::mem::take(&mut host.app.state);
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let next = Arc::new(Mutex::new(None));
+            let switch_to = Arc::new(Mutex::new(None));
+            let mut app = App::new(
+                Box::new(QueueBackend {
+                    outgoing: sender.clone(),
+                    next: next.clone(),
+                    switch_to: switch_to.clone(),
+                }),
+                false,
+            );
+            app.state = state;
+            host.app = app;
+            Self {
+                host,
+                sender,
+                receiver,
+                next,
+                switch_to,
+                point,
+                cell,
+            }
+        }
+
+        fn release(&mut self, cells: f32) {
+            self.host.pointer_button(true, self.point, 0);
+            assert!(matches!(self.host.press, Some(Press::Resize(_))));
+            self.host
+                .pointer_button(false, (self.point.0 + cells * self.cell, self.point.1), 0);
+            assert!(self.host.pane_resize.has_pending());
+        }
+
+        fn fill(&mut self) {
+            self.sender.try_send(GuiAction::NewPane).unwrap();
+        }
+    }
+
+    fn key_release() -> PlatformEvent {
+        let mut event = key_event(PlatformKey::ArrowRight);
+        if let PlatformEvent::Key { pressed, .. } = &mut event {
+            *pressed = false;
+        }
+        event
+    }
+
+    #[test]
+    fn resize_mouse_routes_moves_release_and_double_click_through_backend() {
+        for snap in [false, true] {
+            let (mut host, sent, point) = resize_host(snap);
+            host.pointer_moved(point);
+            assert_eq!(host.cursor, CursorIcon::ResizeHorizontal);
+            host.pointer_button(true, point, 0);
+            assert!(matches!(host.press, Some(Press::Resize(_))));
+            let cell = host.app.cell.unwrap().0;
+            host.pointer_moved((point.0 + cell, point.1));
+            host.pointer_button(false, (point.0 + 2.0 * cell, point.1), 0);
+            let actions = sent.lock().unwrap();
+            assert!(matches!(actions.as_slice(), [
+                GuiAction::ResizePane { pane_id: 1, other_pane_id: 2, position: Some(first), .. },
+                GuiAction::ResizePane { pane_id: 1, other_pane_id: 2, position: Some(last), .. },
+            ] if (*first - 61.0).abs() < 0.01 && (*last - 62.0).abs() < 0.01));
+            drop(actions);
+            sent.lock().unwrap().clear();
+            for _ in 0..2 {
+                host.pointer_button(true, point, 0);
+                host.pointer_button(false, point, 0);
+            }
+            assert!(matches!(
+                sent.lock().unwrap().as_slice(),
+                [GuiAction::ResizePane { position: None, .. }]
+            ));
+        }
+    }
+
+    #[test]
+    fn resize_header_close_and_focus_loss_do_not_steal_or_flush_gestures() {
+        let (mut host, sent, point) = resize_host(true);
+        let header = host
+            .hits
+            .iter()
+            .find_map(|h| (h.action == UiAction::FocusPane(1)).then_some(h.rect))
+            .unwrap();
+        let header_point = (header[0] + header[2] - 1.0, header[1] + 10.0);
+        host.pointer_button(true, header_point, 0);
+        assert!(matches!(host.press, Some(Press::Header(_))));
+        host.pointer_button(false, header_point, 0);
+        let close = host
+            .hits
+            .iter()
+            .find_map(|h| (h.action == UiAction::ClosePane(1)).then_some(h.rect))
+            .unwrap();
+        let close_point = (close[0] + close[2] / 2.0, close[1] + close[3] / 2.0);
+        host.pointer_button(true, close_point, 0);
+        host.pointer_button(false, close_point, 0);
+        assert!(matches!(host.dialog, Dialog::ClosePane { pane_id: 1, .. }));
+        host.set_dialog(Dialog::None);
+        sent.lock().unwrap().clear();
+        host.pointer_button(true, point, 0);
+        assert!(matches!(host.press, Some(Press::Resize(_))));
+        host.pointer_moved((point.0 + 12.0, point.1));
+        sent.lock().unwrap().clear();
+        host.event(PlatformEvent::FocusChanged {
+            window: WindowId(1),
+            gained: false,
+            node_id: 0,
+        });
+        assert!(host.press.is_none());
+        assert!(!host.pointer.pressed);
+        host.pointer_button(false, (point.0 + 24.0, point.1), 0);
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn resize_shortcut_routes_only_when_capable_unzoomed_and_unblocked() {
+        let (mut host, sent, _) = resize_host(false);
+        let chord = || PlatformEvent::Key {
+            window: WindowId(1),
+            key: PlatformKey::ArrowRight,
+            pressed: true,
+            shift: true,
+            ctrl: true,
+            alt: true,
+            meta: false,
+            repeat: false,
+            text: None,
+            character: None,
+        };
+        host.event(chord());
+        assert!(
+            matches!(sent.lock().unwrap().as_slice(), [GuiAction::ResizePane { position: Some(p), .. }] if (*p - 62.0).abs() < 0.01)
+        );
+        sent.lock().unwrap().clear();
+        host.app.state.pane_resize = false;
+        host.event(chord());
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [GuiAction::Key {
+                key: TerminalKey::Right,
+                ..
+            }]
+        ));
+        sent.lock().unwrap().clear();
+        host.app.state.pane_resize = true;
+        host.set_dialog(Dialog::About);
+        host.event(chord());
+        assert!(sent.lock().unwrap().is_empty());
+        host.set_dialog(Dialog::None);
+        host.menu = Some(MenuState {
+            kind: MenuKind::Overflow,
+            selected: 0,
+        });
+        host.event(chord());
+        assert!(sent.lock().unwrap().is_empty());
+        host.menu = None;
+        Arc::make_mut(host.app.state.frame.as_mut().unwrap())
+            .layouts
+            .truncate(1);
+        host.event(chord());
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [GuiAction::Key {
+                key: TerminalKey::Right,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn resize_shortcut_falls_back_to_terminal_when_no_action_is_possible() {
+        for scenario in ["capability", "zoom", "single", "non-native"] {
+            let (mut host, sent, _) = resize_host(false);
+            match scenario {
+                "capability" => host.app.state.pane_resize = false,
+                "zoom" => {
+                    let frame = Arc::make_mut(host.app.state.frame.as_mut().unwrap());
+                    frame.layouts.truncate(1);
+                    frame.layouts[0].cols = frame.viewport.cols;
+                }
+                "single" => {
+                    let frame = Arc::make_mut(host.app.state.frame.as_mut().unwrap());
+                    frame.layouts.truncate(1);
+                    frame.panes.truncate(1);
+                    frame.layouts[0].cols = frame.viewport.cols;
+                }
+                "non-native" => {
+                    Arc::make_mut(host.app.state.frame.as_mut().unwrap()).layouts[1].cols -= 1;
+                }
+                _ => unreachable!(),
+            }
+            for repeat in [false, true] {
+                assert!(
+                    !host.shortcut_key(UiAction::ResizeDirection(Direction::Right), repeat),
+                    "{scenario}"
+                );
+                let mut event = key_event(PlatformKey::ArrowRight);
+                if let PlatformEvent::Key {
+                    shift,
+                    ctrl,
+                    alt,
+                    repeat: key_repeat,
+                    ..
+                } = &mut event
+                {
+                    *shift = true;
+                    *ctrl = true;
+                    *alt = true;
+                    *key_repeat = repeat;
+                }
+                host.event(event);
+                assert!(
+                    matches!(sent.lock().unwrap().as_slice(),
+                    [GuiAction::Key { key: TerminalKey::Right, modifiers, repeat: sent_repeat, .. }]
+                    if modifiers.shift && modifiers.control && modifiers.alt && *sent_repeat == repeat),
+                    "{scenario}"
+                );
+                sent.lock().unwrap().clear();
+            }
+        }
+    }
+
+    #[test]
+    fn resize_key_repeat_is_throttled_but_consumed() {
+        let (mut host, sent, _) = resize_host(false);
+        let now = Instant::now();
+        assert!(host.resize_direction(Direction::Right, false, now));
+        for ms in [10, 49, 50, 60, 100] {
+            assert!(host.resize_direction(Direction::Right, true, now + Duration::from_millis(ms)));
+        }
+        assert_eq!(sent.lock().unwrap().len(), 3);
+        assert!(
+            sent.lock()
+                .unwrap()
+                .iter()
+                .all(|action| matches!(action, GuiAction::ResizePane { .. }))
+        );
+        host.app.state.pane_resize = false;
+        assert!(!host.shortcut_key(UiAction::ResizeDirection(Direction::Right), true));
+    }
+
+    #[test]
+    fn resize_final_queue_full_retries_only_latest_on_platform_event() {
+        let mut q = QueueFixture::new();
+        q.fill();
+        q.release(1.0);
+        q.release(2.0);
+        assert!(!q.host.event(key_release()));
+        assert!(q.host.pane_resize.has_pending()); // Still full: retain the latest.
+        assert!(matches!(q.receiver.try_recv().unwrap(), GuiAction::NewPane));
+        assert!(!q.host.event(key_release()));
+        assert!(matches!(q.receiver.try_recv().unwrap(),
+            GuiAction::ResizePane { position: Some(position), .. } if (position - 62.0).abs() < 0.01));
+        assert!(!q.host.pane_resize.has_pending());
+        assert!(matches!(
+            q.receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn rejected_motion_keeps_pending_final_until_wake_retry() {
+        let mut q = QueueFixture::new();
+        q.fill();
+        q.release(1.0);
+        q.host.pointer_button(true, q.point, 0);
+        assert!(matches!(q.host.press, Some(Press::Resize(_))));
+        q.host.pointer_moved((q.point.0 + 2.0 * q.cell, q.point.1));
+        assert!(q.host.pane_resize.has_pending());
+        assert!(q.host.cancel_drag());
+        assert!(matches!(q.receiver.try_recv().unwrap(), GuiAction::NewPane));
+        assert!(!q.host.wake());
+        assert!(matches!(q.receiver.try_recv().unwrap(),
+            GuiAction::ResizePane { position: Some(position), .. } if (position - 61.0).abs() < 0.01));
+        assert!(!q.host.pane_resize.has_pending());
+    }
+
+    #[test]
+    fn resize_pending_drops_stale_target_and_preserves_poll_redraw() {
+        for scenario in ["epoch", "workspace", "tab", "pane"] {
+            let mut q = QueueFixture::new();
+            q.fill();
+            q.release(2.0);
+            let mut next = q.host.app.state.clone();
+            let frame = Arc::make_mut(next.frame.as_mut().unwrap());
+            match scenario {
+                "epoch" => frame.daemon_epoch.push_str("-new"),
+                "workspace" => frame.active_workspace = Some(2),
+                "tab" => frame.active_tab = Some(2),
+                "pane" => frame.layouts[1].pane_id = 99,
+                _ => unreachable!(),
+            }
+            *q.next.lock().unwrap() = Some(next);
+            assert!(matches!(q.receiver.try_recv().unwrap(), GuiAction::NewPane));
+            assert!(
+                q.host.event(key_release()),
+                "poll change must request redraw: {scenario}"
+            );
+            assert!(!q.host.pane_resize.has_pending(), "{scenario}");
+            assert!(
+                matches!(
+                    q.receiver.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ),
+                "{scenario}"
+            );
+        }
+    }
+
+    #[test]
+    fn resize_pending_drops_on_hub_switch_even_with_same_epoch_and_ids() {
+        let mut q = QueueFixture::new();
+        q.fill();
+        q.release(2.0);
+        let mut next = q.host.app.state.clone();
+        next.active_hub = "other-hub".into();
+        *q.switch_to.lock().unwrap() = Some(next);
+        q.host.app.send(GuiAction::SwitchHub {
+            hub: "other-hub".into(),
+        });
+        assert!(q.host.app.local_notice.is_none());
+        assert!(matches!(q.receiver.try_recv().unwrap(), GuiAction::NewPane));
+        assert!(q.host.wake());
+        assert!(!q.host.pane_resize.has_pending());
+        assert!(matches!(
+            q.receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn resize_pending_does_not_retry_a_disconnected_queue() {
+        let mut q = QueueFixture::new();
+        q.fill();
+        q.release(2.0);
+        drop(q.receiver);
+        q.host.event(key_release());
+        assert!(!q.host.pane_resize.has_pending());
+        assert_eq!(
+            q.host.app.local_notice.as_deref(),
+            Some("Desktop action queue unavailable")
+        );
     }
 
     #[test]

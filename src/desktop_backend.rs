@@ -1,7 +1,7 @@
 //! Private native-grid client. All socket operations run on worker threads.
 use crate::desktop_model::{
-    AgentRow, AppClipboard, ConnectionState, DesktopBackend, GuiAction, GuiState, RecentRow,
-    RenameAttempt, RenameOutcome, RenameReply, SessionIndexState,
+    AgentRow, AppClipboard, ConnectionState, DesktopBackend, GuiAction, GuiState,
+    RESIZE_QUEUE_FULL, RecentRow, RenameAttempt, RenameOutcome, RenameReply, SessionIndexState,
 };
 use crate::desktop_protocol::{self as grid, GridAction, GridClientMessage as Message};
 use crate::proto::{ClientMsg, Command, ServerMsg};
@@ -381,6 +381,7 @@ fn reader(
         let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
         s.limits = welcome.limits.clone();
         s.capabilities = welcome.enabled_capabilities.clone();
+        s.state.pane_resize = s.capabilities.iter().any(|cap| cap == "pane_resize");
     }
     while let Ok(ServerMsg::Grid(message)) =
         grid::read_frame::<ServerMsg>(&mut io, welcome.limits.frame_bytes)
@@ -677,6 +678,7 @@ impl Backend {
                     "close_pane",
                     "close_tab",
                     "move_pane",
+                    "pane_resize",
                     "clipboard",
                 ]
                 .map(str::to_owned)
@@ -744,6 +746,7 @@ impl DesktopBackend for Backend {
     }
 
     fn send(&mut self, action: GuiAction) -> Result<(), String> {
+        let pane_resize = matches!(action, GuiAction::ResizePane { .. });
         let (action, profile) = match action {
             GuiAction::NewPaneWith { profile } => (GuiAction::NewPane, profile),
             GuiAction::NewTabWith { profile } => (GuiAction::NewTab, profile),
@@ -766,6 +769,11 @@ impl DesktopBackend for Backend {
             return Err("Conversation index is unavailable".into());
         }
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(action, GuiAction::ResizePane { .. })
+            && !s.capabilities.iter().any(|cap| cap == "pane_resize")
+        {
+            return Ok(());
+        }
         if s.closed || s.state.connection != ConnectionState::Connected {
             return Err("Desktop connection unavailable".into());
         }
@@ -796,6 +804,7 @@ impl DesktopBackend for Backend {
             GuiAction::ClosePane { .. } => "close_pane",
             GuiAction::CloseTab { .. } => "close_tab",
             GuiAction::SwapPanes { .. } => "move_pane",
+            GuiAction::ResizePane { .. } => "pane_resize",
             GuiAction::RenameTab { .. } | GuiAction::RenameWorkspace { .. } => "rename",
             GuiAction::Layout { .. } => "layout",
             GuiAction::ToggleAutofocus => "autofocus",
@@ -993,6 +1002,37 @@ impl DesktopBackend for Backend {
                     action: GridAction::CloseTab { tab_id, confirmed },
                 }
             }
+            GuiAction::ResizePane {
+                tab_id,
+                pane_id,
+                other_pane_id,
+                dir,
+                position,
+            } => {
+                if position.is_some_and(|p| !p.is_finite() || p < 0.0)
+                    || frame.active_tab != Some(tab_id)
+                    || pane_id == other_pane_id
+                    || ![pane_id, other_pane_id].iter().all(|id| {
+                        frame
+                            .layouts
+                            .iter()
+                            .any(|p| p.pane_id == *id && p.tab_id == tab_id)
+                    })
+                {
+                    return Err("Stale or invalid pane boundary".into());
+                }
+                Message::Action {
+                    request_id: id,
+                    daemon_epoch: frame.daemon_epoch.clone(),
+                    action: GridAction::ResizePane {
+                        tab_id,
+                        pane_id,
+                        other_pane_id,
+                        dir,
+                        position,
+                    },
+                }
+            }
             GuiAction::SwapPanes {
                 pane_id,
                 other_pane_id,
@@ -1144,7 +1184,10 @@ impl DesktopBackend for Backend {
         };
         self.outgoing
             .try_send(message)
-            .map_err(|_| "Desktop action queue unavailable".to_owned())?;
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) if pane_resize => RESIZE_QUEUE_FULL.to_owned(),
+                _ => "Desktop action queue unavailable".to_owned(),
+            })?;
         if let Some(attempt) = rename {
             // Replies are correlated by request ID. Clearing the published answer
             // here keeps an earlier attempt's answer from settling this one.
@@ -1486,6 +1529,84 @@ mod tests {
             layouts: Vec::new(),
             panes: vec![grid::pane_from_screen(9, 1, 1, 1, parser.screen()).unwrap()],
         }
+    }
+
+    #[test]
+    fn pane_resize_maps_absolute_boundary_and_is_silent_without_capability() {
+        let (handle, receiver) = handle(Arc::new(AtomicUsize::new(0)));
+        let mut frame = rename_frame();
+        frame.viewport = grid::Viewport { cols: 81, rows: 41 };
+        frame.layouts = vec![
+            grid::PaneRect {
+                pane_id: 9,
+                tab_id: 4,
+                col: 0,
+                row: 0,
+                cols: 40,
+                rows: 41,
+            },
+            grid::PaneRect {
+                pane_id: 3,
+                tab_id: 4,
+                col: 41,
+                row: 0,
+                cols: 40,
+                rows: 41,
+            },
+        ];
+        {
+            let mut s = handle.shared.lock().unwrap();
+            s.state.connection = ConnectionState::Connected;
+            s.state.frame = Some(Arc::new(frame));
+        }
+        let mut backend = Backend {
+            outgoing: handle.shared.lock().unwrap().wake_writer.clone(),
+            shared: handle.shared.clone(),
+        };
+        let resize = |tab_id, pane_id, other_pane_id, position| GuiAction::ResizePane {
+            tab_id,
+            pane_id,
+            other_pane_id,
+            dir: crate::layout::Dir::H,
+            position,
+        };
+        backend.send(resize(4, 9, 3, Some(48.5))).unwrap();
+        assert!(receiver.try_recv().is_err());
+        handle
+            .shared
+            .lock()
+            .unwrap()
+            .capabilities
+            .push("pane_resize".into());
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            assert!(backend.send(resize(4, 9, 3, Some(value))).is_err());
+        }
+        for (tab, a, b) in [(99, 9, 3), (4, 99, 3), (4, 9, 99), (4, 9, 9)] {
+            assert!(backend.send(resize(tab, a, b, None)).is_err());
+        }
+        assert!(receiver.try_recv().is_err());
+        for position in [Some(48.5), None] {
+            backend.send(resize(4, 9, 3, position)).unwrap();
+            assert!(matches!(receiver.try_recv().unwrap(), Message::Action {
+                daemon_epoch,
+                action: GridAction::ResizePane { tab_id: 4, pane_id: 9, other_pane_id: 3, dir: crate::layout::Dir::H, position: actual },
+                ..
+            } if daemon_epoch == "rename-fixture" && actual == position));
+        }
+        assert!(receiver.try_recv().is_err());
+        // Exercise the real bounded backend queue, not only a host fake.
+        for _ in 0..QUEUE {
+            backend.send(resize(4, 9, 3, Some(48.5))).unwrap();
+        }
+        assert_eq!(
+            backend.send(resize(4, 9, 3, Some(49.5))).unwrap_err(),
+            RESIZE_QUEUE_FULL
+        );
+        drop(receiver);
+        assert_eq!(
+            backend.send(resize(4, 9, 3, Some(49.5))).unwrap_err(),
+            "Desktop action queue unavailable"
+        );
     }
 
     #[test]

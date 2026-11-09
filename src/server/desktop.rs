@@ -37,6 +37,7 @@ const CAPABILITIES: &[&str] = &[
     "close_pane",
     "close_tab",
     "move_pane",
+    "pane_resize",
     "clipboard",
 ];
 const METADATA_ITEMS: usize = 256;
@@ -1260,11 +1261,78 @@ fn capability(message: &GridClientMessage) -> &'static str {
             GridAction::ClosePane { .. } => "close_pane",
             GridAction::CloseTab { .. } => "close_tab",
             GridAction::SwapPanes { .. } => "move_pane",
+            GridAction::ResizePane { .. } => "pane_resize",
         },
         GridClientMessage::Resume { .. } => "resume",
         GridClientMessage::QuitAll { .. } => "quit_all",
         _ => "full",
     }
+}
+
+/// Resize only the requesting viewer's current tab, never a background or foreign
+/// layout. No focus mutation: resizing a divider must not steal terminal focus.
+fn resize_panes(
+    state: &mut State,
+    client_id: u64,
+    tab_id: u64,
+    pane_id: u64,
+    other_pane_id: u64,
+    dir: crate::layout::Dir,
+    position: Option<f32>,
+) -> Result<(), GridError> {
+    if position.is_some_and(|p| !p.is_finite()) {
+        return Err(GridError::InvalidRequest);
+    }
+    let pane = usize::try_from(pane_id).map_err(|_| GridError::StaleTarget)?;
+    let other = usize::try_from(other_pane_id).map_err(|_| GridError::StaleTarget)?;
+    let workspace = state
+        .desktop
+        .clients
+        .get(&client_id)
+        .ok_or(GridError::StaleTarget)?
+        .workspace;
+    let (si, wi) = state.locate(pane).ok_or(GridError::StaleTarget)?;
+    let session = &state.sessions[si];
+    let window = &session.windows[wi];
+    if session.id != workspace
+        || session.active != wi
+        || window.id as u64 != tab_id
+        || state.locate(other) != Some((si, wi))
+        || !state.panes.contains_key(&pane)
+        || !state.panes.contains_key(&other)
+    {
+        return Err(GridError::StaleTarget);
+    }
+    if window.zoomed {
+        return Err(GridError::InvalidRequest);
+    }
+    let area = state.desktop.native_viewport(workspace).map_or_else(
+        || state.pane_area(session),
+        |v| crate::layout::Rect {
+            x: 0,
+            y: 0,
+            w: v.cols,
+            h: v.rows,
+        },
+    );
+    let (origin, extent) = if dir == crate::layout::Dir::H {
+        (area.x, area.w)
+    } else {
+        (area.y, area.h)
+    };
+    if position.is_some_and(|p| p < f32::from(origin) || p > f32::from(origin) + f32::from(extent))
+    {
+        return Err(GridError::InvalidRequest);
+    }
+    let window = &mut state.sessions[si].windows[wi];
+    if !window.layout.set_boundary(pane, other, dir, position, area) {
+        return Err(GridError::InvalidRequest);
+    }
+    window.layout_preset = None;
+    // The established path resizes only changed PTYs and marks state dirty for
+    // frame publication and the existing snapshot/autosave persistence path.
+    state.relayout(si);
+    Ok(())
 }
 
 fn action(
@@ -1957,6 +2025,24 @@ fn action(
                         }
                     }
                     target_pane = retarget_after_close(&mut state, id, workspace);
+                }
+                GridAction::ResizePane {
+                    tab_id,
+                    pane_id,
+                    other_pane_id,
+                    dir,
+                    position,
+                } => {
+                    resize_panes(
+                        &mut state,
+                        id,
+                        tab_id,
+                        pane_id,
+                        other_pane_id,
+                        dir,
+                        position,
+                    )?;
+                    target_pane = Some(pane_id);
                 }
                 GridAction::SwapPanes {
                     pane_id,
@@ -3820,6 +3906,220 @@ mod tests {
         );
         assert!(!confirmed);
         assert!(command.is_none());
+    }
+
+    #[test]
+    fn pane_resize_is_capability_scoped_validated_and_uses_existing_pty_path() {
+        use crate::layout::{Dir, Node};
+        use std::sync::atomic::Ordering;
+        let (mut state, input, counts) = super::super::arrangements::tests::mock_pane_state();
+        let window = &mut state.sessions[0].windows[0];
+        window.zoomed = false;
+        window.layout = Node::Leaf(9);
+        window.layout.split_with(9, 3, Dir::H, 0.5);
+        window.layout.split_with(3, 7, Dir::V, 0.5);
+        let tab_id = window.id as u64;
+        state
+            .desktop
+            .native
+            .insert(1, Viewport { cols: 81, rows: 41 });
+        state.desktop.clients.insert(1, subscription(&[]));
+        state.relayout(0);
+        let initial_layout = state.sessions[0].windows[0].layout.clone();
+        let initial_focus = state.sessions[0].windows[0].active;
+        let epoch = state.events.epoch().to_owned();
+        let shared = Arc::new(Mutex::new(state));
+        let resize = |tab_id, pane_id, other_pane_id, dir, position| GridClientMessage::Action {
+            request_id: 1,
+            daemon_epoch: epoch.clone(),
+            action: GridAction::ResizePane {
+                tab_id,
+                pane_id,
+                other_pane_id,
+                dir,
+                position,
+            },
+        };
+        assert_eq!(
+            action(&shared, 1, resize(tab_id, 9, 3, Dir::H, Some(56.5))),
+            Err(GridError::UnsupportedCapability)
+        );
+        shared
+            .lock()
+            .unwrap()
+            .desktop
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .capabilities
+            .push("pane_resize".into());
+        let mut wrong_epoch = resize(tab_id, 9, 3, Dir::H, Some(56.5));
+        if let GridClientMessage::Action { daemon_epoch, .. } = &mut wrong_epoch {
+            daemon_epoch.push_str("-stale");
+        }
+        assert_eq!(action(&shared, 1, wrong_epoch), Err(GridError::WrongEpoch));
+        assert_eq!(
+            shared.lock().unwrap().sessions[0].windows[0].layout,
+            initial_layout
+        );
+        for (tab, a, b, dir, p, error) in [
+            (tab_id, 99, 3, Dir::H, Some(20.0), GridError::StaleTarget),
+            (tab_id, 9, 99, Dir::H, None, GridError::StaleTarget),
+            (9999, 9, 3, Dir::H, None, GridError::StaleTarget),
+            (
+                tab_id,
+                9,
+                3,
+                Dir::H,
+                Some(f32::NAN),
+                GridError::InvalidRequest,
+            ),
+            (
+                tab_id,
+                9,
+                3,
+                Dir::H,
+                Some(f32::INFINITY),
+                GridError::InvalidRequest,
+            ),
+            (
+                tab_id,
+                9,
+                3,
+                Dir::H,
+                Some(f32::NEG_INFINITY),
+                GridError::InvalidRequest,
+            ),
+            (tab_id, 9, 3, Dir::H, Some(-1.0), GridError::InvalidRequest),
+            (tab_id, 9, 3, Dir::H, Some(82.0), GridError::InvalidRequest),
+            (tab_id, 9, 9, Dir::H, None, GridError::InvalidRequest),
+            (tab_id, 3, 9, Dir::H, None, GridError::InvalidRequest),
+            (tab_id, 9, 3, Dir::V, None, GridError::InvalidRequest),
+        ] {
+            assert_eq!(action(&shared, 1, resize(tab, a, b, dir, p)), Err(error));
+            assert_eq!(
+                shared.lock().unwrap().sessions[0].windows[0].layout,
+                initial_layout
+            );
+        }
+        {
+            let mut state = shared.lock().unwrap();
+            state.desktop.clients.get_mut(&1).unwrap().workspace = 99;
+        }
+        assert_eq!(
+            action(&shared, 1, resize(tab_id, 9, 3, Dir::H, None)),
+            Err(GridError::StaleTarget)
+        );
+        {
+            let mut state = shared.lock().unwrap();
+            state.desktop.clients.get_mut(&1).unwrap().workspace = 1;
+            let mut other_tab = crate::server::test_session("other", 81, 41, 42)
+                .windows
+                .remove(0);
+            other_tab.id = 2;
+            state.sessions[0].windows.push(other_tab);
+            state.sessions[0].active = 1;
+        }
+        assert_eq!(
+            action(&shared, 1, resize(tab_id, 9, 3, Dir::H, None)),
+            Err(GridError::StaleTarget)
+        );
+        {
+            let mut state = shared.lock().unwrap();
+            state.sessions[0].active = 0;
+            assert!(state.sessions[0].windows.pop().is_some());
+            assert_eq!(state.sessions[0].windows[0].layout, initial_layout);
+            state.sessions[0].windows[0].zoomed = true;
+        }
+        assert_eq!(
+            action(&shared, 1, resize(tab_id, 9, 3, Dir::H, None)),
+            Err(GridError::InvalidRequest)
+        );
+        shared.lock().unwrap().sessions[0].windows[0].zoomed = false;
+        assert!(action(&shared, 1, resize(tab_id, 9, 7, Dir::H, Some(56.5))).is_ok());
+        {
+            let state = shared.lock().unwrap();
+            assert_eq!(state.panes[&9].rect.w, 56);
+            assert_eq!(state.sessions[0].windows[0].active, initial_focus);
+            assert_eq!(state.sessions[0].windows[0].layout_preset, None);
+            assert!(state.dirty);
+        }
+        let resizes: Vec<_> = counts.iter().map(|c| c.load(Ordering::SeqCst)).collect();
+        assert!(action(&shared, 1, resize(tab_id, 9, 7, Dir::H, Some(56.5))).is_ok());
+        assert_eq!(
+            counts
+                .iter()
+                .map(|c| c.load(Ordering::SeqCst))
+                .collect::<Vec<_>>(),
+            resizes,
+            "identical position must not resize PTYs again"
+        );
+        assert!(action(&shared, 1, resize(tab_id, 3, 7, Dir::V, Some(12.5))).is_ok());
+        assert_eq!(shared.lock().unwrap().panes[&3].rect.h, 12);
+        assert!(action(&shared, 1, resize(tab_id, 9, 7, Dir::H, None)).is_ok());
+        let state = shared.lock().unwrap();
+        assert!(
+            matches!(&state.sessions[0].windows[0].layout, Node::Split { ratio, .. } if *ratio == 0.5)
+        );
+        assert_eq!(
+            input.load(Ordering::SeqCst),
+            0,
+            "resizing never types in the terminal"
+        );
+    }
+
+    #[test]
+    fn pane_resize_roundtrips_through_existing_snapshot_and_rebuild() {
+        use crate::layout::{Dir, Node};
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        let window = &mut state.sessions[0].windows[0];
+        window.zoomed = false;
+        window.layout = Node::Leaf(9);
+        window.layout.split_with(9, 3, Dir::H, 0.5);
+        window.layout.split_with(3, 7, Dir::V, 0.5);
+        let original = window.layout.clone();
+        let tab_id = window.id as u64;
+        state
+            .desktop
+            .native
+            .insert(1, Viewport { cols: 81, rows: 41 });
+        state
+            .desktop
+            .clients
+            .insert(1, subscription(&["pane_resize"]));
+        state.relayout(0);
+        let epoch = state.events.epoch().to_owned();
+        let shared = Arc::new(Mutex::new(state));
+        for (request_id, pane_id, other_pane_id, dir, position) in
+            [(1, 9, 3, Dir::H, 56.5), (2, 3, 7, Dir::V, 12.5)]
+        {
+            action(
+                &shared,
+                1,
+                GridClientMessage::Action {
+                    request_id,
+                    daemon_epoch: epoch.clone(),
+                    action: GridAction::ResizePane {
+                        tab_id,
+                        pane_id,
+                        other_pane_id,
+                        dir,
+                        position: Some(position),
+                    },
+                },
+            )
+            .unwrap();
+        }
+        let state = shared.lock().unwrap();
+        let expected = &state.sessions[0].windows[0].layout;
+        assert_ne!(
+            expected, &original,
+            "the action must change the split ratios"
+        );
+        let mut pane_ids = Vec::new();
+        expected.leaves(&mut pane_ids);
+        let restored = crate::persist::test_rebuild_snapshot(&state, pane_ids).unwrap();
+        assert_eq!(&restored, expected);
     }
 
     /// Closing and moving panes: explicit capabilities, confirmation, stable-ID scoping.
