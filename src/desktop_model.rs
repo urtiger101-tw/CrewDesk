@@ -5,6 +5,9 @@ use std::sync::Arc;
 
 use crate::desktop_protocol::{self as grid, GridFrame, GridTarget, KeyModifiers, TerminalKey};
 
+/// A resize action was refused by a full (not disconnected) outgoing queue.
+pub(crate) const RESIZE_QUEUE_FULL: &str = "Desktop resize action queue full";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConnectionState {
     #[default]
@@ -49,6 +52,8 @@ pub struct GuiState {
     pub frame: Option<Arc<GridFrame>>,
     pub controls: Option<Arc<grid::GridControls>>,
     pub connection: ConnectionState,
+    /// Negotiated for this hub only; older daemons leave pane resizing inert.
+    pub pane_resize: bool,
     pub agents: Vec<AgentRow>,
     pub recent: Vec<RecentRow>,
     pub pending_resumes: HashSet<String>,
@@ -72,6 +77,7 @@ impl Default for GuiState {
             frame: None,
             controls: None,
             connection: ConnectionState::default(),
+            pane_resize: false,
             agents: Vec::new(),
             recent: Vec::new(),
             pending_resumes: HashSet::new(),
@@ -151,6 +157,14 @@ pub enum GuiAction {
     CloseTab {
         tab_id: u64,
         confirmed: bool,
+    },
+    /// Absolute boundary position in layout cells, or reset to 50/50.
+    ResizePane {
+        tab_id: u64,
+        pane_id: u64,
+        other_pane_id: u64,
+        dir: crate::layout::Dir,
+        position: Option<f32>,
     },
     /// Move `pane_id` into `other_pane_id`'s slot by swapping the two.
     SwapPanes {

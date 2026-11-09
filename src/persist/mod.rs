@@ -22,6 +22,26 @@ use std::time::Instant;
 const MIN_COLS: u16 = 10;
 const MIN_ROWS: u16 = 3;
 
+/// Exercise the production snapshot codec and layout rebuild without spawning panes.
+#[cfg(test)]
+pub(crate) fn test_rebuild_snapshot(
+    state: &State,
+    pane_ids: impl IntoIterator<Item = usize>,
+) -> Result<crate::layout::Node, String> {
+    let snapshot = snapshot::current_snapshot(state);
+    let encoded = snapshot::serialize(&snapshot).map_err(|error| error.to_string())?;
+    let decoded = snapshot::decode_snapshot(encoded.as_bytes())?;
+    let layout = decoded
+        .sessions
+        .first()
+        .and_then(|session| session.windows.first())
+        .ok_or("snapshot has no window")?;
+    let mut ids = pane_ids.into_iter();
+    snapshot::rebuild(&layout.layout, &mut |_| {
+        ids.next().ok_or_else(|| "missing test pane id".to_owned())
+    })
+}
+
 /// The validated private CrewDesk state file. Startup reports invalid overrides as errors.
 pub(crate) fn state_path() -> Option<PathBuf> {
     crate::brand::paths().ok().map(|paths| paths.state.clone())

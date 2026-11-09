@@ -85,44 +85,9 @@ impl Node {
         match self {
             Node::Leaf(id) => out.push((*id, r)),
             Node::Split { dir, ratio, a, b } => {
-                let total = if *dir == Dir::H { r.w } else { r.h };
-                if total < 2 {
-                    a.layout(r, out);
-                    b.layout(Rect { w: 0, h: 0, ..r }, out);
-                    return;
-                }
-                let (aw, ah) = a.minimum_size();
-                let (bw, bh) = b.minimum_size();
-                let (amin, bmin) = if *dir == Dir::H { (aw, bw) } else { (ah, bh) };
-                // Six rows need eleven cells with all five separators. When only
-                // ten are available, sacrifice borders before sacrificing panes.
-                let gap = u16::from(total > amin.saturating_add(bmin));
-                let avail = total - gap;
-                let lower = amin.min(avail - 1).max(1);
-                let upper = avail.saturating_sub(bmin).max(lower).min(avail - 1);
-                let first = ((avail as f32 * ratio).round() as u16).clamp(lower, upper);
-                let second = avail - first;
-                if *dir == Dir::H {
-                    a.layout(Rect { w: first, ..r }, out);
-                    b.layout(
-                        Rect {
-                            x: r.x + first + gap,
-                            w: second,
-                            ..r
-                        },
-                        out,
-                    );
-                } else {
-                    a.layout(Rect { h: first, ..r }, out);
-                    b.layout(
-                        Rect {
-                            y: r.y + first + gap,
-                            h: second,
-                            ..r
-                        },
-                        out,
-                    );
-                }
+                let (ar, br, _, _, _) = split_rects(*dir, *ratio, a, b, r);
+                a.layout(ar, out);
+                b.layout(br, out);
             }
         }
     }
@@ -181,6 +146,62 @@ impl Node {
         false
     }
 
+    /// Set the common split of ordered leaves, using an absolute cell coordinate.
+    /// A pair identifies the actual ancestor split even in nested layouts; resizing
+    /// the nearest split of only one leaf would select the wrong boundary there.
+    /// `None` restores exactly 50/50. The geometry shares layout's minimum clamp.
+    pub fn set_boundary(
+        &mut self,
+        first: usize,
+        second: usize,
+        axis: Dir,
+        position: Option<f32>,
+        area: Rect,
+    ) -> bool {
+        if first == second || position.is_some_and(|p| !p.is_finite()) {
+            return false;
+        }
+        let Node::Split { dir, ratio, a, b } = self else {
+            return false;
+        };
+        let (ar, br, avail, lower, upper) = split_rects(*dir, *ratio, a, b, area);
+        if a.contains(first) && a.contains(second) {
+            return a.set_boundary(first, second, axis, position, ar);
+        }
+        if b.contains(first) && b.contains(second) {
+            return b.set_boundary(first, second, axis, position, br);
+        }
+        if *dir != axis || !a.contains(first) || !b.contains(second) || avail == 0 {
+            return false;
+        }
+        // IDs from opposite subtrees alone are insufficient: an inner leaf may
+        // no longer touch this divider after a layout change. Validate the
+        // actual ordered edge and overlap before changing its ancestor ratio.
+        let mut leaves = Vec::new();
+        a.layout(ar, &mut leaves);
+        b.layout(br, &mut leaves);
+        let first_rect = leaves.iter().find(|(id, _)| *id == first).map(|(_, r)| *r);
+        let second_rect = leaves.iter().find(|(id, _)| *id == second).map(|(_, r)| *r);
+        if !first_rect
+            .zip(second_rect)
+            .is_some_and(|(a, b)| adjacent(a, b, axis))
+        {
+            return false;
+        }
+        *ratio = match position {
+            None => 0.5,
+            Some(p) => {
+                let origin = if axis == Dir::H { area.x } else { area.y };
+                let total = if axis == Dir::H { area.w } else { area.h };
+                let gap = total - avail;
+                let first = (p - f32::from(origin) - f32::from(gap) / 2.0)
+                    .clamp(f32::from(lower), f32::from(upper));
+                (first / f32::from(avail)).clamp(0.05, 0.95)
+            }
+        };
+        true
+    }
+
     /// Move the border of the nearest enclosing split along `dir` by `delta` (fraction; + = right/down).
     pub fn resize(&mut self, target: usize, dir: Dir, delta: f32) -> bool {
         if let Node::Split {
@@ -206,6 +227,74 @@ impl Node {
         }
         false
     }
+}
+
+/// Whether ordered, nonempty leaves share an axis boundary, allowing the one-cell separator.
+fn adjacent(a: Rect, b: Rect, dir: Dir) -> bool {
+    if a.w == 0 || a.h == 0 || b.w == 0 || b.h == 0 {
+        return false;
+    }
+    let (far, near, ap, an, bp, bn) = match dir {
+        Dir::H => (
+            u32::from(a.x) + u32::from(a.w),
+            u32::from(b.x),
+            a.y,
+            a.h,
+            b.y,
+            b.h,
+        ),
+        Dir::V => (
+            u32::from(a.y) + u32::from(a.h),
+            u32::from(b.y),
+            a.x,
+            a.w,
+            b.x,
+            b.w,
+        ),
+    };
+    far <= near
+        && near - far <= 1
+        && u32::from(ap).max(u32::from(bp))
+            < (u32::from(ap) + u32::from(an)).min(u32::from(bp) + u32::from(bn))
+}
+
+/// Child rects, available cells and the first child's minimum/maximum extent.
+/// Keep the separator/minimum rules in one place for layout and direct resizing.
+fn split_rects(dir: Dir, ratio: f32, a: &Node, b: &Node, r: Rect) -> (Rect, Rect, u16, u16, u16) {
+    let total = if dir == Dir::H { r.w } else { r.h };
+    if total < 2 {
+        return (r, Rect { w: 0, h: 0, ..r }, 0, 0, 0);
+    }
+    let (aw, ah) = a.minimum_size();
+    let (bw, bh) = b.minimum_size();
+    let (amin, bmin) = if dir == Dir::H { (aw, bw) } else { (ah, bh) };
+    // Omit separators before sacrificing minimum leaf cells on constrained axes.
+    let gap = u16::from(total > amin.saturating_add(bmin));
+    let avail = total - gap;
+    let lower = amin.min(avail - 1).max(1);
+    let upper = avail.saturating_sub(bmin).max(lower).min(avail - 1);
+    let first = ((f32::from(avail) * ratio).round() as u16).clamp(lower, upper);
+    let second = avail - first;
+    let (ar, br) = if dir == Dir::H {
+        (
+            Rect { w: first, ..r },
+            Rect {
+                x: r.x + first + gap,
+                w: second,
+                ..r
+            },
+        )
+    } else {
+        (
+            Rect { h: first, ..r },
+            Rect {
+                y: r.y + first + gap,
+                h: second,
+                ..r
+            },
+        )
+    };
+    (ar, br, avail, lower, upper)
 }
 
 /// Find the neighbouring pane in a direction using geometry.
@@ -290,6 +379,87 @@ mod tests {
         assert_eq!(neighbor(&out, 2, Move::Down), Some(3));
         assert_eq!(neighbor(&out, 3, Move::Left), Some(1));
         assert_eq!(neighbor(&out, 1, Move::Left), None);
+    }
+
+    #[test]
+    fn pane_boundary_targets_nested_split_and_resets_only_that_split() {
+        let mut n = Node::Leaf(1);
+        n.split_with(1, 2, Dir::H, 0.5);
+        n.split_with(2, 3, Dir::V, 0.5);
+        assert!(n.set_boundary(2, 3, Dir::V, Some(8.5), R));
+        let mut out = vec![];
+        n.layout(R, &mut out);
+        assert_eq!(out[0].1.w, 40);
+        assert_eq!(out[1].1.h, 8);
+        assert!(n.set_boundary(1, 3, Dir::H, Some(56.5), R));
+        out.clear();
+        n.layout(R, &mut out);
+        assert_eq!(out[0].1.w, 56);
+        assert_eq!(out[1].1.h, 8);
+        assert!(n.set_boundary(2, 3, Dir::V, None, R));
+        let Node::Split { ratio, b, .. } = &n else {
+            panic!("root split")
+        };
+        assert_eq!(*ratio, 0.7);
+        assert!(matches!(b.as_ref(), Node::Split { ratio, .. } if *ratio == 0.5));
+    }
+
+    #[test]
+    fn pane_boundary_rejects_stale_reversed_wrong_axis_and_nonfinite_without_mutation() {
+        let mut n = Node::Leaf(1);
+        n.split_with(1, 2, Dir::H, 0.5);
+        let before = n.clone();
+        for (a, b, dir, p) in [
+            (1, 99, Dir::H, Some(10.0)),
+            (2, 1, Dir::H, None),
+            (1, 1, Dir::H, None),
+            (1, 2, Dir::V, Some(10.0)),
+            (1, 2, Dir::H, Some(f32::NAN)),
+            (1, 2, Dir::H, Some(f32::INFINITY)),
+            (1, 2, Dir::H, Some(f32::NEG_INFINITY)),
+        ] {
+            assert!(!n.set_boundary(a, b, dir, p, R));
+            assert_eq!(n, before);
+        }
+    }
+
+    #[test]
+    fn pane_boundary_rejects_nonadjacent_leaves_after_layout_changes() {
+        let mut n = Node::Leaf(1);
+        n.split_with(1, 2, Dir::H, 0.5);
+        n.split_with(1, 3, Dir::H, 0.5);
+        let before = n.clone();
+        // Pane 3, not pane 1, is now at the right edge of the first subtree.
+        assert!(!n.set_boundary(1, 2, Dir::H, Some(56.5), R));
+        assert_eq!(n, before);
+        assert!(n.set_boundary(3, 2, Dir::H, Some(56.5), R));
+    }
+
+    #[test]
+    fn pane_boundary_clamps_monotonically_and_keeps_minimum_nested_leaf_cells() {
+        let mut n = Node::Leaf(1);
+        n.split_with(1, 2, Dir::H, 0.5);
+        n.split_with(1, 3, Dir::H, 0.5);
+        let tiny = Rect { w: 3, h: 2, ..R };
+        for p in [-100.0, 0.0, 1.0, 2.0, 3.0, 100.0] {
+            assert!(n.set_boundary(3, 2, Dir::H, Some(p), tiny));
+            let mut out = vec![];
+            n.layout(tiny, &mut out);
+            assert_eq!(
+                out.iter().map(|(_, r)| r.w).collect::<Vec<_>>(),
+                vec![1, 1, 1]
+            );
+        }
+        let mut previous = 0;
+        for cell in 0..=81 {
+            assert!(n.set_boundary(3, 2, Dir::H, Some(cell as f32), R));
+            let mut out = vec![];
+            n.layout(R, &mut out);
+            let edge = out[2].1.x;
+            assert!(edge >= previous);
+            assert!(out.iter().all(|(_, r)| r.w > 0 && r.h > 0));
+            previous = edge;
+        }
     }
 
     #[test]

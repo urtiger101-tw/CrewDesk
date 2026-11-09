@@ -21,6 +21,7 @@ mod menu;
 mod model;
 mod paint;
 mod palette;
+mod pane_resize;
 mod paste;
 mod prefs;
 mod selection;

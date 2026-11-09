@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.9.0
+
+- Desktop: resize panes. Drag the boundary between two panes to change their width or
+  height, in normal and snap layouts. Double-click a boundary to reset it to 50/50.
+  Ctrl+Alt+Shift+Arrow resizes the focused pane. Sizes are kept by the daemon and
+  survive a restart. Older hubs without this capability simply do not offer it.
+- Windows release builds link the C runtime statically, so `crewdesk.exe` starts on
+  a computer without the Visual C++ runtime.
+
 ## 0.8.0
 
 - Desktop: set up LAN access without the command line. Settings → LAN access turns it

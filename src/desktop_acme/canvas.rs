@@ -53,6 +53,8 @@ pub enum UiAction {
     FontZoom(i8),
     /// Move keyboard focus to the neighbouring pane.
     FocusDirection(Direction),
+    /// Move a divider of the focused pane by a small cell step.
+    ResizeDirection(Direction),
     /// Ask to close the focused pane (keyboard shortcut; same dialog as the × button).
     CloseFocusedPane,
     /// Next (`true`) or previous tab of the workspace.

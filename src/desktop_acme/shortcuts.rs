@@ -25,6 +25,11 @@ pub fn shortcut(
         (true, false, false) => ctrl_plain(key, letter),
         (false, true, true) => alt_shift(letter),
         (false, true, false) => alt_arrow(key),
+        // Alt+Shift+Arrow is explicitly reserved for terminal applications below.
+        (true, true, true) => match alt_arrow(key) {
+            Some(UiAction::FocusDirection(dir)) => Some(UiAction::ResizeDirection(dir)),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -179,6 +184,11 @@ pub const HELP: &[(&str, &str, &str)] = &[
         "Alt+Arrow",
         "Focus the pane in that direction",
         "切換到該方向的窗格",
+    ),
+    (
+        "Ctrl+Alt+Shift+Arrow",
+        "Resize the focused pane (double-click a divider to reset)",
+        "調整目前窗格大小（雙擊分隔線可重設）",
     ),
     ("Ctrl+Shift+W", "Close the focused pane", "關閉目前窗格"),
     ("Ctrl+Tab", "Next tab", "下一個分頁"),
@@ -349,6 +359,31 @@ mod tests {
         assert_eq!(
             chord(PlatformKey::Other, Some("+"), ctrl_shift),
             Some(UiAction::FontZoom(1))
+        );
+    }
+
+    #[test]
+    fn resize_arrows_use_a_distinct_chord_and_preserve_terminal_and_focus_arrows() {
+        for (key, dir) in [
+            (PlatformKey::ArrowLeft, Direction::Left),
+            (PlatformKey::ArrowRight, Direction::Right),
+            (PlatformKey::ArrowUp, Direction::Up),
+            (PlatformKey::ArrowDown, Direction::Down),
+        ] {
+            assert_eq!(
+                chord(key, None, (true, true, true)),
+                Some(UiAction::ResizeDirection(dir))
+            );
+            assert_eq!(chord(key, None, (false, true, true)), None);
+            assert_eq!(
+                chord(key, None, (false, true, false)),
+                Some(UiAction::FocusDirection(dir))
+            );
+            assert_eq!(chord(key, None, (true, false, true)), None);
+        }
+        assert!(
+            HELP.iter()
+                .any(|(keys, _, _)| *keys == "Ctrl+Alt+Shift+Arrow")
         );
     }
 

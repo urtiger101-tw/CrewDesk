@@ -703,7 +703,7 @@ impl GridControls {
 
 /// Explicit native actions. The daemon validates stable IDs and known layout
 /// names before mutation; this contract accepts no arbitrary command or program.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GridAction {
     NewPane {
@@ -756,6 +756,17 @@ pub enum GridAction {
         tab_id: u64,
         confirmed: bool,
     },
+    /// Set the boundary of the common split of two ordered panes (left/top first).
+    /// `position` is an absolute layout-cell coordinate, not an accumulated delta;
+    /// `None` restores the split's ratio to 0.5. The daemon validates both IDs,
+    /// the axis, tab/workspace scope, finite coordinates and minimum sizes.
+    ResizePane {
+        tab_id: u64,
+        pane_id: u64,
+        other_pane_id: u64,
+        dir: crate::layout::Dir,
+        position: Option<f32>,
+    },
     /// Swap two panes of the same tab (move a pane to another pane's slot). PTYs,
     /// buffers and agent identities move with their pane.
     SwapPanes {
@@ -764,7 +775,7 @@ pub enum GridAction {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GridClientMessage {
     Ack {
@@ -3210,6 +3221,20 @@ mod tests {
             GridAction::CloseTab {
                 tab_id: 2,
                 confirmed: true,
+            },
+            GridAction::ResizePane {
+                tab_id: 2,
+                pane_id: 3,
+                other_pane_id: 4,
+                dir: crate::layout::Dir::H,
+                position: Some(37.5),
+            },
+            GridAction::ResizePane {
+                tab_id: 2,
+                pane_id: 3,
+                other_pane_id: 4,
+                dir: crate::layout::Dir::V,
+                position: None,
             },
             GridAction::SwapPanes {
                 pane_id: 3,
