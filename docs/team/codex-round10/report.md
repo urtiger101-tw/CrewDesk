@@ -1,6 +1,8 @@
 # Round10：agent 原生圖片貼上交接
 
-本輪核心驗收完成：Claude／Codex／agy 的實際 GUI Ctrl+V 已建立附件；PowerShell 保持引用路徑。fmt、clippy、193 個桌面測試及完整隔離測試通過；full suite 為 **1126 passed / 0 failed / 5 ignored，cargo exit0**。獨立審查最終 **APPROVE**，見 review-routing.md。
+目前交接狀態：本輪8檔原始碼審查APPROVE、四項GUI主流程PASS；整體工作樹驗證BLOCKED。範圍外desktop_sessions.rs在首次full1126 passed後持續變動，後兩次fmt/clippy失敗，不能沿用首次PASS宣稱現況全綠。
+
+本輪核心驗收完成：Claude／Codex／agy 的實際 GUI Ctrl+V 已建立附件；PowerShell 保持引用路徑。本輪凍結候選的fmt、clippy、193個桌面測試通過，首次full suite為 **1126 passed / 0 failed / 5 ignored，cargo exit0**；其後範圍外並行修改使整體gate失效，詳後段。獨立審查最終 **APPROVE**，見 review-routing.md。
 
 ## 計畫、角色與範圍
 
@@ -64,7 +66,7 @@ Path 強制沿用存PNG／引用檔案清單；Raw 使用該 profile 已驗證�
 3. Reviewer發現同一 wake 的 Path→Raw 或 Path→Path 結果會覆寫 pending slot。deterministic regression先 RED101（timeout），逐筆dispatch後GREEN。
 4. 該回歸第一次放入193項並行suite又失敗：測試錯誤假定worker結果一定尚留在channel；快速結果可已在同次wake被成功處理。測試改為累計實際已傳送的兩筆actions，只補收尚未消化結果，沒有放寬timeout；完整desktop193再通過。原失敗保留 final-desktop.log，修後 final-desktop-fixed.log。
 5. GUI初期 SetForegroundWindow／taskbar控制無法取得焦點，未送出受拒的貼上。改用工具支援的 launch --activate 啟動自己的重建GUI後確認前景，原正式程序未變。沒有改權限、系統設定或工具實作。
-6. 早期 agy-native-attachment.png實際是錯workspace，不能列agy截圖；保留 baseline-agy-wrong-workspace.png。正確最終證據是 live-agy-attached.png。第一次快速點p2立即送工具按鍵時焦點尚未更新，圖片入p1；不列Codex成功。確認p2 focused後的後續gesture才由p2附圖。既有非同步focus／GridTarget政策未改。
+6. 早期 agy-native-attachment.png實際是錯workspace，不能列agy截圖；保留 baseline-agy-wrong-workspace.png。正確最終證據是 live-agy-attached.png；目前agy-native-attachment.png也已改為該正確圖的副本，錯圖另外保留。第一次快速點p2立即送工具按鍵時焦點尚未更新，圖片入p1；不列Codex成功。確認p2 focused後的後續gesture才由p2附圖。既有非同步focus／GridTarget政策未改。
 
 ## 實際 GUI 驗收
 
@@ -83,6 +85,8 @@ Path 強制沿用存PNG／引用檔案清單；Raw 使用該 profile 已驗證�
 
 Cwd皆D:\CrewDesk，Cargo/Rust1.96.1；每個Cargo shell先清除繼承CREW*並使用隔離socket/home/package路徑。
 
+以下表格是本輪凍結候選的實際結果，不能當作後續並行變動後的整體工作樹PASS。
+
 | Check | 結果／exit | 完整輸出 |
 |---|---|---|
 | cargo +1.96.1 fmt --all --check | PASS／0 | evidence/final-fmt.log |
@@ -100,15 +104,23 @@ Full suite唯一入口：docs/team/codex-round9/ci_env_test.ps1 -Out D:\CrewDesk
 
 5個ignored不計PASS：fixture_clear、fixture_swallow、fixture_wrapped（subprocess PTY fixtures）；desktop_clipboard_image_smoke（本輪未另強制執行；GUI主流程有實測）；host_and_shell_exiting_together_do_not_orphan_running_child（既有CRL29邊界）。遠端CI、付費／遠端模型內容理解、未列實測的agent版本／跨平台鍵行為NOT_RUN。正式發布／restart、形式驗證N/A於本輪範圍。
 
+
+## 整體工作樹最後 gate 的阻擋
+
+首次通過後，範圍外desktop_sessions.rs持續變動。追加refresh檢查：fmt exit1、clippy exit101，失敗在該檔約608行的collapsible_if與635／2558附近格式；package build及full suite exit0，但companion_before／after不同，不能宣稱同一候選全部通過。證據refresh-gates.json、refresh-fmt.log、refresh-clippy.log、refresh-full-suite.log。
+
+再做最後一次settled檢查，fmt／clippy仍失敗，該檔hash又改變。此次結果保留settled-gates.json與settled-*.log，不再追跑正在變動的外部工作。本輪8檔hash仍與source-manifest.json、獨立review一致；沒有代改或回退外檔。依一檔一owner規則，Claude需先接受並凍結其改動、修正該檔格式與clippy，再執行整體gates。這是目前交接BLOCKED的原因，不是把歷史PASS當作現況PASS。
+最後兩次full suite各自的Cargo exit仍為0，但因fmt/clippy失敗及前後source hash不同，不是同一凍結候選的整體PASS。精確測試數與輸出見evidence/full-suite-attempts.json；首次1126通過的歷史結果保留。
+
 ## Control、範圍外狀態與交接
 
 未呼叫Git CLI／未做Git寫入，沒有提交、推送、PR或正式服務restart；manifest／lockfile未改，未build target/release。8個owned檔案已凍結並核對hash；一次最終增量自查與獨立review完成。
 
-184個非owned受保護檔案中183個hash不變；**src/desktop_sessions.rs在期間hash改變**（01:14:55Z，早於package build與full suite）。本輪曾執行fmt --all，僅憑hash無法歸因；沒有對此檔實作本輪功能，也不回退他人工作。現hash為658dd5e1c4d2f535753e3a91295b1e435863677350e93f082941c294bae9977e，交Claude確認。Full suite驗證的是包含該現況的工作樹；它不在本輪獨立source review8檔範圍內。詳evidence/final-protected-files.json、control-summary.json。
+184個非owned受保護檔案中183個hash不變；**src/desktop_sessions.rs在期間hash改變**（01:14:55Z，早於package build與full suite）。本輪曾執行fmt --all，僅憑hash無法歸因；沒有對此檔實作本輪功能，也不回退他人工作。首次觀察hash為658dd5e1c4d2f535753e3a91295b1e435863677350e93f082941c294bae9977e；後續已再變動，最新擷取值見final-protected-files.json及settled-gates.json，交Claude確認。Full suite驗證的是包含該現況的工作樹；它不在本輪獨立source review8檔範圍內。詳evidence/final-protected-files.json、control-summary.json。
 
 已停止自己的隔離GUI/server/PTY；專用browser fixture關閉、agent-desktop session結束。原release PID45244／33712／31528／58548皆仍存活且creation time一致，無verify-target程序殘留；見process-cleanup.json。沒有完成任何CLI登入或模型請求；啟動程式本身可能執行其既有更新／MCP／登入初始化，不能宣稱完全沒有網路活動。
 
-Human：四項核心GUI貼上主流程PASS。Agent：本機gates、指定隔離full suite與獨立source review PASS；未驗證agent仍Path。Control：原正式程序保留、無Git與wire/dependency變更；範圍外hash差異透明交接。接手人Claude依此報告接受與整合，本報告不授權提交／推送／換版。
+Human：四項核心GUI貼上主流程PASS。Agent：本輪凍結版本的gates、full suite與獨立source review PASS；目前整體gate因範圍外變動BLOCKED，未驗證agent仍Path。Control：原正式程序保留、無Git與wire/dependency變更；範圍外hash差異透明交接。接手人Claude依此報告接受與整合，本報告不授權提交／推送／換版。
 
 ```text
 Agent Role: 主實作／協調 root
@@ -116,7 +128,9 @@ Instruction File: AGENTS.md; agents/implementer/AGENTS.md; docs/team/codex-round
 Assigned Task: Round10 agent原生圖片貼上、config override、獨立審查與驗收
 Files Modified: 8個owned Rust檔案；docs/team/codex-round10報告／證據，見source-manifest.json
 Tests Executed: fmt/clippy；desktop193；完整隔離1126passed/0failed/5ignored；獨立16項重現；原生GUI主流程
-Verification Results: 本機gates exit0；獨立APPROVE；Claude/Codex/agy附圖及PowerShell路徑PASS
-Unresolved Issues: 未驗證agent維持Path；remote CI NOT_RUN；範圍外desktop_sessions.rs hash變動交Claude確認
+Verification Results: 本輪8檔獨立APPROVE、四項GUI PASS；首次full1126通過；現工作樹整體gate BLOCKED
+Unresolved Issues: desktop_sessions.rs並行變動及fmt/clippy失敗待其owner處理；未驗證agent維持Path；remote CI NOT_RUN
 Handoff Notes: 隔離程序／browser／control session已清理，原release保留；無Git操作、提交或推送
 ```
+
+

@@ -1,0 +1,30 @@
+[
+  {
+    "path": "docs/team/codex-round10/brief.md",
+    "sha256": "f5394bf72624728b85d960eba768431b16dbcc0ca2ae2b09b8f1295cae468842"
+  },
+  {
+    "path": "docs/team/codex-round10/dispatch-plan.md",
+    "sha256": "a2f153867d77f8b1a4e9d84a9a5266d30e983d8875224b7eefbbf715aad2c300"
+  },
+  {
+    "path": "docs/team/codex-round10/ownership.md",
+    "sha256": "c28d9ccefe4782880b247dc789ecdfee62a577dc58d4bdba5f6b098e1da1f5cb"
+  },
+  {
+    "path": "docs/team/codex-round10/profile-implementation.md",
+    "sha256": "7de984ce13bae60d117ed91d55a17872bfb2f05edae5426a2b42b714a2ad3a94"
+  },
+  {
+    "path": "docs/team/codex-round10/profile-research.md",
+    "sha256": "3f07825cb350869fad02bcb246843869acd6a5b9a7d06e779732b3c73bacddfd"
+  },
+  {
+    "path": "docs/team/codex-round10/report.md",
+    "sha256": "62710e2242adb6c6231dda530f001a8905379c09ac4d8567164c2a800661b40f"
+  },
+  {
+    "path": "docs/team/codex-round10/review-routing.md",
+    "sha256": "3e3c89f3c629780d9f978efe16ffe888e86a0cebef936b234bfacba7976100fb"
+  }
+]

@@ -5,10 +5,10 @@
   "actor_instance": "/root",
   "receiver_instance": "Claude supervisor",
   "kind": "handoff",
-  "result": "PASS",
+  "result": "BLOCKED",
   "scope": "Eight owned source files; verified profile table, path fallback, overrides and four required GUI cases. Not a claim of native support for every installed CLI.",
   "simulation": false,
-  "observed_at": "2026-11-09T01:27:14.1001187Z",
+  "observed_at": "2026-11-09T01:36:20.6541628Z",
   "acceptance_ids": [
     "AC1-verified-profiles",
     "AC2-kind-agent-routing",
@@ -19,7 +19,7 @@
   ],
   "artifact": {
     "path": "docs/team/codex-round10/report.md",
-    "sha256": "0c8691d26020704dc74642ccf236f6e6039bdbadeb4830f13e91e4665ccb4284"
+    "sha256": "62710e2242adb6c6231dda530f001a8905379c09ac4d8567164c2a800661b40f"
   },
   "source_manifest": "docs/team/codex-round10/evidence/source-manifest.json",
   "source_files": [
@@ -154,18 +154,116 @@
       "cwd": "D:\\CrewDesk",
       "result": "NOT_RUN",
       "argv": []
+    },
+    {
+      "cwd": "D:\\CrewDesk",
+      "evidence": "docs/team/codex-round10/evidence/refresh-fmt.log",
+      "result": "FAIL",
+      "argv": [
+        "cargo",
+        "+1.96.1",
+        "fmt",
+        "--all",
+        "--check"
+      ],
+      "exit_code": 1,
+      "name": "refresh-workspace-fmt",
+      "platform": "windows"
+    },
+    {
+      "cwd": "D:\\CrewDesk",
+      "evidence": "docs/team/codex-round10/evidence/refresh-clippy.log",
+      "result": "FAIL",
+      "argv": [
+        "cargo",
+        "+1.96.1",
+        "clippy",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 101,
+      "name": "refresh-workspace-clippy",
+      "platform": "windows"
+    },
+    {
+      "name": "last-workspace-fmt",
+      "platform": "windows",
+      "argv": [
+        "cargo",
+        "+1.96.1",
+        "fmt",
+        "--all",
+        "--check"
+      ],
+      "cwd": "D:/CrewDesk",
+      "exit_code": 1,
+      "result": "FAIL",
+      "evidence": "docs/team/codex-round10/evidence/settled-fmt.log"
+    },
+    {
+      "name": "last-workspace-clippy",
+      "platform": "windows",
+      "argv": [
+        "cargo",
+        "+1.96.1",
+        "clippy",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "cwd": "D:/CrewDesk",
+      "exit_code": 101,
+      "result": "FAIL",
+      "evidence": "docs/team/codex-round10/evidence/settled-clippy.log"
     }
   ],
   "unresolved": [
     "Gemini/Grok/Kilo native capability BLOCKED; Aider/Cursor/Kimi NOT_RUN; all keep Path fallback",
     "Hosted CI and remote model content understanding NOT_RUN",
     "Unowned src/desktop_sessions.rs hash drift preserved for Claude; current state included in full suite, excluded from eight-file source review",
-    "Initial immediate post-click key preceded focus update; only settled-target run counted for Codex"
+    "Initial immediate post-click key preceded focus update; only settled-target run counted for Codex",
+    "Current workspace gate BLOCKED: concurrent unowned desktop_sessions.rs changes; subsequent fmt exit1/clippy101; prior full PASS not current all-gates certification"
   ],
-  "next_action": "Claude reviews report and preserved external companion change, accepts/integrates; no Git mutation, publication or release restart authorized by this handoff",
+  "next_action": "Claude/companion owner freezes and repairs src/desktop_sessions.rs, then reruns fmt/clippy/full wrapper for a stable workspace; accepts/integrates the eight reviewed Round10 files. No Git or release mutation performed by root.",
   "external_side_effects": {
-    "performed": false,
-    "scope": "No sent prompts, messages, publication, uploads or paid inference by root. CLI startup may perform its own network initialization. Authorized isolated local daemon/GUI tests cleaned.",
-    "authorized": false
-  }
+    "authorized": false,
+    "performed": null,
+    "direct_external_writes_performed": false,
+    "scope": "No explicit remote prompts, messages, uploads, publication or paid inference. CLI startup auth/update/MCP network initialization was observed; complete external side effects are UNKNOWN, not asserted absent."
+  },
+  "head_sha_scope": "Starting reference read before implementation; current Git state intentionally unqueried; reviewed candidate identified by source hashes",
+  "workspace_gate_status": "BLOCKED: outside-owned source changed during checks; latest observed fmt1/clippy101, complete current state not certified",
+  "historical_full_suite_attempts": [
+    {
+      "log": "full-suite.log",
+      "passed": 1126,
+      "failed": 0,
+      "ignored": 5,
+      "cargo_exit": 0,
+      "suite_summaries": 25
+    },
+    {
+      "log": "refresh-full-suite.log",
+      "passed": 1131,
+      "failed": 0,
+      "ignored": 5,
+      "cargo_exit": 0,
+      "suite_summaries": 25
+    },
+    {
+      "log": "settled-full-suite.log",
+      "passed": 1131,
+      "failed": 0,
+      "ignored": 5,
+      "cargo_exit": 0,
+      "suite_summaries": 25
+    }
+  ]
 }
