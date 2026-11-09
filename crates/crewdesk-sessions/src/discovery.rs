@@ -1,10 +1,14 @@
 //! Bounded, round-robin local discovery with an opaque in-memory continuation.
 use crate::{Budget, Completeness, Diagnostic};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs::{self, ReadDir},
     path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
+
+/// Bound on directories one walk records for change detection.
+const MAX_VISITED_DIRS: usize = 4096;
 
 pub struct Candidate {
     path: PathBuf,
@@ -183,6 +187,11 @@ pub struct DiscoveryCursor {
     max_buffered: usize,
     pending_dirs: usize,
     candidates: Vec<Candidate>,
+    visited_dirs: Vec<(PathBuf, SystemTime)>,
+    visited_set: HashSet<PathBuf>,
+    /// A walked directory has no recorded mtime (unreadable, or over the cap), so the
+    /// recorded set cannot vouch for an unchanged tree.
+    dirs_untracked: bool,
     emitting: bool,
     overflow: bool,
     last_emitted: Option<(usize, PathBuf)>,
@@ -225,6 +234,9 @@ impl DiscoveryCursor {
             max_buffered,
             pending_dirs,
             candidates: Vec::new(),
+            visited_dirs: Vec::new(),
+            visited_set: HashSet::new(),
+            dirs_untracked: false,
             emitting: false,
             overflow: false,
             last_emitted: None,
@@ -265,8 +277,11 @@ impl DiscoveryCursor {
                         }
                         continue;
                     }
-                    match fs::read_dir(dir) {
-                        Ok(iter) => walk.active = Some((iter, depth)),
+                    match fs::read_dir(&dir) {
+                        Ok(iter) => {
+                            walk.active = Some((iter, depth));
+                            self.record_dir(dir);
+                        }
                         Err(_) => {
                             self.incomplete = true;
                             if !self.diagnostics.contains(&Diagnostic::Io) {
@@ -390,6 +405,9 @@ impl DiscoveryCursor {
             let mut next = Self::new(&self.roots, self.max_depth, self.max_buffered);
             next.last_emitted = self.last_emitted.clone();
             next.incomplete |= self.incomplete;
+            next.visited_dirs = std::mem::take(&mut self.visited_dirs);
+            next.visited_set = std::mem::take(&mut self.visited_set);
+            next.dirs_untracked |= self.dirs_untracked;
             for d in self.diagnostics.drain(..) {
                 if !next.diagnostics.contains(&d) {
                     next.diagnostics.push(d);
@@ -408,6 +426,25 @@ impl DiscoveryCursor {
             diagnostics: std::mem::take(&mut self.diagnostics),
             has_more: more,
         }
+    }
+
+    fn record_dir(&mut self, dir: PathBuf) {
+        if self.visited_set.contains(&dir) {
+            return;
+        }
+        match fs::metadata(&dir).and_then(|meta| meta.modified()) {
+            Ok(mtime) if self.visited_dirs.len() < MAX_VISITED_DIRS => {
+                self.visited_set.insert(dir.clone());
+                self.visited_dirs.push((dir, mtime));
+            }
+            _ => self.dirs_untracked = true,
+        }
+    }
+
+    /// Every walked directory with its mtime, or None when some directory went
+    /// unrecorded: then the set cannot prove a later tree unchanged.
+    pub fn into_visited_dirs(self) -> Option<Vec<(PathBuf, SystemTime)>> {
+        (!self.dirs_untracked).then_some(self.visited_dirs)
     }
 }
 
