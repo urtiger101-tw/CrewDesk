@@ -97,6 +97,52 @@ fn route(args: &[String]) -> Result<Value> {
     transport::remote(machine, rest, false, duration)
 }
 
+/// The LAN catalog commit shared by CLI pairing and the settings GUI. Uniqueness is
+/// resolved under the same edit lock as `Catalog::add`, not from a stale GUI snapshot.
+pub(crate) fn save_lan_machine(
+    path: &std::path::Path,
+    mut machine: Machine,
+    unique_label: bool,
+) -> Result<Machine> {
+    store::edit(path, |catalog| {
+        // Only GUI joins de-duplicate hubs, after setup::join has checked the
+        // saved certificate binding. CLI additions keep Catalog::add semantics.
+        if unique_label
+            && let Some(existing) = catalog.machines.iter_mut().find(|saved| {
+                saved.kind == store::MachineKind::Lan
+                    && saved
+                        .lan
+                        .as_ref()
+                        .zip(machine.lan.as_ref())
+                        .is_some_and(|(saved, incoming)| saved.hub_id == incoming.hub_id)
+            })
+        {
+            machine.id = existing.id.clone();
+            machine.label = existing.label.clone();
+            machine.enabled = existing.enabled;
+            machine.validate()?;
+            *existing = machine.clone();
+            return Ok(machine);
+        }
+        if unique_label && catalog.machines.iter().any(|m| m.label == machine.label) {
+            let mut base = machine.label.clone();
+            while base.len() > 140 {
+                base.pop();
+            }
+            let base = base.trim_end();
+            for number in 2..=store::MAX_MACHINES + 1 {
+                let label = format!("{base} ({number})");
+                if !catalog.machines.iter().any(|m| m.label == label) {
+                    store::validate_label(&label)?;
+                    machine.label = label;
+                    break;
+                }
+            }
+        }
+        catalog.add(machine)
+    })
+}
+
 fn machine_cli(args: &[String]) -> Result<i32> {
     let Some((command, rest)) = args.split_first() else {
         println!("{HELP}");
@@ -130,7 +176,7 @@ fn machine_cli(args: &[String]) -> Result<i32> {
                 .context("machine add needs an SSH or lan:// target")?;
             if destination.starts_with("lan://") {
                 let machine = crate::net::client::pair::run(destination, options)?;
-                let saved = store::edit(&path, |catalog| catalog.add(machine))?;
+                let saved = save_lan_machine(&path, machine, false)?;
                 print_result(json!({"machine":saved,"probed":true}));
                 return Ok(0);
             }
@@ -467,6 +513,72 @@ pub(super) fn attach(machine: Option<&Machine>, target: AttachTarget<'_>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lan_catalog_commit_preserves_cli_conflicts_and_uniquifies_gui_labels() -> Result<()> {
+        struct Directory(PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "crewdesk-r12-catalog-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root)?;
+        let directory = Directory(root);
+        let path = directory.0.join("machines.json");
+        let machine = |label: &str, hub: u8| Machine {
+            id: "m1".into(),
+            label: label.into(),
+            destination: "192.168.1.2:7420".into(),
+            binary: String::new(),
+            socket: None,
+            ssh_config: None,
+            enabled: true,
+            kind: store::MachineKind::Lan,
+            lan: Some(store::LanEndpoint {
+                host: "192.168.1.2".into(),
+                port: 7420,
+                hub_id: format!("{hub:02x}").repeat(16),
+            }),
+        };
+        assert_eq!(
+            save_lan_machine(&path, machine("Hub", 1), false)?.label,
+            "Hub"
+        );
+        assert!(save_lan_machine(&path, machine("Hub", 2), false).is_err());
+        assert_eq!(store::load(&path)?.machines.len(), 1);
+        for (hub, expected) in [(2, "Hub (2)"), (3, "Hub (3)")] {
+            let saved = save_lan_machine(&path, machine("Hub", hub), true)?;
+            assert_eq!(saved.label, expected);
+            saved.validate()?;
+        }
+        let long_label = "區".repeat(53);
+        save_lan_machine(&path, machine(&long_label, 4), true)?;
+        let saved = save_lan_machine(&path, machine(&long_label, 5), true)?;
+        assert!(saved.label.ends_with(" (2)"));
+        store::validate_label(&saved.label)?;
+        let original = store::load(&path)?.machines[0].clone();
+        let added = save_lan_machine(&path, machine("Another name", 1), false)?;
+        assert_ne!(added.id, original.id);
+        assert_eq!(added.label, "Another name");
+        assert_eq!(added.lan, original.lan);
+        let catalog = store::load(&path)?;
+        assert_eq!(catalog.machines.len(), 6);
+        assert_eq!(catalog.machines[0], original);
+        assert_eq!(catalog.machines.last(), Some(&added));
+        let before_conflict = std::fs::read(&path)?;
+        assert!(save_lan_machine(&path, machine("Another name", 1), false).is_err());
+        assert_eq!(std::fs::read(&path)?, before_conflict);
+        store::load(&path)?.validate()?;
+        Ok(())
+    }
+
     #[test]
     fn federation_keeps_same_ids_scoped_and_unavailable_hosts_visible() {
         let views = vec![

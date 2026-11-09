@@ -6,6 +6,29 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// A hub id is self-reported; an existing local certificate binding must not change.
+#[derive(Debug)]
+pub struct HubCertificateChanged;
+
+impl HubCertificateChanged {
+    pub fn message(&self, zh: bool) -> &'static str {
+        if zh {
+            "主機憑證已變更，請先移除此機器，再重新連線。"
+        } else {
+            "The hub's certificate changed. Remove the machine first, then connect again."
+        }
+    }
+}
+
+impl std::fmt::Display for HubCertificateChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The CLI displays this error directly; keep both languages and no peer data.
+        write!(f, "{} / {}", self.message(false), self.message(true))
+    }
+}
+
+impl std::error::Error for HubCertificateChanged {}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Credentials {
@@ -59,11 +82,13 @@ fn load_locked(
     Ok(entries)
 }
 
+pub fn find_at(dir: &Path, hub: &str) -> Result<Option<Credentials>> {
+    with_lan_lock(dir, |locked| Ok(load_locked(locked)?.remove(hub)))
+}
+
 pub fn get_at(dir: &Path, hub: &str) -> Result<Credentials> {
-    with_lan_lock(dir, |locked| {
-        load_locked(locked)?.remove(hub).ok_or_else(|| {
-            anyhow::anyhow!("hub is not paired; use machine add lan://HOST:PORT to pair")
-        })
+    find_at(dir, hub)?.ok_or_else(|| {
+        anyhow::anyhow!("hub is not paired; use machine add lan://HOST:PORT to pair")
     })
 }
 

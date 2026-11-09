@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.8.0
+
+- Desktop: set up LAN access without the command line. Settings → LAN access turns it
+  on with one click (the private IPv4 address, port 7420 and its /24 are detected),
+  creates a one-string connection code, lists paired devices with Revoke, and on
+  Windows can open the firewall through the normal UAC prompt. On the other computer,
+  paste the code into Add machine and press Connect. The code carries the full
+  certificate fingerprint, so pinning needs no manual comparison.
+- Connecting to a hub whose certificate changed is refused until the machine is
+  removed, in both the desktop and `machine add lan://`.
+
 ## 0.7.0
 
 - Desktop (Windows): Windows Terminal style title bar. The native caption is gone;

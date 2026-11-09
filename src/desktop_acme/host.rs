@@ -6,6 +6,7 @@ use super::chrome;
 use super::drag::HeaderDrag;
 use super::frame;
 use super::input::KeyInput;
+use super::lan;
 use super::model::{
     AgentModel, ChromeModel, Dialog, HostBadge, MenuKind, MenuState, NewTabMenu, NodeKey,
     RecentGroup, RenameField, TabModel,
@@ -99,6 +100,7 @@ pub struct Host {
     last_tab_click: Option<(u64, Instant)>,
     sidebar_open: bool,
     dialog: Dialog,
+    lan_jobs: lan::Jobs,
     preedit: String,
     ime_rect: Option<[f32; 4]>,
     recent_scroll: f32,
@@ -151,6 +153,7 @@ impl Host {
             last_tab_click: None,
             sidebar_open: true,
             dialog: Dialog::None,
+            lan_jobs: lan::Jobs::default(),
             preedit: String::new(),
             ime_rect: None,
             recent_scroll: 0.0,
@@ -244,7 +247,7 @@ impl Host {
             self.app.composition(false);
         }
         self.preedit.clear();
-        if let Dialog::Rename(field) = &mut self.dialog {
+        if let Some(field) = lan::editable_field(&mut self.dialog) {
             field.preedit.clear();
         }
     }
@@ -254,6 +257,12 @@ impl Host {
     }
 
     fn set_dialog(&mut self, dialog: Dialog) {
+        self.clear_preedit();
+        self.lan_jobs.close();
+        if matches!(self.dialog, Dialog::Lan(_) | Dialog::Machines(_)) {
+            // Painter's shape keys retain their source strings; purge secrets on close.
+            self.painter.set_families(Fonts::platform(self.app.zh));
+        }
         self.dialog = dialog;
         self.app.modal = self.modal();
         self.app.sync_caret();
@@ -512,7 +521,23 @@ impl Host {
             }
             UiAction::OpenAbout => self.set_dialog(Dialog::About),
             UiAction::OpenSettings => self.set_dialog(Dialog::Settings),
-            UiAction::OpenMachines => self.set_dialog(Dialog::Machines),
+            UiAction::OpenMachines => self.set_dialog(Dialog::Machines(Default::default())),
+            UiAction::OpenLan => {
+                self.set_dialog(Dialog::Lan(Default::default()));
+                self.lan_jobs.start(
+                    &mut self.dialog,
+                    lan::Action::Status,
+                    self.remote.clone(),
+                    self.app.zh,
+                );
+            }
+            UiAction::Lan(lan::Action::Copy) => {
+                lan::copy_invite(&mut self.dialog, self.clipboard.as_ref(), self.app.zh);
+            }
+            UiAction::Lan(action) => {
+                self.lan_jobs
+                    .start(&mut self.dialog, action, self.remote.clone(), self.app.zh);
+            }
             UiAction::OpenQuit => self.set_dialog(Dialog::Quit),
             UiAction::CloseDialog => {
                 self.app.rename_tab = None;
@@ -617,7 +642,10 @@ impl Host {
             UiAction::WindowMinimize => self.requests.push(WindowRequest::Minimize),
             UiAction::WindowToggleMaximize => self.requests.push(WindowRequest::ToggleMaximize),
             // Same as the native close button: the window closes, the daemon keeps running.
-            UiAction::WindowClose => self.requests.push(WindowRequest::Close),
+            UiAction::WindowClose => {
+                self.set_dialog(Dialog::None);
+                self.requests.push(WindowRequest::Close);
+            }
             UiAction::CloseTab(tab_id) => self.ask_close_tab(tab_id),
             UiAction::ConfirmCloseTab(tab_id) => {
                 self.set_dialog(Dialog::None);
@@ -1153,8 +1181,11 @@ impl Host {
 
     /// `delta_y` is in logical pixels for both line and pixel wheels (a line is 32 px).
     fn scroll(&mut self, point: (f32, f32), delta_y: f32) -> bool {
-        if delta_y == 0.0 || self.modal() {
+        if delta_y == 0.0 {
             return false;
+        }
+        if self.modal() {
+            return super::dialogs::scroll_lan(&mut self.dialog, self.size.1, delta_y, self.app.zh);
         }
         if let Some(UiAction::PaneBody(pane_id)) =
             canvas::hit_at(&self.hits, point).map(|h| h.action.clone())
@@ -1243,8 +1274,13 @@ impl Host {
         let paste = ctrl && character.is_some_and(|c| c.eq_ignore_ascii_case("v"));
         if paste {
             let clip = self.clipboard.as_ref().and_then(|c| c.get_text().ok());
-            if let (Dialog::Rename(field), Some(clip)) = (&mut self.dialog, clip) {
-                let line = clip.lines().next().unwrap_or_default().to_owned();
+            let machine = matches!(self.dialog, Dialog::Machines(_));
+            if let (Some(field), Some(clip)) = (lan::editable_field(&mut self.dialog), clip) {
+                let line = if machine {
+                    field.machine_paste(&clip)
+                } else {
+                    clip.lines().next().unwrap_or_default().to_owned()
+                };
                 insert(field, &line);
             }
             return;
@@ -1261,8 +1297,27 @@ impl Host {
                     rename_key(field, key, if ctrl { None } else { text });
                 }
             }
+            Dialog::Machines(state) if !state.busy => {
+                if key == PlatformKey::Enter {
+                    self.run_action(UiAction::Lan(lan::Action::Join));
+                } else {
+                    rename_key(&mut state.field, key, if ctrl { None } else { text });
+                }
+            }
+            Dialog::Lan(_) => {
+                let delta = match key {
+                    PlatformKey::ArrowUp => 32.0,
+                    PlatformKey::ArrowDown => -32.0,
+                    PlatformKey::PageUp => 200.0,
+                    PlatformKey::PageDown => -200.0,
+                    PlatformKey::Home => f32::MAX,
+                    PlatformKey::End => -f32::MAX,
+                    _ => 0.0,
+                };
+                super::dialogs::scroll_lan(&mut self.dialog, self.size.1, delta, self.app.zh);
+            }
             Dialog::Quit if key == PlatformKey::Enter => self.run_action(UiAction::QuitAll),
-            Dialog::About | Dialog::Settings | Dialog::Machines if key == PlatformKey::Enter => {
+            Dialog::About | Dialog::Settings if key == PlatformKey::Enter => {
                 self.run_action(UiAction::CloseDialog);
             }
             Dialog::ClosePane { .. } | Dialog::CloseTab { .. } if key == PlatformKey::Enter => {
@@ -1449,6 +1504,12 @@ impl Application for Host {
             // Dispatch this resolved request before another result can replace its slot.
             self.serve_clipboard();
         }
+        let (lan_changed, refresh_hubs) = self.lan_jobs.poll(&mut self.dialog, self.app.zh);
+        if refresh_hubs {
+            self.painter.set_families(Fonts::platform(self.app.zh));
+            self.app.send(GuiAction::RefreshHubs);
+        }
+        changed |= lan_changed;
         changed |= self.app.poll();
         self.sync_rename();
         self.serve_clipboard();
@@ -1528,15 +1589,17 @@ impl Application for Host {
             PlatformEvent::ImePreedit { text, .. } if self.menu.is_none() => {
                 match &mut self.dialog {
                     Dialog::Rename(field) => field.preedit = text,
-                    _ => {
+                    Dialog::Machines(state) if !state.busy => state.field.preedit = text,
+                    Dialog::None => {
                         // Tell the daemon while a composition is open, so AutoFocus does
                         // not move the pane away mid-word.
                         let composing = !text.is_empty();
-                        if composing == self.preedit.is_empty() && self.dialog == Dialog::None {
+                        if composing == self.preedit.is_empty() {
                             self.app.composition(composing);
                         }
                         self.preedit = text;
                     }
+                    _ => {}
                 }
                 true
             }
@@ -1545,6 +1608,10 @@ impl Application for Host {
                     Dialog::Rename(field) => {
                         field.preedit.clear();
                         insert(field, &text);
+                    }
+                    Dialog::Machines(state) if !state.busy => {
+                        state.field.preedit.clear();
+                        insert(&mut state.field, &text);
                     }
                     Dialog::None => {
                         if !self.preedit.is_empty() {
@@ -1600,6 +1667,8 @@ impl Application for Host {
     fn background_poll_interval(&self) -> Option<Duration> {
         if self.app.blink.running() {
             Some(CARET_PERIOD)
+        } else if matches!(self.dialog, Dialog::Lan(_)) {
+            Some(Duration::from_secs(1))
         } else {
             self.agent_timer_running().then_some(Duration::from_secs(1))
         }
@@ -1612,7 +1681,10 @@ impl Application for Host {
         if agents {
             self.last_agent_tick = Instant::now();
         }
-        caret || agents
+        let lan_changed = self
+            .lan_jobs
+            .tick(&mut self.dialog, self.remote.clone(), self.app.zh);
+        caret || agents || lan_changed
     }
 
     fn frame(&mut self, context: FrameContext) -> Scene {
@@ -2055,7 +2127,7 @@ mod tests {
         host.run_action(UiAction::ToggleSnap);
         assert!(!host.app.snap);
         host.run_action(UiAction::OpenMachines);
-        assert_eq!(host.dialog, Dialog::Machines);
+        assert_eq!(host.dialog, Dialog::Machines(Default::default()));
         host.dialog_key(PlatformKey::Escape, None, None, false);
         assert_eq!(host.dialog, Dialog::None);
         assert!(!host.app.modal);
@@ -2086,6 +2158,65 @@ mod tests {
         rename_key(&mut f, PlatformKey::End, None);
         rename_key(&mut f, PlatformKey::ArrowRight, None);
         assert_eq!(f.caret, 3);
+    }
+
+    #[test]
+    fn machines_field_reuses_char_editor_and_ime_without_terminal_input() {
+        let (mut host, sent) = host();
+        host.set_dialog(Dialog::Machines(lan::MachinesDialog {
+            field: field("a"),
+            ..Default::default()
+        }));
+        host.event(ime_preedit("ni"));
+        let Dialog::Machines(state) = &host.dialog else {
+            panic!("wrong dialog")
+        };
+        assert_eq!(state.field.preedit, "ni");
+        host.event(ime_commit("你"));
+        host.dialog_key(PlatformKey::ArrowLeft, None, None, false);
+        host.dialog_key(PlatformKey::Backspace, None, None, false);
+        host.dialog_key(PlatformKey::Other, Some("b"), None, false);
+        let Dialog::Machines(state) = &host.dialog else {
+            panic!("wrong dialog")
+        };
+        assert_eq!(state.field.text, "b你");
+        assert_eq!(state.field.caret, 1);
+        assert!(state.field.preedit.is_empty());
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn busy_machines_field_ignores_editing_ime_and_connect() {
+        let (mut host, sent) = host();
+        let state = lan::MachinesDialog {
+            field: field("connection secret"),
+            busy: true,
+            ..Default::default()
+        };
+        host.set_dialog(Dialog::Machines(state.clone()));
+        host.dialog_key(PlatformKey::Backspace, None, None, false);
+        host.dialog_key(PlatformKey::Other, Some("x"), None, false);
+        host.event(ime_preedit("ni"));
+        host.event(ime_commit("你"));
+        host.run_action(UiAction::Lan(lan::Action::Join));
+        assert_eq!(host.dialog, Dialog::Machines(state));
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn closing_machines_discards_connection_field_and_ime() {
+        let (mut host, sent) = host();
+        host.set_dialog(Dialog::Machines(lan::MachinesDialog {
+            field: field("lan://192.168.1.2:7420#012345#secret"),
+            ..Default::default()
+        }));
+        host.event(ime_preedit("ni"));
+        assert!(!format!("{:?}", host.dialog).contains("012345"));
+        host.run_action(UiAction::CloseDialog);
+        assert_eq!(host.dialog, Dialog::None);
+        host.run_action(UiAction::OpenMachines);
+        assert_eq!(host.dialog, Dialog::Machines(Default::default()));
+        assert!(sent.lock().unwrap().is_empty());
     }
 
     #[test]

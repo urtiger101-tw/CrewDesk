@@ -1,8 +1,6 @@
 //! Local management commands; none restart the daemon or change the firewall.
-use super::{devices, pairing, proto, server, tls};
+use super::{server, setup};
 use anyhow::{Context, Result, bail, ensure};
-use rustls::pki_types::{CertificateDer, pem::PemObject};
-use serde::Deserialize;
 
 pub const HELP: &str = "crewdesk-hub lan enable --listen ADDR [--allow-cidr CIDR]... [--max-conns N]\ncrewdesk-hub lan disable\ncrewdesk-hub lan status [--json]\ncrewdesk-hub lan pair\ncrewdesk-hub lan devices [--json]\ncrewdesk-hub lan revoke DEVICE_ID|NAME\n\nPairing grants the device full local-user access, including running commands.\nLAN is disabled by default. Firewall changes are manual.";
 
@@ -60,13 +58,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                 config.max_conns = max_conns;
             }
             config.enabled = true;
-            config.validate()?;
-            super::permissions::ensure_lan_dir(&dir)
-                .map_err(|error| anyhow::anyhow!("LAN storage permissions: {error}"))?;
-            super::permissions::restrict_private(&dir, true)?;
-            let identity = tls::ensure_identity_at(&dir, config.listen)?;
-            server::save_config(&dir, &config)?;
-            drop(crate::client::connect(true, crate::client::lang())?);
+            let identity = setup::enable(&dir, &config)?;
             println!(
                 "LAN enabled: {}\nHub fingerprint: {}",
                 config.listen, identity.fingerprint
@@ -75,42 +67,23 @@ pub fn run(args: &[String]) -> Result<i32> {
                 "Pairing grants full access as this hub's local user. Run crewdesk-hub lan pair to authorize a device."
             );
             #[cfg(windows)]
-            let executable = {
-                let executable = crate::brand::cli_executable()?.display().to_string();
-                if let Some(unc) = executable.strip_prefix(r"\\?\UNC\") {
-                    format!(r"\\{unc}")
-                } else {
-                    executable
-                        .strip_prefix(r"\\?\")
-                        .unwrap_or(&executable)
-                        .to_owned()
-                }
-            };
-            #[cfg(windows)]
             println!(
-                "Run manually as administrator if needed:\nnetsh advfirewall firewall add rule name=\"CrewDesk Hub\" dir=in action=allow program=\"{}\" profile=private protocol=TCP localport={}",
-                executable,
-                config.listen.port()
+                "Run manually as administrator if needed:\nnetsh {}",
+                setup::firewall_arguments(config.listen.port())?
             );
         }
         "disable" => {
             ensure!(args.len() == 1, "usage: crewdesk-hub lan disable");
-            config.enabled = false;
-            server::save_config(&dir, &config)?;
+            setup::disable(&dir)?;
             println!("LAN disabled; active LAN connections close within one second.");
         }
         "pair" => {
             ensure!(args.len() == 1, "usage: crewdesk-hub lan pair");
-            ensure!(config.enabled, "enable LAN before pairing a device");
-            let identity = tls::ensure_identity_at(&dir, config.listen)?;
-            let pairing = pairing::create_at(&dir, server::now())?;
-            let hub_name = std::env::var("COMPUTERNAME")
-                .or_else(|_| std::env::var("HOSTNAME"))
-                .unwrap_or_else(|_| "CrewDesk Hub".into());
+            let invite = setup::create_invite(&dir)?;
             // This is the one intentional human-facing disclosure of the code.
             println!(
                 "Pairing code: {} (valid 5 min)\nHub fingerprint: {}\nHub: {}\nConnect: lan://{}\nPairing grants full local-user access, including remote command execution.",
-                pairing.code, identity.fingerprint, hub_name, config.listen
+                invite.code, invite.fingerprint, invite.hub_name, invite.listen
             );
         }
         "status" => {
@@ -118,37 +91,10 @@ pub fn run(args: &[String]) -> Result<i32> {
                 args.len() == 1 || (args.len() == 2 && args[1] == "--json"),
                 "usage: crewdesk-hub lan status [--json]"
             );
-            let fingerprint = match std::fs::read(dir.join("cert.pem")) {
-                Ok(pem) => Some(proto::fingerprint(
-                    &CertificateDer::from_pem_slice(&pem).context("invalid hub certificate")?,
-                )),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e.into()),
-            };
-            #[derive(Deserialize)]
-            struct Runtime {
-                pid: u32,
-                connected: usize,
-            }
-            let connected = match std::fs::read(dir.join("runtime.json")) {
-                Ok(bytes) => {
-                    let runtime: Runtime =
-                        serde_json::from_slice(&bytes).context("invalid LAN runtime status")?;
-                    #[cfg(windows)]
-                    let alive = crate::process_tree::capture(runtime.pid).is_some();
-                    #[cfg(unix)]
-                    // SAFETY: signal zero only queries the recorded process; it sends no signal.
-                    let alive = unsafe { libc::kill(runtime.pid as libc::pid_t, 0) == 0 };
-                    if config.enabled && alive {
-                        runtime.connected
-                    } else {
-                        0
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-                Err(e) => return Err(e.into()),
-            };
-            let status = serde_json::json!({"enabled":config.enabled,"listen":config.listen.to_string(),"fingerprint":fingerprint,"connected":connected,"devices":devices::list_at(&dir)?.len(),"pairing_active":pairing::active_at(&dir,server::now())?});
+            let snapshot = setup::status(&dir)?;
+            let config = snapshot.config;
+            let connected = snapshot.connected;
+            let status = serde_json::json!({"enabled":config.enabled,"listen":config.listen.to_string(),"fingerprint":snapshot.fingerprint,"connected":connected,"devices":snapshot.devices.len(),"pairing_active":snapshot.pairing_active});
             if args.len() == 2 {
                 println!("{status}");
             } else {
@@ -168,7 +114,18 @@ pub fn run(args: &[String]) -> Result<i32> {
                 args.len() == 1 || (args.len() == 2 && args[1] == "--json"),
                 "usage: crewdesk-hub lan devices [--json]"
             );
-            let records: Vec<_> = devices::list_at(&dir)?.into_iter().map(|record| serde_json::json!({"device_id":record.device_id,"name":record.name,"created":record.created,"last_seen":record.last_seen,"last_ip":record.last_ip})).collect();
+            let records: Vec<_> = setup::list_devices(&dir)?
+                .into_iter()
+                .map(|record| {
+                    serde_json::json!({
+                        "device_id": record.device_id,
+                        "name": record.name,
+                        "created": record.created,
+                        "last_seen": record.last_seen,
+                        "last_ip": record.last_ip,
+                    })
+                })
+                .collect();
             if args.len() == 2 {
                 println!("{}", serde_json::json!({"devices":records}));
             } else {
@@ -188,8 +145,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                 args.len() == 2,
                 "usage: crewdesk-hub lan revoke DEVICE_ID|NAME"
             );
-            let count = devices::revoke_at(&dir, &args[1])?;
-            ensure!(count > 0, "LAN device not found");
+            let count = setup::revoke(&dir, &args[1])?;
             println!(
                 "Revoked {count} device(s); their active connections close within one second."
             );

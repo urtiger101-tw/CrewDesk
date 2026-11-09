@@ -296,6 +296,7 @@ fn settings_dialog_routes_existing_typed_actions_and_fits_smallest_window() {
             UiAction::FontZoom(0),
             UiAction::FontZoom(1),
             UiAction::ToggleSnap,
+            UiAction::OpenLan,
         ] {
             let button = rect_of(&hits, &action);
             assert!(fits(button, card));
@@ -311,27 +312,34 @@ fn settings_dialog_routes_existing_typed_actions_and_fits_smallest_window() {
 }
 
 #[test]
-fn machines_dialog_gives_existing_cli_workflow_without_executing_it() {
+fn machines_dialog_has_a_paste_field_connect_and_one_ssh_hint() {
     for zh in [false, true] {
-        let parts = dialog_parts(zh, &Dialog::Machines);
-        for command in [
-            "crewdesk-cli machine add HOST",
-            "crewdesk-cli machine list",
-            "crewdesk-cli federation",
-        ] {
-            assert!(
-                parts
-                    .iter()
-                    .any(|part| matches!(part, DialogPart::Line(line, _) if line == command))
-            );
-        }
         let model = ChromeModel {
-            dialog: Dialog::Machines,
+            dialog: Dialog::Machines(Default::default()),
             ..Default::default()
         };
+        let parts = dialog_parts(zh, &model.dialog);
+        assert!(
+            parts
+                .iter()
+                .any(|part| matches!(part, DialogPart::Field(_)))
+        );
+        let hints: Vec<_> = parts
+            .iter()
+            .filter_map(|part| match part {
+                DialogPart::Line(line, _) if line.contains("SSH") => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].contains("crewdesk-hub machine add HOST"));
+        assert!(!parts.iter().any(
+            |part| matches!(part, DialogPart::Line(line, _) if line.contains("crewdesk-cli"))
+        ));
         let window = [0.0, 0.0, 720.0, 440.0];
         let (scene, hits) = run(zh, |c| {
-            dialog(c, window, &model);
+            let caret = dialog(c, window, &model).expect("LAN paste field has an IME caret");
+            assert!(fits(caret, window));
         });
         assert!(fits(rect_of(&hits, &UiAction::Swallow), window));
         assert_eq!(
@@ -339,9 +347,168 @@ fn machines_dialog_gives_existing_cli_workflow_without_executing_it() {
             [
                 UiAction::CloseDialog,
                 UiAction::Swallow,
-                UiAction::CloseDialog
+                UiAction::CloseDialog,
+                UiAction::Lan(crate::desktop_acme::lan::Action::Join),
             ]
         );
+        assert!(scene.validate().is_ok());
+    }
+}
+
+fn lan_state(enabled: bool, devices: usize) -> crate::desktop_acme::lan::HubDialog {
+    use crate::net::setup::{Device, Status};
+    crate::desktop_acme::lan::HubDialog {
+        status: Some(Status {
+            config: crate::net::server::LanConfig {
+                enabled,
+                listen: std::net::SocketAddr::from(([192, 168, 1, 12], 7420)),
+                allow_cidrs: vec!["192.168.1.0/24".into()],
+                ..Default::default()
+            },
+            fingerprint: None,
+            connected: 3,
+            devices: (0..devices)
+                .map(|i| Device {
+                    device_id: format!("device-{i}"),
+                    name: format!("PC {i}"),
+                    created: 0,
+                    last_seen: 0,
+                    last_ip: "192.168.1.2".into(),
+                })
+                .collect(),
+            pairing_active: true,
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn lan_off_dialog_warns_and_offers_enable_in_both_languages() {
+    use crate::desktop_acme::lan::Action;
+    for zh in [false, true] {
+        let model = ChromeModel {
+            dialog: Dialog::Lan(lan_state(false, 0)),
+            ..Default::default()
+        };
+        let parts = dialog_parts(zh, &model.dialog);
+        assert_eq!(danger_lines(&parts).len(), 1);
+        assert!(danger_lines(&parts)[0].contains(if zh { "執行命令" } else { "run commands" }));
+        let (scene, hits) = run(zh, |c| {
+            dialog(c, [0.0, 0.0, 720.0, 440.0], &model);
+        });
+        assert!(actions(&hits).contains(&UiAction::Lan(Action::Enable)));
+        assert!(!actions(&hits).contains(&UiAction::Lan(Action::Invite)));
+        assert!(scene.validate().is_ok());
+    }
+}
+
+#[test]
+fn lan_on_dialog_has_address_count_invite_disable_and_at_most_five_devices() {
+    use crate::desktop_acme::lan::Action;
+    for zh in [false, true] {
+        let model = ChromeModel {
+            dialog: Dialog::Lan(lan_state(true, 8)),
+            ..Default::default()
+        };
+        let parts = dialog_parts(zh, &model.dialog);
+        assert!(parts.iter().any(|p| matches!(
+            p,
+            DialogPart::Line(text, _)
+                if text.contains("192.168.1.12:7420") && text.ends_with('3')
+        )));
+        assert_eq!(
+            parts
+                .iter()
+                .filter(|p| matches!(p, DialogPart::Device(..)))
+                .count(),
+            5
+        );
+        let (scene, hits) = run(zh, |c| {
+            dialog(c, WINDOW, &model);
+        });
+        let actions = actions(&hits);
+        for action in [
+            Action::Invite,
+            Action::Disable,
+            Action::Revoke("device-0".into()),
+        ] {
+            assert!(actions.contains(&UiAction::Lan(action)));
+        }
+        #[cfg(windows)]
+        assert!(actions.contains(&UiAction::Lan(Action::Firewall)));
+        assert!(scene.validate().is_ok());
+    }
+}
+
+#[test]
+fn lan_invite_keeps_full_fingerprint_and_close_visible_while_scrolling() {
+    use crate::desktop_acme::lan::Action;
+    let mut state = lan_state(true, 5);
+    state.invite = Some(crate::net::setup::Invite {
+        listen: std::net::SocketAddr::from(([192, 168, 1, 12], 7420)),
+        fingerprint: format!("sha256:{}", "ab".repeat(32)),
+        code: "012345".into(),
+        hub_name: "hub".into(),
+        expires_unix: u64::MAX,
+    });
+    let mut model = ChromeModel {
+        dialog: Dialog::Lan(state),
+        ..Default::default()
+    };
+    let parts = dialog_parts(false, &model.dialog);
+    let invite = parts
+        .iter()
+        .find_map(|p| match p {
+            DialogPart::Invite(i) => Some(i),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        crate::net::setup::parse_invite(&invite.connection_string())
+            .unwrap()
+            .fingerprint,
+        invite.fingerprint
+    );
+    assert!(
+        danger_lines(&parts)
+            .iter()
+            .any(|line| line.contains("5 minutes") && line.contains("full access"))
+    );
+    let window_height = 440.0;
+    let title_h = crate::desktop_acme::chrome::TITLEBAR_H;
+    let window = [0.0, title_h, 720.0, window_height - title_h];
+    for delta in [0.0, -10_000.0] {
+        crate::desktop_acme::dialogs::scroll_lan(&mut model.dialog, window_height, delta, false);
+        let (scene, hits) = run(false, |c| {
+            dialog(c, window, &model);
+        });
+        let card = rect_of(&hits, &UiAction::Swallow);
+        assert!(fits(card, window));
+        let close = hits
+            .iter()
+            .rev()
+            .find(|h| h.action == UiAction::CloseDialog)
+            .unwrap();
+        assert!(fits(close.rect, card));
+        for hit in hits
+            .iter()
+            .filter(|h| matches!(&h.action, UiAction::Lan(_)) && h.rect[2] > 0.0 && h.rect[3] > 0.0)
+        {
+            assert!(fits(hit.rect, card));
+        }
+        if delta == 0.0 {
+            let copy = rect_of(&hits, &UiAction::Lan(Action::Copy));
+            assert!(copy[2] > 0.0 && copy[3] > 0.0);
+        } else {
+            let revoke = rect_of(&hits, &UiAction::Lan(Action::Revoke("device-4".into())));
+            assert!(revoke[2] > 0.0);
+            assert_eq!(revoke[3], crate::desktop_acme::chrome::CONTROL_H);
+            let Dialog::Lan(state) = &model.dialog else {
+                panic!("wrong dialog")
+            };
+            let expected = card_height(&parts) - (window[3] - 2.0 * DIALOG_MARGIN);
+            assert_eq!(state.scroll, expected.max(0.0));
+        }
         assert!(scene.validate().is_ok());
     }
 }

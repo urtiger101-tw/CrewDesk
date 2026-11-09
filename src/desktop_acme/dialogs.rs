@@ -30,6 +30,8 @@ pub(super) enum Tone {
 pub(super) enum DialogPart {
     Line(String, Tone),
     Field(RenameField),
+    Invite(crate::net::setup::Invite),
+    Device(String, ChromeButton),
     Buttons(Vec<ChromeButton>),
 }
 
@@ -38,7 +40,8 @@ fn part_height(part: &DialogPart) -> f32 {
         DialogPart::Line(_, Tone::Title) => TITLE_H,
         DialogPart::Line(..) => LINE_H,
         DialogPart::Field(_) => FIELD_H,
-        DialogPart::Buttons(_) => CONTROL_H,
+        DialogPart::Invite(_) => 4.0 * LINE_H,
+        DialogPart::Device(..) | DialogPart::Buttons(_) => CONTROL_H,
     }
 }
 
@@ -79,42 +82,15 @@ pub(super) fn dialog_parts(zh: bool, dialog: &Dialog) -> Vec<DialogPart> {
                 ButtonKind::Ghost,
                 UiAction::ToggleSnap,
             )]),
+            DialogPart::Buttons(vec![ChromeButton::new(
+                pick(zh, "LAN access…", "區網連線…"),
+                ButtonKind::Ghost,
+                UiAction::OpenLan,
+            )]),
             DialogPart::Buttons(vec![cancel_button(zh)]),
         ],
-        Dialog::Machines => vec![
-            DialogPart::Line(pick(zh, "Add machine", "新增機器").into(), Tone::Title),
-            DialogPart::Line(
-                pick(
-                    zh,
-                    "Use an existing SSH alias in a terminal:",
-                    "在終端使用已設定的 SSH 別名：",
-                )
-                .into(),
-                Tone::Body,
-            ),
-            DialogPart::Line("crewdesk-cli machine add HOST".into(), Tone::Muted),
-            DialogPart::Line("crewdesk-cli machine list".into(), Tone::Muted),
-            DialogPart::Line("crewdesk-cli federation".into(), Tone::Muted),
-            DialogPart::Line(
-                pick(
-                    zh,
-                    "Remote daemon and SSH must be set up first.",
-                    "請先設定 SSH 並啟動遠端常駐程式。",
-                )
-                .into(),
-                Tone::Body,
-            ),
-            DialogPart::Line(
-                pick(
-                    zh,
-                    "This dialog does not connect or save machines.",
-                    "此視窗不會連線或儲存機器。",
-                )
-                .into(),
-                Tone::Muted,
-            ),
-            DialogPart::Buttons(vec![cancel_button(zh)]),
-        ],
+        Dialog::Machines(state) => super::lan::machines_parts(zh, state),
+        Dialog::Lan(state) => super::lan::hub_parts(zh, state),
         Dialog::Rename(field) => rename_parts(zh, field),
         Dialog::ClosePane { pane_id, title } => close_pane_parts(zh, *pane_id, title),
     }
@@ -315,15 +291,110 @@ pub fn dialog(canvas: &mut Canvas<'_>, window: [f32; 4], model: &ChromeModel) ->
     canvas.fill(window, c.background.with_alpha(BACKDROP_ALPHA), 0.0);
     canvas.hit(window, UiAction::CloseDialog);
     let card_w = (window[2] - 2.0 * DIALOG_MARGIN).clamp(0.0, DIALOG_MAX_W);
-    let parts = fit_parts(parts, window[3] - 2.0 * DIALOG_MARGIN);
-    let card_h = card_height(&parts);
+    let available = (window[3] - 2.0 * DIALOG_MARGIN).max(0.0);
+    let scrolling = matches!(model.dialog, Dialog::Lan(_));
+    let parts = if scrolling {
+        parts
+    } else {
+        fit_parts(parts, available)
+    };
+    let card_h = if scrolling {
+        card_height(&parts).min(available)
+    } else {
+        card_height(&parts)
+    };
     let card_x = window[0] + ((window[2] - card_w) / 2.0).max(0.0);
     let card_y = window[1] + ((window[3] - card_h) / 2.0).max(0.0);
     let card = [card_x, card_y, card_w, card_h];
     let radius = canvas.theme.radii.lg;
     canvas.panel(card, c.surface_overlay, c.border, radius);
     canvas.hit(card, UiAction::Swallow);
-    draw_parts(canvas, card, &parts)
+    if let Dialog::Lan(state) = &model.dialog {
+        draw_scrollable(canvas, card, &parts, state.scroll);
+        None
+    } else {
+        draw_parts(canvas, card, &parts)
+    }
+}
+
+/// LAN content can exceed the minimum window height. Title and Close remain fixed;
+/// clip both painting and hit testing so hidden device actions cannot be clicked.
+fn draw_scrollable(canvas: &mut Canvas<'_>, card: [f32; 4], parts: &[DialogPart], scroll: f32) {
+    let inner_w = (card[2] - 2.0 * DIALOG_PAD).max(0.0);
+    let x = card[0] + DIALOG_PAD;
+    let title = [x, card[1] + DIALOG_PAD, inner_w, TITLE_H];
+    let footer = [
+        x,
+        card[1] + card[3] - DIALOG_PAD - CONTROL_H,
+        inner_w,
+        CONTROL_H,
+    ];
+    let Some((first, rest)) = parts.split_first() else {
+        return;
+    };
+    let Some((last, body)) = rest.split_last() else {
+        return;
+    };
+    if let DialogPart::Line(text, tone) = first {
+        draw_line(canvas, title, text, *tone);
+    }
+    let viewport = [
+        x,
+        title[1] + TITLE_H + DIALOG_GAP,
+        inner_w,
+        (footer[1] - title[1] - TITLE_H - 2.0 * DIALOG_GAP).max(0.0),
+    ];
+    let content_h = card_height(body) - 2.0 * DIALOG_PAD;
+    let max = (content_h - viewport[3]).max(0.0);
+    let scroll = scroll.clamp(0.0, max);
+    paint::push_clip(canvas.scene, viewport);
+    let start = canvas.hits.len();
+    draw_parts(
+        canvas,
+        [
+            x - DIALOG_PAD,
+            viewport[1] - scroll - DIALOG_PAD,
+            inner_w + 2.0 * DIALOG_PAD,
+            content_h,
+        ],
+        body,
+    );
+    paint::pop_clip(canvas.scene);
+    for hit in &mut canvas.hits[start..] {
+        let right = (hit.rect[0] + hit.rect[2]).min(viewport[0] + viewport[2]);
+        let bottom = (hit.rect[1] + hit.rect[3]).min(viewport[1] + viewport[3]);
+        hit.rect[0] = hit.rect[0].max(viewport[0]);
+        hit.rect[1] = hit.rect[1].max(viewport[1]);
+        hit.rect[2] = (right - hit.rect[0]).max(0.0);
+        hit.rect[3] = (bottom - hit.rect[1]).max(0.0);
+    }
+    if max > 0.0 {
+        let thumb_h = (viewport[3] * viewport[3] / content_h).max(12.0);
+        let y = viewport[1] + (viewport[3] - thumb_h) * scroll / max;
+        canvas.fill(
+            [x + inner_w + 6.0, y, 3.0, thumb_h],
+            canvas.theme.colors.muted_foreground,
+            1.5,
+        );
+    }
+    if let DialogPart::Buttons(buttons) = last {
+        draw_buttons(canvas, footer, buttons);
+    }
+}
+
+/// Wheel and PageUp/PageDown exclude the title bar, just like host's dialog body.
+pub(super) fn scroll_lan(dialog: &mut Dialog, window_height: f32, delta: f32, zh: bool) -> bool {
+    let parts = dialog_parts(zh, dialog);
+    let body_height = (window_height - super::chrome::TITLEBAR_H).max(0.0);
+    let available = (body_height - 2.0 * DIALOG_MARGIN).max(0.0);
+    let max = (card_height(&parts) - available).max(0.0);
+    let Dialog::Lan(state) = dialog else {
+        return false;
+    };
+    let next = (state.scroll - delta).clamp(0.0, max);
+    let changed = next != state.scroll;
+    state.scroll = next;
+    changed
 }
 
 /// Stacks the dialog parts inside `card`; returns the caret rect if a field was drawn.
@@ -340,11 +411,43 @@ fn draw_parts(canvas: &mut Canvas<'_>, card: [f32; 4], parts: &[DialogPart]) -> 
         match part {
             DialogPart::Line(text, tone) => draw_line(canvas, rect, text, *tone),
             DialogPart::Field(field) => caret = Some(draw_field(canvas, rect, field)),
+            DialogPart::Invite(invite) => draw_invite(canvas, rect, invite),
+            DialogPart::Device(name, button) => {
+                let width = button.width(canvas);
+                draw_line(
+                    canvas,
+                    [
+                        rect[0],
+                        rect[1],
+                        (rect[2] - width - SPACING).max(0.0),
+                        rect[3],
+                    ],
+                    name,
+                    Tone::Body,
+                );
+                button.draw(canvas, [rect[0] + rect[2] - width, rect[1], width, rect[3]]);
+            }
             DialogPart::Buttons(buttons) => draw_buttons(canvas, rect, buttons),
         }
         y += rect[3];
     }
     caret
+}
+
+/// Wrap the complete ASCII connection string without ellipsis; Copy uses the original
+/// unbroken string, never these visual line breaks. SocketAddr bounds it to four rows.
+fn draw_invite(canvas: &mut Canvas<'_>, rect: [f32; 4], invite: &crate::net::setup::Invite) {
+    let text = invite.connection_string();
+    for (row, chunk) in text.as_bytes().chunks(40).enumerate() {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            canvas.label(
+                [rect[0], rect[1] + row as f32 * LINE_H, rect[2], LINE_H],
+                line,
+                TextSpec::mono(SMALL_SIZE),
+                canvas.theme.colors.foreground,
+            );
+        }
+    }
 }
 
 fn draw_line(canvas: &mut Canvas<'_>, rect: [f32; 4], text: &str, tone: Tone) {
