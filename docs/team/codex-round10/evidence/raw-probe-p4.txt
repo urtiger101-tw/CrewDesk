@@ -1,0 +1,17 @@
+│                                                                                     │
+│   How would you like to authenticate for this project?                              │
+│                                                                                     │
+│     1. Sign in with Google                                                          │
+│   ● 2. Use Gemini API Key                                                           │
+│     3. Vertex AI                                                                    │
+│                                                                                     │
+│   Existing API key detected (GEMINI_API_KEY). Select "Gemini API Key" option to use │
+│   it.                                                                               │
+│                                                                                     │
+│   (Use Enter to select)                                                             │
+│                                                                                     │
+│   Terms of Services and Privacy Notice for Gemini CLI                               │
+│                                                                                     │
+│   https://geminicli.com/docs/resources/tos-privacy/                                 │
+│                                                                                     │
+╰─────────────────────────────────────────────────────────────────────────────────────╯

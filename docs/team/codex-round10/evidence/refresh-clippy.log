@@ -1,0 +1,26 @@
+    Checking crewdesk-sessions v0.1.0 (D:\CrewDesk\crates\crewdesk-sessions)
+    Checking crew v0.6.0 (D:\CrewDesk)
+error: this `if` statement can be collapsed
+   --> src\desktop_sessions.rs:608:21
+    |
+608 | /                     if !page.has_more {
+609 | |                         if let Some(cursor) = self.scans[index].cursor.take() {
+610 | |                             self.scans[index].discovered_dirs = cursor.into_visited_dirs();
+611 | |                         }
+612 | |                     }
+    | |_____________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#collapsible_if
+    = note: `-D clippy::collapsible-if` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::collapsible_if)]`
+help: collapse nested if block
+    |
+608 ~                     if !page.has_more
+609 ~                         && let Some(cursor) = self.scans[index].cursor.take() {
+610 |                             self.scans[index].discovered_dirs = cursor.into_visited_dirs();
+611 ~                         }
+    |
+
+error: could not compile `crew` (lib) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `crew` (lib test) due to 1 previous error

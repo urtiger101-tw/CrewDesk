@@ -1,0 +1,15 @@
+Update git name with: git config user.name "Your Name"
+Update git email with: git config user.email "[redacted-email]"
+You can skip this check with --no-gitignore
+Add .aider* to .gitignore (recommended)? (Y)es/(N)o [Yes]: n
+Using openrouter/anthropic/claude-sonnet-4 model with API key from environment.
+Warning for openrouter/anthropic/claude-sonnet-4: Unknown context window size and
+costs, using sane defaults.
+Did you mean one of these?
+- gmi/anthropic/claude-sonnet-4
+Warning for openrouter/anthropic/claude-3-5-haiku: Unknown context window size and
+costs, using sane defaults.
+You can skip this check with --no-show-model-warnings
+
+https://aider.chat/docs/llms/warnings.html
+Open documentation url for more info? (Y)es/(N)o/(D)on't ask again [Yes]: n

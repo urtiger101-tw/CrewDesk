@@ -1,0 +1,3072 @@
+--- round10-entry/src/clipboard.rs
++++ round10-final/src/clipboard.rs
+@@ -41,17 +41,28 @@
+     false
+ }
+ 
+-/// Files take precedence over an image when the clipboard offers both.
+-pub(crate) fn paste_available() -> bool {
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum ClipboardKind {
++    Text,
++    Image,
++    Files,
++}
++
++/// Query formats without opening the clipboard. Match the reader's file precedence.
++pub(crate) fn paste_kind() -> ClipboardKind {
+     #[cfg(windows)]
+     {
+         use windows_sys::Win32::System::{DataExchange::IsClipboardFormatAvailable, Ole::CF_HDROP};
+         // SAFETY: the format query accepts a scalar ID and transfers no ownership.
+         if unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP)) } != 0 {
+-            return true;
+-        }
+-    }
+-    image_available()
++            return ClipboardKind::Files;
++        }
++    }
++    if image_available() {
++        ClipboardKind::Image
++    } else {
++        ClipboardKind::Text
++    }
+ }
+ 
+ pub(crate) fn read_paths() -> Result<Option<Vec<PathBuf>>> {
+--- round10-entry/src/desktop_acme/app.rs
++++ round10-final/src/desktop_acme/app.rs
+@@ -2,6 +2,7 @@
+ //! current frame. The AcmeUI host calls these methods; tests drive them directly.
+ use super::caret::Blink;
+ use super::input::{self, Clip, KeyEvent, KeyInput};
++use super::paste::{self, ClipboardKind, NativePasteKey, PasteOverride, PasteRoute};
+ use super::selection::Selection;
+ 
+ /// A caret that has not been touched for this long stops blinking: a full CPU repaint
+@@ -9,7 +10,7 @@
+ const BLINK_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+ use crate::desktop_model::{DesktopBackend, GuiAction, GuiState, RenameReply};
+ use crate::desktop_protocol::{GridTarget, MouseProtocol, PaneGrid, PointerButton, PointerKind};
+-use std::collections::HashMap;
++use std::collections::{BTreeMap, HashMap};
+ use std::path::PathBuf;
+ 
+ /// A clipboard read the UI must perform; the controller cannot touch the clipboard itself.
+@@ -17,8 +18,10 @@
+ pub enum PasteRequest {
+     /// Paste the clipboard text through the IME field.
+     Text,
++    /// Resolve the canonical occupant through the existing API off the UI thread.
++    Agent(GridTarget, ClipboardKind),
+     /// Read copied files or save an image off-thread, then paste their quoted paths here.
+-    Paths(GridTarget),
++    Paths(GridTarget, String),
+ }
+ 
+ pub struct App {
+@@ -54,7 +57,9 @@
+     last_click: Option<(u64, i32, i32, std::time::Instant, i32)>,
+     /// Whether the clipboard holds files or an image; replaced in tests so the host clipboard
+     /// cannot change their outcome.
+-    pub paths_probe: fn() -> bool,
++    pub clipboard_probe: fn() -> ClipboardKind,
++    /// Config-only native/path overrides; no GUI control changes this map.
++    pub paste_overrides: BTreeMap<String, PasteOverride>,
+     /// A button press forwarded to a mouse-aware app: (pane, button, last reported cell).
+     /// Drag motion is reported to the app until the release, as xterm and Windows Terminal do.
+     mouse_drag: Option<(u64, PointerButton, (u16, u16))>,
+@@ -95,7 +100,8 @@
+             paste_request: None,
+             paste_armed: false,
+             last_click: None,
+-            paths_probe: crate::clipboard::paste_available,
++            clipboard_probe: crate::clipboard::paste_kind,
++            paste_overrides: BTreeMap::new(),
+             mouse_drag: None,
+             mouse_hover: None,
+             local_drag: None,
+@@ -323,15 +329,78 @@
+         }
+     }
+ 
+-    /// Ask the UI to paste into `target`: copied files or an image become quoted paths.
++    /// Text stays local; other formats need the exact pane's canonical occupant.
+     pub fn request_paste(&mut self, target: GridTarget) {
+         self.selection = None;
+         self.local_notice = None;
+-        if (self.paths_probe)() {
+-            self.paste_request = Some(PasteRequest::Paths(target));
+-        } else {
++        self.paste_armed = false;
++        let kind = (self.clipboard_probe)();
++        if kind == ClipboardKind::Text {
+             self.paste_request = Some(PasteRequest::Text);
+             self.paste_armed = true;
++        } else {
++            self.paste_request = Some(PasteRequest::Agent(target, kind));
++        }
++    }
++
++    pub fn paste_agent_ready(
++        &mut self,
++        target: GridTarget,
++        kind: ClipboardKind,
++        result: Result<Option<String>, String>,
++    ) {
++        let (agent, lookup_error) = match result {
++            Ok(agent) => (agent, None),
++            Err(error) => (
++                None,
++                Some(error.split_whitespace().collect::<Vec<_>>().join(" ")),
++            ),
++        };
++        let agent = agent.as_deref();
++        let route = paste::route(kind, agent, &self.paste_overrides);
++        let profile = paste::profile(agent);
++        let name = profile.map_or(
++            agent.unwrap_or(if self.zh { "終端機" } else { "shell" }),
++            |profile| profile.display_name,
++        );
++        let content = match (kind, self.zh) {
++            (ClipboardKind::Image, true) => "圖片",
++            (ClipboardKind::Files, true) => "檔案",
++            (ClipboardKind::Image, false) => "image",
++            (ClipboardKind::Files, false) => "files",
++            (ClipboardKind::Text, _) => "text",
++        };
++        match route {
++            PasteRoute::Text => {
++                self.paste_request = Some(PasteRequest::Text);
++                self.paste_armed = true;
++            }
++            PasteRoute::Path => {
++                let method = if self.zh { "路徑" } else { "path" };
++                let notice = match lookup_error {
++                    Some(error) => format!("{content} → {name} ({method}; agent: {error})"),
++                    None => format!("{content} → {name} ({method})"),
++                };
++                self.paste_request = Some(PasteRequest::Paths(target, notice));
++            }
++            PasteRoute::Raw(key) => {
++                let notice = format!("{content} → {name} ({})", key.shortcut());
++                self.paste_request = None;
++                self.send(GuiAction::Key {
++                    target,
++                    key: crate::desktop_protocol::TerminalKey::Character('v'),
++                    modifiers: crate::desktop_protocol::KeyModifiers {
++                        control: key == NativePasteKey::CtrlV,
++                        alt: key == NativePasteKey::AltV,
++                        shift: false,
++                    },
++                    repeat: false,
++                });
++                if self.local_notice.is_none() {
++                    self.local_notice = Some(notice);
++                }
++                self.wake_caret();
++            }
+         }
+     }
+ 
+@@ -340,7 +409,7 @@
+         &mut self,
+         target: GridTarget,
+         result: Result<Option<Vec<PathBuf>>, String>,
+-    ) {
++    ) -> bool {
+         match result {
+             Ok(Some(paths)) if !paths.is_empty() => {
+                 let text = paths
+@@ -361,11 +430,13 @@
+                     text: format!("{text} "),
+                 });
+                 self.wake_caret();
++                self.local_notice.is_none()
+             }
+             // The clipboard changed between the probe and read: try its current text.
+             Ok(_) => {
+                 self.paste_request = Some(PasteRequest::Text);
+                 self.paste_armed = true;
++                false
+             }
+             Err(error) => {
+                 let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+@@ -374,6 +445,7 @@
+                 } else {
+                     format!("Clipboard image or file paste failed: {error}")
+                 });
++                false
+             }
+         }
+     }
+@@ -1080,17 +1152,82 @@
+     }
+ 
+     #[test]
+-    fn an_image_on_the_clipboard_is_read_off_thread() {
++    fn a_shell_image_on_the_clipboard_is_read_off_thread() {
+         let (mut app, _) = app();
+-        app.paths_probe = || true;
++        Arc::make_mut(app.state.frame.as_mut().unwrap()).pane_metadata[0].agent = None;
++        app.clipboard_probe = || ClipboardKind::Image;
+         assert!(app.key(KeyInput::Text("v"), true, false, false, false));
+-        assert!(matches!(app.paste_request, Some(PasteRequest::Paths(ref t)) if t.pane_id == 1));
++        assert!(matches!(
++            app.paste_request,
++            Some(PasteRequest::Agent(_, ClipboardKind::Image))
++        ));
++        app.paste_agent_ready(app.active().unwrap(), ClipboardKind::Image, Ok(None));
++        assert!(matches!(app.paste_request, Some(PasteRequest::Paths(ref t, _)) if t.pane_id == 1));
+         app.paths_ready(app.active().unwrap(), Ok(None));
+         assert_eq!(
+             app.paste_request,
+             Some(PasteRequest::Text),
+             "no image: fall back to text"
+         );
++    }
++
++    #[test]
++    fn image_paste_uses_verified_agent_key_without_bracketed_text() {
++        for (agent, control, alt, sequence) in [
++            ("claude", false, true, b"\x1bv".as_slice()),
++            ("codex", true, false, b"\x16".as_slice()),
++            ("agy", true, false, b"\x16".as_slice()),
++            ("opencode", true, false, b"\x16".as_slice()),
++            ("qwen", false, true, b"\x1bv".as_slice()),
++            ("copilot", true, false, b"\x16".as_slice()),
++        ] {
++            let (mut app, sent) = app();
++            let frame = std::sync::Arc::make_mut(app.state.frame.as_mut().unwrap());
++            frame.pane_metadata[0].agent = Some(format!("display alias for {agent}"));
++            app.clipboard_probe = || ClipboardKind::Image;
++            let target = app.active().unwrap();
++            app.request_paste(target.clone());
++            assert!(matches!(
++                app.paste_request,
++                Some(PasteRequest::Agent(_, ClipboardKind::Image))
++            ));
++            assert!(
++                sent.lock().unwrap().is_empty(),
++                "wait for canonical identity"
++            );
++            Arc::make_mut(app.state.frame.as_mut().unwrap()).active_pane = Some(2);
++            app.paste_agent_ready(target.clone(), ClipboardKind::Image, Ok(Some(agent.into())));
++            assert!(
++                app.paste_request.is_none(),
++                "native route must not read/save paths"
++            );
++            let actions = sent.lock().unwrap();
++            let [
++                GuiAction::Key {
++                    target: actual,
++                    key,
++                    modifiers,
++                    repeat,
++                },
++            ] = actions.as_slice()
++            else {
++                panic!("expected exactly one native key for {agent}: {actions:?}");
++            };
++            assert_eq!(actual, &target);
++            assert_eq!(*key, crate::desktop_protocol::TerminalKey::Character('v'));
++            assert_eq!(modifiers.control, control);
++            assert_eq!(modifiers.alt, alt);
++            assert!(!modifiers.shift && !repeat);
++            assert_eq!(
++                crate::desktop_protocol::key_bytes(*key, *modifiers, false).unwrap(),
++                sequence
++            );
++            assert!(app.local_notice.as_deref().unwrap().contains(if alt {
++                "Alt+V"
++            } else {
++                "Ctrl+V"
++            }));
++        }
+     }
+ 
+     #[test]
+@@ -1121,7 +1258,7 @@
+     #[test]
+     fn pasted_text_is_sent_as_a_bracketed_paste() {
+         let (mut app, sent) = app();
+-        app.paths_probe = || false;
++        app.clipboard_probe = || ClipboardKind::Text;
+         assert!(app.key(KeyInput::Text("v"), true, false, false, false));
+         assert_eq!(app.paste_request.take(), Some(PasteRequest::Text));
+         app.text("ab");
+@@ -1168,9 +1305,11 @@
+     #[test]
+     fn unreadable_clipboard_is_visible_and_does_not_arm_typed_text() {
+         let (mut app, sent) = app();
++        Arc::make_mut(app.state.frame.as_mut().unwrap()).pane_metadata[0].agent = None;
+         app.zh = true;
+-        app.paths_probe = || true;
++        app.clipboard_probe = || ClipboardKind::Image;
+         app.request_paste(app.active().unwrap());
++        app.paste_agent_ready(app.active().unwrap(), ClipboardKind::Image, Ok(None));
+         app.paths_ready(app.active().unwrap(), Ok(None));
+         app.paste_finished(false);
+         assert_eq!(
+@@ -1180,6 +1319,77 @@
+         app.text("x");
+         assert!(matches!(&sent.lock().unwrap()[0],
+             GuiAction::TextCommit { text, .. } if text == "x"));
++    }
++
++    #[test]
++    fn path_override_and_file_paste_keep_the_original_target_and_notice() {
++        for kind in [ClipboardKind::Image, ClipboardKind::Files] {
++            let (mut app, sent) = app();
++            app.clipboard_probe = if kind == ClipboardKind::Image {
++                || ClipboardKind::Image
++            } else {
++                || ClipboardKind::Files
++            };
++            app.paste_overrides
++                .insert("codex".into(), PasteOverride::Path);
++            let original = app.active().unwrap();
++            app.request_paste(original.clone());
++            app.paste_agent_ready(original.clone(), kind, Ok(Some("codex".into())));
++            let Some(PasteRequest::Paths(target, notice)) = app.paste_request.take() else {
++                panic!("path route expected");
++            };
++            assert!(notice.contains("Codex (path)"));
++            Arc::make_mut(app.state.frame.as_mut().unwrap()).active_pane = Some(2);
++            assert!(app.paths_ready(target, Ok(Some(vec![PathBuf::from("C:/one image.png")]))));
++            assert!(
++                matches!(&sent.lock().unwrap()[0], GuiAction::Paste {target, ..} if target == &original)
++            );
++        }
++    }
++
++    #[test]
++    fn text_keeps_bracketed_paste_even_with_a_native_override() {
++        let (mut app, sent) = app();
++        app.clipboard_probe = || ClipboardKind::Text;
++        app.paste_overrides
++            .insert("codex".into(), PasteOverride::Raw);
++        app.request_paste(app.active().unwrap());
++        assert_eq!(app.paste_request.take(), Some(PasteRequest::Text));
++        app.text("文字\ntext");
++        assert!(
++            matches!(&sent.lock().unwrap()[0], GuiAction::Paste {text, ..} if text == "文字\ntext")
++        );
++        assert!(app.local_notice.is_none());
++    }
++
++    #[test]
++    fn a_shell_display_label_cannot_select_a_native_profile() {
++        let (mut app, sent) = app();
++        Arc::make_mut(app.state.frame.as_mut().unwrap()).pane_metadata[0].agent =
++            Some("claude".into());
++        app.clipboard_probe = || ClipboardKind::Image;
++        let target = app.active().unwrap();
++        app.request_paste(target.clone());
++        app.paste_agent_ready(target, ClipboardKind::Image, Ok(None));
++        assert!(matches!(app.paste_request, Some(PasteRequest::Paths(_, _))));
++        assert!(sent.lock().unwrap().is_empty());
++    }
++
++    #[test]
++    fn failed_identity_lookup_uses_paths_and_explains_the_fallback() {
++        let (mut app, sent) = app();
++        let target = app.active().unwrap();
++        app.paste_agent_ready(
++            target,
++            ClipboardKind::Image,
++            Err("API\n unavailable".into()),
++        );
++        let Some(PasteRequest::Paths(_, notice)) = app.paste_request else {
++            panic!("path fallback")
++        };
++        assert!(notice.contains("path; agent: API unavailable"));
++        assert!(!notice.contains('\n'));
++        assert!(sent.lock().unwrap().is_empty());
+     }
+ 
+     #[test]
+@@ -1209,7 +1419,7 @@
+                 .as_deref()
+                 .is_some_and(|n| n.contains("denied decoder error") && !n.contains('\n'))
+         );
+-        app.paths_probe = || false;
++        app.clipboard_probe = || ClipboardKind::Text;
+         assert!(app.pointer(1, 0, 0, "right", "press", false, 1));
+         assert!(
+             app.paste_request.is_some(),
+--- round10-entry/src/desktop_acme/host.rs
++++ round10-final/src/desktop_acme/host.rs
+@@ -32,7 +32,14 @@
+ const CARET_PERIOD: Duration = Duration::from_millis(530);
+ const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+ 
+-type ClipboardPathsResult = (GridTarget, Result<Option<Vec<PathBuf>>, String>);
++enum ClipboardResult {
++    Agent(
++        GridTarget,
++        crate::clipboard::ClipboardKind,
++        Result<Option<String>, String>,
++    ),
++    Paths(GridTarget, String, Result<Option<Vec<PathBuf>>, String>),
++}
+ 
+ /// State shared with other threads: the waker and pending activation.
+ #[derive(Clone, Default)]
+@@ -105,7 +112,8 @@
+     zh_chosen: bool,
+     requests: Vec<WindowRequest>,
+     clipboard: Option<Clipboard>,
+-    clipboard_paths: (Sender<ClipboardPathsResult>, Receiver<ClipboardPathsResult>),
++    clipboard_paths: (Sender<ClipboardResult>, Receiver<ClipboardResult>),
++    clipboard_reader: fn() -> Result<Option<Vec<PathBuf>>, String>,
+ }
+ 
+ impl Host {
+@@ -144,6 +152,7 @@
+             requests: Vec::new(),
+             clipboard: Clipboard::new().ok(),
+             clipboard_paths: channel(),
++            clipboard_reader: || crate::clipboard::read_paths().map_err(|e| format!("{e:#}")),
+         }
+     }
+ 
+@@ -153,6 +162,7 @@
+             let saved = Prefs::load(path);
+             self.sidebar_open = saved.sidebar_open;
+             self.app.snap = saved.snap;
++            self.app.paste_overrides = saved.paste_overrides;
+             if let Some(zh) = saved.zh {
+                 self.zh_chosen = true;
+                 self.app.zh = zh;
+@@ -178,6 +188,7 @@
+             snap: self.app.snap,
+             zh: self.zh_chosen.then_some(self.app.zh),
+             font_size: self.painter.mono_size,
++            paste_overrides: self.app.paste_overrides.clone(),
+             collapsed_groups: self
+                 .collapsed
+                 .iter()
+@@ -1010,19 +1021,34 @@
+                 }
+                 self.app.paste_finished(pasted);
+             }
+-            Some(PasteRequest::Paths(target)) => self.read_clipboard_paths(target),
++            Some(PasteRequest::Agent(target, kind)) => {
++                let tx = self.clipboard_paths.0.clone();
++                let remote = self.remote.clone();
++                let spawned = std::thread::Builder::new()
++                    .name("crewdesk-clipboard-agent".into())
++                    .spawn(move || {
++                        let result = crate::desktop_backend::clipboard_agent(&target);
++                        let _ = tx.send(ClipboardResult::Agent(target, kind, result));
++                        remote.wake();
++                    });
++                if let Err(error) = spawned {
++                    self.app.local_notice = Some(format!("clipboard: {error}"));
++                }
++            }
++            Some(PasteRequest::Paths(target, notice)) => self.read_clipboard_paths(target, notice),
+             None => {}
+         }
+     }
+ 
+-    fn read_clipboard_paths(&mut self, target: GridTarget) {
++    fn read_clipboard_paths(&mut self, target: GridTarget, notice: String) {
+         let tx = self.clipboard_paths.0.clone();
+         let remote = self.remote.clone();
++        let read = self.clipboard_reader;
+         let spawned = std::thread::Builder::new()
+             .name("crewdesk-clipboard-paths".into())
+             .spawn(move || {
+-                let result = crate::clipboard::read_paths().map_err(|e| format!("{e:#}"));
+-                let _ = tx.send((target, result));
++                let result = read();
++                let _ = tx.send(ClipboardResult::Paths(target, notice, result));
+                 remote.wake();
+             });
+         if let Err(error) = spawned {
+@@ -1124,9 +1150,20 @@
+         if self.remote.activate.swap(false, Ordering::SeqCst) {
+             self.requests.push(WindowRequest::Focus);
+         }
+-        while let Ok((target, result)) = self.clipboard_paths.1.try_recv() {
+-            self.app.paths_ready(target, result);
++        while let Ok(result) = self.clipboard_paths.1.try_recv() {
++            match result {
++                ClipboardResult::Agent(target, kind, result) => {
++                    self.app.paste_agent_ready(target, kind, result);
++                }
++                ClipboardResult::Paths(target, notice, result) => {
++                    if self.app.paths_ready(target, result) {
++                        self.app.local_notice = Some(notice);
++                    }
++                }
++            }
+             changed = true;
++            // Dispatch this resolved request before another result can replace its slot.
++            self.serve_clipboard();
+         }
+         changed |= self.app.poll();
+         self.sync_rename();
+@@ -1353,6 +1390,73 @@
+     }
+ 
+     #[test]
++    fn resolved_agent_pastes_are_not_lost_in_one_wake() {
++        for second_agent in [Some("codex"), None] {
++            let (mut host, sent) = host();
++            host.clipboard_reader = || Ok(Some(vec![PathBuf::from("C:/queued image.png")]));
++            let frame = host.app.state.frame.as_ref().unwrap();
++            let target = |index: usize| GridTarget {
++                daemon_epoch: frame.daemon_epoch.clone(),
++                pane_id: frame.panes[index].pane_id,
++                grid_epoch: frame.panes[index].grid_epoch,
++            };
++            let first = target(0);
++            let second = target(1);
++            host.clipboard_paths
++                .0
++                .send(ClipboardResult::Agent(
++                    first.clone(),
++                    crate::clipboard::ClipboardKind::Image,
++                    Ok(None),
++                ))
++                .unwrap();
++            host.clipboard_paths
++                .0
++                .send(ClipboardResult::Agent(
++                    second.clone(),
++                    crate::clipboard::ClipboardKind::Image,
++                    Ok(second_agent.map(str::to_owned)),
++                ))
++                .unwrap();
++            host.wake();
++            // A fast reader may already have been consumed by that same wake.
++            while sent.lock().unwrap().len() < 2 {
++                let result = host
++                    .clipboard_paths
++                    .1
++                    .recv_timeout(Duration::from_secs(2))
++                    .expect("every resolved path paste must reach its target");
++                host.clipboard_paths.0.send(result).unwrap();
++                host.wake();
++            }
++            let actions = sent.lock().unwrap();
++            assert_eq!(
++                actions.len(),
++                2,
++                "both user paste gestures must reach their original targets"
++            );
++            assert!(
++                actions
++                    .iter()
++                    .any(|a| matches!(a, GuiAction::Paste { target, .. } if target == &first))
++            );
++            if second_agent.is_some() {
++                assert!(
++                    actions
++                        .iter()
++                        .any(|a| matches!(a, GuiAction::Key { target, .. } if target == &second))
++                );
++            } else {
++                assert!(
++                    actions
++                        .iter()
++                        .any(|a| matches!(a, GuiAction::Paste { target, .. } if target == &second))
++                );
++            }
++        }
++    }
++
++    #[test]
+     fn local_elapsed_resets_on_state_change_absence_and_daemon_epoch() {
+         let (mut host, _) = host();
+         host.chrome_model(false);
+--- round10-entry/src/desktop_acme/mod.rs
++++ round10-final/src/desktop_acme/mod.rs
+@@ -1,83 +1,84 @@
+-//! AcmeUI-Native desktop shell. The daemon owns PTYs, VT state and layout; this module
+-//! paints `crewdesk-grid` frames with AcmeUI and forwards input through `DesktopBackend`.
+-//! Modules: `app` (controller), `view` (frame -> view model), `paint` (text/shape
+-//! painting), `canvas` (chrome widgets + hit regions), `theme` (AcmeUI semantic tokens),
+-//! `grid` (cell runs), `palette`, `input` (key mapping), `selection`, `caret`.
+-
+-mod app;
+-mod canvas;
+-mod caret;
+-mod chrome;
+-mod drag;
+-mod geometry;
+-mod grid;
+-mod host;
+-mod input;
+-mod model;
+-mod paint;
+-mod palette;
+-mod prefs;
+-mod selection;
+-mod shortcuts;
+-mod sidebar;
+-#[cfg(test)]
+-mod snapshot;
+-mod terminal;
+-mod theme;
+-mod tree;
+-mod view;
+-
+-use crate::desktop_model::DesktopBackend;
+-
+-#[cfg(windows)]
+-/// Called from another thread when a second launch asks this window to come forward.
+-pub type Activate = std::sync::Arc<dyn Fn() + Send + Sync>;
+-
+-pub struct Shell {
+-    host: host::Host,
+-    remote: host::Remote,
+-}
+-
+-impl Shell {
+-    pub fn new(mut backend: Box<dyn DesktopBackend>, zh: bool) -> anyhow::Result<Self> {
+-        let remote = host::Remote::default();
+-        // Event-driven refresh: the backend worker wakes the UI thread only when it has
+-        // published a new state; no frame-rate polling loop.
+-        let wake = remote.clone();
+-        backend.set_repaint_callback(std::sync::Arc::new(move || wake.wake()));
+-        let mut app = app::App::new(backend, zh);
+-        app.poll();
+-        let config = acme_platform::WindowConfig {
+-            title: "CrewDesk".into(),
+-            width: 1280.0,
+-            height: 800.0,
+-            min_width: Some(720.0),
+-            min_height: Some(440.0),
+-            ..acme_platform::WindowConfig::default()
+-        };
+-        Ok(Self {
+-            host: host::Host::new(app, remote.clone(), config).with_prefs(prefs::path()),
+-            remote,
+-        })
+-    }
+-
+-    /// Restore saved window bounds (logical outer position and size).
+-    pub fn set_bounds(&mut self, position: [f32; 2], size: [f32; 2]) {
+-        self.host.set_bounds(
+-            (f64::from(position[0]), f64::from(position[1])),
+-            (f64::from(size[0]), f64::from(size[1])),
+-        );
+-    }
+-
+-    #[cfg(windows)]
+-    /// Thread-safe hook that raises and focuses the window.
+-    pub fn activator(&self) -> Activate {
+-        let remote = self.remote.clone();
+-        std::sync::Arc::new(move || remote.activate())
+-    }
+-
+-    pub fn run(self) -> anyhow::Result<()> {
+-        acme_platform::run(self.host)
+-            .map_err(|error| anyhow::anyhow!("could not open the native desktop: {error}"))
+-    }
+-}
++//! AcmeUI-Native desktop shell. The daemon owns PTYs, VT state and layout; this module
++//! paints `crewdesk-grid` frames with AcmeUI and forwards input through `DesktopBackend`.
++//! Modules: `app` (controller), `view` (frame -> view model), `paint` (text/shape
++//! painting), `canvas` (chrome widgets + hit regions), `theme` (AcmeUI semantic tokens),
++//! `grid` (cell runs), `palette`, `input` (key mapping), `selection`, `caret`.
++
++mod app;
++mod canvas;
++mod caret;
++mod chrome;
++mod drag;
++mod geometry;
++mod grid;
++mod host;
++mod input;
++mod model;
++mod paint;
++mod palette;
++mod paste;
++mod prefs;
++mod selection;
++mod shortcuts;
++mod sidebar;
++#[cfg(test)]
++mod snapshot;
++mod terminal;
++mod theme;
++mod tree;
++mod view;
++
++use crate::desktop_model::DesktopBackend;
++
++#[cfg(windows)]
++/// Called from another thread when a second launch asks this window to come forward.
++pub type Activate = std::sync::Arc<dyn Fn() + Send + Sync>;
++
++pub struct Shell {
++    host: host::Host,
++    remote: host::Remote,
++}
++
++impl Shell {
++    pub fn new(mut backend: Box<dyn DesktopBackend>, zh: bool) -> anyhow::Result<Self> {
++        let remote = host::Remote::default();
++        // Event-driven refresh: the backend worker wakes the UI thread only when it has
++        // published a new state; no frame-rate polling loop.
++        let wake = remote.clone();
++        backend.set_repaint_callback(std::sync::Arc::new(move || wake.wake()));
++        let mut app = app::App::new(backend, zh);
++        app.poll();
++        let config = acme_platform::WindowConfig {
++            title: "CrewDesk".into(),
++            width: 1280.0,
++            height: 800.0,
++            min_width: Some(720.0),
++            min_height: Some(440.0),
++            ..acme_platform::WindowConfig::default()
++        };
++        Ok(Self {
++            host: host::Host::new(app, remote.clone(), config).with_prefs(prefs::path()),
++            remote,
++        })
++    }
++
++    /// Restore saved window bounds (logical outer position and size).
++    pub fn set_bounds(&mut self, position: [f32; 2], size: [f32; 2]) {
++        self.host.set_bounds(
++            (f64::from(position[0]), f64::from(position[1])),
++            (f64::from(size[0]), f64::from(size[1])),
++        );
++    }
++
++    #[cfg(windows)]
++    /// Thread-safe hook that raises and focuses the window.
++    pub fn activator(&self) -> Activate {
++        let remote = self.remote.clone();
++        std::sync::Arc::new(move || remote.activate())
++    }
++
++    pub fn run(self) -> anyhow::Result<()> {
++        acme_platform::run(self.host)
++            .map_err(|error| anyhow::anyhow!("could not open the native desktop: {error}"))
++    }
++}
+--- round10-entry/src/desktop_acme/prefs.rs
++++ round10-final/src/desktop_acme/prefs.rs
+@@ -1,294 +1,332 @@
+-//! Desktop preferences that survive a restart: sidebar, language, terminal font size and
+-//! collapsed recent groups. Owner: wave-3 worker (see docs/team/acme-shell/TASK-ux-wave3.md).
+-use serde::{Deserialize, Deserializer, Serialize};
+-use std::io::Write;
+-use std::path::{Path, PathBuf};
+-
+-pub const FONT_DEFAULT: f32 = 14.0;
+-pub const FONT_MIN: f32 = 9.0;
+-pub const FONT_MAX: f32 = 28.0;
+-
+-const FILE_NAME: &str = "desktop-prefs.json";
+-
+-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+-#[serde(default)]
+-pub struct Prefs {
+-    pub sidebar_open: bool,
+-    /// Snap (magnetic) pane mode; on unless the user turned it off.
+-    pub snap: bool,
+-    /// `None` keeps the launch default (system language).
+-    pub zh: Option<bool>,
+-    #[serde(deserialize_with = "font_from_json")]
+-    pub font_size: f32,
+-    /// `NodeKey::RecentGroup` keys the user collapsed.
+-    pub collapsed_groups: Vec<String>,
+-}
+-
+-impl Default for Prefs {
+-    fn default() -> Self {
+-        Self {
+-            sidebar_open: true,
+-            snap: true,
+-            zh: None,
+-            font_size: FONT_DEFAULT,
+-            collapsed_groups: Vec::new(),
+-        }
+-    }
+-}
+-
+-/// Accept any JSON value for the font size: a number is kept as is (clamped later), anything
+-/// else (`null`, a string, an object) becomes the default so one bad field cannot discard the
+-/// rest of the file.
+-fn font_from_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+-    let value = serde_json::Value::deserialize(deserializer)?;
+-    Ok(value.as_f64().map_or(FONT_DEFAULT, |size| size as f32))
+-}
+-
+-/// Clamp a font size into `[FONT_MIN, FONT_MAX]`; a non-finite size becomes the default.
+-fn clamp_font(size: f32) -> f32 {
+-    if size.is_finite() {
+-        size.round().clamp(FONT_MIN, FONT_MAX)
+-    } else {
+-        FONT_DEFAULT
+-    }
+-}
+-
+-impl Prefs {
+-    /// Read `path`; a missing, unreadable or invalid file yields defaults (never an error).
+-    pub fn load(path: &Path) -> Self {
+-        let Ok(bytes) = std::fs::read(path) else {
+-            return Self::default();
+-        };
+-        serde_json::from_slice::<Self>(&bytes)
+-            .map(Self::sanitized)
+-            .unwrap_or_default()
+-    }
+-
+-    /// Write atomically (temp file + rename) so a crash never leaves a torn file.
+-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+-        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+-            std::fs::create_dir_all(parent)?;
+-        }
+-        let bytes = serde_json::to_vec_pretty(&self.clone().sanitized())
+-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+-        let temp = temp_path(path);
+-        let written = write_synced(&temp, &bytes).and_then(|()| std::fs::rename(&temp, path));
+-        if written.is_err() {
+-            // Best effort: the original error is what the caller needs, not a cleanup failure.
+-            let _ = std::fs::remove_file(&temp);
+-        }
+-        written
+-    }
+-
+-    /// Enforce the value limits on data read from disk or about to be written.
+-    fn sanitized(mut self) -> Self {
+-        self.font_size = clamp_font(self.font_size);
+-        self
+-    }
+-}
+-
+-fn temp_path(path: &Path) -> PathBuf {
+-    let mut name = path.as_os_str().to_owned();
+-    name.push(".tmp");
+-    PathBuf::from(name)
+-}
+-
+-fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+-    let mut file = std::fs::File::create(path)?;
+-    file.write_all(bytes)?;
+-    file.sync_all()
+-}
+-
+-/// Where the desktop keeps its preferences: `<CrewDesk home>/desktop-prefs.json`.
+-/// `RuntimePaths::state` names a state *file*, so the preferences live beside it under `home`.
+-pub fn path() -> Option<PathBuf> {
+-    crate::brand::paths()
+-        .ok()
+-        .map(|paths| paths.home.join(FILE_NAME))
+-}
+-
+-/// Next font size for a zoom step (+1, -1, 0 = reset), clamped to the limits.
+-pub fn zoom(size: f32, step: i8) -> f32 {
+-    match step {
+-        0 => FONT_DEFAULT,
+-        _ => clamp_font(size + f32::from(step.signum())),
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-    use std::sync::atomic::{AtomicUsize, Ordering};
+-
+-    /// Unique scratch directory under the system temp dir, removed on drop (also on panic).
+-    struct TempDir(PathBuf);
+-
+-    impl TempDir {
+-        fn new() -> Self {
+-            static NEXT: AtomicUsize = AtomicUsize::new(0);
+-            let unique = format!(
+-                "crewdesk-prefs-{}-{}",
+-                std::process::id(),
+-                NEXT.fetch_add(1, Ordering::Relaxed)
+-            );
+-            let dir = std::env::temp_dir().join(unique);
+-            let _ = std::fs::remove_dir_all(&dir);
+-            std::fs::create_dir_all(&dir).expect("create prefs test dir");
+-            Self(dir)
+-        }
+-
+-        fn file(&self, name: &str) -> PathBuf {
+-            self.0.join(name)
+-        }
+-    }
+-
+-    impl Drop for TempDir {
+-        fn drop(&mut self) {
+-            let _ = std::fs::remove_dir_all(&self.0);
+-        }
+-    }
+-
+-    fn write(path: &Path, text: &str) {
+-        std::fs::write(path, text).expect("write prefs test file");
+-    }
+-
+-    #[test]
+-    fn round_trip_keeps_every_field_and_creates_parent_dir() {
+-        let dir = TempDir::new();
+-        let path = dir.file("nested/deeper/desktop-prefs.json");
+-        let saved = Prefs {
+-            sidebar_open: false,
+-            snap: false,
+-            zh: Some(true),
+-            font_size: 17.0,
+-            collapsed_groups: vec!["recent:alpha".into(), "recent:beta".into()],
+-        };
+-        saved.save(&path).expect("save creates parent dirs");
+-        assert_eq!(Prefs::load(&path), saved);
+-        assert!(!temp_path(&path).exists(), "temp file must be renamed away");
+-    }
+-
+-    #[test]
+-    fn missing_file_yields_defaults() {
+-        let dir = TempDir::new();
+-        assert_eq!(Prefs::load(&dir.file("absent.json")), Prefs::default());
+-    }
+-
+-    #[test]
+-    fn corrupt_or_wrong_shape_file_yields_defaults() {
+-        let dir = TempDir::new();
+-        let path = dir.file("desktop-prefs.json");
+-        for text in ["{not json", "[1, 2, 3]", "", "\"just a string\""] {
+-            write(&path, text);
+-            assert_eq!(Prefs::load(&path), Prefs::default(), "input {text:?}");
+-        }
+-    }
+-
+-    #[test]
+-    fn font_size_is_clamped_on_load() {
+-        let dir = TempDir::new();
+-        let path = dir.file("desktop-prefs.json");
+-        write(&path, r#"{"font_size": 100.0}"#);
+-        assert_eq!(Prefs::load(&path).font_size, FONT_MAX);
+-        write(&path, r#"{"font_size": 1.0}"#);
+-        assert_eq!(Prefs::load(&path).font_size, FONT_MIN);
+-        write(&path, r#"{"font_size": 16.0}"#);
+-        assert_eq!(Prefs::load(&path).font_size, 16.0);
+-    }
+-
+-    #[test]
+-    fn non_finite_or_non_numeric_font_size_falls_back_without_losing_other_fields() {
+-        let dir = TempDir::new();
+-        let path = dir.file("desktop-prefs.json");
+-        for text in [
+-            r#"{"font_size": null, "zh": true}"#,
+-            r#"{"font_size": "huge", "zh": true}"#,
+-            r#"{"font_size": {"px": 20}, "zh": true}"#,
+-        ] {
+-            write(&path, text);
+-            let loaded = Prefs::load(&path);
+-            assert_eq!(loaded.font_size, FONT_DEFAULT, "input {text}");
+-            assert_eq!(loaded.zh, Some(true), "input {text}");
+-        }
+-    }
+-
+-    #[test]
+-    fn save_never_writes_a_non_finite_or_out_of_range_font_size() {
+-        let dir = TempDir::new();
+-        let path = dir.file("desktop-prefs.json");
+-        let nan = Prefs {
+-            font_size: f32::NAN,
+-            ..Prefs::default()
+-        };
+-        nan.save(&path).unwrap();
+-        assert_eq!(Prefs::load(&path).font_size, FONT_DEFAULT);
+-        Prefs {
+-            font_size: 99.0,
+-            ..Prefs::default()
+-        }
+-        .save(&path)
+-        .unwrap();
+-        assert_eq!(Prefs::load(&path).font_size, FONT_MAX);
+-    }
+-
+-    #[test]
+-    fn partial_json_fills_missing_fields_with_defaults() {
+-        let dir = TempDir::new();
+-        let path = dir.file("desktop-prefs.json");
+-        write(&path, r#"{"zh": false}"#);
+-        assert_eq!(
+-            Prefs::load(&path),
+-            Prefs {
+-                zh: Some(false),
+-                ..Prefs::default()
+-            }
+-        );
+-    }
+-
+-    #[test]
+-    fn unknown_fields_are_ignored() {
+-        let dir = TempDir::new();
+-        let path = dir.file("desktop-prefs.json");
+-        write(
+-            &path,
+-            r#"{"sidebar_open": false, "future_flag": [1, 2], "theme": {"x": 1}, "font_size": 15}"#,
+-        );
+-        let loaded = Prefs::load(&path);
+-        assert!(!loaded.sidebar_open);
+-        assert_eq!(loaded.font_size, 15.0);
+-    }
+-
+-    #[test]
+-    fn save_replaces_existing_file_and_failure_is_reported() {
+-        let dir = TempDir::new();
+-        let path = dir.file("desktop-prefs.json");
+-        Prefs::default().save(&path).unwrap();
+-        let second = Prefs {
+-            zh: Some(true),
+-            ..Prefs::default()
+-        };
+-        second.save(&path).unwrap();
+-        assert_eq!(Prefs::load(&path), second);
+-
+-        let blocker = dir.file("blocker");
+-        write(&blocker, "a file, not a directory");
+-        assert!(Prefs::default().save(&blocker.join("child.json")).is_err());
+-    }
+-
+-    #[test]
+-    fn zoom_steps_and_reset() {
+-        assert_eq!(zoom(14.0, 1), 15.0);
+-        assert_eq!(zoom(14.0, -1), 13.0);
+-        assert_eq!(zoom(FONT_MAX, 1), FONT_MAX);
+-        assert_eq!(zoom(FONT_MIN, -1), FONT_MIN);
+-        assert_eq!(zoom(20.0, 0), FONT_DEFAULT);
+-        assert_eq!(zoom(f32::NAN, 1), FONT_DEFAULT);
+-    }
+-
+-    #[test]
+-    fn path_names_the_prefs_file() {
+-        if let Some(path) = path() {
+-            assert_eq!(path.file_name(), Some(std::ffi::OsStr::new(FILE_NAME)));
+-        }
+-    }
+-}
++//! Desktop preferences that survive a restart: sidebar, language, terminal font size and
++//! collapsed recent groups. Owner: wave-3 worker (see docs/team/acme-shell/TASK-ux-wave3.md).
++use serde::{Deserialize, Deserializer, Serialize};
++use std::collections::BTreeMap;
++use std::io::Write;
++use std::path::{Path, PathBuf};
++
++use super::paste::PasteOverride;
++
++pub const FONT_DEFAULT: f32 = 14.0;
++pub const FONT_MIN: f32 = 9.0;
++pub const FONT_MAX: f32 = 28.0;
++
++const FILE_NAME: &str = "desktop-prefs.json";
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(default)]
++pub struct Prefs {
++    pub sidebar_open: bool,
++    /// Snap (magnetic) pane mode; on unless the user turned it off.
++    pub snap: bool,
++    /// `None` keeps the launch default (system language).
++    pub zh: Option<bool>,
++    #[serde(deserialize_with = "font_from_json")]
++    pub font_size: f32,
++    /// `NodeKey::RecentGroup` keys the user collapsed.
++    pub collapsed_groups: Vec<String>,
++    /// Config-only per-agent image/file paste overrides; missing entries use the profile.
++    pub paste_overrides: BTreeMap<String, PasteOverride>,
++}
++
++impl Default for Prefs {
++    fn default() -> Self {
++        Self {
++            sidebar_open: true,
++            snap: true,
++            zh: None,
++            font_size: FONT_DEFAULT,
++            collapsed_groups: Vec::new(),
++            paste_overrides: BTreeMap::new(),
++        }
++    }
++}
++
++/// Accept any JSON value for the font size: a number is kept as is (clamped later), anything
++/// else (`null`, a string, an object) becomes the default so one bad field cannot discard the
++/// rest of the file.
++fn font_from_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
++    let value = serde_json::Value::deserialize(deserializer)?;
++    Ok(value.as_f64().map_or(FONT_DEFAULT, |size| size as f32))
++}
++
++/// Clamp a font size into `[FONT_MIN, FONT_MAX]`; a non-finite size becomes the default.
++fn clamp_font(size: f32) -> f32 {
++    if size.is_finite() {
++        size.round().clamp(FONT_MIN, FONT_MAX)
++    } else {
++        FONT_DEFAULT
++    }
++}
++
++impl Prefs {
++    /// Read `path`; a missing, unreadable or invalid file yields defaults (never an error).
++    pub fn load(path: &Path) -> Self {
++        let Ok(bytes) = std::fs::read(path) else {
++            return Self::default();
++        };
++        serde_json::from_slice::<Self>(&bytes)
++            .map(Self::sanitized)
++            .unwrap_or_default()
++    }
++
++    /// Write atomically (temp file + rename) so a crash never leaves a torn file.
++    pub fn save(&self, path: &Path) -> std::io::Result<()> {
++        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
++            std::fs::create_dir_all(parent)?;
++        }
++        let bytes = serde_json::to_vec_pretty(&self.clone().sanitized())
++            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
++        let temp = temp_path(path);
++        let written = write_synced(&temp, &bytes).and_then(|()| std::fs::rename(&temp, path));
++        if written.is_err() {
++            // Best effort: the original error is what the caller needs, not a cleanup failure.
++            let _ = std::fs::remove_file(&temp);
++        }
++        written
++    }
++
++    /// Enforce the value limits on data read from disk or about to be written.
++    fn sanitized(mut self) -> Self {
++        self.font_size = clamp_font(self.font_size);
++        self
++    }
++}
++
++fn temp_path(path: &Path) -> PathBuf {
++    let mut name = path.as_os_str().to_owned();
++    name.push(".tmp");
++    PathBuf::from(name)
++}
++
++fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
++    let mut file = std::fs::File::create(path)?;
++    file.write_all(bytes)?;
++    file.sync_all()
++}
++
++/// Where the desktop keeps its preferences: `<CrewDesk home>/desktop-prefs.json`.
++/// `RuntimePaths::state` names a state *file*, so the preferences live beside it under `home`.
++pub fn path() -> Option<PathBuf> {
++    crate::brand::paths()
++        .ok()
++        .map(|paths| paths.home.join(FILE_NAME))
++}
++
++/// Next font size for a zoom step (+1, -1, 0 = reset), clamped to the limits.
++pub fn zoom(size: f32, step: i8) -> f32 {
++    match step {
++        0 => FONT_DEFAULT,
++        _ => clamp_font(size + f32::from(step.signum())),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    /// Unique scratch directory under the system temp dir, removed on drop (also on panic).
++    struct TempDir(PathBuf);
++
++    impl TempDir {
++        fn new() -> Self {
++            static NEXT: AtomicUsize = AtomicUsize::new(0);
++            let unique = format!(
++                "crewdesk-prefs-{}-{}",
++                std::process::id(),
++                NEXT.fetch_add(1, Ordering::Relaxed)
++            );
++            let dir = std::env::temp_dir().join(unique);
++            let _ = std::fs::remove_dir_all(&dir);
++            std::fs::create_dir_all(&dir).expect("create prefs test dir");
++            Self(dir)
++        }
++
++        fn file(&self, name: &str) -> PathBuf {
++            self.0.join(name)
++        }
++    }
++
++    impl Drop for TempDir {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_dir_all(&self.0);
++        }
++    }
++
++    fn write(path: &Path, text: &str) {
++        std::fs::write(path, text).expect("write prefs test file");
++    }
++
++    #[test]
++    fn round_trip_keeps_every_field_and_creates_parent_dir() {
++        let dir = TempDir::new();
++        let path = dir.file("nested/deeper/desktop-prefs.json");
++        let saved = Prefs {
++            sidebar_open: false,
++            snap: false,
++            zh: Some(true),
++            font_size: 17.0,
++            collapsed_groups: vec!["recent:alpha".into(), "recent:beta".into()],
++            paste_overrides: BTreeMap::from([
++                ("claude".into(), PasteOverride::Path),
++                ("codex".into(), PasteOverride::Raw),
++            ]),
++        };
++        saved.save(&path).expect("save creates parent dirs");
++        assert_eq!(Prefs::load(&path), saved);
++        assert!(!temp_path(&path).exists(), "temp file must be renamed away");
++    }
++
++    #[test]
++    fn missing_file_yields_defaults() {
++        let dir = TempDir::new();
++        assert_eq!(Prefs::load(&dir.file("absent.json")), Prefs::default());
++    }
++
++    #[test]
++    fn config_paste_overrides_survive_unrelated_preference_saves() {
++        let dir = TempDir::new();
++        let path = dir.file("desktop-prefs.json");
++        write(
++            &path,
++            r#"{"paste_overrides":{"claude":"path","codex":"raw"}}"#,
++        );
++        let loaded = Prefs::load(&path);
++        assert_eq!(
++            loaded.paste_overrides,
++            BTreeMap::from([
++                ("claude".into(), PasteOverride::Path),
++                ("codex".into(), PasteOverride::Raw),
++            ])
++        );
++        let changed = Prefs {
++            sidebar_open: false,
++            snap: false,
++            zh: Some(true),
++            font_size: 20.0,
++            collapsed_groups: vec!["recent:one".into()],
++            ..loaded
++        };
++        changed.save(&path).expect("save unrelated preferences");
++        assert_eq!(Prefs::load(&path), changed);
++    }
++
++    #[test]
++    fn corrupt_or_wrong_shape_file_yields_defaults() {
++        let dir = TempDir::new();
++        let path = dir.file("desktop-prefs.json");
++        for text in ["{not json", "[1, 2, 3]", "", "\"just a string\""] {
++            write(&path, text);
++            assert_eq!(Prefs::load(&path), Prefs::default(), "input {text:?}");
++        }
++    }
++
++    #[test]
++    fn font_size_is_clamped_on_load() {
++        let dir = TempDir::new();
++        let path = dir.file("desktop-prefs.json");
++        write(&path, r#"{"font_size": 100.0}"#);
++        assert_eq!(Prefs::load(&path).font_size, FONT_MAX);
++        write(&path, r#"{"font_size": 1.0}"#);
++        assert_eq!(Prefs::load(&path).font_size, FONT_MIN);
++        write(&path, r#"{"font_size": 16.0}"#);
++        assert_eq!(Prefs::load(&path).font_size, 16.0);
++    }
++
++    #[test]
++    fn non_finite_or_non_numeric_font_size_falls_back_without_losing_other_fields() {
++        let dir = TempDir::new();
++        let path = dir.file("desktop-prefs.json");
++        for text in [
++            r#"{"font_size": null, "zh": true}"#,
++            r#"{"font_size": "huge", "zh": true}"#,
++            r#"{"font_size": {"px": 20}, "zh": true}"#,
++        ] {
++            write(&path, text);
++            let loaded = Prefs::load(&path);
++            assert_eq!(loaded.font_size, FONT_DEFAULT, "input {text}");
++            assert_eq!(loaded.zh, Some(true), "input {text}");
++        }
++    }
++
++    #[test]
++    fn save_never_writes_a_non_finite_or_out_of_range_font_size() {
++        let dir = TempDir::new();
++        let path = dir.file("desktop-prefs.json");
++        let nan = Prefs {
++            font_size: f32::NAN,
++            ..Prefs::default()
++        };
++        nan.save(&path).unwrap();
++        assert_eq!(Prefs::load(&path).font_size, FONT_DEFAULT);
++        Prefs {
++            font_size: 99.0,
++            ..Prefs::default()
++        }
++        .save(&path)
++        .unwrap();
++        assert_eq!(Prefs::load(&path).font_size, FONT_MAX);
++    }
++
++    #[test]
++    fn partial_json_fills_missing_fields_with_defaults() {
++        let dir = TempDir::new();
++        let path = dir.file("desktop-prefs.json");
++        write(&path, r#"{"zh": false}"#);
++        assert_eq!(
++            Prefs::load(&path),
++            Prefs {
++                zh: Some(false),
++                ..Prefs::default()
++            }
++        );
++    }
++
++    #[test]
++    fn unknown_fields_are_ignored() {
++        let dir = TempDir::new();
++        let path = dir.file("desktop-prefs.json");
++        write(
++            &path,
++            r#"{"sidebar_open": false, "future_flag": [1, 2], "theme": {"x": 1}, "font_size": 15}"#,
++        );
++        let loaded = Prefs::load(&path);
++        assert!(!loaded.sidebar_open);
++        assert_eq!(loaded.font_size, 15.0);
++    }
++
++    #[test]
++    fn save_replaces_existing_file_and_failure_is_reported() {
++        let dir = TempDir::new();
++        let path = dir.file("desktop-prefs.json");
++        Prefs::default().save(&path).unwrap();
++        let second = Prefs {
++            zh: Some(true),
++            ..Prefs::default()
++        };
++        second.save(&path).unwrap();
++        assert_eq!(Prefs::load(&path), second);
++
++        let blocker = dir.file("blocker");
++        write(&blocker, "a file, not a directory");
++        assert!(Prefs::default().save(&blocker.join("child.json")).is_err());
++    }
++
++    #[test]
++    fn zoom_steps_and_reset() {
++        assert_eq!(zoom(14.0, 1), 15.0);
++        assert_eq!(zoom(14.0, -1), 13.0);
++        assert_eq!(zoom(FONT_MAX, 1), FONT_MAX);
++        assert_eq!(zoom(FONT_MIN, -1), FONT_MIN);
++        assert_eq!(zoom(20.0, 0), FONT_DEFAULT);
++        assert_eq!(zoom(f32::NAN, 1), FONT_DEFAULT);
++    }
++
++    #[test]
++    fn path_names_the_prefs_file() {
++        if let Some(path) = path() {
++            assert_eq!(path.file_name(), Some(std::ffi::OsStr::new(FILE_NAME)));
++        }
++    }
++}
+--- round10-entry/src/desktop_acme/paste.rs
++++ round10-final/src/desktop_acme/paste.rs
+@@ -0,0 +1,236 @@
++//! Clipboard routing for agent composers verified on this machine.
++use serde::{Deserialize, Serialize};
++use std::collections::BTreeMap;
++
++pub(super) use crate::clipboard::ClipboardKind;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum NativePasteKey {
++    CtrlV,
++    AltV,
++}
++
++impl NativePasteKey {
++    pub fn shortcut(self) -> &'static str {
++        match self {
++            Self::CtrlV => "Ctrl+V",
++            Self::AltV => "Alt+V",
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum PasteOverride {
++    Raw,
++    Path,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum PasteRoute {
++    Text,
++    Path,
++    Raw(NativePasteKey),
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct PasteProfile {
++    pub agent: &'static str,
++    pub display_name: &'static str,
++    pub native_key: Option<NativePasteKey>,
++    pub image_route: PasteRoute,
++    pub file_route: PasteRoute,
++}
++
++// Live browser-image probes: docs/team/codex-round10/profile-research.md.
++// Unverified agents deliberately use the existing path fallback.
++const PROFILES: &[PasteProfile] = &[
++    PasteProfile {
++        agent: "claude",
++        display_name: "Claude",
++        native_key: Some(NativePasteKey::AltV),
++        image_route: PasteRoute::Raw(NativePasteKey::AltV),
++        file_route: PasteRoute::Path,
++    },
++    PasteProfile {
++        agent: "codex",
++        display_name: "Codex",
++        native_key: Some(NativePasteKey::CtrlV),
++        image_route: PasteRoute::Raw(NativePasteKey::CtrlV),
++        file_route: PasteRoute::Path,
++    },
++    PasteProfile {
++        agent: "agy",
++        display_name: "Antigravity",
++        native_key: Some(NativePasteKey::CtrlV),
++        image_route: PasteRoute::Raw(NativePasteKey::CtrlV),
++        file_route: PasteRoute::Path,
++    },
++    PasteProfile {
++        agent: "opencode",
++        display_name: "OpenCode",
++        native_key: Some(NativePasteKey::CtrlV),
++        image_route: PasteRoute::Raw(NativePasteKey::CtrlV),
++        file_route: PasteRoute::Path,
++    },
++    PasteProfile {
++        agent: "qwen",
++        display_name: "Qwen",
++        native_key: Some(NativePasteKey::AltV),
++        image_route: PasteRoute::Raw(NativePasteKey::AltV),
++        file_route: PasteRoute::Path,
++    },
++    PasteProfile {
++        agent: "copilot",
++        display_name: "Copilot",
++        native_key: Some(NativePasteKey::CtrlV),
++        image_route: PasteRoute::Raw(NativePasteKey::CtrlV),
++        file_route: PasteRoute::Path,
++    },
++    PasteProfile {
++        agent: "sigma",
++        display_name: "Sigma",
++        native_key: None,
++        image_route: PasteRoute::Path,
++        file_route: PasteRoute::Path,
++    },
++];
++
++pub fn profile(agent: Option<&str>) -> Option<&'static PasteProfile> {
++    let agent = agent?;
++    PROFILES.iter().find(|profile| profile.agent == agent)
++}
++
++/// Text always keeps bracketed paste. A raw override needs a verified native key.
++pub fn route(
++    kind: ClipboardKind,
++    agent: Option<&str>,
++    overrides: &BTreeMap<String, PasteOverride>,
++) -> PasteRoute {
++    if kind == ClipboardKind::Text {
++        return PasteRoute::Text;
++    }
++    let Some(profile) = profile(agent) else {
++        return PasteRoute::Path;
++    };
++    match overrides.get(profile.agent) {
++        Some(PasteOverride::Raw) => profile.native_key.map_or(PasteRoute::Path, PasteRoute::Raw),
++        Some(PasteOverride::Path) => PasteRoute::Path,
++        None => match kind {
++            ClipboardKind::Image => profile.image_route,
++            ClipboardKind::Files => profile.file_route,
++            ClipboardKind::Text => PasteRoute::Text,
++        },
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn profile_lookup_contains_only_live_verified_agent_keys() {
++        for (agent, display_name, native_key) in [
++            ("claude", "Claude", Some(NativePasteKey::AltV)),
++            ("codex", "Codex", Some(NativePasteKey::CtrlV)),
++            ("agy", "Antigravity", Some(NativePasteKey::CtrlV)),
++            ("opencode", "OpenCode", Some(NativePasteKey::CtrlV)),
++            ("qwen", "Qwen", Some(NativePasteKey::AltV)),
++            ("copilot", "Copilot", Some(NativePasteKey::CtrlV)),
++            ("sigma", "Sigma", None),
++        ] {
++            let found = profile(Some(agent)).expect("verified profile");
++            assert_eq!(found.display_name, display_name);
++            assert_eq!(found.native_key, native_key);
++        }
++        for agent in [None, Some("gemini"), Some("unknown")] {
++            assert_eq!(profile(agent), None, "agent {agent:?}");
++        }
++        assert_eq!(NativePasteKey::CtrlV.shortcut(), "Ctrl+V");
++        assert_eq!(NativePasteKey::AltV.shortcut(), "Alt+V");
++    }
++
++    #[test]
++    fn every_clipboard_kind_uses_each_profile_or_the_path_fallback() {
++        let overrides = BTreeMap::new();
++        for agent in [
++            None,
++            Some("claude"),
++            Some("codex"),
++            Some("agy"),
++            Some("opencode"),
++            Some("qwen"),
++            Some("copilot"),
++            Some("gemini"),
++            Some("sigma"),
++            Some("unknown"),
++        ] {
++            assert_eq!(
++                route(ClipboardKind::Text, agent, &overrides),
++                PasteRoute::Text,
++                "text for {agent:?}"
++            );
++            assert_eq!(
++                route(ClipboardKind::Files, agent, &overrides),
++                PasteRoute::Path,
++                "files for {agent:?}"
++            );
++            let expected = match agent {
++                Some("claude" | "qwen") => PasteRoute::Raw(NativePasteKey::AltV),
++                Some("codex" | "agy" | "opencode" | "copilot") => {
++                    PasteRoute::Raw(NativePasteKey::CtrlV)
++                }
++                _ => PasteRoute::Path,
++            };
++            assert_eq!(
++                route(ClipboardKind::Image, agent, &overrides),
++                expected,
++                "image for {agent:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn overrides_take_precedence_for_non_text_data_only() {
++        for profile in PROFILES {
++            for (setting, expected) in [
++                (
++                    PasteOverride::Raw,
++                    profile.native_key.map_or(PasteRoute::Path, PasteRoute::Raw),
++                ),
++                (PasteOverride::Path, PasteRoute::Path),
++            ] {
++                let overrides = BTreeMap::from([(profile.agent.to_owned(), setting)]);
++                for kind in [ClipboardKind::Image, ClipboardKind::Files] {
++                    assert_eq!(route(kind, Some(profile.agent), &overrides), expected);
++                }
++                assert_eq!(
++                    route(ClipboardKind::Text, Some(profile.agent), &overrides),
++                    PasteRoute::Text
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn raw_override_without_a_verified_key_keeps_path_fallback() {
++        let overrides = BTreeMap::from([
++            ("gemini".to_owned(), PasteOverride::Raw),
++            ("sigma".to_owned(), PasteOverride::Raw),
++            ("unknown".to_owned(), PasteOverride::Raw),
++        ]);
++        for agent in [None, Some("gemini"), Some("sigma"), Some("unknown")] {
++            for kind in [ClipboardKind::Image, ClipboardKind::Files] {
++                assert_eq!(route(kind, agent, &overrides), PasteRoute::Path);
++            }
++            assert_eq!(
++                route(ClipboardKind::Text, agent, &overrides),
++                PasteRoute::Text
++            );
++        }
++        assert_eq!(
++            route(ClipboardKind::Image, Some("codex"), &overrides),
++            PasteRoute::Raw(NativePasteKey::CtrlV)
++        );
++    }
++}
+--- round10-entry/src/agent_detection.rs
++++ round10-final/src/agent_detection.rs
+@@ -1,644 +1,661 @@
+-//! Conservative, read-only process-kind hints. Explicit reports remain the lifecycle authority.
+-use crate::api::lock;
+-use crate::server::{Pane, Shared};
+-use serde::Serialize;
+-#[cfg(any(windows, test))]
+-use std::collections::{BTreeMap, BTreeSet};
+-
+-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+-pub struct Detection {
+-    pub agent: String,
+-    pub process_id: u32,
+-    /// Only the executable basename is exposed, never command arguments or environment.
+-    pub executable: String,
+-    pub evidence: &'static str,
+-}
+-
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-struct Seed {
+-    pane: usize,
+-    child: u32,
+-    foreground: Option<u32>,
+-}
+-
+-fn seed(id: usize, p: &Pane) -> Option<Seed> {
+-    #[cfg(unix)]
+-    let foreground = p
+-        .master
+-        .process_group_leader()
+-        .and_then(|pid| u32::try_from(pid).ok());
+-    #[cfg(not(unix))]
+-    let foreground = None;
+-    Some(Seed {
+-        pane: id,
+-        child: p.child.process_id()?,
+-        foreground,
+-    })
+-}
+-
+-/// I/O happens outside State's mutex. A second identity check prevents attaching a stale
+-/// result to a replaced pane child. No shell, agent command or external probe is launched.
+-pub fn refresh(shared: &Shared) {
+-    let seeds: Vec<_> = {
+-        let st = lock(shared);
+-        if st.cfg.agent_detection {
+-            st.panes.iter().map(|(&id, p)| (id, seed(id, p))).collect()
+-        } else {
+-            Vec::new()
+-        }
+-    };
+-    #[cfg(windows)]
+-    let processes = if seeds.iter().any(|(_, s)| s.is_some()) {
+-        windows_processes()
+-    } else {
+-        None
+-    };
+-    let results: Vec<_> = seeds
+-        .into_iter()
+-        .map(|(id, s)| {
+-            let result = s.and_then(|s| {
+-                #[cfg(target_os = "linux")]
+-                let result = linux_detect(s.foreground);
+-                #[cfg(target_os = "macos")]
+-                let result = macos_detect(s.foreground);
+-                #[cfg(windows)]
+-                let result = processes
+-                    .as_ref()
+-                    .and_then(|p| select_descendant(s.child, p));
+-                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+-                let result: Option<Detection> = None;
+-                result
+-            });
+-            (id, s, result)
+-        })
+-        .collect();
+-    let mut st = lock(shared);
+-    let enabled = st.cfg.agent_detection;
+-    let mut changed = Vec::new();
+-    if !enabled {
+-        for (&id, pane) in &mut st.panes {
+-            if pane.detected_agent.take().is_some() {
+-                changed.push(id);
+-            }
+-        }
+-    } else {
+-        for (id, observed, result) in results {
+-            if let Some(pane) = st.panes.get_mut(&id) {
+-                let result = if seed(id, pane) == observed {
+-                    result
+-                } else {
+-                    None
+-                };
+-                if pane.detected_agent != result {
+-                    pane.detected_agent = result;
+-                    changed.push(id);
+-                }
+-            }
+-        }
+-    }
+-    for pid in changed {
+-        let detected = st.panes.get(&pid).and_then(|p| p.detected_agent.clone());
+-        st.events.record(
+-            "agent.detected",
+-            Some(pid),
+-            serde_json::json!({"detected_agent": detected}),
+-        );
+-        st.relayout_pane(pid);
+-    }
+-}
+-
+-pub fn backend() -> &'static str {
+-    if cfg!(target_os = "linux") {
+-        "linux-foreground-process"
+-    } else if cfg!(target_os = "macos") {
+-        "macos-foreground-process"
+-    } else if cfg!(windows) {
+-        "windows-descendant-process"
+-    } else {
+-        "unsupported"
+-    }
+-}
+-
+-#[cfg(any(target_os = "linux", test))]
+-fn base(path: &str) -> &str {
+-    path.rsplit(['/', '\\']).next().unwrap_or(path)
+-}
+-
+-fn kind(name: &str) -> Option<&'static str> {
+-    let name = name.strip_suffix(".exe").unwrap_or(name);
+-    match name {
+-        "claude" => Some("claude"),
+-        "codex" => Some("codex"),
+-        "sigma" => Some("sigma"),
+-        "opencode" => Some("opencode"),
+-        "gemini" => Some("gemini"),
+-        "grok" => Some("grok"),
+-        "copilot" => Some("copilot"),
+-        "cursor-agent" => Some("cursor"),
+-        "pi" => Some("pi"),
+-        "omp" => Some("omp"),
+-        "mastracode" => Some("mastracode"),
+-        "kiro-cli" => Some("kiro"),
+-        "droid" => Some("droid"),
+-        "hermes" => Some("hermes"),
+-        "kilo" => Some("kilo"),
+-        "kimi" => Some("kimi"),
+-        "amp" => Some("amp"),
+-        "qwen" => Some("qwen"),
+-        "letta" => Some("letta"),
+-        "maki" => Some("maki"),
+-        "muse" => Some("muse"),
+-        "aider" => Some("aider"),
+-        _ => None,
+-    }
+-}
+-
+-/// Match only a real executable or the interpreter's script position, never arbitrary args.
+-#[cfg(any(target_os = "linux", test))]
+-fn classify(executable: &str, args: &[String]) -> Option<&'static str> {
+-    if let Some(kind) = kind(base(executable)) {
+-        return Some(kind);
+-    }
+-    if !matches!(
+-        base(executable),
+-        "node" | "nodejs" | "bun" | "python" | "python3"
+-    ) {
+-        return None;
+-    }
+-    let script = args.get(1)?;
+-    if script.starts_with('-') {
+-        return None;
+-    }
+-    if let Some(kind) = kind(base(script)) {
+-        return Some(kind);
+-    }
+-    let normalized = script.replace('\\', "/");
+-    let parts: Vec<_> = normalized.split('/').collect();
+-    for (package, kind) in [
+-        ("@anthropic-ai/claude-code", "claude"),
+-        ("@openai/codex", "codex"),
+-        ("@google/gemini-cli", "gemini"),
+-        ("@github/copilot", "copilot"),
+-        ("@mariozechner/pi-coding-agent", "pi"),
+-    ] {
+-        let components: Vec<_> = package.split('/').collect();
+-        if parts
+-            .windows(components.len() + 1)
+-            .any(|w| w[0] == "node_modules" && w[1..] == components)
+-        {
+-            return Some(kind);
+-        }
+-    }
+-    None
+-}
+-
+-#[cfg(target_os = "linux")]
+-fn linux_detect(foreground: Option<u32>) -> Option<Detection> {
+-    use std::io::Read;
+-    let pid = foreground?;
+-    let root = std::path::PathBuf::from(format!("/proc/{pid}"));
+-    let before = std::fs::read_to_string(root.join("stat")).ok()?;
+-    let executable = std::fs::read_link(root.join("exe")).ok()?;
+-    let mut bytes = Vec::new();
+-    std::fs::File::open(root.join("cmdline"))
+-        .ok()?
+-        .take(16_385)
+-        .read_to_end(&mut bytes)
+-        .ok()?;
+-    if bytes.len() > 16_384 {
+-        return None;
+-    }
+-    let args: Vec<_> = bytes
+-        .split(|b| *b == 0)
+-        .filter(|v| !v.is_empty())
+-        .map(|v| String::from_utf8(v.to_vec()).ok())
+-        .collect::<Option<_>>()?;
+-    let after = std::fs::read_to_string(root.join("stat")).ok()?;
+-    if std::fs::read_link(root.join("exe")).ok()? != executable {
+-        return None;
+-    }
+-    // pid/starttime must remain the same even if a process exits during observation.
+-    let identity = |s: &str| {
+-        s.rsplit_once(") ")
+-            .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+-            .map(str::to_string)
+-    };
+-    if identity(&before).is_none() || identity(&before) != identity(&after) {
+-        return None;
+-    }
+-    let executable = executable.to_str()?;
+-    Some(Detection {
+-        agent: classify(executable, &args)?.into(),
+-        process_id: pid,
+-        executable: base(executable).to_string(),
+-        evidence: "linux-foreground-process",
+-    })
+-}
+-
+-#[cfg(target_os = "macos")]
+-fn macos_detect(foreground: Option<u32>) -> Option<Detection> {
+-    let pid = foreground?;
+-    let mut buf = [0u8; 256];
+-    // SAFETY: buf is writable for its full advertised length and proc_name does not retain it.
+-    let n = unsafe {
+-        libc::proc_name(
+-            i32::try_from(pid).ok()?,
+-            buf.as_mut_ptr().cast(),
+-            buf.len() as u32,
+-        )
+-    };
+-    if n <= 0 || n as usize >= buf.len() {
+-        return None;
+-    }
+-    let name = std::str::from_utf8(&buf[..n as usize])
+-        .ok()?
+-        .trim_end_matches('\0');
+-    Some(Detection {
+-        agent: kind(name)?.into(),
+-        process_id: pid,
+-        executable: name.into(),
+-        evidence: "macos-foreground-process",
+-    })
+-}
+-
+-#[cfg(any(windows, test))]
+-#[derive(Debug, Clone)]
+-struct Process {
+-    pid: u32,
+-    parent: u32,
+-    executable: String,
+-    identity: Option<crate::process_tree::Identity>,
+-}
+-
+-/// A validated process from the pane tree. The full image path stays private.
+-#[derive(Debug, Clone, PartialEq, Eq)]
+-pub(crate) struct Survivor {
+-    pub(crate) identity: crate::process_tree::Identity,
+-    pub(crate) executable: String,
+-}
+-
+-pub(crate) fn live_tree_with(
+-    root: Option<&crate::process_tree::Identity>,
+-    known: &[Survivor],
+-) -> Option<Vec<Survivor>> {
+-    #[cfg(windows)]
+-    {
+-        let (processes, _pinned) = windows_owned_processes()?;
+-        tree_from(root?, known, &processes)
+-    }
+-    #[cfg(not(windows))]
+-    {
+-        let _ = (root, known);
+-        Some(Vec::new())
+-    }
+-}
+-
+-/// A live root and candidate share a real Windows parent chain.
+-#[cfg(windows)]
+-pub(crate) fn process_descends_from(root: u32, candidate: u32) -> Option<bool> {
+-    let (processes, _pinned) = windows_owned_processes()?;
+-    let Some(root) = processes.iter().find(|process| process.pid == root) else {
+-        // An absent old daemon cannot own a newly attached client. An entry whose
+-        // identity could not be queried remains uncertain and retains the nesting guard.
+-        return Some(false);
+-    };
+-    let root = root.identity.as_ref()?;
+-    Some(
+-        tree_from(root, &[], &processes)?
+-            .iter()
+-            .any(|p| p.identity.pid == candidate),
+-    )
+-}
+-
+-#[cfg(any(windows, test))]
+-fn tree_from(
+-    root: &crate::process_tree::Identity,
+-    known: &[Survivor],
+-    processes: &[Process],
+-) -> Option<Vec<Survivor>> {
+-    // The root's owned process handle is retained by the caller, including after exit.
+-    // Its captured birth permits finding children whose root has already exited.
+-    let mut members = Vec::new();
+-    if processes
+-        .iter()
+-        .any(|p| p.pid == root.pid && p.identity.is_none())
+-    {
+-        return None;
+-    }
+-    if !processes
+-        .iter()
+-        .any(|p| p.pid == root.pid && p.identity.as_ref() != Some(root))
+-    {
+-        members.push(root.clone());
+-    }
+-    for survivor in known {
+-        if processes
+-            .iter()
+-            .any(|p| p.pid == survivor.identity.pid && p.identity.is_none())
+-        {
+-            return None;
+-        }
+-        if processes
+-            .iter()
+-            .any(|p| p.identity.as_ref() == Some(&survivor.identity))
+-            && !members.contains(&survivor.identity)
+-        {
+-            members.push(survivor.identity.clone());
+-        }
+-    }
+-    let mut i = 0;
+-    while i < members.len() && members.len() <= processes.len() + 1 {
+-        let parent = &members[i].clone();
+-        for process in processes {
+-            if process.parent == parent.pid
+-                && process.pid != parent.pid
+-                && process.identity.is_none()
+-            {
+-                return None;
+-            }
+-            if let Some(identity) = &process.identity
+-                && process.parent == parent.pid
+-                && identity.pid != parent.pid
+-                && identity.created >= parent.created
+-                && !members.contains(identity)
+-            {
+-                members.push(identity.clone());
+-            }
+-        }
+-        i += 1;
+-    }
+-    let mut out: Vec<_> = processes
+-        .iter()
+-        .filter_map(|p| {
+-            let identity = p.identity.as_ref()?;
+-            members.contains(identity).then(|| Survivor {
+-                identity: identity.clone(),
+-                executable: p.executable.clone(),
+-            })
+-        })
+-        .collect();
+-    out.sort_by_key(|p| (p.identity.pid != root.pid, p.identity.pid));
+-    Some(out)
+-}
+-
+-#[cfg(any(windows, test))]
+-fn select_descendant(root: u32, processes: &[Process]) -> Option<Detection> {
+-    if processes.len() > 16_384 || !processes.iter().any(|p| p.pid == root) {
+-        return None;
+-    }
+-    let by_id: BTreeMap<_, _> = processes.iter().map(|p| (p.pid, p)).collect();
+-    let mut found = Vec::new();
+-    for process in processes {
+-        let Some(agent) = kind(&process.executable.to_ascii_lowercase()) else {
+-            continue;
+-        };
+-        let mut current = process.pid;
+-        let mut visited = BTreeSet::new();
+-        for depth in 0..64 {
+-            if current == root {
+-                found.push((agent, depth, process));
+-                break;
+-            }
+-            if !visited.insert(current) {
+-                break;
+-            }
+-            current = match by_id.get(&current) {
+-                Some(p) => p.parent,
+-                None => break,
+-            };
+-        }
+-    }
+-    let kinds: BTreeSet<_> = found.iter().map(|(kind, _, _)| *kind).collect();
+-    if kinds.len() != 1 {
+-        return None;
+-    }
+-    found.sort_by_key(|(_, depth, p)| (*depth, p.pid));
+-    let (agent, _, process) = found.first()?;
+-    Some(Detection {
+-        agent: (*agent).into(),
+-        process_id: process.pid,
+-        executable: process.executable.clone(),
+-        evidence: "windows-descendant-process",
+-    })
+-}
+-
+-/// Pin candidates before taking the parent snapshot. A reused PID can therefore never
+-/// contribute an old PPID edge to a newly captured process object.
+-#[cfg(windows)]
+-fn windows_owned_processes() -> Option<(Vec<Process>, Vec<crate::process_tree::Handle>)> {
+-    let candidates = windows_processes()?;
+-    let mut identities = BTreeMap::new();
+-    let mut pinned = Vec::new();
+-    for process in candidates {
+-        if let Some((identity, handle)) = crate::process_tree::pin(process.pid) {
+-            identities.insert(process.pid, identity);
+-            pinned.push(handle);
+-        }
+-    }
+-    let mut fresh = windows_processes()?;
+-    for process in &mut fresh {
+-        process.identity = identities.remove(&process.pid);
+-    }
+-    Some((fresh, pinned))
+-}
+-
+-#[cfg(windows)]
+-fn windows_processes() -> Option<Vec<Process>> {
+-    use windows_sys::Win32::Foundation::{
+-        CloseHandle, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE,
+-    };
+-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+-        TH32CS_SNAPPROCESS,
+-    };
+-    // SAFETY: a process-only read-only snapshot needs no injected code or elevated handle.
+-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+-    if snapshot == INVALID_HANDLE_VALUE {
+-        return None;
+-    }
+-    // RAII closes the handle on every early return.
+-    struct Snapshot(windows_sys::Win32::Foundation::HANDLE);
+-    impl Drop for Snapshot {
+-        fn drop(&mut self) {
+-            unsafe {
+-                CloseHandle(self.0);
+-            }
+-        }
+-    }
+-    let _guard = Snapshot(snapshot);
+-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+-    let mut records = Vec::new();
+-    if unsafe { Process32FirstW(snapshot, &mut entry) } == 0 {
+-        return None;
+-    }
+-    loop {
+-        if records.len() >= 16_384 {
+-            return None;
+-        }
+-        let len = entry.szExeFile.iter().position(|c| *c == 0)?;
+-        records.push(Process {
+-            pid: entry.th32ProcessID,
+-            parent: entry.th32ParentProcessID,
+-            executable: String::from_utf16(&entry.szExeFile[..len]).ok()?,
+-            identity: None,
+-        });
+-        if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+-            if unsafe { GetLastError() } != ERROR_NO_MORE_FILES {
+-                return None;
+-            }
+-            break;
+-        }
+-    }
+-    Some(records)
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-    fn args(a: &[&str]) -> Vec<String> {
+-        a.iter().map(|s| (*s).into()).collect()
+-    }
+-    #[test]
+-    fn process_matching_does_not_use_printed_text_or_arbitrary_arguments() {
+-        assert_eq!(classify("/opt/codex", &[]), Some("codex"));
+-        assert_eq!(classify("/opt/sigma", &[]), Some("sigma"));
+-        assert_eq!(classify("/bin/echo", &args(&["echo", "sigma"])), None);
+-        assert_eq!(classify("/usr/bin/sleep", &args(&["codex", "50"])), None);
+-        assert_eq!(classify("/bin/echo", &args(&["echo", "codex"])), None);
+-        assert_eq!(
+-            classify("/usr/bin/node", &args(&["node", "-e", "codex"])),
+-            None
+-        );
+-        assert_eq!(
+-            classify(
+-                "/usr/bin/node",
+-                &args(&["node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"])
+-            ),
+-            Some("codex")
+-        );
+-        assert_eq!(
+-            classify("/usr/bin/node", &args(&["node", "/x/codex-example.js"])),
+-            None
+-        );
+-        assert_eq!(
+-            classify(
+-                "/usr/bin/node",
+-                &args(&["node", "/x/ordinary.js", "@openai/codex"])
+-            ),
+-            None
+-        );
+-        assert_eq!(
+-            kind("agent"),
+-            None,
+-            "generic executable names are ambiguous"
+-        );
+-    }
+-    #[test]
+-    fn windows_tree_selection_excludes_unrelated_and_ambiguous_processes() {
+-        let process = |pid, parent, exe: &str| Process {
+-            pid,
+-            parent,
+-            executable: exe.into(),
+-            identity: Some(crate::process_tree::fixture(pid, pid as u64, exe)),
+-        };
+-        let mut tree = vec![
+-            process(1, 0, "powershell.exe"),
+-            process(2, 1, "cmd.exe"),
+-            process(3, 2, "codex.exe"),
+-            process(4, 99, "claude.exe"),
+-        ];
+-        assert_eq!(select_descendant(1, &tree).unwrap().process_id, 3);
+-        tree.push(process(5, 1, "claude.exe"));
+-        assert!(select_descendant(1, &tree).is_none());
+-        assert!(select_descendant(98, &tree).is_none());
+-        assert!(
+-            select_descendant(
+-                1,
+-                &[
+-                    process(1, 0, "cmd.exe"),
+-                    process(2, 3, "codex.exe"),
+-                    process(3, 2, "cmd.exe")
+-                ]
+-            )
+-            .is_none()
+-        );
+-    }
+-
+-    #[test]
+-    fn windows_sigma_detection_prefers_parent_over_its_subagents() {
+-        let process = |pid, parent, executable: &str| Process {
+-            pid,
+-            parent,
+-            executable: executable.into(),
+-            identity: Some(crate::process_tree::fixture(pid, pid as u64, executable)),
+-        };
+-        let tree = [
+-            process(55868, 66516, "crew.exe"),
+-            process(32964, 55868, "powershell.exe"),
+-            process(58192, 32964, "SIGMA.EXE"),
+-            process(60000, 58192, "sigma.exe"),
+-            process(60001, 99999, "sigma.exe"),
+-        ];
+-        let detected = select_descendant(55868, &tree).unwrap();
+-        assert_eq!(detected.agent, "sigma");
+-        assert_eq!(detected.process_id, 58192);
+-        assert_eq!(detected.executable, "SIGMA.EXE");
+-        assert_eq!(detected.evidence, "windows-descendant-process");
+-        assert!(select_descendant(66516, &tree).is_none());
+-        // Mixed kinds keep the existing ambiguity rule: no hint rather than a guess.
+-        let mixed = [
+-            process(55868, 66516, "crew.exe"),
+-            process(58192, 55868, "sigma.exe"),
+-            process(58200, 58192, "codex.exe"),
+-        ];
+-        assert!(select_descendant(55868, &mixed).is_none());
+-    }
+-
+-    #[test]
+-    fn ownership_requires_birth_path_and_parent_age() {
+-        let root = crate::process_tree::fixture(10, 100, "C:/owned/root.exe");
+-        let known = Survivor {
+-            identity: crate::process_tree::fixture(30, 150, "C:/owned/ping.exe"),
+-            executable: "ping.exe".into(),
+-        };
+-        let process = |pid, parent, born: Option<u64>, path: &str| Process {
+-            pid,
+-            parent,
+-            executable: path.rsplit('/').next().unwrap().into(),
+-            identity: born.map(|created| crate::process_tree::fixture(pid, created, path)),
+-        };
+-        let cases = [
+-            (vec![process(20, 10, Some(99), "C:/old/daemon.exe")], vec![]),
+-            (vec![process(30, 4, Some(151), "C:/owned/ping.exe")], vec![]),
+-            (vec![process(30, 4, Some(150), "C:/other/ping.exe")], vec![]),
+-            (
+-                vec![
+-                    process(10, 1, Some(100), "C:/owned/root.exe"),
+-                    process(11, 10, Some(110), "C:/owned/cmd.exe"),
+-                ],
+-                vec![10, 11],
+-            ),
+-            (
+-                vec![process(50, 50, Some(200), "C:/owned/cycle.exe")],
+-                vec![],
+-            ),
+-            (
+-                vec![
+-                    process(30, 99, Some(150), "C:/owned/ping.exe"),
+-                    process(31, 30, Some(160), "C:/owned/child.exe"),
+-                ],
+-                vec![30, 31],
+-            ),
+-        ];
+-        for (table, expected) in cases {
+-            let found: Vec<_> = tree_from(&root, std::slice::from_ref(&known), &table)
+-                .unwrap()
+-                .iter()
+-                .map(|p| p.identity.pid)
+-                .collect();
+-            assert_eq!(found, expected);
+-        }
+-        assert!(tree_from(&root, &[], &[process(31, 10, None, "C:/owned/cmd.exe")]).is_none());
+-    }
+-}
++//! Conservative, read-only process-kind hints. Explicit reports remain the lifecycle authority.
++use crate::api::lock;
++use crate::server::{Pane, Shared};
++use serde::Serialize;
++#[cfg(any(windows, test))]
++use std::collections::{BTreeMap, BTreeSet};
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
++pub struct Detection {
++    pub agent: String,
++    pub process_id: u32,
++    /// Only the executable basename is exposed, never command arguments or environment.
++    pub executable: String,
++    pub evidence: &'static str,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Seed {
++    pane: usize,
++    child: u32,
++    foreground: Option<u32>,
++}
++
++fn seed(id: usize, p: &Pane) -> Option<Seed> {
++    #[cfg(unix)]
++    let foreground = p
++        .master
++        .process_group_leader()
++        .and_then(|pid| u32::try_from(pid).ok());
++    #[cfg(not(unix))]
++    let foreground = None;
++    Some(Seed {
++        pane: id,
++        child: p.child.process_id()?,
++        foreground,
++    })
++}
++
++/// I/O happens outside State's mutex. A second identity check prevents attaching a stale
++/// result to a replaced pane child. No shell, agent command or external probe is launched.
++pub fn refresh(shared: &Shared) {
++    let seeds: Vec<_> = {
++        let st = lock(shared);
++        if st.cfg.agent_detection {
++            st.panes.iter().map(|(&id, p)| (id, seed(id, p))).collect()
++        } else {
++            Vec::new()
++        }
++    };
++    #[cfg(windows)]
++    let processes = if seeds.iter().any(|(_, s)| s.is_some()) {
++        windows_processes()
++    } else {
++        None
++    };
++    let results: Vec<_> = seeds
++        .into_iter()
++        .map(|(id, s)| {
++            let result = s.and_then(|s| {
++                #[cfg(target_os = "linux")]
++                let result = linux_detect(s.foreground);
++                #[cfg(target_os = "macos")]
++                let result = macos_detect(s.foreground);
++                #[cfg(windows)]
++                let result = processes
++                    .as_ref()
++                    .and_then(|p| select_descendant(s.child, p));
++                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
++                let result: Option<Detection> = None;
++                result
++            });
++            (id, s, result)
++        })
++        .collect();
++    let mut st = lock(shared);
++    let enabled = st.cfg.agent_detection;
++    let mut changed = Vec::new();
++    if !enabled {
++        for (&id, pane) in &mut st.panes {
++            if pane.detected_agent.take().is_some() {
++                changed.push(id);
++            }
++        }
++    } else {
++        for (id, observed, result) in results {
++            if let Some(pane) = st.panes.get_mut(&id) {
++                let result = if seed(id, pane) == observed {
++                    result
++                } else {
++                    None
++                };
++                if pane.detected_agent != result {
++                    pane.detected_agent = result;
++                    changed.push(id);
++                }
++            }
++        }
++    }
++    for pid in changed {
++        let detected = st.panes.get(&pid).and_then(|p| p.detected_agent.clone());
++        st.events.record(
++            "agent.detected",
++            Some(pid),
++            serde_json::json!({"detected_agent": detected}),
++        );
++        st.relayout_pane(pid);
++    }
++}
++
++pub fn backend() -> &'static str {
++    if cfg!(target_os = "linux") {
++        "linux-foreground-process"
++    } else if cfg!(target_os = "macos") {
++        "macos-foreground-process"
++    } else if cfg!(windows) {
++        "windows-descendant-process"
++    } else {
++        "unsupported"
++    }
++}
++
++#[cfg(any(target_os = "linux", test))]
++fn base(path: &str) -> &str {
++    path.rsplit(['/', '\\']).next().unwrap_or(path)
++}
++
++fn kind(name: &str) -> Option<&'static str> {
++    let name = name.strip_suffix(".exe").unwrap_or(name);
++    match name {
++        "claude" => Some("claude"),
++        "codex" => Some("codex"),
++        "sigma" => Some("sigma"),
++        "opencode" => Some("opencode"),
++        "gemini" => Some("gemini"),
++        "agy" => Some("agy"),
++        "grok" => Some("grok"),
++        "copilot" => Some("copilot"),
++        "cursor-agent" => Some("cursor"),
++        "pi" => Some("pi"),
++        "omp" => Some("omp"),
++        "mastracode" => Some("mastracode"),
++        "kiro-cli" => Some("kiro"),
++        "droid" => Some("droid"),
++        "hermes" => Some("hermes"),
++        "kilo" => Some("kilo"),
++        "kimi" => Some("kimi"),
++        "amp" => Some("amp"),
++        "qwen" => Some("qwen"),
++        "letta" => Some("letta"),
++        "maki" => Some("maki"),
++        "muse" => Some("muse"),
++        "aider" => Some("aider"),
++        _ => None,
++    }
++}
++
++/// Match only a real executable or the interpreter's script position, never arbitrary args.
++#[cfg(any(target_os = "linux", test))]
++fn classify(executable: &str, args: &[String]) -> Option<&'static str> {
++    if let Some(kind) = kind(base(executable)) {
++        return Some(kind);
++    }
++    if !matches!(
++        base(executable),
++        "node" | "nodejs" | "bun" | "python" | "python3"
++    ) {
++        return None;
++    }
++    let script = args.get(1)?;
++    if script.starts_with('-') {
++        return None;
++    }
++    if let Some(kind) = kind(base(script)) {
++        return Some(kind);
++    }
++    let normalized = script.replace('\\', "/");
++    let parts: Vec<_> = normalized.split('/').collect();
++    for (package, kind) in [
++        ("@anthropic-ai/claude-code", "claude"),
++        ("@openai/codex", "codex"),
++        ("@google/gemini-cli", "gemini"),
++        ("@github/copilot", "copilot"),
++        ("@mariozechner/pi-coding-agent", "pi"),
++    ] {
++        let components: Vec<_> = package.split('/').collect();
++        if parts
++            .windows(components.len() + 1)
++            .any(|w| w[0] == "node_modules" && w[1..] == components)
++        {
++            return Some(kind);
++        }
++    }
++    None
++}
++
++#[cfg(target_os = "linux")]
++fn linux_detect(foreground: Option<u32>) -> Option<Detection> {
++    use std::io::Read;
++    let pid = foreground?;
++    let root = std::path::PathBuf::from(format!("/proc/{pid}"));
++    let before = std::fs::read_to_string(root.join("stat")).ok()?;
++    let executable = std::fs::read_link(root.join("exe")).ok()?;
++    let mut bytes = Vec::new();
++    std::fs::File::open(root.join("cmdline"))
++        .ok()?
++        .take(16_385)
++        .read_to_end(&mut bytes)
++        .ok()?;
++    if bytes.len() > 16_384 {
++        return None;
++    }
++    let args: Vec<_> = bytes
++        .split(|b| *b == 0)
++        .filter(|v| !v.is_empty())
++        .map(|v| String::from_utf8(v.to_vec()).ok())
++        .collect::<Option<_>>()?;
++    let after = std::fs::read_to_string(root.join("stat")).ok()?;
++    if std::fs::read_link(root.join("exe")).ok()? != executable {
++        return None;
++    }
++    // pid/starttime must remain the same even if a process exits during observation.
++    let identity = |s: &str| {
++        s.rsplit_once(") ")
++            .and_then(|(_, fields)| fields.split_whitespace().nth(19))
++            .map(str::to_string)
++    };
++    if identity(&before).is_none() || identity(&before) != identity(&after) {
++        return None;
++    }
++    let executable = executable.to_str()?;
++    Some(Detection {
++        agent: classify(executable, &args)?.into(),
++        process_id: pid,
++        executable: base(executable).to_string(),
++        evidence: "linux-foreground-process",
++    })
++}
++
++#[cfg(target_os = "macos")]
++fn macos_detect(foreground: Option<u32>) -> Option<Detection> {
++    let pid = foreground?;
++    let mut buf = [0u8; 256];
++    // SAFETY: buf is writable for its full advertised length and proc_name does not retain it.
++    let n = unsafe {
++        libc::proc_name(
++            i32::try_from(pid).ok()?,
++            buf.as_mut_ptr().cast(),
++            buf.len() as u32,
++        )
++    };
++    if n <= 0 || n as usize >= buf.len() {
++        return None;
++    }
++    let name = std::str::from_utf8(&buf[..n as usize])
++        .ok()?
++        .trim_end_matches('\0');
++    Some(Detection {
++        agent: kind(name)?.into(),
++        process_id: pid,
++        executable: name.into(),
++        evidence: "macos-foreground-process",
++    })
++}
++
++#[cfg(any(windows, test))]
++#[derive(Debug, Clone)]
++struct Process {
++    pid: u32,
++    parent: u32,
++    executable: String,
++    identity: Option<crate::process_tree::Identity>,
++}
++
++/// A validated process from the pane tree. The full image path stays private.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct Survivor {
++    pub(crate) identity: crate::process_tree::Identity,
++    pub(crate) executable: String,
++}
++
++pub(crate) fn live_tree_with(
++    root: Option<&crate::process_tree::Identity>,
++    known: &[Survivor],
++) -> Option<Vec<Survivor>> {
++    #[cfg(windows)]
++    {
++        let (processes, _pinned) = windows_owned_processes()?;
++        tree_from(root?, known, &processes)
++    }
++    #[cfg(not(windows))]
++    {
++        let _ = (root, known);
++        Some(Vec::new())
++    }
++}
++
++/// A live root and candidate share a real Windows parent chain.
++#[cfg(windows)]
++pub(crate) fn process_descends_from(root: u32, candidate: u32) -> Option<bool> {
++    let (processes, _pinned) = windows_owned_processes()?;
++    let Some(root) = processes.iter().find(|process| process.pid == root) else {
++        // An absent old daemon cannot own a newly attached client. An entry whose
++        // identity could not be queried remains uncertain and retains the nesting guard.
++        return Some(false);
++    };
++    let root = root.identity.as_ref()?;
++    Some(
++        tree_from(root, &[], &processes)?
++            .iter()
++            .any(|p| p.identity.pid == candidate),
++    )
++}
++
++#[cfg(any(windows, test))]
++fn tree_from(
++    root: &crate::process_tree::Identity,
++    known: &[Survivor],
++    processes: &[Process],
++) -> Option<Vec<Survivor>> {
++    // The root's owned process handle is retained by the caller, including after exit.
++    // Its captured birth permits finding children whose root has already exited.
++    let mut members = Vec::new();
++    if processes
++        .iter()
++        .any(|p| p.pid == root.pid && p.identity.is_none())
++    {
++        return None;
++    }
++    if !processes
++        .iter()
++        .any(|p| p.pid == root.pid && p.identity.as_ref() != Some(root))
++    {
++        members.push(root.clone());
++    }
++    for survivor in known {
++        if processes
++            .iter()
++            .any(|p| p.pid == survivor.identity.pid && p.identity.is_none())
++        {
++            return None;
++        }
++        if processes
++            .iter()
++            .any(|p| p.identity.as_ref() == Some(&survivor.identity))
++            && !members.contains(&survivor.identity)
++        {
++            members.push(survivor.identity.clone());
++        }
++    }
++    let mut i = 0;
++    while i < members.len() && members.len() <= processes.len() + 1 {
++        let parent = &members[i].clone();
++        for process in processes {
++            if process.parent == parent.pid
++                && process.pid != parent.pid
++                && process.identity.is_none()
++            {
++                return None;
++            }
++            if let Some(identity) = &process.identity
++                && process.parent == parent.pid
++                && identity.pid != parent.pid
++                && identity.created >= parent.created
++                && !members.contains(identity)
++            {
++                members.push(identity.clone());
++            }
++        }
++        i += 1;
++    }
++    let mut out: Vec<_> = processes
++        .iter()
++        .filter_map(|p| {
++            let identity = p.identity.as_ref()?;
++            members.contains(identity).then(|| Survivor {
++                identity: identity.clone(),
++                executable: p.executable.clone(),
++            })
++        })
++        .collect();
++    out.sort_by_key(|p| (p.identity.pid != root.pid, p.identity.pid));
++    Some(out)
++}
++
++#[cfg(any(windows, test))]
++fn select_descendant(root: u32, processes: &[Process]) -> Option<Detection> {
++    if processes.len() > 16_384 || !processes.iter().any(|p| p.pid == root) {
++        return None;
++    }
++    let by_id: BTreeMap<_, _> = processes.iter().map(|p| (p.pid, p)).collect();
++    let mut found = Vec::new();
++    for process in processes {
++        let Some(agent) = kind(&process.executable.to_ascii_lowercase()) else {
++            continue;
++        };
++        let mut current = process.pid;
++        let mut visited = BTreeSet::new();
++        for depth in 0..64 {
++            if current == root {
++                found.push((agent, depth, process));
++                break;
++            }
++            if !visited.insert(current) {
++                break;
++            }
++            current = match by_id.get(&current) {
++                Some(p) => p.parent,
++                None => break,
++            };
++        }
++    }
++    let kinds: BTreeSet<_> = found.iter().map(|(kind, _, _)| *kind).collect();
++    if kinds.len() != 1 {
++        return None;
++    }
++    found.sort_by_key(|(_, depth, p)| (*depth, p.pid));
++    let (agent, _, process) = found.first()?;
++    Some(Detection {
++        agent: (*agent).into(),
++        process_id: process.pid,
++        executable: process.executable.clone(),
++        evidence: "windows-descendant-process",
++    })
++}
++
++/// Pin candidates before taking the parent snapshot. A reused PID can therefore never
++/// contribute an old PPID edge to a newly captured process object.
++#[cfg(windows)]
++fn windows_owned_processes() -> Option<(Vec<Process>, Vec<crate::process_tree::Handle>)> {
++    let candidates = windows_processes()?;
++    let mut identities = BTreeMap::new();
++    let mut pinned = Vec::new();
++    for process in candidates {
++        if let Some((identity, handle)) = crate::process_tree::pin(process.pid) {
++            identities.insert(process.pid, identity);
++            pinned.push(handle);
++        }
++    }
++    let mut fresh = windows_processes()?;
++    for process in &mut fresh {
++        process.identity = identities.remove(&process.pid);
++    }
++    Some((fresh, pinned))
++}
++
++#[cfg(windows)]
++fn windows_processes() -> Option<Vec<Process>> {
++    use windows_sys::Win32::Foundation::{
++        CloseHandle, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE,
++    };
++    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
++        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
++        TH32CS_SNAPPROCESS,
++    };
++    // SAFETY: a process-only read-only snapshot needs no injected code or elevated handle.
++    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
++    if snapshot == INVALID_HANDLE_VALUE {
++        return None;
++    }
++    // RAII closes the handle on every early return.
++    struct Snapshot(windows_sys::Win32::Foundation::HANDLE);
++    impl Drop for Snapshot {
++        fn drop(&mut self) {
++            unsafe {
++                CloseHandle(self.0);
++            }
++        }
++    }
++    let _guard = Snapshot(snapshot);
++    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
++    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
++    let mut records = Vec::new();
++    if unsafe { Process32FirstW(snapshot, &mut entry) } == 0 {
++        return None;
++    }
++    loop {
++        if records.len() >= 16_384 {
++            return None;
++        }
++        let len = entry.szExeFile.iter().position(|c| *c == 0)?;
++        records.push(Process {
++            pid: entry.th32ProcessID,
++            parent: entry.th32ParentProcessID,
++            executable: String::from_utf16(&entry.szExeFile[..len]).ok()?,
++            identity: None,
++        });
++        if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
++            if unsafe { GetLastError() } != ERROR_NO_MORE_FILES {
++                return None;
++            }
++            break;
++        }
++    }
++    Some(records)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn args(a: &[&str]) -> Vec<String> {
++        a.iter().map(|s| (*s).into()).collect()
++    }
++    #[test]
++    fn process_matching_does_not_use_printed_text_or_arbitrary_arguments() {
++        assert_eq!(classify("/opt/codex", &[]), Some("codex"));
++        assert_eq!(classify("/opt/sigma", &[]), Some("sigma"));
++        assert_eq!(classify("/bin/echo", &args(&["echo", "sigma"])), None);
++        assert_eq!(classify("/usr/bin/sleep", &args(&["codex", "50"])), None);
++        assert_eq!(classify("/bin/echo", &args(&["echo", "codex"])), None);
++        assert_eq!(
++            classify("/usr/bin/node", &args(&["node", "-e", "codex"])),
++            None
++        );
++        assert_eq!(
++            classify(
++                "/usr/bin/node",
++                &args(&["node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"])
++            ),
++            Some("codex")
++        );
++        assert_eq!(
++            classify("/usr/bin/node", &args(&["node", "/x/codex-example.js"])),
++            None
++        );
++        assert_eq!(
++            classify(
++                "/usr/bin/node",
++                &args(&["node", "/x/ordinary.js", "@openai/codex"])
++            ),
++            None
++        );
++        assert_eq!(
++            kind("agent"),
++            None,
++            "generic executable names are ambiguous"
++        );
++    }
++
++    #[test]
++    fn antigravity_has_its_own_detected_kind() {
++        assert_eq!(kind("agy"), Some("agy"));
++        assert_eq!(classify("/opt/agy", &[]), Some("agy"));
++        assert_eq!(kind("gemini"), Some("gemini"));
++        assert_eq!(kind("agy-example"), None);
++        let process = |pid, parent, exe: &str| Process {
++            pid,
++            parent,
++            executable: exe.into(),
++            identity: Some(crate::process_tree::fixture(pid, pid as u64, exe)),
++        };
++        let tree = [process(1, 0, "powershell.exe"), process(2, 1, "agy.exe")];
++        assert_eq!(select_descendant(1, &tree).unwrap().agent, "agy");
++    }
++    #[test]
++    fn windows_tree_selection_excludes_unrelated_and_ambiguous_processes() {
++        let process = |pid, parent, exe: &str| Process {
++            pid,
++            parent,
++            executable: exe.into(),
++            identity: Some(crate::process_tree::fixture(pid, pid as u64, exe)),
++        };
++        let mut tree = vec![
++            process(1, 0, "powershell.exe"),
++            process(2, 1, "cmd.exe"),
++            process(3, 2, "codex.exe"),
++            process(4, 99, "claude.exe"),
++        ];
++        assert_eq!(select_descendant(1, &tree).unwrap().process_id, 3);
++        tree.push(process(5, 1, "claude.exe"));
++        assert!(select_descendant(1, &tree).is_none());
++        assert!(select_descendant(98, &tree).is_none());
++        assert!(
++            select_descendant(
++                1,
++                &[
++                    process(1, 0, "cmd.exe"),
++                    process(2, 3, "codex.exe"),
++                    process(3, 2, "cmd.exe")
++                ]
++            )
++            .is_none()
++        );
++    }
++
++    #[test]
++    fn windows_sigma_detection_prefers_parent_over_its_subagents() {
++        let process = |pid, parent, executable: &str| Process {
++            pid,
++            parent,
++            executable: executable.into(),
++            identity: Some(crate::process_tree::fixture(pid, pid as u64, executable)),
++        };
++        let tree = [
++            process(55868, 66516, "crew.exe"),
++            process(32964, 55868, "powershell.exe"),
++            process(58192, 32964, "SIGMA.EXE"),
++            process(60000, 58192, "sigma.exe"),
++            process(60001, 99999, "sigma.exe"),
++        ];
++        let detected = select_descendant(55868, &tree).unwrap();
++        assert_eq!(detected.agent, "sigma");
++        assert_eq!(detected.process_id, 58192);
++        assert_eq!(detected.executable, "SIGMA.EXE");
++        assert_eq!(detected.evidence, "windows-descendant-process");
++        assert!(select_descendant(66516, &tree).is_none());
++        // Mixed kinds keep the existing ambiguity rule: no hint rather than a guess.
++        let mixed = [
++            process(55868, 66516, "crew.exe"),
++            process(58192, 55868, "sigma.exe"),
++            process(58200, 58192, "codex.exe"),
++        ];
++        assert!(select_descendant(55868, &mixed).is_none());
++    }
++
++    #[test]
++    fn ownership_requires_birth_path_and_parent_age() {
++        let root = crate::process_tree::fixture(10, 100, "C:/owned/root.exe");
++        let known = Survivor {
++            identity: crate::process_tree::fixture(30, 150, "C:/owned/ping.exe"),
++            executable: "ping.exe".into(),
++        };
++        let process = |pid, parent, born: Option<u64>, path: &str| Process {
++            pid,
++            parent,
++            executable: path.rsplit('/').next().unwrap().into(),
++            identity: born.map(|created| crate::process_tree::fixture(pid, created, path)),
++        };
++        let cases = [
++            (vec![process(20, 10, Some(99), "C:/old/daemon.exe")], vec![]),
++            (vec![process(30, 4, Some(151), "C:/owned/ping.exe")], vec![]),
++            (vec![process(30, 4, Some(150), "C:/other/ping.exe")], vec![]),
++            (
++                vec![
++                    process(10, 1, Some(100), "C:/owned/root.exe"),
++                    process(11, 10, Some(110), "C:/owned/cmd.exe"),
++                ],
++                vec![10, 11],
++            ),
++            (
++                vec![process(50, 50, Some(200), "C:/owned/cycle.exe")],
++                vec![],
++            ),
++            (
++                vec![
++                    process(30, 99, Some(150), "C:/owned/ping.exe"),
++                    process(31, 30, Some(160), "C:/owned/child.exe"),
++                ],
++                vec![30, 31],
++            ),
++        ];
++        for (table, expected) in cases {
++            let found: Vec<_> = tree_from(&root, std::slice::from_ref(&known), &table)
++                .unwrap()
++                .iter()
++                .map(|p| p.identity.pid)
++                .collect();
++            assert_eq!(found, expected);
++        }
++        assert!(tree_from(&root, &[], &[process(31, 10, None, "C:/owned/cmd.exe")]).is_none());
++    }
++}
+--- round10-entry/src/desktop_backend.rs
++++ round10-final/src/desktop_backend.rs
+@@ -240,6 +240,50 @@
+         ServerMsg::Api(Ok(reply)) => Ok(reply),
+         _ => Err(()),
+     }
++}
++
++/// Resolve the canonical occupant for one non-text paste. Call only on a worker thread.
++pub(crate) fn clipboard_agent(target: &grid::GridTarget) -> Result<Option<String>, String> {
++    let reply = crate::client::request(crate::api::Request::FederationSnapshot)
++        .map_err(|_| "Agent paste lookup unavailable".to_owned())?;
++    let crate::api::Reply::Json(value) = reply else {
++        return Err("Invalid agent paste lookup reply".into());
++    };
++    clipboard_agent_snapshot(target, value)
++}
++
++fn clipboard_agent_snapshot(
++    target: &grid::GridTarget,
++    value: serde_json::Value,
++) -> Result<Option<String>, String> {
++    #[derive(serde::Deserialize)]
++    struct AgentKind {
++        agent: String,
++    }
++    #[derive(serde::Deserialize)]
++    struct PaneAgent {
++        pane_id: String,
++        agent: Option<AgentKind>,
++        detected_agent: Option<AgentKind>,
++    }
++    #[derive(serde::Deserialize)]
++    struct Snapshot {
++        epoch: String,
++        agents: Vec<PaneAgent>,
++    }
++
++    let snapshot: Snapshot =
++        serde_json::from_value(value).map_err(|_| "Invalid agent paste lookup reply".to_owned())?;
++    if snapshot.epoch != target.daemon_epoch {
++        return Err("Agent paste lookup daemon changed".into());
++    }
++    let pane_id = format!("p{}", target.pane_id);
++    Ok(snapshot
++        .agents
++        .into_iter()
++        .find(|pane| pane.pane_id == pane_id)
++        .and_then(|pane| pane.agent.or(pane.detected_agent))
++        .map(|kind| kind.agent))
+ }
+ 
+ fn startup(shared: &Arc<Mutex<Shared>>) -> Result<(), ()> {
+@@ -1069,6 +1113,86 @@
+     use super::*;
+     use std::sync::atomic::{AtomicUsize, Ordering};
+ 
++    fn clipboard_target() -> grid::GridTarget {
++        grid::GridTarget {
++            daemon_epoch: "paste-epoch".into(),
++            pane_id: 9,
++            grid_epoch: 1,
++        }
++    }
++
++    #[test]
++    fn clipboard_agent_uses_canonical_claude_kind_despite_alice_display_name() {
++        let value = serde_json::json!({
++            "epoch": "paste-epoch",
++            "agents": [{
++                "pane_id": "p9",
++                "agent": {"agent": "claude", "name": "Alice"},
++                "display": {"agent": "Alice"},
++                "label": "Alice",
++            }],
++        });
++        assert_eq!(
++            clipboard_agent_snapshot(&clipboard_target(), value).unwrap(),
++            Some("claude".into())
++        );
++    }
++
++    #[test]
++    fn clipboard_agent_does_not_treat_shell_codex_label_as_a_kind() {
++        for agents in [
++            serde_json::json!([]),
++            serde_json::json!([{
++                "pane_id": "p9",
++                "agent": null,
++                "detected_agent": null,
++                "display": {"agent": "codex"},
++                "label": "codex",
++            }]),
++        ] {
++            let value = serde_json::json!({"epoch": "paste-epoch", "agents": agents});
++            assert_eq!(
++                clipboard_agent_snapshot(&clipboard_target(), value).unwrap(),
++                None
++            );
++        }
++    }
++
++    #[test]
++    fn clipboard_agent_prefers_explicit_kind_then_detected_kind_for_the_target() {
++        for (reported, expected) in [
++            (serde_json::json!({"agent": "claude"}), "claude"),
++            (serde_json::Value::Null, "codex"),
++        ] {
++            let value = serde_json::json!({
++                "epoch": "paste-epoch",
++                "agents": [
++                    {"pane_id": "p8", "agent": {"agent": "opencode"}},
++                    {
++                        "pane_id": "p9",
++                        "agent": reported,
++                        "detected_agent": {"agent": "codex"},
++                    },
++                ],
++            });
++            assert_eq!(
++                clipboard_agent_snapshot(&clipboard_target(), value).unwrap(),
++                Some(expected.into())
++            );
++        }
++    }
++
++    #[test]
++    fn clipboard_agent_rejects_wrong_epoch_or_invalid_snapshot() {
++        for value in [
++            serde_json::json!({"epoch": "another-daemon", "agents": []}),
++            serde_json::json!({"epoch": "paste-epoch", "agents": "wrong shape"}),
++            serde_json::json!({"agents": []}),
++        ] {
++            assert!(clipboard_agent_snapshot(&clipboard_target(), value).is_err());
++        }
++    }
++
+     fn handle(counter: Arc<AtomicUsize>) -> (SessionsHandle, mpsc::Receiver<Message>) {
+         let (sender, receiver) = mpsc::sync_channel(QUEUE);
+         let shared = Arc::new(Mutex::new(Shared {

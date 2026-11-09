@@ -1,0 +1,10 @@
+Main model: openrouter/anthropic/claude-sonnet-4 with diff edit format
+Weak model: openrouter/anthropic/claude-3-5-haiku
+Git repo: .git with 929 files
+Repo-map: using 1024 tokens, auto refresh
+
+
+https://aider.chat/HISTORY.html#release-notes
+Would you like to see what's new in this version? (Y)es/(N)o [Yes]: n
+───────────────────────────────────────────────────────────────────────────────────────
+>

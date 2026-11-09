@@ -1,0 +1,22 @@
+   Compiling crew v0.6.0 (D:\CrewDesk)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 23.78s
+     Running unittests src\lib.rs (target\debug\deps\crew-9fc97fc008b0780f.exe)
+
+running 1 test
+test desktop_acme::host::tests::resolved_agent_pastes_are_not_lost_in_one_wake ... FAILED
+
+failures:
+
+---- desktop_acme::host::tests::resolved_agent_pastes_are_not_lost_in_one_wake stdout ----
+
+thread 'desktop_acme::host::tests::resolved_agent_pastes_are_not_lost_in_one_wake' (21036) panicked at src\desktop_acme\host.rs:1427:26:
+every resolved path paste must start its reader: Timeout
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    desktop_acme::host::tests::resolved_agent_pastes_are_not_lost_in_one_wake
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1044 filtered out; finished in 2.35s
+
+error: test failed, to rerun pass `-p crew --lib`

@@ -1,0 +1,9 @@
+{
+  "fmt_exit": 1,
+  "clippy_exit": 101,
+  "package_build_exit": 0,
+  "full_suite_exit": 0,
+  "companion_before": "273692097f4b592b5f5d888569b441d61414b9b9a26c8aea4cfd2ddabf7318b3",
+  "companion_after": "6fec60a6e77f10a6af9e21bba8891bb21313ccbef06c0dba36aa9d9ccdb40514",
+  "companion_stable": false
+}
