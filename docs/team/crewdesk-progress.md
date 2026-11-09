@@ -34,18 +34,23 @@
 - [ ] 第三方授權聲明補上 rustls 等新套件
 - [ ] U1–U4 低優先改善（`lan enable` 成功前應檢查所有狀態檔等，見 `r11-hub-titlebar/review-sonnet-security.md`）
 
-## 進行中：在設定裡完成 LAN 連線（Round 12）
+## v0.8.0（Round 12）：已發布
 
-分支 `feat/lan-settings-ui`，工作單 `r12-lan-settings/brief.md`，尚未 commit。
+- [x] 設定內完成 LAN：被連端「開啟 → 產生連線碼 → 複製」，連線端「貼上 → 連線」
+- [x] fmt、clippy 通過；隔離全套 1361 通過、0 失敗、6 忽略
+- [x] 獨立安全審查（兩次 BLOCK，修正後 APPROVE）
+- [x] PR #14 合併（main `a999ab0`），Tag 與 GitHub Release `v0.8.0`
+- [ ] 本機替換為 0.8.0（待主人）
+- [ ] 兩台實體電腦完整流程、UAC 防火牆動作、新對話框實際操作
 
-- [x] 流程定案：被連端「開啟 → 產生連線碼 → 複製」，連線端「貼上 → 連線」
-- [x] Sigma 設定 OpenAI 金鑰（用環境變數 `OPENAI_API_KEY`），`gpt-6.1-sol` xhigh 回覆測試成功
-- [~] Sigma（`gpt-6.1-sol` xhigh）實作中：已新增 `src/net/setup.rs`（441 行）、`src/desktop_acme/lan.rs`（678 行），並修改 7 個既有檔案
-- [ ] 編譯、fmt、clippy
-- [ ] 隔離全套測試
-- [ ] 獨立審查（含安全）
-- [ ] 實機試用
-- [ ] commit、PR、合併、發版
+## v0.9.0（Round 13）
+
+- [x] 窗格調整大小：拖曳邊界、雙擊還原 50/50、Ctrl+Alt+Shift+方向鍵
+- [x] fmt、clippy 通過；隔離全套 1390 通過、0 失敗、6 忽略
+- [x] 獨立審查（一次 BLOCK，修正後 APPROVE）
+- [x] Windows release 靜態連結 C 執行階段（解壓後雙擊即可啟動）
+- [x] 後續規劃：`docs/team/roadmap/`（`sequencing.md` 末行截斷）
+- [ ] 實體滑鼠拖曳、拖曳時 CPU 量測
 
 ## 排隊中
 
