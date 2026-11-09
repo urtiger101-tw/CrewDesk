@@ -63,7 +63,13 @@
 - agy 多帳號之隔離機制未知，需實查；若 agy 不支援，僅能以不同 Windows 使用者／HOME 覆寫達成。
 - 替換執行檔須自 CrewDesk 外執行（現行 GUI/server 執行中）。
 
+## 下一輪（Round 12，本輪發版後）：Claude 子代理檢視窗格
+主人 2026-11-09 選定做法 A：子代理啟動時自動開唯讀窗格，即時顯示工具呼叫與輸出，結束後標示完成。
+- 資料來源：`~/.claude/projects/<專案>/<session>/subagents/agent-*.jsonl`（已確認存在）。
+- 不用 tmux 相容層，不改 Claude Code 設定；完成後接上 hub 多機畫面。
+
 ## 變更歷史
 | 版本 | 日期 | 內容 | 影響範圍 |
 |------|------|------|----------|
+| v1.1 | 2026-11-09 | 記錄 Round 12 子代理檢視窗格（做法 A） | docs/team/r11-hub-titlebar |
 | v1.0 | 2026-11-09 | 初版計畫，已核可（2026-11-09：名稱 crewdesk-hub、TLS、Haiku+Sonnet、v0.7.0；測試機 armbian.lan 192.168.80.207） | docs/team/r11-titlebar-service |

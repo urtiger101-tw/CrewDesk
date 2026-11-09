@@ -1,0 +1,44 @@
+   Compiling crew v0.7.0 (D:\CrewDesk)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 19.31s
+     Running tests\lan_server.rs (target\debug\deps\lan_server-26a7ae089132e496.exe)
+
+running 26 tests
+test security_status_of_a_never_enabled_hub_creates_no_lan_state ... ok
+test security_hub_refuses_tls12_only_clients ... ok
+test mismatched_alpn_is_rejected_by_real_tls_negotiation ... ok
+test security_firewall_hint_is_a_normal_windows_path ... ok
+test security_missing_local_ipc_preserves_pairing_and_device_registry ... ok
+test reverify_invalid_credentials_never_reach_local_ipc ... ok
+test client_name_limit_counts_unicode_characters ... ok
+test oversized_hello_bad_version_and_invalid_client_name_are_rejected ... ok
+test security_busy_capacity_preserves_pairing_and_device_registry ... ok
+test reverify_failed_proofs_spend_attempts_without_touching_local_ipc ... ok
+test reverify_invalid_credentials_never_receive_busy_at_capacity ... ok
+test security_disabled_watcher_creates_no_state_even_on_drop ... ok
+test five_authentication_failures_block_the_source_ip ... ok
+test drop_cancels_raw_and_tls_preauthentication_reads ... ok
+test forbidden_cidr_and_seventeenth_unauthenticated_connection_are_closed ... ok
+test security_revoked_retries_do_not_block_another_device_on_the_same_ip ... ok
+test security_unsafe_existing_acl_refuses_enable_and_stops_listener ... ok
+test absent_configuration_stays_disabled_and_explicit_disabled_port_is_not_bound ... ok
+test reverify_unknown_ids_are_throttled_after_thirty_retries ... ok
+test paired_tls_bridge_round_trips_bytes_and_revoke_closes_existing_connection ... ok
+test security_locked_registry_closes_active_connections_instead_of_stalling_revocation ... ok
+
+thread 'isolated_cli_lifecycle_never_logs_issued_credentials' (36252) panicked at tests\lan_server.rs:1049:5:
+log assertion did not observe an authentication event
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test isolated_cli_lifecycle_never_logs_issued_credentials ... FAILED
+test malformed_configuration_or_device_registry_fail_closed ... ok
+test security_unchanged_enabled_runtime_is_not_rewritten ... ok
+test token_authentication_disable_and_drop_close_both_bridge_directions ... ok
+test absolute_deadline_closes_quiet_and_slow_trickle_clients ... ok
+
+failures:
+
+failures:
+    isolated_cli_lifecycle_never_logs_issued_credentials
+
+test result: FAILED. 25 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.11s
+
+error: test failed, to rerun pass `-p crew --test lan_server`

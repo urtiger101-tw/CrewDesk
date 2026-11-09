@@ -1,0 +1,20 @@
+   Compiling crew v0.7.0 (D:\CrewDesk)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 14.87s
+     Running tests\lan_server.rs (target\debug\deps\lan_server-26a7ae089132e496.exe)
+
+running 1 test
+
+thread 'reverify_empty_unsafe_lan_directory_has_actionable_enable_error' (34924) panicked at tests\lan_server.rs:676:5:
+enable context lost the unsafe path: crew: LAN storage permissions
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test reverify_empty_unsafe_lan_directory_has_actionable_enable_error ... FAILED
+
+failures:
+
+failures:
+    reverify_empty_unsafe_lan_directory_has_actionable_enable_error
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.65s
+
+error: test failed, to rerun pass `-p crew --test lan_server`

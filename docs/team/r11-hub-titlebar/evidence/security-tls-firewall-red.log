@@ -1,0 +1,41 @@
+   Compiling crew v0.7.0 (D:\CrewDesk)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.30s
+     Running tests\lan_server.rs (target\debug\deps\lan_server-26a7ae089132e496.exe)
+
+running 7 tests
+
+thread 'security_firewall_hint_is_a_normal_windows_path' (34528) panicked at tests\lan_server.rs:651:5:
+firewall hint contains a verbatim path
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test security_firewall_hint_is_a_normal_windows_path ... FAILED
+
+thread 'security_hub_refuses_tls12_only_clients' (12304) panicked at tests\lan_server.rs:641:5:
+hub accepted TLS1.2
+test security_hub_refuses_tls12_only_clients ... FAILED
+
+thread 'security_missing_local_ipc_preserves_pairing_and_device_registry' (33924) panicked at tests\lan_server.rs:550:56:
+called `Result::unwrap()` on an `Err` value: Os { code: 2, kind: NotFound, message: "系統找不到指定的檔案。" }
+test security_missing_local_ipc_preserves_pairing_and_device_registry ... FAILED
+
+thread 'security_busy_capacity_preserves_pairing_and_device_registry' (3916) panicked at tests\lan_server.rs:532:60:
+called `Result::unwrap()` on an `Err` value: Os { code: 2, kind: NotFound, message: "系統找不到指定的檔案。" }
+test security_busy_capacity_preserves_pairing_and_device_registry ... FAILED
+
+thread 'security_revoked_retries_do_not_block_another_device_on_the_same_ip' (36312) panicked at tests\lan_server.rs:212:40:
+called `Result::unwrap()` on an `Err` value: Os { code: 10054, kind: ConnectionReset, message: "遠端主機已強制關閉一個現存的連線。" }
+test security_revoked_retries_do_not_block_another_device_on_the_same_ip ... FAILED
+test security_disabled_watcher_creates_no_state_even_on_drop ... ok
+test security_unchanged_enabled_runtime_is_not_rewritten ... ok
+
+failures:
+
+failures:
+    security_busy_capacity_preserves_pairing_and_device_registry
+    security_firewall_hint_is_a_normal_windows_path
+    security_hub_refuses_tls12_only_clients
+    security_missing_local_ipc_preserves_pairing_and_device_registry
+    security_revoked_retries_do_not_block_another_device_on_the_same_ip
+
+test result: FAILED. 2 passed; 5 failed; 0 ignored; 0 measured; 12 filtered out; finished in 2.99s
+
+error: test failed, to rerun pass `-p crew --test lan_server`
