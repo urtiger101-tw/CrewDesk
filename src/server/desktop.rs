@@ -39,6 +39,7 @@ const CAPABILITIES: &[&str] = &[
     "move_pane",
     "pane_resize",
     "clipboard",
+    "subagents",
 ];
 const METADATA_ITEMS: usize = 256;
 const METADATA_BYTES: usize = 256;
@@ -2657,6 +2658,49 @@ fn quit_private_daemon(shared: &Shared) -> ! {
 
 /// Called after the bounded outer AttachGrid hello, before legacy TUI splitting.
 /// No caller may put this stream in State.clients or send it ANSI output.
+/// A snapshot when the store moved past `published`. Read by each client's own worker, so
+/// a full wake queue can delay an update but never lose it. Oversized content is dropped
+/// rather than the children, which must stay visible.
+fn subagents_update(
+    shared: &Shared,
+    published: Option<u64>,
+    limits: &GridLimits,
+) -> Option<crate::subagent::Snapshot> {
+    let mut snapshot = {
+        let state = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if published == Some(state.subagents.revision()) {
+            return None;
+        }
+        state
+            .subagents
+            .snapshot(state.events.epoch(), limits.frame_bytes as usize)
+    };
+    let wire = |snapshot: &crate::subagent::Snapshot| {
+        ServerMsg::Grid(Box::new(GridServerMessage::Subagents(snapshot.clone())))
+    };
+    if !grid::fits_frame(&wire(&snapshot), limits.frame_bytes) {
+        for child in &mut snapshot.children {
+            child.content.clear();
+            child.truncated = true;
+        }
+        if !grid::fits_frame(&wire(&snapshot), limits.frame_bytes) {
+            // Unreachable above MIN_FRAME_BYTES. A write error would drop the terminal
+            // connection, so a view update is skipped instead.
+            crate::log!("subagent snapshot does not fit the negotiated frame; skipped");
+            return None;
+        }
+    }
+    Some(snapshot)
+}
+
+/// A client whose frames cannot hold the largest child list is told so in its welcome,
+/// and keeps a working terminal connection without subagent views.
+fn withhold_unfit_subagents(welcome: &mut grid::GridWelcome) {
+    if welcome.limits.frame_bytes < crate::subagent::MIN_FRAME_BYTES {
+        welcome.enabled_capabilities.retain(|c| c != "subagents");
+    }
+}
+
 pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared) {
     let (wake, receiver) = mpsc::sync_channel(1);
     let closed = Arc::new(AtomicBool::new(false));
@@ -2682,7 +2726,8 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared) {
             Some(id) => {
                 state.desktop.next_client = id;
                 grid::negotiate(&hello, state.events.epoch(), id, CAPABILITIES).and_then(
-                    |welcome| {
+                    |mut welcome| {
+                        withhold_unfit_subagents(&mut welcome);
                         let workspace = match hello.workspace_id {
                             Some(workspace) => usize::try_from(workspace)
                                 .ok()
@@ -2740,6 +2785,10 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared) {
     };
     let id = welcome.client_id;
     let limits = welcome.limits.clone();
+    let welcome_subagents = welcome
+        .enabled_capabilities
+        .iter()
+        .any(|c| c == "subagents");
     if connection
         .write(GridServerMessage::Welcome(welcome), limits.frame_bytes)
         .is_err()
@@ -2774,9 +2823,29 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared) {
     let mut stream_id = 0u64;
     let mut acknowledged_fingerprint = None;
     let mut published_controls = None;
+    let wants_subagents = welcome_subagents;
+    let mut published_subagents = None;
     'connection: loop {
         if closed.load(Ordering::Acquire) {
             break;
+        }
+        if wants_subagents
+            && let Some(snapshot) = subagents_update(&shared, published_subagents, &limits)
+        {
+            let revision = snapshot.revision;
+            if pending.is_none() {
+                connection.arm(Some(Instant::now() + ACK_TIMEOUT));
+            }
+            if connection
+                .write(GridServerMessage::Subagents(snapshot), limits.frame_bytes)
+                .is_err()
+            {
+                break;
+            }
+            if pending.is_none() {
+                connection.arm(None);
+            }
+            published_subagents = Some(revision);
         }
         if pending.is_none() && dirty.swap(false, Ordering::AcqRel) {
             let prepared = capture(&shared, id).and_then(|capture| {
@@ -5217,6 +5286,121 @@ mod tests {
         let state = shared.lock().unwrap();
         assert_eq!(state.desktop.clients[&1].focus.prior, None);
         assert_eq!(state.panes.len(), 3, "nothing was closed");
+    }
+
+    fn subagent_fixture(content: &str) -> (Shared, GridLimits) {
+        use crate::subagent::{ChildKey, Event};
+        let shared: Shared = Arc::new(Mutex::new(crate::server::test_state()));
+        {
+            let mut state = shared.lock().unwrap();
+            for index in 0..crate::subagent::MAX_CHILDREN {
+                let key = ChildKey {
+                    pane: index / crate::subagent::MAX_CHILDREN_PER_PANE + 1,
+                    source: "demo:s".into(),
+                    child: format!("c{index}"),
+                };
+                state
+                    .subagents
+                    .apply(
+                        &key,
+                        Event::Output {
+                            event_id: "1".into(),
+                            text: content.into(),
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        (shared, GridLimits::default())
+    }
+
+    #[test]
+    fn subagent_update_is_sent_once_per_revision_and_round_trips() {
+        let (shared, limits) = subagent_fixture("line");
+        let snapshot = subagents_update(&shared, None, &limits).expect("first snapshot");
+        assert_eq!(snapshot.children.len(), crate::subagent::MAX_CHILDREN);
+        assert_eq!(snapshot.children[0].content, "line");
+        assert!(subagents_update(&shared, Some(snapshot.revision), &limits).is_none());
+
+        let message = ServerMsg::Grid(Box::new(GridServerMessage::Subagents(snapshot.clone())));
+        let mut wire = Vec::new();
+        grid::write_frame(&mut wire, &message, limits.frame_bytes).unwrap();
+        let read: ServerMsg = grid::read_frame(&mut wire.as_slice(), limits.frame_bytes).unwrap();
+        let ServerMsg::Grid(read) = read else {
+            panic!("expected a grid message");
+        };
+        assert_eq!(*read, GridServerMessage::Subagents(snapshot));
+    }
+
+    #[test]
+    fn subagent_update_always_fits_and_keeps_every_child_visible() {
+        let (shared, limits) = subagent_fixture(&"\"".repeat(crate::subagent::MAX_CHUNK_BYTES));
+        let small = GridLimits {
+            frame_bytes: crate::subagent::MIN_FRAME_BYTES,
+            ..limits
+        };
+        let snapshot = subagents_update(&shared, None, &small).expect("snapshot");
+        assert_eq!(snapshot.children.len(), crate::subagent::MAX_CHILDREN);
+        let message = ServerMsg::Grid(Box::new(GridServerMessage::Subagents(snapshot)));
+        assert!(grid::fits_frame(&message, small.frame_bytes));
+    }
+
+    #[test]
+    fn longest_child_metadata_fits_the_smallest_frame_that_gets_the_capability() {
+        use crate::subagent::{
+            ChildState, ChildView, MAX_CHILDREN, MAX_LABEL_CHARS, MAX_MESSAGE_CHARS,
+            MIN_FRAME_BYTES, Snapshot,
+        };
+        let id = |index: usize| format!("{index:02}{}", "x".repeat(78));
+        let snapshot = Snapshot {
+            daemon_epoch: "e".repeat(256),
+            revision: u64::MAX,
+            children: (0..MAX_CHILDREN)
+                .map(|index| ChildView {
+                    pane_id: u64::MAX,
+                    source: id(index),
+                    child: id(index),
+                    agent: Some(id(index)),
+                    label: "𝕏".repeat(MAX_LABEL_CHARS),
+                    state: ChildState::Unknown,
+                    message: Some("𝕏".repeat(MAX_MESSAGE_CHARS)),
+                    content: String::new(),
+                    truncated: true,
+                    stop_reported: true,
+                })
+                .collect(),
+        };
+        assert!(snapshot.validate());
+        let message = ServerMsg::Grid(Box::new(GridServerMessage::Subagents(snapshot)));
+        assert!(grid::fits_frame(&message, MIN_FRAME_BYTES));
+    }
+
+    #[test]
+    fn the_smallest_valid_frame_keeps_its_connection_without_the_capability() {
+        let welcome = |frame_bytes| {
+            let mut welcome = grid::negotiate(
+                &GridHello {
+                    receive_limits: GridLimits {
+                        frame_bytes,
+                        ..GridLimits::default()
+                    },
+                    optional_capabilities: vec!["subagents".into()],
+                    ..Default::default()
+                },
+                "epoch",
+                1,
+                CAPABILITIES,
+            )
+            .expect("a valid frame limit is accepted");
+            withhold_unfit_subagents(&mut welcome);
+            welcome.enabled_capabilities
+        };
+        assert!(!welcome(2048).iter().any(|c| c == "subagents"));
+        assert!(
+            welcome(crate::subagent::MIN_FRAME_BYTES)
+                .iter()
+                .any(|c| c == "subagents")
+        );
     }
 
     /// A failed `source-file` still republishes. The state is marked dirty, the desktop

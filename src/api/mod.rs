@@ -105,6 +105,7 @@ pub enum Request {
     Inbox(crate::inbox::Request),
     Collab(crate::collab::Request),
     Metadata(Box<crate::metadata::Request>),
+    Subagent(crate::subagent::Request),
     ApiSnapshot,
     /// Internal federation view: resource IDs and daemon identity share one lock.
     FederationSnapshot,
@@ -425,6 +426,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
         Request::Inbox(req) => crate::inbox::handle(shared, req),
         Request::Collab(req) => crate::collab::handle(shared, req),
         Request::Metadata(req) => crate::metadata::handle(shared, *req),
+        Request::Subagent(req) => crate::subagent::handle(shared, req),
         Request::ServerDoctor => Ok(Reply::Json(lock(shared).diagnostics.clone())),
         Request::FederationSnapshot => {
             let st = lock(shared);

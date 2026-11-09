@@ -18,6 +18,8 @@ fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {
             "New pane",
             "AutoFocus: tabs",
             "Switch language",
+            "Launch subagent…",
+            "Controller…",
             "Settings…",
             "Machines…",
             "About",
@@ -31,6 +33,8 @@ fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {
             UiAction::NewPane,
             UiAction::ToggleAutofocus,
             UiAction::ToggleLanguage,
+            UiAction::OpenLaunch,
+            UiAction::OpenController,
             UiAction::OpenSettings,
             UiAction::OpenMachines,
             UiAction::OpenAbout,
@@ -41,8 +45,8 @@ fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {
         items[1].checked && !items[0].checked,
         "check on AutoFocus when on"
     );
-    assert!(items[3].separator_before && items[6].separator_before);
-    assert!(items[6].danger && !items[5].danger);
+    assert!(items[5].separator_before && items[8].separator_before);
+    assert!(items[8].danger && !items[7].danger);
     assert!(items.iter().all(|i| i.enabled));
 
     let off = ChromeModel {
@@ -54,7 +58,7 @@ fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {
     assert_eq!(items[0].label, "新窗格");
     assert_eq!(items[1].label, "自動焦點：off");
     assert!(!items[1].checked, "off has no check mark");
-    assert_eq!(items[6].label, "結束全部工作階段");
+    assert_eq!(items[8].label, "結束全部工作階段");
 }
 
 #[test]

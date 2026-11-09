@@ -91,6 +91,8 @@ pub(super) fn dialog_parts(zh: bool, dialog: &Dialog) -> Vec<DialogPart> {
         ],
         Dialog::Machines(state) => super::lan::machines_parts(zh, state),
         Dialog::Lan(state) => super::lan::hub_parts(zh, state),
+        Dialog::Controller(panel) => super::controller::parts(zh, panel),
+        Dialog::Launch(state) => super::launch::dialog_parts(zh, state),
         Dialog::Rename(field) => rename_parts(zh, field),
         Dialog::ClosePane { pane_id, title } => close_pane_parts(zh, *pane_id, title),
     }
@@ -292,7 +294,12 @@ pub fn dialog(canvas: &mut Canvas<'_>, window: [f32; 4], model: &ChromeModel) ->
     canvas.hit(window, UiAction::CloseDialog);
     let card_w = (window[2] - 2.0 * DIALOG_MARGIN).clamp(0.0, DIALOG_MAX_W);
     let available = (window[3] - 2.0 * DIALOG_MARGIN).max(0.0);
-    let scrolling = matches!(model.dialog, Dialog::Lan(_));
+    let scroll = match &model.dialog {
+        Dialog::Lan(state) => Some(state.scroll),
+        Dialog::Controller(panel) => Some(panel.scroll),
+        _ => None,
+    };
+    let scrolling = scroll.is_some();
     let parts = if scrolling {
         parts
     } else {
@@ -309,17 +316,20 @@ pub fn dialog(canvas: &mut Canvas<'_>, window: [f32; 4], model: &ChromeModel) ->
     let radius = canvas.theme.radii.lg;
     canvas.panel(card, c.surface_overlay, c.border, radius);
     canvas.hit(card, UiAction::Swallow);
-    if let Dialog::Lan(state) = &model.dialog {
-        draw_scrollable(canvas, card, &parts, state.scroll);
-        None
-    } else {
-        draw_parts(canvas, card, &parts)
+    match scroll {
+        Some(scroll) => draw_scrollable(canvas, card, &parts, scroll),
+        None => draw_parts(canvas, card, &parts),
     }
 }
 
 /// LAN content can exceed the minimum window height. Title and Close remain fixed;
 /// clip both painting and hit testing so hidden device actions cannot be clicked.
-fn draw_scrollable(canvas: &mut Canvas<'_>, card: [f32; 4], parts: &[DialogPart], scroll: f32) {
+fn draw_scrollable(
+    canvas: &mut Canvas<'_>,
+    card: [f32; 4],
+    parts: &[DialogPart],
+    scroll: f32,
+) -> Option<[f32; 4]> {
     let inner_w = (card[2] - 2.0 * DIALOG_PAD).max(0.0);
     let x = card[0] + DIALOG_PAD;
     let title = [x, card[1] + DIALOG_PAD, inner_w, TITLE_H];
@@ -329,12 +339,8 @@ fn draw_scrollable(canvas: &mut Canvas<'_>, card: [f32; 4], parts: &[DialogPart]
         inner_w,
         CONTROL_H,
     ];
-    let Some((first, rest)) = parts.split_first() else {
-        return;
-    };
-    let Some((last, body)) = rest.split_last() else {
-        return;
-    };
+    let (first, rest) = parts.split_first()?;
+    let (last, body) = rest.split_last()?;
     if let DialogPart::Line(text, tone) = first {
         draw_line(canvas, title, text, *tone);
     }
@@ -349,7 +355,7 @@ fn draw_scrollable(canvas: &mut Canvas<'_>, card: [f32; 4], parts: &[DialogPart]
     let scroll = scroll.clamp(0.0, max);
     paint::push_clip(canvas.scene, viewport);
     let start = canvas.hits.len();
-    draw_parts(
+    let caret = draw_parts(
         canvas,
         [
             x - DIALOG_PAD,
@@ -380,6 +386,7 @@ fn draw_scrollable(canvas: &mut Canvas<'_>, card: [f32; 4], parts: &[DialogPart]
     if let DialogPart::Buttons(buttons) = last {
         draw_buttons(canvas, footer, buttons);
     }
+    caret
 }
 
 /// Wheel and PageUp/PageDown exclude the title bar, just like host's dialog body.
@@ -388,12 +395,14 @@ pub(super) fn scroll_lan(dialog: &mut Dialog, window_height: f32, delta: f32, zh
     let body_height = (window_height - super::chrome::TITLEBAR_H).max(0.0);
     let available = (body_height - 2.0 * DIALOG_MARGIN).max(0.0);
     let max = (card_height(&parts) - available).max(0.0);
-    let Dialog::Lan(state) = dialog else {
-        return false;
+    let scroll = match dialog {
+        Dialog::Lan(state) => &mut state.scroll,
+        Dialog::Controller(panel) => &mut panel.scroll,
+        _ => return false,
     };
-    let next = (state.scroll - delta).clamp(0.0, max);
-    let changed = next != state.scroll;
-    state.scroll = next;
+    let next = (*scroll - delta).clamp(0.0, max);
+    let changed = next != *scroll;
+    *scroll = next;
     changed
 }
 

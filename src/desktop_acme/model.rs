@@ -200,6 +200,8 @@ pub enum Dialog {
     Settings,
     Machines(super::lan::MachinesDialog),
     Lan(super::lan::HubDialog),
+    Controller(Box<super::controller::Panel>),
+    Launch(super::launch::LaunchDialog),
     Rename(RenameField),
     /// Confirm closing one pane (its process is killed).
     ClosePane {
@@ -234,6 +236,8 @@ pub(super) fn editable_field(dialog: &mut Dialog) -> Option<&mut RenameField> {
     match dialog {
         Dialog::Rename(field) => Some(field),
         Dialog::Machines(state) if !state.busy => Some(&mut state.field),
+        Dialog::Controller(panel) if panel.editing() => Some(panel.field_mut()),
+        Dialog::Launch(state) => Some(&mut state.field),
         _ => None,
     }
 }

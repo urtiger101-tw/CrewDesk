@@ -596,3 +596,254 @@ fn scrolling_the_tree_reaches_its_last_rows_and_reports_metrics() {
     assert!(got.contains(&UiAction::Layout("tiled")), "layout stays put");
     assert!(scene.validate().is_ok());
 }
+
+#[test]
+fn compact_720x440_sidebar_places_settings_and_add_machine_side_by_side() {
+    const COMPACT_SIDEBAR: [f32; 4] = [10.0, 40.0, 280.0, 352.0];
+    for zh in [false, true] {
+        let (scene, hits) = run(zh, |c| {
+            sidebar(c, COMPACT_SIDEBAR, &ChromeModel::default());
+        });
+        assert!(scene.validate().is_ok());
+        let settings = rect_of(&hits, &UiAction::OpenSettings);
+        let add_machine = rect_of(&hits, &UiAction::OpenMachines);
+        assert_eq!(
+            settings[1], add_machine[1],
+            "Settings and Add machine are on the same vertical line (side-by-side)"
+        );
+        assert_eq!(settings[3], CONTROL_H);
+        assert_eq!(add_machine[3], CONTROL_H);
+        assert!(
+            settings[0] < add_machine[0],
+            "Settings is on the left, Add machine is on the right"
+        );
+        assert!(
+            settings[0] + settings[2] <= add_machine[0],
+            "Buttons do not overlap horizontally"
+        );
+        assert!(
+            add_machine[0] + add_machine[2] <= COMPACT_SIDEBAR[0] + COMPACT_SIDEBAR[2],
+            "Footer buttons fit within sidebar width"
+        );
+        assert!(
+            settings[1] + settings[3] <= COMPACT_SIDEBAR[1] + COMPACT_SIDEBAR[3],
+            "Footer buttons fit within sidebar height"
+        );
+        assert_eq!(
+            hit_at(&hits, center(settings)).unwrap().action,
+            UiAction::OpenSettings
+        );
+        assert_eq!(
+            hit_at(&hits, center(add_machine)).unwrap().action,
+            UiAction::OpenMachines
+        );
+    }
+}
+
+#[test]
+fn recent_empty_state_shows_bilingual_guidance_and_no_clickable_items() {
+    const COMPACT_SIDEBAR: [f32; 4] = [10.0, 40.0, 280.0, 352.0];
+    let (en_scene, en_hits) = run(false, |c| {
+        sidebar(c, COMPACT_SIDEBAR, &ChromeModel::default());
+    });
+    assert!(en_scene.validate().is_ok());
+    assert!(
+        !en_hits
+            .iter()
+            .any(|h| matches!(h.action, UiAction::Resume(_))),
+        "No resume action when recent list is empty"
+    );
+    assert!(actions(&en_hits).contains(&UiAction::ToggleRecent));
+    assert!(actions(&en_hits).contains(&UiAction::RefreshSessions));
+    let en_recent_header = rect_of(&en_hits, &UiAction::ToggleRecent);
+    let en_has_guidance = en_scene.commands().iter().any(|cmd| {
+        matches!(
+            cmd,
+            acme_core::DrawCommand::Text(t) if t.origin.y.get() > en_recent_header[1] + en_recent_header[3]
+        )
+    });
+    assert!(
+        en_has_guidance,
+        "English empty-state guidance drawn in recent list"
+    );
+
+    let (zh_scene, zh_hits) = run(true, |c| {
+        sidebar(c, COMPACT_SIDEBAR, &ChromeModel::default());
+    });
+    assert!(zh_scene.validate().is_ok());
+    assert!(
+        !zh_hits
+            .iter()
+            .any(|h| matches!(h.action, UiAction::Resume(_))),
+        "No resume action in zh-TW when recent list is empty"
+    );
+    let zh_recent_header = rect_of(&zh_hits, &UiAction::ToggleRecent);
+    let zh_has_guidance = zh_scene.commands().iter().any(|cmd| {
+        matches!(
+            cmd,
+            acme_core::DrawCommand::Text(t) if t.origin.y.get() > zh_recent_header[1] + zh_recent_header[3]
+        )
+    });
+    assert!(
+        zh_has_guidance,
+        "zh-TW empty-state guidance drawn in recent list"
+    );
+}
+
+#[test]
+fn compact_720x440_sidebar_populated_lists_scroll_and_clip_cleanly() {
+    const COMPACT_SIDEBAR: [f32; 4] = [10.0, 40.0, 280.0, 352.0];
+    let workspaces = (1..=5)
+        .map(|ws_id| {
+            workspace(
+                ws_id,
+                vec![tab(
+                    ws_id * 10,
+                    vec![pane(ws_id, ws_id * 10, PaneState::Working, false)],
+                    true,
+                )],
+                ws_id == 1,
+            )
+        })
+        .collect();
+    let agents = (0..8)
+        .map(|pane_id| AgentModel {
+            pane_id,
+            tab_id: 10,
+            title: format!("agent-task-{pane_id}"),
+            state: PaneState::Working,
+            agent: Some("claude".into()),
+            project: "CrewDesk".into(),
+            observed_secs: 60,
+        })
+        .collect();
+    let recent_groups = vec![
+        group(
+            "crew",
+            (0..5)
+                .map(|i| recent(&format!("item-{i}"), false))
+                .collect(),
+            true,
+        ),
+        group(
+            "other",
+            (5..10)
+                .map(|i| recent(&format!("item-{i}"), false))
+                .collect(),
+            true,
+        ),
+    ];
+    let model = ChromeModel {
+        tree: workspaces,
+        agents,
+        recent_groups,
+        ..Default::default()
+    };
+    let mut metrics = SidebarMetrics::default();
+    let (_, initial_hits) = run(false, |c| {
+        metrics = sidebar(c, COMPACT_SIDEBAR, &model);
+    });
+    assert!(metrics.tree_max() > 0.0, "Tree overflows compact sidebar");
+    assert!(metrics.agent_max() > 0.0, "Agents overflow compact sidebar");
+    assert!(
+        metrics.recent_max() > 0.0,
+        "Recent overflows compact sidebar"
+    );
+
+    // Scroll agents to max offset
+    let scrolled_agents = ChromeModel {
+        agent_scroll: metrics.agent_max(),
+        ..model.clone()
+    };
+    let (_, agent_hits) = run(false, |c| {
+        sidebar(c, COMPACT_SIDEBAR, &scrolled_agents);
+    });
+    assert!(
+        actions(&agent_hits).contains(&UiAction::FocusAgent {
+            tab_id: 10,
+            pane_id: 7,
+        }),
+        "Last agent reachable after scrolling"
+    );
+
+    // Ensure footer stays pinned and unaffected by scrolling
+    let layout = rect_of(&initial_hits, &UiAction::Layout("tiled"));
+    for hits in [&initial_hits, &agent_hits] {
+        for hit in hits {
+            if matches!(
+                hit.action,
+                UiAction::SelectWorkspace(_)
+                    | UiAction::SwitchTab(_)
+                    | UiAction::FocusAgent { .. }
+                    | UiAction::Resume(_)
+                    | UiAction::ToggleRecent
+                    | UiAction::RefreshSessions
+            ) {
+                assert!(
+                    hit.rect[1] + hit.rect[3] <= layout[1] + 0.01,
+                    "List item must never overlap footer buttons: hit={:?}, layout_top={}",
+                    hit.rect,
+                    layout[1]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_720x440_sidebar_agent_capacity_and_four_row_limitation() {
+    const COMPACT_SIDEBAR: [f32; 4] = [10.0, 40.0, 280.0, 352.0];
+    let model = ChromeModel {
+        tree: vec![workspace(1, vec![tab(10, vec![], true)], true)],
+        agents: (0..4)
+            .map(|id| AgentModel {
+                pane_id: id,
+                tab_id: 10,
+                title: format!("agent-{id}"),
+                state: PaneState::Working,
+                agent: Some("codex".into()),
+                project: "CrewDesk".into(),
+                observed_secs: 30,
+            })
+            .collect(),
+        recent_groups: vec![group("crew", vec![recent("r1", false)], true)],
+        ..Default::default()
+    };
+    let mut metrics = SidebarMetrics::default();
+    let (_, hits) = run(false, |c| {
+        metrics = sidebar(c, COMPACT_SIDEBAR, &model);
+    });
+    let got = actions(&hits);
+    let visible_agent_rows = (0..4)
+        .filter(|&id| {
+            got.contains(&UiAction::FocusAgent {
+                tab_id: 10,
+                pane_id: id,
+            })
+        })
+        .count();
+
+    // In a 3-section layout within 720x440 (352px height), 4 agent rows (202px alone)
+    // cannot be visible simultaneously alongside tree and recent sections.
+    assert!(
+        visible_agent_rows < 4,
+        "Confirmed limitation: 3-section layout in 720x440 fits only 1-2 visible agent rows simultaneously (got {visible_agent_rows})"
+    );
+    assert!(
+        metrics.agent_max() > 0.0,
+        "Agent scroll is required to reach all 4 rows"
+    );
+
+    // Scrolled to max: the 4th agent row is accessible
+    let scrolled = ChromeModel {
+        agent_scroll: metrics.agent_max(),
+        ..model
+    };
+    let (_, scrolled_hits) = run(false, |c| {
+        sidebar(c, COMPACT_SIDEBAR, &scrolled);
+    });
+    assert!(actions(&scrolled_hits).contains(&UiAction::FocusAgent {
+        tab_id: 10,
+        pane_id: 3,
+    }));
+}

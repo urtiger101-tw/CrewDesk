@@ -6,6 +6,15 @@ pub mod process;
 pub mod router;
 pub mod workflow;
 
+pub use decision::{
+    CONTROLLER_EFFORT, CONTROLLER_EFFORTS, CONTROLLER_MODEL, CONTROLLER_MODELS, Config,
+    ControllerStatus, Mode, controller_status, controller_status_from_path,
+};
+pub use orchestrator::{
+    Agent, ComposeRequest, Plan, PlanSummary, Status, Task, TaskMessage, TaskState, execute_plan,
+    inspect_plan_state, propose_plan, run_plan_with_cancel,
+};
+
 pub const HELP: &str = "\
 crewdesk-hub orchestrator propose REQUEST.json --out PLAN.json [--config CONTROLLER.json]
 crewdesk-hub orchestrator plan FILE

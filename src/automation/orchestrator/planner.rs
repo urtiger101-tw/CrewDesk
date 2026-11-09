@@ -15,7 +15,7 @@ use std::path::{Component, Path, PathBuf};
 
 const MAX_TASKS_LIMIT: usize = 12;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Defaults {
     #[serde(default = "default_tokens")]
@@ -44,7 +44,7 @@ impl Default for Defaults {
 }
 
 /// Caller-supplied request. `template` is a normal plan with an empty task list.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub objective: String,

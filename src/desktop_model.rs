@@ -67,6 +67,8 @@ pub struct GuiState {
     /// Latest OSC 52 copy an app made in a pane. `seq` grows with each one, so the UI
     /// handles every copy once even when two carry the same text.
     pub app_clipboard: Option<Arc<AppClipboard>>,
+    /// Latest child list from this hub; `None` until the hub has sent one.
+    pub subagents: Option<Arc<crate::subagent::Snapshot>>,
 }
 
 impl Default for GuiState {
@@ -87,6 +89,7 @@ impl Default for GuiState {
             notice: None,
             rename_outcome: None,
             app_clipboard: None,
+            subagents: None,
         }
     }
 }

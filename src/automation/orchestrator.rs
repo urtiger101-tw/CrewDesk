@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 
 mod planner;
@@ -81,10 +82,23 @@ impl Default for TaskState {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+/// Structured inspectable message passed between dependent tasks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskMessage {
+    pub task_id: String,
+    pub source_agent: String,
+    pub target_agent: String,
+    pub summary: String,
+    pub timestamp_secs: u64,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct State {
     pub plan_sha256: String,
     pub tasks: BTreeMap<String, TaskState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<TaskMessage>,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +208,7 @@ fn load_state(plan: &Plan, hash: &str) -> Result<State> {
                 .iter()
                 .map(|t| (t.id.clone(), TaskState::default()))
                 .collect(),
+            messages: Vec::new(),
         }
     })
 }
@@ -311,7 +326,16 @@ fn total(state: &State) -> Result<u64> {
     })
 }
 
-fn execute(plan: &Plan, state: &mut State, state_path: &Path) -> Result<()> {
+pub fn execute(plan: &Plan, state: &mut State, state_path: &Path) -> Result<()> {
+    execute_with_cancel(plan, state, state_path, None)
+}
+
+pub fn execute_with_cancel(
+    plan: &Plan,
+    state: &mut State,
+    state_path: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<()> {
     ensure!(
         !state.tasks.values().any(|s| s.status == Status::Running),
         "interrupted running tasks found; inspect work and reconcile the state before resuming (no automatic replay)"
@@ -320,115 +344,154 @@ fn execute(plan: &Plan, state: &mut State, state_path: &Path) -> Result<()> {
     std::thread::scope(|threads| -> Result<()> {
         let mut active = BTreeSet::<String>::new();
         loop {
-            let mut candidates: Vec<_> = plan
-                .tasks
-                .iter()
-                .filter(|t| state.tasks[&t.id].status == Status::Pending)
-                .collect();
-            candidates.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.id.cmp(&b.id)));
-            for task in candidates {
-                if active.len() >= plan.max_parallel {
-                    break;
-                }
-                if task
-                    .depends_on
-                    .iter()
-                    .any(|id| matches!(state.tasks[id].status, Status::Failed | Status::Blocked))
-                {
-                    let entry = state.tasks.get_mut(&task.id).unwrap();
-                    entry.status = Status::Blocked;
-                    entry.note = "dependency failed or blocked".into();
-                    save(state_path, state)?;
-                    continue;
-                }
-                if !task
-                    .depends_on
-                    .iter()
-                    .all(|id| state.tasks[id].status == Status::Succeeded)
-                {
-                    continue;
-                }
-                if plan
+            let is_cancelled = cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+            if !is_cancelled {
+                let mut candidates: Vec<_> = plan
                     .tasks
                     .iter()
-                    .any(|other| active.contains(&other.id) && conflicts(task, other))
-                {
-                    continue;
-                }
-                let agent = plan.agents.iter().find(|agent| {
-                    agent.capabilities.contains(&task.capability)
-                        && !active
-                            .iter()
-                            .any(|id| state.tasks[id].agent.as_ref() == Some(&agent.id))
-                });
-                let Some(agent) = agent else {
-                    continue;
-                };
-                if state.tasks[&task.id].route.is_none() {
-                    let request = RouteRequest {
-                        task_id: task.id.clone(),
-                        capability: task.capability.clone(),
-                        input_tokens: task.input_tokens,
-                        output_tokens: task.output_tokens,
+                    .filter(|t| state.tasks[&t.id].status == Status::Pending)
+                    .collect();
+                candidates.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.id.cmp(&b.id)));
+                for task in candidates {
+                    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                        break;
+                    }
+                    if active.len() >= plan.max_parallel {
+                        break;
+                    }
+                    if task.depends_on.iter().any(|id| {
+                        matches!(state.tasks[id].status, Status::Failed | Status::Blocked)
+                    }) {
+                        let entry = state.tasks.get_mut(&task.id).unwrap();
+                        entry.status = Status::Blocked;
+                        entry.note = "dependency failed or blocked".into();
+                        save(state_path, state)?;
+                        continue;
+                    }
+                    if !task
+                        .depends_on
+                        .iter()
+                        .all(|id| state.tasks[id].status == Status::Succeeded)
+                    {
+                        continue;
+                    }
+                    if plan
+                        .tasks
+                        .iter()
+                        .any(|other| active.contains(&other.id) && conflicts(task, other))
+                    {
+                        continue;
+                    }
+                    let agent = plan.agents.iter().find(|agent| {
+                        agent.capabilities.contains(&task.capability)
+                            && !active
+                                .iter()
+                                .any(|id| state.tasks[id].agent.as_ref() == Some(&agent.id))
+                    });
+                    let Some(agent) = agent else {
+                        continue;
                     };
-                    match router::route_task(&plan.router, &request, &task.prompt, &task.cwd) {
-                        Ok(decision) => {
-                            state.tasks.get_mut(&task.id).unwrap().route = Some(decision)
-                        }
-                        Err(error) => {
-                            let entry = state.tasks.get_mut(&task.id).unwrap();
-                            entry.status = Status::Failed;
-                            entry.note = format!("router failed: {error:#}");
-                            save(state_path, state)?;
-                            continue;
+                    if state.tasks[&task.id].route.is_none() {
+                        let request = RouteRequest {
+                            task_id: task.id.clone(),
+                            capability: task.capability.clone(),
+                            input_tokens: task.input_tokens,
+                            output_tokens: task.output_tokens,
+                        };
+                        match router::route_task(&plan.router, &request, &task.prompt, &task.cwd) {
+                            Ok(decision) => {
+                                state.tasks.get_mut(&task.id).unwrap().route = Some(decision)
+                            }
+                            Err(error) => {
+                                let entry = state.tasks.get_mut(&task.id).unwrap();
+                                entry.status = Status::Failed;
+                                entry.note = format!("router failed: {error:#}");
+                                save(state_path, state)?;
+                                continue;
+                            }
                         }
                     }
+                    let decision = state.tasks[&task.id].route.as_ref().unwrap().clone();
+                    if total(state)?
+                        .checked_add(decision.estimated_microusd)
+                        .is_none_or(|n| n > plan.budget_microusd)
+                    {
+                        continue;
+                    }
+                    let entry = state.tasks.get_mut(&task.id).unwrap();
+                    entry.status = Status::Running;
+                    entry.agent = Some(agent.id.clone());
+                    entry.reserved_microusd = decision.estimated_microusd;
+                    entry.note = "usage pending; reservation is not measured spending".into();
+                    active.insert(task.id.clone());
+                    let argv: Vec<_> = agent
+                        .command
+                        .iter()
+                        .map(|arg| match arg.as_str() {
+                            "{model}" => decision.model.clone(),
+                            "{effort}" => {
+                                decision.effort.clone().unwrap_or_else(|| "medium".into())
+                            }
+                            "{prompt}" => task.prompt.clone(),
+                            "{task_id}" => task.id.clone(),
+                            _ => arg.clone(),
+                        })
+                        .collect();
+                    let mut input =
+                        serde_json::json!({"task":task,"model":decision.model,"agent":agent.id});
+                    if let Some(effort) = &decision.effort {
+                        input["effort"] = serde_json::json!(effort);
+                    }
+                    let mut dependencies = Vec::new();
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    for dep_id in &task.depends_on {
+                        if let Some(dep_state) = state.tasks.get(dep_id) {
+                            dependencies.push(serde_json::json!({
+                                "taskId": dep_id,
+                                "sourceAgent": dep_state.agent.clone().unwrap_or_default(),
+                                "targetAgent": agent.id.clone(),
+                                "status": dep_state.status,
+                                "summary": dep_state.note.clone(),
+                                "usage": dep_state.usage,
+                            }));
+                            if dep_state.status == Status::Succeeded {
+                                state.messages.push(TaskMessage {
+                                    task_id: dep_id.clone(),
+                                    source_agent: dep_state.agent.clone().unwrap_or_default(),
+                                    target_agent: agent.id.clone(),
+                                    summary: dep_state.note.clone(),
+                                    timestamp_secs: now,
+                                });
+                            }
+                        }
+                    }
+                    if !dependencies.is_empty() {
+                        input["dependencies"] = serde_json::json!(dependencies);
+                    }
+                    save(state_path, state)?; // Durable reservation and messages precede the executable.
+                    let input = serde_json::to_vec(&input)?;
+                    let sender = sender.clone();
+                    threads.spawn(move || {
+                        let result = process::run(&argv, &task.cwd, Some(&input), task.timeout_ms);
+                        let _ = sender.send((task.id.clone(), result));
+                    });
                 }
-                let decision = state.tasks[&task.id].route.as_ref().unwrap().clone();
-                if total(state)?
-                    .checked_add(decision.estimated_microusd)
-                    .is_none_or(|n| n > plan.budget_microusd)
-                {
-                    continue;
-                }
-                let entry = state.tasks.get_mut(&task.id).unwrap();
-                entry.status = Status::Running;
-                entry.agent = Some(agent.id.clone());
-                entry.reserved_microusd = decision.estimated_microusd;
-                entry.note = "usage pending; reservation is not measured spending".into();
-                save(state_path, state)?; // Durable reservation precedes the executable.
-                active.insert(task.id.clone());
-                let argv: Vec<_> = agent
-                    .command
-                    .iter()
-                    .map(|arg| match arg.as_str() {
-                        "{model}" => decision.model.clone(),
-                        "{effort}" => decision.effort.clone().unwrap_or_else(|| "medium".into()),
-                        "{prompt}" => task.prompt.clone(),
-                        "{task_id}" => task.id.clone(),
-                        _ => arg.clone(),
-                    })
-                    .collect();
-                let mut input =
-                    serde_json::json!({"task":task,"model":decision.model,"agent":agent.id});
-                if let Some(effort) = &decision.effort {
-                    input["effort"] = serde_json::json!(effort);
-                }
-                let input = serde_json::to_vec(&input)?;
-                let sender = sender.clone();
-                threads.spawn(move || {
-                    let result = process::run(&argv, &task.cwd, Some(&input), task.timeout_ms);
-                    let _ = sender.send((task.id.clone(), result));
-                });
             }
             if active.is_empty() {
-                for entry in state
-                    .tasks
-                    .values_mut()
-                    .filter(|s| s.status == Status::Pending)
-                {
-                    entry.status = Status::Blocked;
-                    entry.note = "budget exhausted or dependency blocked".into();
+                let cancelled =
+                    cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+                if !cancelled {
+                    for entry in state
+                        .tasks
+                        .values_mut()
+                        .filter(|s| s.status == Status::Pending)
+                    {
+                        entry.status = Status::Blocked;
+                        entry.note = "budget exhausted or dependency blocked".into();
+                    }
                 }
                 save(state_path, state)?;
                 break;
@@ -460,7 +523,7 @@ fn execute(plan: &Plan, state: &mut State, state_path: &Path) -> Result<()> {
                             entry.charged_microusd = cost;
                             entry.usage = Some(output.usage);
                             entry.status = Status::Succeeded;
-                            entry.note = output.summary;
+                            entry.note = output.summary.clone();
                         }
                         Err(error) => {
                             entry.charged_microusd = entry.reserved_microusd;
@@ -595,6 +658,192 @@ pub fn run(args: &[String]) -> Result<()> {
         "reported usage exceeded budget; no further tasks were admitted; inspect cost ledger"
     );
     Ok(())
+}
+
+/// Summary of plan execution progress, counts, and inter-agent messages for GUI or callers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanSummary {
+    pub plan_sha256: String,
+    pub total_tasks: usize,
+    pub pending: usize,
+    pub running: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub blocked: usize,
+    pub charged_microusd: u64,
+    pub messages: Vec<TaskMessage>,
+}
+
+pub fn summarize_state(state: &State) -> PlanSummary {
+    let mut pending = 0;
+    let mut running = 0;
+    let mut succeeded = 0;
+    let mut failed = 0;
+    let mut blocked = 0;
+    let mut charged_microusd = 0;
+
+    for task_state in state.tasks.values() {
+        match task_state.status {
+            Status::Pending => pending += 1,
+            Status::Running => running += 1,
+            Status::Succeeded => succeeded += 1,
+            Status::Failed => failed += 1,
+            Status::Blocked => blocked += 1,
+        }
+        charged_microusd += task_state.charged_microusd;
+    }
+
+    PlanSummary {
+        plan_sha256: state.plan_sha256.clone(),
+        total_tasks: state.tasks.len(),
+        pending,
+        running,
+        succeeded,
+        failed,
+        blocked,
+        charged_microusd,
+        messages: state.messages.clone(),
+    }
+}
+
+/// Reads the plan state from disk without execution or mutation.
+pub fn inspect_plan_state(plan_path: &Path) -> Result<PlanSummary> {
+    let (_, state, _) = load(plan_path)?;
+    Ok(summarize_state(&state))
+}
+
+/// Runs or previews a plan with an optional cooperative cancellation signal.
+pub fn run_plan_with_cancel(
+    plan_path: &Path,
+    execute_flag: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<PlanSummary> {
+    let (plan, mut state, state_path) = load(plan_path)?;
+    if execute_flag {
+        let lock_path = PathBuf::from(format!("{}.lock", state_path.display()));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .context("plan locked; inspect the owner process before removing a stale .lock")?;
+        drop(file);
+        let _lock = Lock(lock_path);
+        state = load_state(&plan, &state.plan_sha256)?;
+        execute_with_cancel(&plan, &mut state, &state_path, cancel)?;
+    }
+    Ok(summarize_state(&state))
+}
+
+/// Convenience wrapper for GUI or callers running a plan with cancellation.
+pub fn execute_plan(plan_path: &Path, cancel: Option<&AtomicBool>) -> Result<PlanSummary> {
+    run_plan_with_cancel(plan_path, true, cancel)
+}
+
+/// Natural-language task compose request for GUI or orchestrator caller.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComposeRequest {
+    pub objective: String,
+    pub cwd: PathBuf,
+    pub write_scopes: Vec<PathBuf>,
+    pub agents: Vec<Agent>,
+    #[serde(default)]
+    pub max_tasks: Option<usize>,
+    #[serde(default)]
+    pub budget_microusd: u64,
+    #[serde(default)]
+    pub router: Option<RouterConfig>,
+}
+
+/// Proposes a reviewable plan from a natural-language request.
+/// Does NOT execute any task or shell command.
+pub fn propose_plan(
+    req: &ComposeRequest,
+    controller_config: Option<&super::decision::Config>,
+    out_plan: &Path,
+) -> Result<(planner::Receipt, Plan)> {
+    ensure!(!req.objective.trim().is_empty(), "objective is empty");
+    ensure!(
+        !req.agents.is_empty(),
+        "compose requires at least one agent"
+    );
+    ensure!(
+        !req.write_scopes.is_empty(),
+        "compose requires write scopes"
+    );
+
+    let router = req.router.clone().unwrap_or_else(|| RouterConfig {
+        command: vec![],
+        timeout_ms: 30000,
+        luna: None,
+        models: vec![router::Model {
+            id: "local-rule".into(),
+            input_microusd_per_million: 0,
+            output_microusd_per_million: 0,
+        }],
+    });
+
+    let resolved_out =
+        crate::brand::external_path(out_plan).map_err(|e| anyhow::anyhow!("out_plan: {e}"))?;
+
+    let template = Plan {
+        state_file: resolved_out.with_extension("state.json"),
+        max_parallel: 4,
+        budget_microusd: req.budget_microusd,
+        router,
+        agents: req.agents.clone(),
+        tasks: vec![],
+    };
+
+    let planner_req = planner::Request {
+        objective: req.objective.clone(),
+        cwd: req.cwd.clone(),
+        write_scopes: req.write_scopes.clone(),
+        max_tasks: req.max_tasks,
+        task_defaults: planner::Defaults::default(),
+        template,
+    };
+
+    static COMPOSE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let out_dir = resolved_out
+        .parent()
+        .context("out_plan must have a parent directory")?;
+    let file_stem = resolved_out
+        .file_stem()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_else(|| "plan".into());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let counter = COMPOSE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let req_temp = out_dir.join(format!(
+        ".{file_stem}.req-compose-{}-{}-{}.tmp.json",
+        std::process::id(),
+        nanos,
+        counter
+    ));
+
+    let req_bytes = serde_json::to_vec_pretty(&planner_req)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&req_temp)
+        .with_context(|| format!("exclusive create temporary request {}", req_temp.display()))?;
+    use std::io::Write;
+    let write_result = file.write_all(&req_bytes);
+    drop(file);
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(req_temp.clone());
+    write_result?;
+    planner::propose(&req_temp, controller_config, &resolved_out)
 }
 
 #[cfg(test)]

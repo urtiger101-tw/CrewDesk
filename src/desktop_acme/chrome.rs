@@ -125,7 +125,7 @@ pub(super) fn fits(rect: [f32; 4], clip: [f32; 4]) -> bool {
 pub(super) struct ChromeButton {
     text: String,
     kind: ButtonKind,
-    action: UiAction,
+    pub(super) action: UiAction,
 }
 
 impl ChromeButton {
