@@ -46,6 +46,8 @@ pub struct PaneView {
     pub selection: Vec<(u16, u16, u16)>,
     /// Role of this pane in a header drag-to-move gesture.
     pub drag: PaneDrag,
+    /// Snap mode: the frame was grown to touch its neighbours, so it is drawn square.
+    pub snapped: bool,
 }
 
 /// Header drag-to-move: the dragged pane and the pane it would swap with on release.
@@ -94,15 +96,18 @@ fn pane_title(frame: &GridFrame, pane_id: u64) -> (String, PaneState, bool) {
     (title, state, meta.is_some_and(|m| m.autofocus))
 }
 
+/// `snap` is the pane area size when snap (magnetic) mode is on: frames then grow to
+/// touch each other and the area edges, leaving no empty strip between panes.
 pub fn panes(
     frame: &GridFrame,
     cell: (f32, f32),
     on: bool,
     selection: Option<&Selection>,
+    snap: Option<(f32, f32)>,
 ) -> Vec<PaneView> {
     let rects = tab_rects(frame);
     let lanes = geometry::lanes(&rects);
-    rects
+    let mut views: Vec<PaneView> = rects
         .iter()
         .filter_map(|rect| {
             let pane = frame.panes.iter().find(|p| p.pane_id == rect.pane_id)?;
@@ -127,14 +132,38 @@ pub fn panes(
                     .map(|s| s.spans(pane.cols))
                     .unwrap_or_default(),
                 drag: PaneDrag::None,
+                snapped: false,
             })
         })
-        .collect()
+        .collect();
+    if let Some(area) = snap {
+        // Only panes that are drawn take part, so the rects and boxes stay aligned.
+        let shown: Vec<_> = views
+            .iter()
+            .filter_map(|v| rects.iter().find(|r| r.pane_id == v.pane_id).copied())
+            .collect();
+        for (view, frame) in views
+            .iter_mut()
+            .zip(geometry::snap_boxes(&shown, cell, area))
+        {
+            view.frame = frame;
+            view.snapped = true;
+        }
+    }
+    views
 }
 
 /// The cell grid that fits the given pixel area for the current layout.
-pub fn viewport(frame: &GridFrame, area: (f32, f32), cell: (f32, f32)) -> (u16, u16) {
-    geometry::fit(area, cell, geometry::deepest(&tab_rects(frame)))
+/// Snap mode uses the same `deepest` viewport reserve as plain mode so turning snap on
+/// never resizes a PTY. Monotonic refitting in `App` prevents resize cycles.
+pub fn viewport(frame: &GridFrame, area: (f32, f32), cell: (f32, f32), snap: bool) -> (u16, u16) {
+    let rects = tab_rects(frame);
+    let stack = if snap {
+        geometry::snap_stack(&rects)
+    } else {
+        geometry::deepest(&rects)
+    };
+    geometry::fit(area, cell, stack)
 }
 
 #[cfg(test)]
@@ -144,7 +173,7 @@ mod tests {
     #[test]
     fn sample_frame_yields_painted_panes_with_runs() {
         let frame = super::super::snapshot::sample_frame();
-        let views = panes(&frame, (8.0, 18.0), true, None);
+        let views = panes(&frame, (8.0, 18.0), true, None, None);
         assert!(!views.is_empty());
         for view in &views {
             assert!(view.frame[2] >= 40.0 && view.frame[3] >= 40.0);
@@ -157,8 +186,22 @@ mod tests {
     #[test]
     fn viewport_fits_the_area() {
         let frame = super::super::snapshot::sample_frame();
-        let (cols, rows) = viewport(&frame, (1000.0, 600.0), (8.0, 18.0));
+        let (cols, rows) = viewport(&frame, (1000.0, 600.0), (8.0, 18.0), false);
         assert!(cols > 20 && rows > 5);
         assert!(f32::from(cols) * 8.0 <= 1000.0);
+    }
+
+    #[test]
+    fn snap_mode_grows_frames_and_marks_them_square() {
+        let frame = super::super::snapshot::sample_frame();
+        let plain = panes(&frame, (8.0, 18.0), true, None, None);
+        let snapped = panes(&frame, (8.0, 18.0), true, None, Some((1600.0, 900.0)));
+        assert_eq!(plain.len(), snapped.len());
+        for (a, b) in plain.iter().zip(&snapped) {
+            assert!(!a.snapped && b.snapped);
+            assert!(b.frame[2] >= f32::from(b.cols) * 8.0 + geometry::PAD_X);
+            assert!(b.frame[3] >= f32::from(b.rows) * 18.0 + geometry::PAD_Y);
+            assert_eq!((a.rows, a.cols), (b.rows, b.cols), "the grid is unchanged");
+        }
     }
 }

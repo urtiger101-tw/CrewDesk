@@ -1,9 +1,9 @@
-//! CrewDesk's semantic mapping onto AcmeUI theme tokens. The dark workspace with glass
-//! panels and metal chrome is expressed as an `acme_theme::Theme`, so every widget reads
+//! CrewDesk's semantic mapping onto AcmeUI theme tokens. Neutral workspace surfaces
+//! and restrained focus accents are expressed as an `acme_theme::Theme`, so every widget reads
 //! semantic fields instead of literal colours.
 use crate::desktop_protocol::PaneState;
 use acme_core::Color;
-use acme_theme::{ColorTokens, Theme, ThemeColor, ThemeMode};
+use acme_theme::{ColorTokens, RadiusTokens, Theme, ThemeColor, ThemeMode};
 
 const fn hex(rgb: u32) -> ThemeColor {
     ThemeColor {
@@ -18,37 +18,71 @@ const fn hex(rgb: u32) -> ThemeColor {
 pub fn colors() -> ColorTokens {
     let base = Theme::dark().colors;
     ColorTokens {
-        background: hex(0x0a0f17),
+        background: hex(0x0b0d11),
         foreground: hex(0xe8edf5),
-        surface: hex(0x141b27),
+        surface: hex(0x111419),
         surface_foreground: hex(0xe8edf5),
-        primary: hex(0x3d8fd1),
-        primary_foreground: hex(0x0b1018),
-        secondary: hex(0x2b313c),
+        primary: hex(0x285f89),
+        primary_foreground: hex(0xf4f7fb),
+        secondary: hex(0x20242c),
         secondary_foreground: hex(0xe8edf5),
         accent: hex(0x6cc4ff),
         accent_foreground: hex(0x0b1018),
-        muted: hex(0x1b2330),
-        muted_foreground: hex(0x9aa6b8),
-        border: hex(0x2c3442),
-        input: hex(0x0d131d),
+        muted: hex(0x181c23),
+        muted_foreground: hex(0xa7afbd),
+        border: hex(0x252a33),
+        input: hex(0x0c0f14),
         ring: hex(0x6cc4ff),
         success: hex(0x7ee2a8),
         warning: hex(0xffb45c),
         danger: hex(0xff6b7a),
         info: hex(0x6cc4ff),
-        surface_elevated: hex(0x1d2532),
-        surface_overlay: hex(0x1a2232),
-        primary_hover: hex(0x4a9ee0),
-        primary_pressed: hex(0x2f78b8),
-        ghost_hover: hex(0x252e3c),
-        ghost_pressed: hex(0x1a212c),
+        surface_elevated: hex(0x1c2129),
+        surface_overlay: hex(0x1a1f27),
+        primary_hover: hex(0x306c96),
+        primary_pressed: hex(0x224e70),
+        ghost_hover: hex(0x242a34),
+        ghost_pressed: hex(0x1b2028),
         ..base
     }
 }
 
 pub fn theme() -> Theme {
-    Theme::from_colors(ThemeMode::Dark, colors(), Theme::dark().shadows)
+    theme_for(ThemeMode::Dark)
+}
+
+pub fn theme_for(mode: ThemeMode) -> Theme {
+    let base = if mode == ThemeMode::Light {
+        Theme::light()
+    } else {
+        Theme::dark()
+    };
+    let colors = if mode == ThemeMode::Light {
+        ColorTokens {
+            muted_foreground: hex(0x596274),
+            primary_hover: hex(0x1d4ed8),
+            primary_pressed: hex(0x1e40af),
+            accent: hex(0x1e66a5),
+            accent_foreground: hex(0xffffff),
+            info: hex(0x1e66a5),
+            success: hex(0x1d6b45),
+            warning: hex(0x8a530a),
+            danger: hex(0xb42338),
+            ..base.colors
+        }
+    } else {
+        colors()
+    };
+    Theme {
+        radii: RadiusTokens {
+            sm: 3.0,
+            md: 4.0,
+            lg: 5.0,
+            xl: 8.0,
+            ..base.radii
+        },
+        ..Theme::from_colors(mode, colors, base.shadows)
+    }
 }
 
 /// Terminal body background (the glass pane interior).
@@ -64,7 +98,25 @@ pub fn state_color(theme: &Theme, state: PaneState) -> ThemeColor {
         PaneState::Blocked => c.warning,
         PaneState::Done => c.success,
         PaneState::Idle => c.muted_foreground,
-        PaneState::Unknown => c.border,
+        PaneState::Unknown => c.muted_foreground,
+    }
+}
+
+/// Working animation is repainted by the host's existing working-only clock.
+pub fn state_glyph(state: PaneState) -> &'static str {
+    match state {
+        PaneState::Working => {
+            let phase = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                % 4;
+            ["◐", "◓", "◑", "◒"][phase as usize]
+        }
+        PaneState::Blocked => "!",
+        PaneState::Done => "●",
+        PaneState::Idle => "○",
+        PaneState::Unknown => "?",
     }
 }
 
@@ -93,6 +145,33 @@ mod tests {
         assert!(ratio >= 7.0, "foreground/background contrast {ratio}");
         let muted = theme.contrast(theme.colors.muted_foreground, theme.colors.surface);
         assert!(muted >= 4.5, "muted text contrast {muted}");
+    }
+
+    #[test]
+    fn dark_and_light_chrome_text_keeps_aa_contrast() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = theme_for(mode);
+            let c = theme.colors;
+            assert!(theme.validate().is_ok());
+            for (ink, surface) in [
+                (c.foreground, c.background),
+                (c.surface_foreground, c.surface),
+                (c.muted_foreground, c.surface),
+                (c.muted_foreground, c.muted),
+                (c.muted_foreground, c.surface_elevated),
+                (c.primary_foreground, c.primary),
+                (c.primary_foreground, c.primary_hover),
+                (c.primary_foreground, c.primary_pressed),
+                (c.secondary_foreground, c.secondary),
+                (c.foreground, c.ghost_hover),
+                (c.foreground, c.ghost_pressed),
+                (c.warning, c.surface),
+                (state_color(&theme, PaneState::Unknown), c.surface),
+            ] {
+                let ratio = theme.contrast(ink, surface);
+                assert!(ratio >= 4.5, "{mode:?}: contrast {ratio}");
+            }
+        }
     }
 
     #[test]

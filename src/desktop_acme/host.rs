@@ -15,14 +15,14 @@ use super::theme;
 use super::tree;
 use super::view::{self, PaneView};
 use crate::desktop_model::GuiAction;
-use crate::desktop_protocol::{GridTarget, TerminalKey};
+use crate::desktop_protocol::{GridTarget, PaneState, TerminalKey};
 use acme_core::Scene;
 use acme_platform::{
     Application, Clipboard, CursorIcon, FrameContext, PlatformEvent, PlatformKey,
     RenderBackendPreference, Waker, WindowConfig, WindowId, WindowRequest,
 };
 use acme_theme::Theme;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 const CARET_PERIOD: Duration = Duration::from_millis(530);
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
-type ImageResult = (GridTarget, Result<Option<PathBuf>, String>);
+type ClipboardPathsResult = (GridTarget, Result<Option<Vec<PathBuf>>, String>);
 
 /// State shared with other threads: the waker and pending activation.
 #[derive(Clone, Default)]
@@ -90,8 +90,14 @@ pub struct Host {
     ime_rect: Option<[f32; 4]>,
     recent_scroll: f32,
     tree_scroll: f32,
-    /// Sidebar tree nodes the user collapsed; everything else is expanded.
+    agent_scroll: f32,
+    recent_collapsed: bool,
+    /// Workspaces start collapsed; tabs/recent groups retain their existing defaults.
+    expanded_workspaces: BTreeSet<u64>,
     collapsed: BTreeSet<NodeKey>,
+    /// Local observations, scoped to this daemon epoch and currently visible agents.
+    agent_observations: (Option<String>, BTreeMap<u64, (PaneState, Instant)>),
+    last_agent_tick: Instant,
     /// Where preferences are saved; `None` when the CrewDesk home is unavailable.
     prefs_path: Option<PathBuf>,
     /// The user picked the language (saved prefs or the toggle); otherwise it follows
@@ -99,7 +105,7 @@ pub struct Host {
     zh_chosen: bool,
     requests: Vec<WindowRequest>,
     clipboard: Option<Clipboard>,
-    images: (Sender<ImageResult>, Receiver<ImageResult>),
+    clipboard_paths: (Sender<ClipboardPathsResult>, Receiver<ClipboardPathsResult>),
 }
 
 impl Host {
@@ -127,12 +133,17 @@ impl Host {
             ime_rect: None,
             recent_scroll: 0.0,
             tree_scroll: 0.0,
+            agent_scroll: 0.0,
+            recent_collapsed: false,
+            expanded_workspaces: BTreeSet::new(),
             collapsed: BTreeSet::new(),
+            agent_observations: (None, BTreeMap::new()),
+            last_agent_tick: Instant::now(),
             prefs_path: None,
             zh_chosen: false,
             requests: Vec::new(),
             clipboard: Clipboard::new().ok(),
-            images: channel(),
+            clipboard_paths: channel(),
         }
     }
 
@@ -141,6 +152,7 @@ impl Host {
         if let Some(path) = &path {
             let saved = Prefs::load(path);
             self.sidebar_open = saved.sidebar_open;
+            self.app.snap = saved.snap;
             if let Some(zh) = saved.zh {
                 self.zh_chosen = true;
                 self.app.zh = zh;
@@ -163,6 +175,7 @@ impl Host {
         };
         let current = Prefs {
             sidebar_open: self.sidebar_open,
+            snap: self.app.snap,
             zh: self.zh_chosen.then_some(self.app.zh),
             font_size: self.painter.mono_size,
             collapsed_groups: self
@@ -191,6 +204,9 @@ impl Host {
     }
 
     fn clear_preedit(&mut self) {
+        if !self.preedit.is_empty() {
+            self.app.composition(false);
+        }
         self.preedit.clear();
         if let Dialog::Rename(field) = &mut self.dialog {
             field.preedit.clear();
@@ -209,9 +225,54 @@ impl Host {
 
     // ── Model ───────────────────────────────────────────────────────────────────────
 
-    fn chrome_model(&self, no_panes: bool) -> ChromeModel {
+    fn chrome_model(&mut self, no_panes: bool) -> ChromeModel {
         let s = &self.app.state;
         let frame = s.frame.as_deref();
+        let epoch = frame.map(|f| f.daemon_epoch.clone());
+        if self.agent_observations.0 != epoch {
+            self.agent_observations = (epoch, BTreeMap::new());
+        }
+        self.agent_observations
+            .1
+            .retain(|id, _| s.agents.iter().any(|a| a.pane_id == *id));
+        let now = Instant::now();
+        let agents = s
+            .agents
+            .iter()
+            .map(|a| {
+                let observation = self
+                    .agent_observations
+                    .1
+                    .entry(a.pane_id)
+                    .or_insert((a.state, now));
+                if observation.0 != a.state {
+                    *observation = (a.state, now);
+                }
+                let tab = frame.and_then(|f| f.tabs.iter().find(|t| t.tab_id == a.tab_id));
+                AgentModel {
+                    pane_id: a.pane_id,
+                    tab_id: a.tab_id,
+                    title: a.title.clone(),
+                    state: a.state,
+                    agent: frame
+                        .and_then(|f| f.pane_metadata.iter().find(|p| p.pane_id == a.pane_id))
+                        .and_then(|p| p.agent.clone()),
+                    project: tab
+                        .and_then(|t| {
+                            frame?
+                                .workspaces
+                                .iter()
+                                .find(|w| w.workspace_id == t.workspace_id)
+                        })
+                        .map_or_else(String::new, |w| w.name.clone()),
+                    observed_secs: now.duration_since(observation.1).as_secs(),
+                }
+            })
+            .collect();
+        let mut tree = tree::workspaces(frame, &s.agents, &self.collapsed);
+        for workspace in &mut tree {
+            workspace.expanded = self.expanded_workspaces.contains(&workspace.workspace_id);
+        }
         let notice = self
             .app
             .local_notice
@@ -225,6 +286,7 @@ impl Host {
         ChromeModel {
             zh: self.app.zh,
             sidebar_open: self.sidebar_open,
+            snap: self.app.snap,
             connection: view::connection_name(s.connection),
             autofocus: if s.autofocus.is_empty() {
                 "off".into()
@@ -244,19 +306,12 @@ impl Host {
                     })
                     .collect()
             }),
-            agents: s
-                .agents
-                .iter()
-                .map(|a| AgentModel {
-                    pane_id: a.pane_id,
-                    tab_id: a.tab_id,
-                    title: a.title.clone(),
-                    state: a.state,
-                })
-                .collect(),
-            tree: tree::workspaces(frame, &s.agents, &self.collapsed),
+            agents,
+            tree,
             recent_groups: self.recent_groups(),
             recent_scroll: self.recent_scroll,
+            recent_collapsed: self.recent_collapsed,
+            agent_scroll: self.agent_scroll,
             tree_scroll: self.tree_scroll,
             attention: self.attention_targets().len(),
             font_size: self.painter.mono_size,
@@ -304,7 +359,8 @@ impl Host {
         // A stopped phase reads "on": idle and unfocused carets are steady, not dimmed.
         let on = self.app.blink.on();
         let mut panes: Vec<PaneView> = self.app.state.frame.as_deref().map_or_else(Vec::new, |f| {
-            view::panes(f, cell, on, self.app.selection.as_ref())
+            let snap = self.app.snap.then_some((layout.panes[2], layout.panes[3]));
+            view::panes(f, cell, on, self.app.selection.as_ref(), snap)
         });
         if let Some(drag) = self.header_drag() {
             for pane in &mut panes {
@@ -354,9 +410,11 @@ impl Host {
             // the next frame never scrolls everything out of view.
             let tree = self.tree_scroll.min(m.tree_max());
             let recent = self.recent_scroll.min(m.recent_max());
-            if (tree, recent) != (self.tree_scroll, self.recent_scroll) {
+            let agents = self.agent_scroll.min(m.agent_max());
+            if (tree, recent, agents) != (self.tree_scroll, self.recent_scroll, self.agent_scroll) {
                 self.tree_scroll = tree;
                 self.recent_scroll = recent;
+                self.agent_scroll = agents;
                 self.remote.wake();
             }
         }
@@ -383,6 +441,8 @@ impl Host {
                 self.save_prefs();
             }
             UiAction::OpenAbout => self.set_dialog(Dialog::About),
+            UiAction::OpenSettings => self.set_dialog(Dialog::Settings),
+            UiAction::OpenMachines => self.set_dialog(Dialog::Machines),
             UiAction::OpenQuit => self.set_dialog(Dialog::Quit),
             UiAction::CloseDialog => {
                 self.app.rename_tab = None;
@@ -395,19 +455,68 @@ impl Host {
             }
             UiAction::SubmitRename => self.submit_rename(),
             UiAction::SwitchTab(tab_id) => self.switch_tab(tab_id),
+            UiAction::SelectWorkspace(workspace_id) => {
+                if let Some(tab_id) = self
+                    .app
+                    .state
+                    .frame
+                    .as_deref()
+                    .and_then(|frame| {
+                        frame
+                            .tabs
+                            .iter()
+                            .find(|tab| {
+                                tab.workspace_id == workspace_id
+                                    && Some(tab.tab_id) == frame.active_tab
+                            })
+                            .or_else(|| {
+                                frame
+                                    .tabs
+                                    .iter()
+                                    .find(|tab| tab.workspace_id == workspace_id)
+                            })
+                    })
+                    .map(|tab| tab.tab_id)
+                {
+                    self.tree_scroll = 0.0;
+                    self.app.send(GuiAction::SwitchTab { tab_id });
+                } else {
+                    self.app.local_notice = Some(if self.app.zh {
+                        "此工作區沒有可切換的分頁".into()
+                    } else {
+                        "This workspace has no tab to select".into()
+                    });
+                }
+            }
             UiAction::Layout(name) => self.app.send(GuiAction::Layout { name: name.into() }),
+            UiAction::ToggleSnap => {
+                self.app.snap = !self.app.snap;
+                // Snapped frames share consistent edges, which can need a different grid.
+                self.app.refit_if_needed();
+                self.save_prefs();
+            }
             UiAction::FocusAgent { tab_id, pane_id } => {
                 self.app.send(GuiAction::SwitchTab { tab_id });
                 self.app.send(GuiAction::FocusPane { pane_id });
             }
             UiAction::Resume(id) => self.app.send(GuiAction::Resume { id, new_tab: true }),
             UiAction::RefreshSessions => self.app.send(GuiAction::RefreshSessions),
+            UiAction::ToggleRecent => {
+                self.recent_collapsed = !self.recent_collapsed;
+                self.recent_scroll = 0.0;
+            }
             UiAction::FocusPane(pane_id) => self.focus_pane(pane_id),
             UiAction::ToggleNode(key) => {
-                let persistent = matches!(key, NodeKey::RecentGroup(_));
-                tree::toggle(&mut self.collapsed, key);
-                if persistent {
-                    self.save_prefs();
+                if let NodeKey::Workspace(id) = key {
+                    if !self.expanded_workspaces.remove(&id) {
+                        self.expanded_workspaces.insert(id);
+                    }
+                } else {
+                    let persistent = matches!(key, NodeKey::RecentGroup(_));
+                    tree::toggle(&mut self.collapsed, key);
+                    if persistent {
+                        self.save_prefs();
+                    }
                 }
             }
             UiAction::ClosePane(pane_id) => self.ask_close_pane(pane_id),
@@ -720,6 +829,14 @@ impl Host {
         {
             return true;
         }
+        if self.press.is_none()
+            && !self.modal()
+            && let Some(UiAction::PaneBody(pane_id)) =
+                canvas::hit_at(&self.hits, point).map(|h| h.action.clone())
+            && let Some((row, col)) = self.cell_at(pane_id, point)
+        {
+            self.app.pointer_hover(pane_id, row, col);
+        }
         before != self.hovered()
     }
 
@@ -768,6 +885,8 @@ impl Host {
             (&mut self.tree_scroll, m.tree_max())
         } else if canvas::contains(m.recent, point) {
             (&mut self.recent_scroll, m.recent_max())
+        } else if canvas::contains(m.agents, point) {
+            (&mut self.agent_scroll, m.agent_max())
         } else {
             return false;
         };
@@ -822,8 +941,11 @@ impl Host {
             }
             return;
         }
-        if let Some(text) = text.filter(|t| !t.is_empty()) {
-            self.app.text(text);
+        // winit can drop `text` when another key message is queued ahead of WM_CHAR;
+        // `character` still names the key, so the typed character is not lost.
+        let space = (key == PlatformKey::Space && self.preedit.is_empty()).then_some(" ");
+        if let Some(text) = super::input::fallback_text(text, character.or(space), shift) {
+            self.app.text(&text);
         }
     }
 
@@ -856,7 +978,9 @@ impl Host {
                 }
             }
             Dialog::Quit if key == PlatformKey::Enter => self.run_action(UiAction::QuitAll),
-            Dialog::About if key == PlatformKey::Enter => self.run_action(UiAction::CloseDialog),
+            Dialog::About | Dialog::Settings | Dialog::Machines if key == PlatformKey::Enter => {
+                self.run_action(UiAction::CloseDialog);
+            }
             Dialog::ClosePane { .. } if key == PlatformKey::Enter => {
                 self.run_action(UiAction::CloseDialog);
             }
@@ -879,23 +1003,25 @@ impl Host {
         match self.app.paste_request.take() {
             Some(PasteRequest::Text) => {
                 let text = self.clipboard.as_ref().and_then(|c| c.get_text().ok());
-                if let Some(text) = text.filter(|t| !t.is_empty()) {
+                let text = text.filter(|t| !t.is_empty());
+                let pasted = text.is_some();
+                if let Some(text) = text {
                     self.app.text(&text);
                 }
-                self.app.paste_finished();
+                self.app.paste_finished(pasted);
             }
-            Some(PasteRequest::Image(target)) => self.read_image(target),
+            Some(PasteRequest::Paths(target)) => self.read_clipboard_paths(target),
             None => {}
         }
     }
 
-    fn read_image(&mut self, target: GridTarget) {
-        let tx = self.images.0.clone();
+    fn read_clipboard_paths(&mut self, target: GridTarget) {
+        let tx = self.clipboard_paths.0.clone();
         let remote = self.remote.clone();
         let spawned = std::thread::Builder::new()
-            .name("crewdesk-clipboard-image".into())
+            .name("crewdesk-clipboard-paths".into())
             .spawn(move || {
-                let result = crate::clipboard::read_image().map_err(|e| format!("{e:#}"));
+                let result = crate::clipboard::read_paths().map_err(|e| format!("{e:#}"));
                 let _ = tx.send((target, result));
                 remote.wake();
             });
@@ -909,6 +1035,25 @@ impl Host {
         if matches!(self.dialog, Dialog::Rename(_)) && self.app.rename_tab.is_none() {
             self.set_dialog(Dialog::None);
         }
+    }
+
+    /// Animate working state in the sidebar, tabs and pane headers; idle, unfocused
+    /// and modal windows do not acquire a state-animation poll.
+    fn agent_timer_running(&self) -> bool {
+        self.app.window_focused
+            && !self.modal()
+            && (self
+                .app
+                .state
+                .agents
+                .iter()
+                .any(|a| a.state == PaneState::Working)
+                || self.app.state.frame.as_deref().is_some_and(|f| {
+                    f.tabs.iter().any(|t| {
+                        f.active_workspace.is_none_or(|w| t.workspace_id == w)
+                            && t.state == Some(crate::desktop_protocol::PaneState::Working)
+                    })
+                }))
     }
 }
 
@@ -979,8 +1124,8 @@ impl Application for Host {
         if self.remote.activate.swap(false, Ordering::SeqCst) {
             self.requests.push(WindowRequest::Focus);
         }
-        while let Ok((target, result)) = self.images.1.try_recv() {
-            self.app.image_saved(target, result);
+        while let Ok((target, result)) = self.clipboard_paths.1.try_recv() {
+            self.app.paths_ready(target, result);
             changed = true;
         }
         changed |= self.app.poll();
@@ -1053,7 +1198,15 @@ impl Application for Host {
             PlatformEvent::ImePreedit { text, .. } => {
                 match &mut self.dialog {
                     Dialog::Rename(field) => field.preedit = text,
-                    _ => self.preedit = text,
+                    _ => {
+                        // Tell the daemon while a composition is open, so AutoFocus does
+                        // not move the pane away mid-word.
+                        let composing = !text.is_empty();
+                        if composing == self.preedit.is_empty() && self.dialog == Dialog::None {
+                            self.app.composition(composing);
+                        }
+                        self.preedit = text;
+                    }
                 }
                 true
             }
@@ -1064,6 +1217,9 @@ impl Application for Host {
                         insert(field, &text);
                     }
                     Dialog::None => {
+                        if !self.preedit.is_empty() {
+                            self.app.composition(false);
+                        }
                         self.preedit.clear();
                         self.app.text(&text);
                     }
@@ -1108,11 +1264,21 @@ impl Application for Host {
     }
 
     fn background_poll_interval(&self) -> Option<Duration> {
-        self.app.blink.running().then_some(CARET_PERIOD)
+        if self.app.blink.running() {
+            Some(CARET_PERIOD)
+        } else {
+            self.agent_timer_running().then_some(Duration::from_secs(1))
+        }
     }
 
     fn background_tick(&mut self) -> bool {
-        self.app.caret_tick()
+        let caret = self.app.caret_tick();
+        let agents =
+            self.agent_timer_running() && self.last_agent_tick.elapsed() >= Duration::from_secs(1);
+        if agents {
+            self.last_agent_tick = Instant::now();
+        }
+        caret || agents
     }
 
     fn frame(&mut self, context: FrameContext) -> Scene {
@@ -1140,6 +1306,176 @@ fn pane_under(hits: &[Hit], point: (f32, f32)) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop_model::{AgentRow, DesktopBackend};
+
+    struct FakeBackend(Arc<Mutex<Vec<GuiAction>>>);
+
+    impl DesktopBackend for FakeBackend {
+        fn poll(&mut self) -> Option<crate::desktop_model::GuiState> {
+            None
+        }
+        fn send(&mut self, action: GuiAction) -> Result<(), String> {
+            self.0.lock().unwrap().push(action);
+            Ok(())
+        }
+    }
+
+    fn host() -> (Host, Arc<Mutex<Vec<GuiAction>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut app = App::new(Box::new(FakeBackend(sent.clone())), false);
+        app.state.frame = Some(Arc::new(super::super::snapshot::sample_frame()));
+        app.state.agents = vec![AgentRow {
+            pane_id: 1,
+            tab_id: 1,
+            title: "Review changes".into(),
+            state: PaneState::Working,
+        }];
+        (
+            Host::new(app, Remote::default(), WindowConfig::default()),
+            sent,
+        )
+    }
+
+    #[test]
+    fn chrome_projection_starts_collapsed_and_uses_existing_agent_metadata() {
+        let (mut host, _) = host();
+        let model = host.chrome_model(false);
+        assert!(model.tree.iter().all(|w| !w.expanded));
+        let agent = &model.agents[0];
+        assert_eq!(agent.agent.as_deref(), Some("codex"));
+        assert_eq!(agent.project, "CrewDesk");
+        assert_eq!(agent.title, "Review changes");
+        assert_eq!(agent.observed_secs, 0);
+        host.run_action(UiAction::ToggleNode(NodeKey::Workspace(1)));
+        assert!(host.chrome_model(false).tree[0].expanded);
+        host.run_action(UiAction::ToggleNode(NodeKey::Workspace(1)));
+        assert!(!host.chrome_model(false).tree[0].expanded);
+    }
+
+    #[test]
+    fn local_elapsed_resets_on_state_change_absence_and_daemon_epoch() {
+        let (mut host, _) = host();
+        host.chrome_model(false);
+        host.agent_observations.1.get_mut(&1).unwrap().1 = Instant::now() - Duration::from_secs(65);
+        assert!(host.chrome_model(false).agents[0].observed_secs >= 65);
+        host.app.state.agents[0].state = PaneState::Blocked;
+        let blocked = host.chrome_model(false);
+        assert_eq!(blocked.agents[0].state, PaneState::Blocked);
+        assert_eq!(blocked.agents[0].observed_secs, 0);
+        host.agent_observations.1.get_mut(&1).unwrap().1 = Instant::now() - Duration::from_secs(65);
+        Arc::make_mut(host.app.state.frame.as_mut().unwrap()).daemon_epoch = "replacement".into();
+        assert_eq!(host.chrome_model(false).agents[0].observed_secs, 0);
+        host.app.state.agents.clear();
+        host.chrome_model(false);
+        assert!(host.agent_observations.1.is_empty());
+    }
+
+    #[test]
+    fn moving_inside_a_header_repaints_state_hover_without_a_timer() {
+        let (mut host, _) = host();
+        host.app.window_focused = false;
+        host.app.sync_caret();
+        host.paint(1280.0, 800.0);
+        assert!(host.background_poll_interval().is_none());
+        let frame = host
+            .hits
+            .iter()
+            .find(|h| h.action == UiAction::FocusPane(1))
+            .unwrap()
+            .rect;
+        let close = host
+            .hits
+            .iter()
+            .find(|h| h.action == UiAction::ClosePane(1))
+            .unwrap()
+            .rect;
+        let title = (frame[0] + 70.0, frame[1] + 13.0);
+        let state = (close[0] - 15.0, frame[1] + 13.0);
+        host.pointer.pos = Some(title);
+        assert!(
+            host.pointer_moved(state),
+            "entering the state glyph requests a frame"
+        );
+        assert!(
+            host.pointer_moved(title),
+            "leaving the state glyph removes its label"
+        );
+    }
+
+    #[test]
+    fn agent_timer_requires_visible_working_agent_and_stops_for_idle_or_modal() {
+        let (mut host, _) = host();
+        for tab in &mut Arc::make_mut(host.app.state.frame.as_mut().unwrap()).tabs {
+            tab.state = None;
+        }
+        assert!(host.agent_timer_running());
+        host.app.state.agents[0].state = PaneState::Blocked;
+        assert!(!host.agent_timer_running());
+        host.app.state.agents[0].state = PaneState::Idle;
+        assert!(!host.agent_timer_running());
+        host.app.state.agents[0].state = PaneState::Working;
+        host.sidebar_open = false;
+        assert!(
+            host.agent_timer_running(),
+            "header and tab animation remains visible without the sidebar"
+        );
+        host.app.state.agents[0].state = PaneState::Idle;
+        Arc::make_mut(host.app.state.frame.as_mut().unwrap()).tabs[0].state =
+            Some(PaneState::Working);
+        assert!(
+            host.agent_timer_running(),
+            "a working tab also animates when its idle pane is zoomed"
+        );
+        host.sidebar_open = true;
+        host.app.window_focused = false;
+        assert!(!host.agent_timer_running());
+        host.app.window_focused = true;
+        host.set_dialog(Dialog::Settings);
+        assert!(!host.agent_timer_running());
+    }
+
+    #[test]
+    fn workspace_selection_uses_switch_tab_and_recent_toggle_is_local() {
+        let (mut host, sent) = host();
+        Arc::make_mut(host.app.state.frame.as_mut().unwrap()).active_tab = Some(2);
+        host.run_action(UiAction::SelectWorkspace(1));
+        assert!(matches!(
+            sent.lock().unwrap().last(),
+            Some(GuiAction::SwitchTab { tab_id: 2 })
+        ));
+        host.run_action(UiAction::SelectWorkspace(2));
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "no fabricated tab for an empty workspace"
+        );
+        assert!(host.app.local_notice.as_deref().unwrap().contains("no tab"));
+        host.run_action(UiAction::ToggleRecent);
+        assert!(host.chrome_model(false).recent_collapsed);
+        host.run_action(UiAction::ToggleRecent);
+        assert!(!host.chrome_model(false).recent_collapsed);
+    }
+
+    #[test]
+    fn settings_and_machines_are_real_modal_entries_without_backend_execution() {
+        let (mut host, sent) = host();
+        host.run_action(UiAction::OpenSettings);
+        assert_eq!(host.dialog, Dialog::Settings);
+        assert!(host.app.modal);
+        host.run_action(UiAction::ToggleLanguage);
+        assert!(host.app.zh);
+        let size = host.painter.mono_size;
+        host.run_action(UiAction::FontZoom(1));
+        assert!(host.painter.mono_size > size);
+        host.run_action(UiAction::ToggleSnap);
+        assert!(!host.app.snap);
+        host.run_action(UiAction::OpenMachines);
+        assert_eq!(host.dialog, Dialog::Machines);
+        host.dialog_key(PlatformKey::Escape, None, None, false);
+        assert_eq!(host.dialog, Dialog::None);
+        assert!(!host.app.modal);
+        assert!(sent.lock().unwrap().is_empty());
+    }
 
     fn field(text: &str) -> RenameField {
         RenameField {

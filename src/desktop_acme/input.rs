@@ -104,6 +104,52 @@ pub fn control_key(text: &str) -> Option<TerminalKey> {
     single(text).and_then(|c| control(c, false))
 }
 
+fn shifted_char(c: char) -> char {
+    match c {
+        '`' => '~',
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        _ => c.to_uppercase().next().unwrap_or(c),
+    }
+}
+
+/// Recover printable key text when the platform event lost `text` (for example on Windows
+/// when `winit` processes `WM_KEYDOWN` while another keyboard message is already queued
+/// ahead of `WM_CHAR`, leaving `text: None` while `key_without_modifiers` still provides
+/// `character`).
+///
+/// Returns `None` for empty strings, control characters, or IME-handled keys (`VK_PROCESSKEY`
+/// maps to `NamedKey::Process`, which has `character: None`).
+pub fn fallback_text(text: Option<&str>, character: Option<&str>, shift: bool) -> Option<String> {
+    if let Some(t) = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
+        return Some(t.to_owned());
+    }
+    let raw = character.filter(|c| !c.is_empty() && !c.chars().any(char::is_control))?;
+    if shift {
+        Some(raw.chars().map(shifted_char).collect())
+    } else {
+        Some(raw.to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +238,28 @@ mod tests {
         assert_eq!(control_key("\u{1b}"), Some(TerminalKey::Escape));
         assert_eq!(control_key("a"), None);
         assert_eq!(control_key("注音"), None);
+    }
+
+    #[test]
+    fn fallback_text_recovers_missing_winit_text_without_leaking_ime_or_controls() {
+        assert_eq!(
+            fallback_text(Some("a"), Some("a"), false).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            fallback_text(Some("A"), Some("a"), true).as_deref(),
+            Some("A")
+        );
+        // When winit drops `text` (`None`) on Windows because `WM_KEYUP` or the next
+        // `WM_KEYDOWN` raced ahead of `WM_CHAR`, `character` recovers the keystroke.
+        assert_eq!(fallback_text(None, Some("a"), false).as_deref(), Some("a"));
+        assert_eq!(fallback_text(None, Some("a"), true).as_deref(), Some("A"));
+        assert_eq!(fallback_text(None, Some("1"), true).as_deref(), Some("!"));
+        assert_eq!(fallback_text(None, Some("-"), true).as_deref(), Some("_"));
+        assert_eq!(fallback_text(None, Some(" "), true).as_deref(), Some(" "));
+        // IME `VK_PROCESSKEY` / modifier keys have `character: None`, and control chars are ignored.
+        assert_eq!(fallback_text(None, None, false), None);
+        assert_eq!(fallback_text(Some("\r"), Some("\r"), false), None);
+        assert_eq!(fallback_text(Some(""), None, false), None);
     }
 }

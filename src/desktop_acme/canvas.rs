@@ -15,19 +15,26 @@ pub enum UiAction {
     ToggleAutofocus,
     ToggleLanguage,
     OpenAbout,
+    OpenSettings,
+    OpenMachines,
     OpenQuit,
     /// Close whichever dialog is open.
     CloseDialog,
     QuitAll,
     SubmitRename,
     SwitchTab(u64),
+    /// Select a workspace using one of its existing tabs.
+    SelectWorkspace(u64),
     Layout(&'static str),
+    /// Snap (magnetic) pane mode: frames touch, with no empty strip between panes.
+    ToggleSnap,
     FocusAgent {
         tab_id: u64,
         pane_id: u64,
     },
     Resume(String),
     RefreshSessions,
+    ToggleRecent,
     /// Pane frame outside the grid (header, border): focus only.
     FocusPane(u64),
     /// The terminal grid of a pane: pointer events map to cells.
@@ -93,10 +100,14 @@ pub struct Canvas<'a> {
 pub enum ButtonKind {
     /// Dark metal chrome button.
     Metal,
+    /// Text and optional inline icon without a resting fill or border.
+    Ghost,
     /// Accent (primary) button, also used for an "on" toggle.
     Accent,
     /// Icon glyph drawn with the symbol face.
     Icon,
+    /// An icon toggle that is on: accent fill, symbol face.
+    IconOn,
 }
 
 pub const UI_SIZE: f32 = 13.0;
@@ -171,7 +182,7 @@ impl Canvas<'_> {
     /// Natural width of a button showing `text`.
     pub fn button_width(&mut self, text: &str, kind: ButtonKind) -> f32 {
         match kind {
-            ButtonKind::Icon => 34.0,
+            ButtonKind::Icon | ButtonKind::IconOn => 34.0,
             _ => self.painter.measure(text, TextSpec::ui(UI_SIZE)).width + 24.0,
         }
     }
@@ -182,7 +193,7 @@ impl Canvas<'_> {
         let hover = self.hovered(rect);
         let pressed = hover && self.pointer.pressed;
         let (fill, fg, edge) = match kind {
-            ButtonKind::Accent => (
+            ButtonKind::Accent | ButtonKind::IconOn => (
                 if pressed {
                     c.primary_pressed
                 } else if hover {
@@ -190,10 +201,10 @@ impl Canvas<'_> {
                 } else {
                     c.primary
                 },
-                c.foreground,
+                c.primary_foreground,
                 c.ring,
             ),
-            ButtonKind::Metal | ButtonKind::Icon => (
+            ButtonKind::Metal => (
                 if pressed {
                     c.ghost_pressed
                 } else if hover {
@@ -204,10 +215,21 @@ impl Canvas<'_> {
                 c.foreground,
                 c.border,
             ),
+            ButtonKind::Ghost | ButtonKind::Icon => (
+                if pressed {
+                    c.ghost_pressed
+                } else if hover {
+                    c.ghost_hover
+                } else {
+                    c.surface.with_alpha(0.0)
+                },
+                c.foreground,
+                c.border.with_alpha(if hover { 0.5 } else { 0.0 }),
+            ),
         };
         self.panel(rect, fill, edge, self.theme.radii.md.min(rect[3] / 2.0));
         let spec = match kind {
-            ButtonKind::Icon => TextSpec {
+            ButtonKind::Icon | ButtonKind::IconOn => TextSpec {
                 face: super::paint::Face::Symbol,
                 ..TextSpec::ui(15.0)
             },
@@ -294,15 +316,19 @@ mod tests {
             zh: true,
             hits: Vec::new(),
         };
-        let w = canvas.button_width("+ 分頁", ButtonKind::Metal);
+        let w = canvas.button_width("+ 分頁", ButtonKind::Ghost);
         canvas.button(
             [0.0, 0.0, w, 28.0],
             "+ 分頁",
-            ButtonKind::Metal,
+            ButtonKind::Ghost,
             UiAction::NewTab,
         );
         assert_eq!(canvas.t("Tab", "分頁"), "分頁");
         assert_eq!(canvas.hits.len(), 1);
+        assert_eq!(
+            hit_at(&canvas.hits, (w / 2.0, 14.0)).unwrap().action,
+            UiAction::NewTab
+        );
         assert!(scene.commands().len() >= 2, "frame quad and label");
     }
 }

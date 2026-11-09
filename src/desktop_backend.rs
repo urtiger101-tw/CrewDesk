@@ -1,7 +1,7 @@
 //! Private native-grid client. All socket operations run on worker threads.
 use crate::desktop_model::{
-    AgentRow, ConnectionState, DesktopBackend, GuiAction, GuiState, RecentRow, RenameAttempt,
-    RenameOutcome, RenameReply, SessionIndexState,
+    AgentRow, AppClipboard, ConnectionState, DesktopBackend, GuiAction, GuiState, RecentRow,
+    RenameAttempt, RenameOutcome, RenameReply, SessionIndexState,
 };
 use crate::desktop_protocol::{self as grid, GridAction, GridClientMessage as Message};
 use crate::proto::{ClientMsg, Command, ServerMsg};
@@ -466,6 +466,25 @@ fn reader(
                     wake(&shared);
                 }
             }
+            grid::GridServerMessage::Clipboard(copy) => {
+                if !welcome
+                    .enabled_capabilities
+                    .iter()
+                    .any(|value| value == "clipboard")
+                {
+                    break;
+                }
+                {
+                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let seq = s.state.app_clipboard.as_ref().map_or(0, |c| c.seq) + 1;
+                    s.state.app_clipboard = Some(Arc::new(AppClipboard {
+                        seq,
+                        pane_id: copy.pane_id,
+                        text: copy.text,
+                    }));
+                }
+                wake(&shared);
+            }
             grid::GridServerMessage::HistoryPage(_) => {}
             grid::GridServerMessage::ResyncRequired(reason) => {
                 let _ = assembler.finish_eof();
@@ -581,6 +600,7 @@ impl Backend {
                     "controls",
                     "close_pane",
                     "move_pane",
+                    "clipboard",
                 ]
                 .map(str::to_owned)
                 .to_vec(),

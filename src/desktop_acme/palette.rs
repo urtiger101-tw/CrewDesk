@@ -2,7 +2,7 @@
 use crate::desktop_protocol::GridColor;
 
 pub const DEFAULT_FG: (u8, u8, u8) = (0xd7, 0xdd, 0xe8);
-pub const DEFAULT_BG: (u8, u8, u8) = (0x0d, 0x13, 0x1d);
+pub const DEFAULT_BG: (u8, u8, u8) = (0x0c, 0x0f, 0x14);
 
 const ANSI: [(u8, u8, u8); 16] = [
     (0x1b, 0x20, 0x2a),

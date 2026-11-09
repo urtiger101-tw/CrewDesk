@@ -337,10 +337,11 @@ fn recent_rows_below_the_list_register_nothing() {
 fn long_tree_is_clipped_above_the_lower_sections() {
     let tabs: Vec<TabNode> = (0..30).map(|i| tab(100 + i, vec![], true)).collect();
     let model = with_tree(vec![workspace(1, tabs, true)]);
+    let mut metrics = SidebarMetrics::default();
     let (scene, hits) = run(false, |c| {
-        sidebar(c, SIDEBAR, &model);
+        metrics = sidebar(c, SIDEBAR, &model);
     });
-    let tree_bottom = SIDEBAR_BOTTOM - SIDEBAR_PAD - BELOW_TREE_H;
+    let tree_bottom = metrics.tree[1] + metrics.tree[3];
     let got = actions(&hits);
     assert!(got.contains(&UiAction::SwitchTab(100)));
     assert!(
@@ -361,6 +362,208 @@ fn long_tree_is_clipped_above_the_lower_sections() {
         "recent header stays reachable"
     );
     assert!(scene.validate().is_ok());
+}
+
+#[test]
+fn workspaces_are_flat_and_only_the_selected_tree_is_drawn() {
+    let model = with_tree(vec![
+        workspace(1, vec![tab(10, vec![], true)], true),
+        workspace(2, vec![tab(20, vec![], true)], true),
+    ]);
+    let (scene, hits) = run(false, |c| {
+        sidebar(c, SIDEBAR, &model);
+    });
+    let first = rect_of(&hits, &UiAction::SelectWorkspace(1));
+    let second = rect_of(&hits, &UiAction::SelectWorkspace(2));
+    assert_eq!(first[0], second[0]);
+    assert_eq!(second[1] - first[1], WORKSPACE_H + ROW_GAP);
+    let tab = rect_of(&hits, &UiAction::SwitchTab(10));
+    assert!(
+        tab[1] >= second[1] + second[3],
+        "tree follows the flat workspace list"
+    );
+    assert!(
+        !actions(&hits).contains(&UiAction::SwitchTab(20)),
+        "inactive workspace stays flat even if previously expanded"
+    );
+    assert_eq!(
+        hit_at(&hits, center(first)).unwrap().action,
+        UiAction::SelectWorkspace(1)
+    );
+    let toggle = rect_of(&hits, &UiAction::ToggleNode(NodeKey::Workspace(1)));
+    assert_eq!(
+        hit_at(&hits, center(toggle)).unwrap().action,
+        UiAction::ToggleNode(NodeKey::Workspace(1))
+    );
+    assert!(scene.validate().is_ok());
+}
+
+#[test]
+fn state_groups_keep_blocked_and_unknown_agents_selectable_in_order() {
+    let states = [
+        PaneState::Idle,
+        PaneState::Working,
+        PaneState::Blocked,
+        PaneState::Done,
+        PaneState::Unknown,
+    ];
+    let model = ChromeModel {
+        agents: states
+            .into_iter()
+            .enumerate()
+            .map(|(i, state)| AgentModel {
+                pane_id: i as u64,
+                tab_id: 10,
+                title: format!("task {i}"),
+                state,
+                agent: Some("codex".into()),
+                project: "CrewDesk".into(),
+                observed_secs: 123,
+            })
+            .collect(),
+        recent_collapsed: true,
+        ..Default::default()
+    };
+    let (scene, hits) = run(false, |c| {
+        sidebar(c, SIDEBAR, &model);
+    });
+    let y = |pane_id| {
+        let action = UiAction::FocusAgent {
+            tab_id: 10,
+            pane_id,
+        };
+        let row = rect_of(&hits, &action);
+        assert_eq!(hit_at(&hits, center(row)).unwrap().action, action);
+        row[1]
+    };
+    assert!(y(3) < y(1) && y(1) < y(2) && y(2) < y(0) && y(0) < y(4));
+    assert!(scene.commands().iter().any(|cmd| matches!(cmd, acme_core::DrawCommand::Text(text) if text.color == super::super::theme::to_color(theme::theme().colors.warning))), "Blocked uses attention ink");
+    assert!(scene.validate().is_ok());
+}
+
+#[test]
+fn scrolling_agents_reaches_the_last_row_without_moving_bottom_entries() {
+    let model = ChromeModel {
+        agents: (0..30)
+            .map(|pane_id| AgentModel {
+                pane_id,
+                tab_id: 10,
+                state: PaneState::Working,
+                title: format!("task {pane_id}"),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut metrics = SidebarMetrics::default();
+    let (_, initial) = run(false, |c| {
+        metrics = sidebar(c, SIDEBAR, &model);
+    });
+    assert!(metrics.agent_max() > 0.0);
+    let scrolled = ChromeModel {
+        agent_scroll: metrics.agent_max(),
+        ..model
+    };
+    let (scene, hits) = run(false, |c| {
+        sidebar(c, SIDEBAR, &scrolled);
+    });
+    assert!(actions(&hits).contains(&UiAction::FocusAgent {
+        tab_id: 10,
+        pane_id: 29
+    }));
+    assert!(!actions(&hits).contains(&UiAction::FocusAgent {
+        tab_id: 10,
+        pane_id: 0
+    }));
+    for action in [
+        UiAction::Layout("tiled"),
+        UiAction::ToggleSnap,
+        UiAction::OpenSettings,
+        UiAction::OpenMachines,
+    ] {
+        assert_eq!(rect_of(&initial, &action), rect_of(&hits, &action));
+        assert_eq!(
+            hit_at(&hits, center(rect_of(&hits, &action)))
+                .unwrap()
+                .action,
+            action
+        );
+    }
+    assert!(scene.validate().is_ok());
+}
+
+#[test]
+fn collapsing_recent_keeps_its_toggle_and_refresh_but_hides_groups() {
+    let model = ChromeModel {
+        recent_collapsed: true,
+        recent_groups: vec![group("crew", vec![recent("a", false)], true)],
+        ..Default::default()
+    };
+    let (scene, hits) = run(false, |c| {
+        sidebar(c, SIDEBAR, &model);
+    });
+    assert!(actions(&hits).contains(&UiAction::ToggleRecent));
+    assert!(actions(&hits).contains(&UiAction::RefreshSessions));
+    assert!(!actions(&hits).contains(&UiAction::Resume("a".into())));
+    assert!(!actions(&hits).contains(&UiAction::ToggleNode(NodeKey::RecentGroup("crew".into()))));
+    assert!(scene.validate().is_ok());
+}
+
+#[test]
+fn bottom_entries_fit_smallest_window_and_do_not_overlap_list_hits() {
+    for height in [0.0, 80.0, 140.0, 328.0, 688.0, 968.0] {
+        let rect = [10.0, 64.0, 280.0, height];
+        let model = ChromeModel {
+            tree: vec![workspace(
+                1,
+                vec![tab(10, vec![pane(5, 10, PaneState::Blocked, true)], true)],
+                true,
+            )],
+            agents: vec![AgentModel {
+                pane_id: 5,
+                tab_id: 10,
+                state: PaneState::Blocked,
+                ..Default::default()
+            }],
+            recent_groups: vec![group("crew", vec![recent("a", false)], true)],
+            ..Default::default()
+        };
+        let (scene, hits) = run(false, |c| {
+            sidebar(c, rect, &model);
+        });
+        assert!(scene.validate().is_ok(), "height {height}");
+        for hit in &hits {
+            assert!(
+                fits(hit.rect, rect),
+                "invisible hit at height {height}: {hit:?}"
+            );
+        }
+        if height >= 328.0 {
+            let layout = rect_of(&hits, &UiAction::Layout("tiled"));
+            for action in [
+                UiAction::ToggleSnap,
+                UiAction::OpenSettings,
+                UiAction::OpenMachines,
+            ] {
+                let button = rect_of(&hits, &action);
+                assert_eq!(hit_at(&hits, center(button)).unwrap().action, action);
+            }
+            assert!(
+                hits.iter()
+                    .filter(|h| matches!(
+                        h.action,
+                        UiAction::SelectWorkspace(_)
+                            | UiAction::SwitchTab(_)
+                            | UiAction::FocusAgent { .. }
+                            | UiAction::Resume(_)
+                            | UiAction::ToggleRecent
+                            | UiAction::RefreshSessions
+                    ))
+                    .all(|h| h.rect[1] + h.rect[3] <= layout[1]),
+                "lists overlap footer at {height}"
+            );
+        }
+    }
 }
 
 #[test]
