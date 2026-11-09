@@ -123,6 +123,14 @@ fn overflow_rows(zh: bool, autofocus: &str) -> Vec<MenuRow> {
         MenuRow::Item(new_pane),
         MenuRow::Item(af),
         MenuRow::Item(language),
+        MenuRow::Item(plain_item(
+            pick(zh, "Launch subagent…", "啟動子代理…"),
+            UiAction::OpenLaunch,
+        )),
+        MenuRow::Item(plain_item(
+            pick(zh, "Controller…", "中控…"),
+            UiAction::OpenController,
+        )),
     ];
     rows.extend(footer_rows(zh));
     rows.push(MenuRow::Item(plain_item(

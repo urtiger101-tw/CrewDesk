@@ -74,6 +74,7 @@ impl Fixture {
                 .iter()
                 .map(|t| (t.id.clone(), TaskState::default()))
                 .collect(),
+            messages: vec![],
         }
     }
 }
@@ -85,6 +86,7 @@ impl Drop for Fixture {
             "state.pending",
             "plan.json",
             "trace",
+            "consumer-started",
             "plan.json.lock",
             "state.json.lock",
             "alias.json",
@@ -368,4 +370,225 @@ fn parallel_limit_and_conflicting_scopes_are_enforced_during_real_execution() {
     let mut state = f.state(&plan);
     execute(&plan, &mut state, &plan.state_file).unwrap();
     assert!(state.tasks.values().all(|t| t.note == "1"));
+}
+
+#[test]
+#[cfg(windows)]
+fn inter_agent_message_propagation_and_dependency_injection() {
+    let f = Fixture::new();
+    let mut plan = f.plan();
+    plan.tasks = vec![
+        Task {
+            id: "task_plan".into(),
+            capability: "plan".into(),
+            prompt: "Produce specification".into(),
+            cwd: f.0.clone(),
+            write_scopes: vec!["spec".into()],
+            depends_on: vec![],
+            priority: 10,
+            input_tokens: 5,
+            output_tokens: 5,
+            timeout_ms: 10000,
+        },
+        Task {
+            id: "task_work".into(),
+            capability: "work".into(),
+            prompt: "Implement code".into(),
+            cwd: f.0.clone(),
+            write_scopes: vec!["code".into()],
+            depends_on: vec!["task_plan".into()],
+            priority: 5,
+            input_tokens: 5,
+            output_tokens: 5,
+            timeout_ms: 10000,
+        },
+    ];
+
+    plan.agents[0].capabilities = vec!["plan".into()];
+    plan.agents[1].capabilities = vec!["work".into()];
+    let script1 = "[Console]::Out.Write('{\"usage\":{\"input_tokens\":2,\"output_tokens\":1},\"summary\":\"spec validated\"}')";
+    let script2 = "$in=[Console]::In.ReadToEnd(); $summary = if ($in -match 'spec validated') { 'verified dependency message received' } else { 'missing dependency' }; [Console]::Out.Write('{\"usage\":{\"input_tokens\":2,\"output_tokens\":1},\"summary\":\"' + $summary + '\"}')";
+    plan.agents[0].command[4] = script1.into();
+    plan.agents[1].command[4] = script2.into();
+
+    let mut state = f.state(&plan);
+    execute(&plan, &mut state, &plan.state_file).unwrap();
+
+    assert_eq!(state.tasks["task_plan"].status, Status::Succeeded);
+    assert_eq!(state.tasks["task_work"].status, Status::Succeeded);
+    assert_eq!(
+        state.tasks["task_work"].note,
+        "verified dependency message received"
+    );
+
+    assert_eq!(state.messages.len(), 1);
+    let msg = &state.messages[0];
+    assert_eq!(msg.task_id, "task_plan");
+    assert_eq!(msg.source_agent, "a");
+    assert_eq!(msg.target_agent, "b");
+    assert_eq!(msg.summary, "spec validated");
+}
+
+#[test]
+#[cfg(windows)]
+fn message_ledger_records_actual_assigned_recipient_under_agent_contention() {
+    let f = Fixture::new();
+    let mut plan = f.plan();
+    plan.max_parallel = 2;
+
+    plan.agents[0].id = "agent_primary".into();
+    plan.agents[0].capabilities = vec!["code".into()];
+    plan.agents[1].id = "agent_secondary".into();
+    plan.agents[1].capabilities = vec!["code".into()];
+
+    plan.tasks = vec![
+        Task {
+            id: "task_blocker".into(),
+            capability: "code".into(),
+            prompt: "blocker".into(),
+            cwd: f.0.clone(),
+            write_scopes: vec!["blocker".into()],
+            depends_on: vec![],
+            priority: 20,
+            input_tokens: 5,
+            output_tokens: 5,
+            timeout_ms: 10000,
+        },
+        Task {
+            id: "task_producer".into(),
+            capability: "code".into(),
+            prompt: "producer".into(),
+            cwd: f.0.clone(),
+            write_scopes: vec!["producer".into()],
+            depends_on: vec![],
+            priority: 10,
+            input_tokens: 5,
+            output_tokens: 5,
+            timeout_ms: 10000,
+        },
+        Task {
+            id: "task_consumer".into(),
+            capability: "code".into(),
+            prompt: "consumer".into(),
+            cwd: f.0.clone(),
+            write_scopes: vec!["consumer".into()],
+            depends_on: vec!["task_producer".into()],
+            priority: 5,
+            input_tokens: 5,
+            output_tokens: 5,
+            timeout_ms: 10000,
+        },
+    ];
+
+    let script = "$inputData=[Console]::In.ReadToEnd()|ConvertFrom-Json; if ($inputData.task.id -eq 'task_blocker') { $deadline=[DateTime]::UtcNow.AddSeconds(8); while (!(Test-Path consumer-started) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }; if (!(Test-Path consumer-started)) { exit 1 }; $summary='blocker done' } elseif ($inputData.task.id -eq 'task_producer') { $summary='producer payload' } else { [IO.File]::WriteAllText((Join-Path (Get-Location) 'consumer-started'),'started'); $summary='consumer done' }; @{usage=@{input_tokens=2;output_tokens=1};summary=$summary}|ConvertTo-Json -Compress";
+    plan.agents[0].command[4] = script.into();
+    plan.agents[1].command[4] = script.into();
+
+    let mut state = f.state(&plan);
+    execute(&plan, &mut state, &plan.state_file).unwrap();
+
+    assert_eq!(state.tasks["task_blocker"].status, Status::Succeeded);
+    assert_eq!(state.tasks["task_producer"].status, Status::Succeeded);
+    assert_eq!(state.tasks["task_consumer"].status, Status::Succeeded);
+
+    assert_eq!(
+        state.tasks["task_blocker"].agent.as_deref(),
+        Some("agent_primary")
+    );
+    assert_eq!(
+        state.tasks["task_producer"].agent.as_deref(),
+        Some("agent_secondary")
+    );
+    assert_eq!(
+        state.tasks["task_consumer"].agent.as_deref(),
+        Some("agent_secondary")
+    );
+
+    let consumer_msg = state
+        .messages
+        .iter()
+        .find(|m| m.task_id == "task_producer")
+        .expect("message from task_producer found");
+    assert_eq!(consumer_msg.source_agent, "agent_secondary");
+    assert_eq!(
+        consumer_msg.target_agent, "agent_secondary",
+        "Ledger must record actual assigned recipient under capacity contention"
+    );
+    assert_eq!(consumer_msg.summary, "producer payload");
+}
+
+#[test]
+#[cfg(windows)]
+fn active_worker_cancellation_drains_in_flight_tasks_and_resumes_without_replay() {
+    let f = Fixture::new();
+    let mut plan = f.plan();
+    plan.max_parallel = 2;
+    plan.tasks = vec![
+        Task {
+            id: "task_a".into(),
+            capability: "code".into(),
+            prompt: "worker a".into(),
+            cwd: f.0.clone(),
+            write_scopes: vec!["scope_a".into()],
+            depends_on: vec![],
+            priority: 10,
+            input_tokens: 5,
+            output_tokens: 5,
+            timeout_ms: 10000,
+        },
+        Task {
+            id: "task_b".into(),
+            capability: "code".into(),
+            prompt: "worker b".into(),
+            cwd: f.0.clone(),
+            write_scopes: vec!["scope_b".into()],
+            depends_on: vec![],
+            priority: 10,
+            input_tokens: 5,
+            output_tokens: 5,
+            timeout_ms: 10000,
+        },
+        Task {
+            id: "task_c".into(),
+            capability: "code".into(),
+            prompt: "worker c".into(),
+            cwd: f.0.clone(),
+            write_scopes: vec!["scope_c".into()],
+            depends_on: vec!["task_a".into()],
+            priority: 5,
+            input_tokens: 5,
+            output_tokens: 5,
+            timeout_ms: 10000,
+        },
+    ];
+
+    let script = "Start-Sleep -Milliseconds 200; [Console]::Out.Write('{\"usage\":{\"input_tokens\":2,\"output_tokens\":1},\"summary\":\"done\"}')";
+    for agent in &mut plan.agents {
+        agent.command[4] = script.into();
+    }
+
+    let mut state = f.state(&plan);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        execute_with_cancel(&plan, &mut state, &plan.state_file, Some(&cancel)).unwrap();
+    });
+
+    // 1. In-flight tasks "task_a" and "task_b" were drained and marked Succeeded
+    assert_eq!(state.tasks["task_a"].status, Status::Succeeded);
+    assert_eq!(state.tasks["task_b"].status, Status::Succeeded);
+    // None left in Running
+    assert!(!state.tasks.values().any(|t| t.status == Status::Running));
+
+    // 2. Undispatched task "task_c" remains Pending
+    assert_eq!(state.tasks["task_c"].status, Status::Pending);
+
+    // 3. Resume without cancel: task_c runs to completion; succeeded tasks are not replayed
+    execute_with_cancel(&plan, &mut state, &plan.state_file, None).unwrap();
+    assert_eq!(state.tasks["task_c"].status, Status::Succeeded);
+    assert!(state.tasks.values().all(|t| t.status == Status::Succeeded));
 }

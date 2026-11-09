@@ -921,6 +921,8 @@ pub enum GridServerMessage {
     ResyncRequired(GridError),
     /// Sent only to clients that enabled the `clipboard` capability.
     Clipboard(GridClipboard),
+    /// Full child list; sent only to clients that enabled the `subagents` capability.
+    Subagents(crate::subagent::Snapshot),
 }
 
 /// An app in a pane copied text with OSC 52. The daemon never writes the system

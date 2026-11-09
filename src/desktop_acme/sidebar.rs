@@ -31,8 +31,17 @@ const CLOSE_GAP: f32 = 4.0;
 /// Recent group header height (row pitch `GROUP_H + ROW_GAP`).
 const GROUP_H: f32 = 28.0;
 const AGENT_ROW_H: f32 = 46.0;
-/// Compact layouts followed by Settings and Add machine, all pinned to the bottom.
-const FOOTER_H: f32 = 3.0 * CONTROL_H + 2.0 * ROW_GAP + SECTION_GAP;
+/// Compact layouts followed by Settings and Add machine (side-by-side where readable).
+const COMPACT_FOOTER_H: f32 = 2.0 * CONTROL_H + ROW_GAP;
+const STACKED_FOOTER_H: f32 = 3.0 * CONTROL_H + 2.0 * ROW_GAP;
+
+fn footer_height(w: f32) -> f32 {
+    if w >= 180.0 {
+        COMPACT_FOOTER_H
+    } else {
+        STACKED_FOOTER_H
+    }
+}
 
 /// Scrollable areas the sidebar painted and the full height of their content, so the
 /// shell routes the wheel by pointer position and clamps each offset exactly.
@@ -82,10 +91,11 @@ pub fn sidebar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) -> 
     };
     let top = rect[1] + SIDEBAR_PAD;
     let bottom = (rect[1] + rect[3] - SIDEBAR_PAD).max(top);
-    let footer_top = (bottom - FOOTER_H).max(top);
+    let footer_h = footer_height(col.w);
+    let footer_top = (bottom - footer_h).max(top);
     let content_bottom = (footer_top - SECTION_GAP).max(top);
     let content_col = Column {
-        clip: [col.x, top, col.w, content_bottom - top],
+        clip: [col.x, top, col.w, (content_bottom - top).max(0.0)],
         ..col
     };
     paint::push_clip(canvas.scene, content_col.clip);
@@ -104,24 +114,47 @@ pub fn sidebar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) -> 
     let (recent, recent_content) = recent_section(canvas, content_col, y, content_bottom, model);
     paint::pop_clip(canvas.scene);
     let y = layout_section(canvas, col, footer_top, model);
-    for (index, (text, action)) in [
-        (canvas.t("Settings", "設定"), UiAction::OpenSettings),
-        (
-            canvas.t("+ Add machine", "+ 新增機器"),
-            UiAction::OpenMachines,
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let r = [
-            col.x,
-            y + index as f32 * (CONTROL_H + ROW_GAP),
-            col.w,
-            CONTROL_H,
-        ];
-        if fits(r, col.clip) {
-            canvas.button(r, text, ButtonKind::Ghost, action);
+    let side_by_side = col.w >= 180.0;
+    if side_by_side {
+        let btn_w = ((col.w - ROW_GAP) / 2.0).max(0.0);
+        let settings_rect = [col.x, y, btn_w, CONTROL_H];
+        if fits(settings_rect, col.clip) {
+            canvas.button(
+                settings_rect,
+                canvas.t("Settings", "設定"),
+                ButtonKind::Ghost,
+                UiAction::OpenSettings,
+            );
+        }
+        let add_rect = [col.x + btn_w + ROW_GAP, y, btn_w, CONTROL_H];
+        if fits(add_rect, col.clip) {
+            canvas.button(
+                add_rect,
+                canvas.t("+ Add machine", "+ 新增機器"),
+                ButtonKind::Ghost,
+                UiAction::OpenMachines,
+            );
+        }
+    } else {
+        for (index, (text, action)) in [
+            (canvas.t("Settings", "設定"), UiAction::OpenSettings),
+            (
+                canvas.t("+ Add machine", "+ 新增機器"),
+                UiAction::OpenMachines,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = [
+                col.x,
+                y + index as f32 * (CONTROL_H + ROW_GAP),
+                col.w,
+                CONTROL_H,
+            ];
+            if fits(r, col.clip) {
+                canvas.button(r, text, ButtonKind::Ghost, action);
+            }
         }
     }
     if let Some(point) = canvas.pointer.pos
@@ -453,7 +486,7 @@ fn layout_section(canvas: &mut Canvas<'_>, col: Column, y: f32, model: &ChromeMo
         };
         canvas.button(r, SNAP_GLYPH, kind, UiAction::ToggleSnap);
     }
-    y + CONTROL_H + SECTION_GAP
+    y + CONTROL_H + ROW_GAP
 }
 
 /// Done / Working (including Blocked) / Idle (including Unknown), with an independent
@@ -649,8 +682,27 @@ fn recent_section(
     paint::push_clip(canvas.scene, list);
     let start = list_y - model.recent_scroll.max(0.0);
     let mut ry = start;
-    for group in &model.recent_groups {
-        ry = recent_group(canvas, col, list, ry, group);
+    if model.recent_groups.is_empty() {
+        let text = canvas.t("No recent sessions", "尚無最近工作階段");
+        let hint = canvas.t(
+            "Past sessions appear here to resume",
+            "過去的工作階段會顯示在此以供恢復",
+        );
+        let color = canvas.theme.colors.muted_foreground;
+        let r1 = [col.x, ry, col.w, HEADER_H];
+        if visible(r1, list).is_some() {
+            canvas.label(r1, text, TextSpec::ui(SMALL_SIZE), color);
+        }
+        ry += HEADER_H + 2.0;
+        let r2 = [col.x, ry, col.w, HEADER_H];
+        if visible(r2, list).is_some() {
+            canvas.label(r2, hint, TextSpec::ui(TINY_SIZE), color);
+        }
+        ry += HEADER_H + ROW_GAP;
+    } else {
+        for group in &model.recent_groups {
+            ry = recent_group(canvas, col, list, ry, group);
+        }
     }
     paint::pop_clip(canvas.scene);
     (list, ry - start)

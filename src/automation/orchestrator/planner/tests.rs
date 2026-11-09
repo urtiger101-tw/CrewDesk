@@ -329,6 +329,65 @@ fn auto_fallback_covers_every_model_attempt_failure_including_validation() {
 }
 
 #[test]
+fn auto_fallback_covers_adapter_unavailable_timeout_and_malformed_response() {
+    let f = Fixture::new();
+    let request = f.write_request(&f.request());
+    let out = f.path("plan.json");
+
+    // 1. Adapter unavailable (executable not found)
+    let unavailable = Config {
+        mode: Mode::Auto,
+        command: vec!["crewdesk-nonexistent-adapter-executable".into()],
+        timeout_ms: 1000,
+        ..Config::default()
+    };
+    let _ = std::fs::remove_file(&out);
+    let (receipt, plan) = propose(&request, Some(&unavailable), &out).unwrap();
+    assert_eq!(receipt.mode, Mode::Auto);
+    assert_eq!(receipt.source, "rules");
+    assert!(receipt.fallback_reason.is_some());
+    assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(plan.tasks[0].id, "task-1");
+
+    // 2. Adapter timeout (process exceeds timeout_ms)
+    #[cfg(windows)]
+    let timeout_cmd = vec![
+        "powershell.exe".into(),
+        "-NoLogo".into(),
+        "-NoProfile".into(),
+        "-Command".into(),
+        "Start-Sleep -Milliseconds 500".into(),
+    ];
+    #[cfg(not(windows))]
+    let timeout_cmd = vec!["sleep".into(), "1".into()];
+    let timed_out = Config {
+        mode: Mode::Auto,
+        command: timeout_cmd,
+        timeout_ms: 50,
+        ..Config::default()
+    };
+    let _ = std::fs::remove_file(&out);
+    let (receipt, plan) = propose(&request, Some(&timed_out), &out).unwrap();
+    assert_eq!(receipt.mode, Mode::Auto);
+    assert_eq!(receipt.source, "rules");
+    assert!(receipt.fallback_reason.is_some());
+    assert_eq!(plan.tasks.len(), 1);
+
+    // 3. Adapter malformed response (raw non-JSON bytes)
+    let malformed = f.config(
+        "<html><head><title>502 Bad Gateway</title></head></html>",
+        Mode::Auto,
+    );
+    let _ = std::fs::remove_file(&out);
+    let (receipt, plan) = propose(&request, Some(&malformed), &out).unwrap();
+    assert_eq!(receipt.mode, Mode::Auto);
+    assert_eq!(receipt.source, "rules");
+    assert!(receipt.fallback_reason.is_some());
+    assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(plan.tasks[0].id, "task-1");
+}
+
+#[test]
 fn strict_mode_reports_controller_failures_instead_of_falling_back() {
     let f = Fixture::new();
     let request = f.write_request(&f.request());

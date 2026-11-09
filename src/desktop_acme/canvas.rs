@@ -84,6 +84,26 @@ pub enum UiAction {
     NewTabFrom(String),
     /// Menu row by index (keyboard Enter or click).
     SelectMenuItem(usize),
+    /// Put away a subagent card that cannot expect a terminal event.
+    DismissSubagent(super::subagent_float::FloatKey),
+    /// A subagent card's body: inert on click; the wheel moves its text.
+    SubagentCard {
+        key: super::subagent_float::FloatKey,
+        rows: usize,
+    },
+    /// Show a group's subagent cards from this child onward.
+    SubagentPage {
+        group: u64,
+        start: usize,
+    },
+    /// Give a group of subagent cards the whole pane area, or take it back.
+    SubagentExpand(u64),
+    /// End a program this window launched; its card closes when it has really exited.
+    CancelSubagent(super::subagent_float::FloatKey),
+    OpenController,
+    Controller(super::controller::Action),
+    OpenLaunch,
+    SubmitLaunch,
 }
 
 /// A direction for keyboard pane navigation.

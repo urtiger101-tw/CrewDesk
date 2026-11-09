@@ -115,6 +115,63 @@ pub fn is_default_controller(model: &str, effort: &str) -> bool {
     model == CONTROLLER_MODEL && effort == CONTROLLER_EFFORT
 }
 
+/// Structured inspectable controller status for non-probing offline inspection by callers/GUI.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ControllerStatus {
+    pub mode: Mode,
+    pub adapter_configured: bool,
+    pub adapter_probed: bool,
+    pub local_available: bool,
+    pub fallback_on_adapter_failure: bool,
+    pub fallback_mode: String,
+    pub controller_model: String,
+    pub controller_effort: String,
+    pub controller_default_model: String,
+    pub controller_default_effort: String,
+    pub is_default: bool,
+    pub controller_model_is_default: bool,
+    pub controller_effort_is_default: bool,
+    pub controller_models: Vec<String>,
+    pub controller_efforts: Vec<String>,
+    pub controller_endpoint: String,
+    pub controller_probed: bool,
+    pub worker_effort_field: String,
+}
+
+/// Reads controller status from an in-memory configuration or defaults without network I/O.
+pub fn controller_status(config: Option<&Config>) -> ControllerStatus {
+    let cfg = config.cloned().unwrap_or_default();
+    let is_default_model = cfg.controller_model == CONTROLLER_MODEL;
+    let is_default_effort = cfg.controller_effort == CONTROLLER_EFFORT;
+    let is_default = is_default_model && is_default_effort;
+    let fallback_mode = match cfg.mode {
+        Mode::Local => "local_rules_offline".into(),
+        Mode::Auto => "local_rules_on_failure".into(),
+        Mode::Luna => "fail_on_adapter_error".into(),
+    };
+    ControllerStatus {
+        mode: cfg.mode,
+        adapter_configured: !cfg.command.is_empty(),
+        adapter_probed: false,
+        local_available: true,
+        fallback_on_adapter_failure: cfg.mode == Mode::Auto,
+        fallback_mode,
+        controller_model: cfg.controller_model,
+        controller_effort: cfg.controller_effort,
+        controller_default_model: CONTROLLER_MODEL.into(),
+        controller_default_effort: CONTROLLER_EFFORT.into(),
+        is_default,
+        controller_model_is_default: is_default_model,
+        controller_effort_is_default: is_default_effort,
+        controller_models: CONTROLLER_MODELS.iter().map(|s| (*s).into()).collect(),
+        controller_efforts: CONTROLLER_EFFORTS.iter().map(|s| (*s).into()).collect(),
+        controller_endpoint: CONTROLLER_ENDPOINT.into(),
+        controller_probed: false,
+        worker_effort_field: "result.effort".into(),
+    }
+}
+
 pub const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 fn efforts() -> Vec<String> {
     ["low", "medium", "high", "xhigh", "max"]

@@ -2,6 +2,7 @@
 //! product's configuration, start an agent, or infer a running agent from a PATH entry.
 //! `report` translates our documented events to the existing pane report/release API.
 mod codex_progress;
+mod subagent;
 use crate::api::{ApiError, Reply, Request, Status, Target};
 use crate::proto::{ClientMsg, Command, ServerMsg, read_msg, write_msg};
 use anyhow::Result;
@@ -18,6 +19,26 @@ const HELP: &str = "Crew explicit integration hooks
                           [--seq N] [--message TEXT] [-- RESUME_ARG...]
   crewdesk-hub integration codex-progress --session-file PATH --pane pN --source ID
                                   [--title TEXT] [--once]
+  crewdesk-hub integration subagent start --source ID --child ID [--pane pN]
+                                  [--agent KIND] [--label TEXT]
+  crewdesk-hub integration subagent output --source ID --child ID --event-id ID --text TEXT
+  crewdesk-hub integration subagent state --source ID --child ID
+                                  --state running|unknown|error [--message TEXT]
+  crewdesk-hub integration subagent complete --source ID --child ID
+                                  --outcome completed|failed|cancelled
+  crewdesk-hub integration subagent stop-reported --source ID --child ID
+  crewdesk-hub integration subagent list [--pane pN]
+  crewdesk-hub integration subagent launch [--pane pN] [--source ID] [--child ID]
+                                  [--agent KIND] [--label TEXT] [--cwd DIR] -- PROGRAM [ARG...]
+  crewdesk-hub integration subagent-hook claude|codex    (hook JSON on stdin)
+
+Subagent views close only on complete or when the parent pane closes; silence never closes
+one. stop-reported keeps the view as unconfirmed, and later output marks it running again.
+subagent-hook is the command to place in a provider's own hook configuration; Crew
+never installs it. Child text is displayed only, never sent to a terminal or agent.
+launch runs exactly PROGRAM ARG... without a shell, with input closed, and closes the view
+when that process really exits. Use it for CLIs that have no lifecycle hook, in their
+noninteractive mode; programs that need a terminal or typed input are not supported.
 
 Events: start/working -> working, blocked -> blocked, idle/done -> idle,
         unknown -> unknown, exit -> release-agent.
@@ -145,6 +166,9 @@ enum Action {
     Explain(Target),
     Report(Request),
     CodexProgress(codex_progress::Options),
+    Subagent(Request),
+    SubagentHook(subagent::Provider),
+    SubagentLaunch(Box<crate::subagent_launch::Spec>),
 }
 
 /// CLI entry point. The caller passes arguments after the `integration` group word.
@@ -156,7 +180,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         Ok(action) => action,
         Err(message) => {
             eprintln!("crewdesk-hub integration: {message}");
-            return Ok(2);
+            return Ok(parse_failure_exit(args));
         }
     };
     match action {
@@ -173,7 +197,14 @@ pub fn run(args: &[String]) -> Result<i32> {
             "detection_scope": "Process-kind hint only. Configuration may disable it; explicit reports retain lifecycle authority.",
             "agents": REGISTRY.iter().map(|d| json!({"agent": d.id, "executable_names": d.commands})).collect::<Vec<_>>(),
             "custom_agents": true,
-            "events": {"start": "working", "working": "working", "blocked": "blocked", "idle": "idle", "done": "idle", "unknown": "unknown", "exit": "release"}
+            "events": {"start": "working", "working": "working", "blocked": "blocked", "idle": "idle", "done": "idle", "unknown": "unknown", "exit": "release"},
+            "subagent_events": {
+                "explicit": ["start", "output", "state", "stop-reported", "complete"],
+                "hook_adapters": ["claude", "codex"],
+                "owned_launch": "any noninteractive program, by explicit argv",
+                "hook_installation": "operator-configured; hook_status stays unverified",
+                "no_lifecycle_source": ["agy"]
+            }
         })),
         Action::Doctor(agent) => {
             let path = std::env::var_os("PATH").unwrap_or_default();
@@ -212,8 +243,20 @@ pub fn run(args: &[String]) -> Result<i32> {
                 Ok(1)
             }
         },
-        Action::Report(request) => crate::client::api(request),
+        Action::Report(request) | Action::Subagent(request) => crate::client::api(request),
         Action::CodexProgress(options) => codex_progress::run(options),
+        Action::SubagentHook(provider) => Ok(subagent::run_hook(provider, current)),
+        Action::SubagentLaunch(spec) => Ok(subagent::run_launch(&spec)),
+    }
+}
+
+/// Usage errors exit 2, except from a provider hook: exit 2 there would block the agent's
+/// tool call, and a mistyped hook command must not stop the agent.
+fn parse_failure_exit(args: &[String]) -> i32 {
+    if args.first().is_some_and(|sub| sub == "subagent-hook") {
+        0
+    } else {
+        2
     }
 }
 
@@ -222,7 +265,7 @@ fn print_json(value: Value) -> Result<i32> {
     Ok(0)
 }
 
-fn query(request: Request) -> std::result::Result<Value, ApiError> {
+pub(crate) fn query(request: Request) -> std::result::Result<Value, ApiError> {
     let stream = crate::ipc::connect()
         .map_err(|e| crate::ipc::connection_error(&crate::ipc::base_name(), &e))?;
     let (mut reader, mut writer) = stream.split();
@@ -292,6 +335,12 @@ fn parse(args: &[String], current: Option<usize>) -> std::result::Result<Action,
             Ok(Action::Explain(target))
         }
         "report" => parse_report(rest, current).map(Action::Report),
+        "subagent" if rest.first().is_some_and(|verb| verb == "launch") => {
+            subagent::parse_launch(&rest[1..], current)
+                .map(|spec| Action::SubagentLaunch(Box::new(spec)))
+        }
+        "subagent" => subagent::parse(rest, current).map(Action::Subagent),
+        "subagent-hook" => subagent::parse_hook(rest).map(Action::SubagentHook),
         "codex-progress" => codex_progress::parse(rest)
             .map(|options| options.map_or(Action::Help, Action::CodexProgress)),
         _ => Err(format!(

@@ -3,10 +3,12 @@
 use super::app::{App, PasteRequest, tab_pane_key};
 use super::canvas::{self, Canvas, Direction, Hit, Pointer, UiAction};
 use super::chrome;
+use super::controller;
 use super::drag::HeaderDrag;
 use super::frame;
 use super::input::KeyInput;
 use super::lan;
+use super::launch;
 use super::model::{
     AgentModel, ChromeModel, Dialog, HostBadge, MenuKind, MenuState, NewTabMenu, NodeKey,
     RecentGroup, RenameField, TabModel,
@@ -16,6 +18,7 @@ use super::pane_resize::{ResizeDrag, ResizeState};
 use super::prefs::{self, Prefs};
 use super::shortcuts;
 use super::sidebar;
+use super::subagent_float;
 use super::terminal;
 use super::theme;
 use super::tree;
@@ -134,6 +137,11 @@ pub struct Host {
     title_clicks: frame::TitleClicks,
     /// CrewDesk owns the caption and resize edges (true on Windows, `custom_caption`).
     own_caption: bool,
+    floats: subagent_float::Floats,
+    controller_jobs: controller::Jobs,
+    /// The controller dialog's state while it is closed; a run continues behind it.
+    controller_panel: Option<Box<controller::Panel>>,
+    launches: launch::Launches,
 }
 
 impl Host {
@@ -179,6 +187,10 @@ impl Host {
             menu: None,
             title_clicks: frame::TitleClicks::default(),
             own_caption: cfg!(windows),
+            floats: subagent_float::Floats::default(),
+            controller_jobs: controller::Jobs::default(),
+            controller_panel: None,
+            launches: launch::Launches::default(),
         }
     }
 
@@ -268,6 +280,9 @@ impl Host {
         if matches!(self.dialog, Dialog::Lan(_) | Dialog::Machines(_)) {
             // Painter's shape keys retain their source strings; purge secrets on close.
             self.painter.set_families(Fonts::platform(self.app.zh));
+        }
+        if let Dialog::Controller(panel) = &self.dialog {
+            self.controller_panel = Some(panel.clone());
         }
         self.dialog = dialog;
         self.app.modal = self.modal();
@@ -436,6 +451,8 @@ impl Host {
             }
         }
         let model = self.chrome_model(panes.is_empty());
+        self.floats.sync(&self.app.state);
+        self.floats.set_cancellable(self.launches.keys());
         let mut scene = Scene::with_clear(theme::to_color(self.theme.colors.background));
         let mut canvas = Canvas {
             scene: &mut scene,
@@ -465,6 +482,18 @@ impl Host {
         if panes.is_empty() {
             chrome::empty_panes(&mut canvas, layout.panes, &model);
         }
+        let frames: Vec<_> = panes
+            .iter()
+            .map(|p| (p.pane_id, offset(p.frame, origin)))
+            .collect();
+        // Above the panes, below every menu and dialog.
+        subagent_float::paint(
+            &mut canvas,
+            &self.floats,
+            &self.app.state,
+            &frames,
+            layout.panes,
+        );
         chrome::statusbar(&mut canvas, layout.statusbar, &model);
         // Drawn after the panes so its tooltips sit on top; its hits do not overlap theirs.
         let title_h = layout.titlebar[3];
@@ -499,10 +528,6 @@ impl Host {
                 self.remote.wake();
             }
         }
-        let frames: Vec<_> = panes
-            .iter()
-            .map(|p| (p.pane_id, offset(p.frame, origin)))
-            .collect();
         let buttons = self
             .hits
             .iter()
@@ -665,6 +690,33 @@ impl Host {
                 self.cycle_tab(forward);
             }
             UiAction::PaneBody(_) | UiAction::Swallow | UiAction::TitleDrag => {}
+            UiAction::DismissSubagent(key) => {
+                self.floats.dismiss(&self.app.state.active_hub, &key);
+            }
+            UiAction::SubagentCard { .. } => {}
+            UiAction::CancelSubagent(key) => self.launches.cancel(&key),
+            UiAction::OpenController => self.open_controller(),
+            UiAction::Controller(action) => {
+                if let Dialog::Controller(panel) = &mut self.dialog {
+                    self.controller_jobs
+                        .run(panel, action, self.remote.clone(), self.app.zh);
+                }
+            }
+            UiAction::OpenLaunch => {
+                self.set_dialog(Dialog::Launch(launch::opened(
+                    self.app.state.frame.as_ref().and_then(|f| f.active_pane),
+                    &self.app.state.active_hub,
+                )));
+            }
+            UiAction::SubmitLaunch => self.submit_launch(),
+            UiAction::SubagentPage { group, start } => {
+                self.floats
+                    .set_page(&self.app.state.active_hub, group, start);
+            }
+            UiAction::SubagentExpand(group) => {
+                self.floats
+                    .toggle_expanded(&self.app.state.active_hub, group);
+            }
             UiAction::WindowMinimize => self.requests.push(WindowRequest::Minimize),
             UiAction::WindowToggleMaximize => self.requests.push(WindowRequest::ToggleMaximize),
             // Same as the native close button: the window closes, the daemon keeps running.
@@ -786,6 +838,29 @@ impl Host {
             self.send_final_resize(action);
         }
         true
+    }
+
+    fn open_controller(&mut self) {
+        let mut panel = self.controller_panel.take().unwrap_or_default();
+        self.controller_jobs
+            .load(&mut panel, self.remote.clone(), self.app.zh);
+        self.set_dialog(Dialog::Controller(panel));
+    }
+
+    fn submit_launch(&mut self) {
+        let zh = self.app.zh;
+        let Dialog::Launch(state) = &mut self.dialog else {
+            return;
+        };
+        let Some(parent) = state.parent.filter(|_| !state.unavailable) else {
+            return;
+        };
+        let started = launch::validate(state, zh)
+            .and_then(|argv| self.launches.start(parent, argv, self.remote.clone(), zh));
+        match started {
+            Ok(()) => self.set_dialog(Dialog::None),
+            Err(message) => state.message = message,
+        }
     }
 
     fn active_pane(&self) -> Option<u64> {
@@ -1327,11 +1402,18 @@ impl Host {
         if self.modal() {
             return super::dialogs::scroll_lan(&mut self.dialog, self.size.1, delta_y, self.app.zh);
         }
-        if let Some(UiAction::PaneBody(pane_id)) =
-            canvas::hit_at(&self.hits, point).map(|h| h.action.clone())
-        {
-            self.app.scroll(pane_id, if delta_y > 0.0 { 3 } else { -3 });
-            return false;
+        match canvas::hit_at(&self.hits, point).map(|h| h.action.clone()) {
+            Some(UiAction::PaneBody(pane_id)) => {
+                self.app.scroll(pane_id, if delta_y > 0.0 { 3 } else { -3 });
+                return false;
+            }
+            Some(UiAction::SubagentCard { key, rows }) => {
+                let delta = if delta_y > 0.0 { 3 } else { -3 };
+                return self
+                    .floats
+                    .scroll_content(&self.app.state.active_hub, &key, rows, delta);
+            }
+            _ => {}
         }
         let Some(m) = self.sidebar else {
             return false;
@@ -1444,7 +1526,24 @@ impl Host {
                     rename_key(&mut state.field, key, if ctrl { None } else { text });
                 }
             }
-            Dialog::Lan(_) => {
+            Dialog::Launch(state) => {
+                if key == PlatformKey::Enter {
+                    self.run_action(UiAction::SubmitLaunch);
+                } else {
+                    rename_key(&mut state.field, key, if ctrl { None } else { text });
+                }
+            }
+            Dialog::Controller(panel)
+                if panel.editing()
+                    && !matches!(key, PlatformKey::PageUp | PlatformKey::PageDown) =>
+            {
+                if key == PlatformKey::Tab {
+                    panel.next_field();
+                } else {
+                    rename_key(panel.field_mut(), key, if ctrl { None } else { text });
+                }
+            }
+            Dialog::Lan(_) | Dialog::Controller(_) => {
                 let delta = match key {
                     PlatformKey::ArrowUp => 32.0,
                     PlatformKey::ArrowDown => -32.0,
@@ -1650,6 +1749,19 @@ impl Application for Host {
             self.app.send(GuiAction::RefreshHubs);
         }
         changed |= lan_changed;
+        let zh = self.app.zh;
+        changed |= match &mut self.dialog {
+            Dialog::Controller(panel) => self.controller_jobs.poll(panel, zh),
+            _ => self
+                .controller_panel
+                .as_mut()
+                .is_some_and(|panel| self.controller_jobs.poll(panel, zh)),
+        };
+        let (launched, notice) = self.launches.poll(zh);
+        changed |= launched;
+        if notice.is_some() {
+            self.app.local_notice = notice;
+        }
         changed |= self.app.poll();
         self.retry_resize();
         if let Some(Press::Resize(drag)) = &self.press
@@ -1741,6 +1853,10 @@ impl Application for Host {
                 match &mut self.dialog {
                     Dialog::Rename(field) => field.preedit = text,
                     Dialog::Machines(state) if !state.busy => state.field.preedit = text,
+                    Dialog::Controller(panel) if panel.editing() => {
+                        panel.field_mut().preedit = text;
+                    }
+                    Dialog::Launch(state) => state.field.preedit = text,
                     Dialog::None => {
                         // Tell the daemon while a composition is open, so AutoFocus does
                         // not move the pane away mid-word.
@@ -1761,6 +1877,15 @@ impl Application for Host {
                         insert(field, &text);
                     }
                     Dialog::Machines(state) if !state.busy => {
+                        state.field.preedit.clear();
+                        insert(&mut state.field, &text);
+                    }
+                    Dialog::Controller(panel) if panel.editing() => {
+                        let field = panel.field_mut();
+                        field.preedit.clear();
+                        insert(field, &text);
+                    }
+                    Dialog::Launch(state) => {
                         state.field.preedit.clear();
                         insert(&mut state.field, &text);
                     }
@@ -3047,6 +3172,235 @@ mod tests {
         host.event(ime_commit("你"));
         assert!(host.preedit.is_empty());
         assert!(!sent.lock().unwrap().is_empty(), "control: text is sent");
+    }
+
+    #[test]
+    fn a_subagent_card_keeps_focus_and_pointer_input_away_from_the_terminal() {
+        use crate::subagent::{ChildState, ChildView, Snapshot};
+        let (mut host, sent) = host();
+        host.app.state.connection = crate::desktop_model::ConnectionState::Connected;
+        host.app.state.subagents = Some(Arc::new(Snapshot {
+            daemon_epoch: "e".into(),
+            revision: 1,
+            children: vec![ChildView {
+                pane_id: 1,
+                source: "claude:s".into(),
+                child: "a".into(),
+                agent: None,
+                label: "Explore".into(),
+                state: ChildState::Running,
+                message: None,
+                content: "reading".into(),
+                truncated: false,
+                stop_reported: false,
+            }],
+        }));
+        host.size = (1800.0, 1200.0);
+        host.paint(1800.0, 1200.0);
+        let focused = host.active_pane();
+        let card = host
+            .hits
+            .iter()
+            .rev()
+            .find(|h| matches!(h.action, UiAction::SubagentCard { .. }))
+            .expect("painted card")
+            .rect;
+        let point = (card[0] + card[2] / 2.0, card[1] + card[3] / 2.0);
+        // The first paint legitimately publishes the viewport; only what follows counts.
+        sent.lock().unwrap().clear();
+        host.pointer_button(true, point, 0);
+        host.pointer_button(false, point, 0);
+        host.scroll(point, 3.0);
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "the card sent input or focus to a pane: {:?}",
+            sent.lock().unwrap()
+        );
+        assert_eq!(host.active_pane(), focused);
+        host.event(ime_commit("x"));
+        assert!(
+            matches!(
+                sent.lock().unwrap().as_slice(),
+                [GuiAction::TextCommit { .. }]
+            ),
+            "typing must still reach the parent terminal"
+        );
+    }
+
+    #[test]
+    fn paging_to_the_last_subagent_never_touches_the_terminal() {
+        use crate::subagent::{ChildState, ChildView, Snapshot};
+        let (mut host, sent) = host();
+        host.app.state.connection = crate::desktop_model::ConnectionState::Connected;
+        let child = |index: usize| ChildView {
+            pane_id: 1,
+            source: "claude:s".into(),
+            child: format!("c{index}"),
+            agent: None,
+            label: "Explore".into(),
+            state: ChildState::Running,
+            message: None,
+            content: (0..40)
+                .map(|line| format!("line {line}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            truncated: false,
+            stop_reported: false,
+        };
+        host.app.state.subagents = Some(Arc::new(Snapshot {
+            daemon_epoch: "e".into(),
+            revision: 1,
+            children: (0..16).map(child).collect(),
+        }));
+        host.size = (1800.0, 1200.0);
+        host.paint(1800.0, 1200.0);
+        let focused = host.active_pane();
+        sent.lock().unwrap().clear();
+        let shown = |host: &Host| -> Vec<String> {
+            host.hits
+                .iter()
+                .filter_map(|h| match &h.action {
+                    UiAction::SubagentCard { key, .. } => Some(key.child.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let centre = |rect: [f32; 4]| (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        let mut reached = 0;
+        for _ in 0..16 {
+            let next = host.hits.iter().rev().find_map(|h| match h.action {
+                UiAction::SubagentPage { start, .. } if start > reached => Some((start, h.rect)),
+                _ => None,
+            });
+            let Some((start, rect)) = next else { break };
+            reached = start;
+            let point = centre(rect);
+            host.pointer_button(true, point, 0);
+            host.pointer_button(false, point, 0);
+            host.paint(1800.0, 1200.0);
+        }
+        assert!(
+            shown(&host).contains(&"c15".to_owned()),
+            "the last child must be reachable: {:?}",
+            shown(&host)
+        );
+        let point = host
+            .hits
+            .iter()
+            .rev()
+            .find_map(|h| matches!(h.action, UiAction::SubagentCard { .. }).then_some(h.rect))
+            .map(centre)
+            .unwrap();
+        assert!(host.scroll(point, 3.0), "the wheel moves the card's text");
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "paging sent input to a pane: {:?}",
+            sent.lock().unwrap()
+        );
+        assert_eq!(host.active_pane(), focused);
+    }
+
+    fn offline_controller(host: &mut Host) {
+        let dir = std::env::temp_dir().join(format!(
+            "crew-host-controller-absent-{}",
+            std::process::id()
+        ));
+        host.controller_jobs = controller::Jobs::with_store(controller::Store::new(dir));
+    }
+
+    fn settle_controller(host: &mut Host) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            host.wake();
+            let Dialog::Controller(panel) = &host.dialog else {
+                panic!("the controller dialog is open");
+            };
+            if !panel.busy {
+                return;
+            }
+            assert!(Instant::now() < deadline, "controller load timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_controller_is_optional_and_closing_it_keeps_the_draft() {
+        let (mut host, sent) = host();
+        offline_controller(&mut host);
+        host.run_action(UiAction::OpenController);
+        settle_controller(&mut host);
+        host.event(ime_commit("整理解析器"));
+        let Dialog::Controller(panel) = &host.dialog else {
+            panic!("the controller dialog is open");
+        };
+        assert_eq!(panel.objective.text, "整理解析器");
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "typing stayed in the dialog"
+        );
+
+        host.run_action(UiAction::CloseDialog);
+        assert!(!host.modal());
+        host.event(ime_commit("x"));
+        assert!(
+            matches!(
+                sent.lock().unwrap().as_slice(),
+                [GuiAction::TextCommit { .. }]
+            ),
+            "the terminal works with the controller closed"
+        );
+
+        host.run_action(UiAction::OpenController);
+        settle_controller(&mut host);
+        let Dialog::Controller(panel) = &host.dialog else {
+            panic!("the controller dialog is open");
+        };
+        assert_eq!(panel.objective.text, "整理解析器", "the draft survived");
+    }
+
+    #[test]
+    fn tab_moves_between_controller_fields_without_reaching_a_pane() {
+        let (mut host, sent) = host();
+        offline_controller(&mut host);
+        host.run_action(UiAction::OpenController);
+        settle_controller(&mut host);
+        host.event(key_event(PlatformKey::Tab));
+        let Dialog::Controller(panel) = &host.dialog else {
+            panic!("the controller dialog is open");
+        };
+        assert_eq!(panel.active, controller::FieldId::Cwd);
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_invalid_launch_stays_in_the_dialog_and_starts_nothing() {
+        let (mut host, sent) = host();
+        host.run_action(UiAction::OpenLaunch);
+        let Dialog::Launch(state) = &host.dialog else {
+            panic!("the launch dialog is open");
+        };
+        assert_eq!(state.parent, host.active_pane());
+        host.run_action(UiAction::SubmitLaunch);
+        let Dialog::Launch(state) = &host.dialog else {
+            panic!("the launch dialog stays open");
+        };
+        assert!(!state.message.is_empty());
+        assert!(host.launches.keys().is_empty());
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn launch_is_unavailable_on_a_remote_hub() {
+        let (mut host, _sent) = host();
+        host.app.state.active_hub = "lan-machine".into();
+        host.run_action(UiAction::OpenLaunch);
+        let Dialog::Launch(state) = &mut host.dialog else {
+            panic!("the launch dialog is open");
+        };
+        assert!(state.unavailable);
+        state.field.text = "agy -p hello".into();
+        host.run_action(UiAction::SubmitLaunch);
+        assert!(host.launches.keys().is_empty(), "nothing ran");
     }
 
     #[test]

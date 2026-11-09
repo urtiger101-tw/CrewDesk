@@ -1,0 +1,418 @@
+use super::*;
+
+fn key(pane: usize, child: &str) -> ChildKey {
+    ChildKey {
+        pane,
+        source: "claude:s1".into(),
+        child: child.into(),
+    }
+}
+
+fn start() -> Event {
+    Event::Start {
+        agent: Some("claude".into()),
+        label: Some("Explore".into()),
+    }
+}
+
+fn output(id: &str, text: &str) -> Event {
+    Event::Output {
+        event_id: id.into(),
+        text: text.into(),
+    }
+}
+
+fn complete() -> Event {
+    Event::Complete {
+        outcome: Outcome::Completed,
+    }
+}
+
+fn children(store: &Store) -> Vec<ChildView> {
+    store.snapshot("e", 1024 * 1024).children
+}
+
+#[test]
+fn concurrent_children_stay_distinct_and_complete_closes_only_its_own_view() {
+    let mut store = Store::default();
+    store.apply(&key(1, "a"), start()).unwrap();
+    store.apply(&key(1, "b"), start()).unwrap();
+    store.apply(&key(2, "a"), start()).unwrap();
+    store.apply(&key(1, "a"), output("1", "from a")).unwrap();
+    store.apply(&key(1, "b"), output("1", "from b")).unwrap();
+    let views = children(&store);
+    assert_eq!(views.len(), 3);
+    assert_eq!(views[0].content, "from a");
+    assert_eq!(views[1].content, "from b");
+    assert_eq!(views[2].content, "");
+
+    assert_eq!(
+        store.apply(&key(1, "a"), complete()).unwrap(),
+        Applied::Closed
+    );
+    let left: Vec<_> = children(&store)
+        .into_iter()
+        .map(|v| (v.pane_id, v.child))
+        .collect();
+    assert_eq!(left, [(1, "b".to_owned()), (2, "a".to_owned())]);
+}
+
+#[test]
+fn source_is_part_of_identity() {
+    let mut store = Store::default();
+    let other = ChildKey {
+        source: "codex:t1".into(),
+        ..key(1, "a")
+    };
+    store.apply(&key(1, "a"), start()).unwrap();
+    store.apply(&other, start()).unwrap();
+    store.apply(&other, complete()).unwrap();
+    assert_eq!(children(&store)[0].source, "claude:s1");
+}
+
+#[test]
+fn duplicate_events_are_idempotent_and_do_not_bump_revision() {
+    let mut store = Store::default();
+    store.apply(&key(1, "a"), start()).unwrap();
+    store.apply(&key(1, "a"), output("e1", "line")).unwrap();
+    let revision = store.revision();
+    assert_eq!(
+        store.apply(&key(1, "a"), start()).unwrap(),
+        Applied::Duplicate
+    );
+    assert_eq!(
+        store.apply(&key(1, "a"), output("e1", "line")).unwrap(),
+        Applied::Duplicate
+    );
+    assert_eq!(store.revision(), revision);
+    assert_eq!(children(&store)[0].content, "line");
+
+    store.apply(&key(1, "a"), complete()).unwrap();
+    let revision = store.revision();
+    assert_eq!(
+        store.apply(&key(1, "a"), complete()).unwrap(),
+        Applied::Duplicate
+    );
+    assert_eq!(store.revision(), revision);
+}
+
+#[test]
+fn events_after_complete_never_reopen_the_view() {
+    let mut store = Store::default();
+    store.apply(&key(1, "a"), start()).unwrap();
+    store.apply(&key(1, "a"), complete()).unwrap();
+    for event in [
+        start(),
+        output("late", "late"),
+        Event::State {
+            state: ChildState::Error,
+            message: None,
+        },
+    ] {
+        assert_eq!(
+            store.apply(&key(1, "a"), event).unwrap(),
+            Applied::Duplicate
+        );
+    }
+    assert!(children(&store).is_empty());
+}
+
+#[test]
+fn complete_arriving_before_start_blocks_a_late_start() {
+    let mut store = Store::default();
+    assert_eq!(
+        store.apply(&key(1, "a"), complete()).unwrap(),
+        Applied::Duplicate
+    );
+    store.apply(&key(1, "a"), start()).unwrap();
+    assert!(children(&store).is_empty());
+}
+
+#[test]
+fn output_without_a_seen_start_is_shown_as_unknown_not_running() {
+    let mut store = Store::default();
+    store.apply(&key(1, "a"), output("1", "orphan")).unwrap();
+    assert_eq!(children(&store)[0].state, ChildState::Unknown);
+    store.apply(&key(1, "a"), start()).unwrap();
+    let view = &children(&store)[0];
+    assert_eq!(view.state, ChildState::Running);
+    assert_eq!(view.label, "Explore");
+    assert_eq!(view.content, "orphan");
+}
+
+#[test]
+fn unknown_and_error_stay_visible_until_an_explicit_complete() {
+    let mut store = Store::default();
+    store.apply(&key(1, "a"), start()).unwrap();
+    for state in [ChildState::Unknown, ChildState::Error] {
+        store
+            .apply(
+                &key(1, "a"),
+                Event::State {
+                    state,
+                    message: Some("tool failed".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(children(&store)[0].state, state);
+    }
+    store
+        .apply(
+            &key(1, "a"),
+            Event::Complete {
+                outcome: Outcome::Failed,
+            },
+        )
+        .unwrap();
+    assert!(children(&store).is_empty());
+}
+
+#[test]
+fn content_is_bounded_and_keeps_the_newest_text_on_a_char_boundary() {
+    let mut store = Store::default();
+    store.apply(&key(1, "a"), start()).unwrap();
+    for i in 0..(MAX_CONTENT_BYTES / 40) {
+        store
+            .apply(
+                &key(1, "a"),
+                output(&format!("e{i}"), &format!("{i:05}{}", "界".repeat(40))),
+            )
+            .unwrap();
+    }
+    let view = &children(&store)[0];
+    assert!(view.truncated);
+    assert!(view.content.len() <= MAX_CONTENT_BYTES);
+    assert!(view.content.ends_with(&format!(
+        "{:05}{}",
+        MAX_CONTENT_BYTES / 40 - 1,
+        "界".repeat(40)
+    )));
+}
+
+#[test]
+fn child_limits_are_refused_without_disturbing_live_children() {
+    let mut store = Store::default();
+    for i in 0..MAX_CHILDREN_PER_PANE {
+        store.apply(&key(1, &format!("c{i}")), start()).unwrap();
+    }
+    let error = store.apply(&key(1, "extra"), start()).unwrap_err();
+    assert_eq!(error.code, "limit_exceeded");
+    assert_eq!(children(&store).len(), MAX_CHILDREN_PER_PANE);
+    store.apply(&key(2, "other"), start()).unwrap();
+}
+
+#[test]
+fn clean_content_removes_terminal_control_and_direction_overrides() {
+    assert_eq!(
+        clean_content(
+            "\u{1b}[31mred\u{1b}[0m\r\n\u{1b}]0;title\u{7}next\tx\u{202e}y\u{8}\u{1b}]8;;u\u{1b}\\z\n\n"
+        ),
+        "red\nnext xyz"
+    );
+}
+
+#[test]
+fn snapshot_budget_shrinks_content_and_flags_it() {
+    let mut store = Store::default();
+    store.apply(&key(1, "a"), start()).unwrap();
+    store
+        .apply(&key(1, "a"), output("1", &"x".repeat(2000)))
+        .unwrap();
+    let small = store.snapshot("e", SNAPSHOT_METADATA_BYTES + 200);
+    assert_eq!(small.children[0].content.len(), 100);
+    assert!(small.children[0].truncated);
+    assert!(small.validate());
+}
+
+#[test]
+fn snapshot_validation_rejects_out_of_bounds_children() {
+    let mut store = Store::default();
+    store.apply(&key(1, "a"), start()).unwrap();
+    let mut snapshot = store.snapshot("e", 1024 * 1024);
+    assert!(snapshot.validate());
+    snapshot.children[0].content = "x".repeat(MAX_CONTENT_BYTES + 1);
+    assert!(!snapshot.validate());
+    snapshot.children[0].content.clear();
+    snapshot.children[0].child = "bad id".into();
+    assert!(!snapshot.validate());
+}
+
+#[test]
+fn pane_removal_drops_only_that_panes_children() {
+    let mut store = Store::default();
+    store.apply(&key(1, "a"), start()).unwrap();
+    store.apply(&key(2, "a"), start()).unwrap();
+    let revision = store.revision();
+    store.pane_removed(1);
+    assert_eq!(children(&store).len(), 1);
+    assert!(store.revision() > revision);
+}
+
+mod daemon {
+    use super::*;
+    use crate::api::Reply;
+    use std::sync::{Arc, Mutex};
+
+    fn shared() -> Shared {
+        Arc::new(Mutex::new(crate::server::test_state()))
+    }
+
+    fn event(shared: &Shared, key: &ChildKey, event: Event) -> serde_json::Value {
+        let mut state = shared.lock().unwrap();
+        let Reply::Json(value) = apply_event(&mut state, key, event).unwrap() else {
+            panic!("expected JSON");
+        };
+        value
+    }
+
+    fn journal(shared: &Shared) -> String {
+        let request = crate::events::Request::Read {
+            after: 0,
+            limit: 100,
+            epoch: None,
+            timeout_ms: 0,
+        };
+        let Reply::Json(value) = crate::events::handle(shared, request).unwrap() else {
+            panic!("expected JSON");
+        };
+        value.to_string()
+    }
+
+    #[test]
+    fn events_require_a_live_parent_pane() {
+        let shared = shared();
+        let error = handle(
+            &shared,
+            Request::Event {
+                key: key(9, "a"),
+                event: start(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "pane_not_found");
+    }
+
+    #[test]
+    fn invalid_identifiers_are_rejected_at_the_daemon_boundary() {
+        let shared = shared();
+        let error = handle(
+            &shared,
+            Request::Event {
+                key: ChildKey {
+                    child: "has space".into(),
+                    ..key(1, "a")
+                },
+                event: start(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "invalid_argument");
+    }
+
+    #[test]
+    fn lifecycle_is_reported_and_child_text_never_reaches_the_journal() {
+        let shared = shared();
+        assert_eq!(event(&shared, &key(1, "a"), start())["applied"], "changed");
+        assert_eq!(
+            event(&shared, &key(1, "a"), output("1", "SECRET-CHILD-TEXT"))["applied"],
+            "changed"
+        );
+        assert_eq!(
+            event(&shared, &key(1, "a"), output("1", "SECRET-CHILD-TEXT"))["applied"],
+            "duplicate"
+        );
+        assert_eq!(
+            event(&shared, &key(1, "a"), complete())["applied"],
+            "closed"
+        );
+        let recorded = journal(&shared);
+        assert!(recorded.contains("subagent.closed"));
+        assert!(!recorded.contains("SECRET-CHILD-TEXT"));
+        let state = shared.lock().unwrap();
+        assert!(state.subagents.snapshot("e", 1 << 20).children.is_empty());
+    }
+
+    #[test]
+    fn list_filters_by_pane_and_carries_the_epoch() {
+        let shared = shared();
+        event(&shared, &key(1, "a"), start());
+        let Reply::Json(all) = handle(&shared, Request::List { pane: None }).unwrap() else {
+            panic!("expected JSON");
+        };
+        assert_eq!(all["children"].as_array().unwrap().len(), 1);
+        assert!(!all["daemon_epoch"].as_str().unwrap().is_empty());
+        let Reply::Json(none) = handle(&shared, Request::List { pane: Some(7) }).unwrap() else {
+            panic!("expected JSON");
+        };
+        assert!(none["children"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_stop_attempt_keeps_the_card_and_later_activity_resumes_it() {
+    let mut store = Store::default();
+    store.apply(&key(1, "a"), start()).unwrap();
+    assert_eq!(
+        store.apply(&key(1, "a"), Event::StopReported).unwrap(),
+        Applied::Changed
+    );
+    let view = &children(&store)[0];
+    assert_eq!(view.state, ChildState::Unknown);
+    assert!(view.stop_reported);
+    assert_eq!(
+        store.apply(&key(1, "a"), Event::StopReported).unwrap(),
+        Applied::Duplicate
+    );
+
+    assert_eq!(
+        store
+            .apply(&key(1, "a"), output("after-stop", "Read: a.rs"))
+            .unwrap(),
+        Applied::Changed,
+        "a sibling hook continued the child"
+    );
+    let view = &children(&store)[0];
+    assert_eq!(view.state, ChildState::Running);
+    assert!(!view.stop_reported);
+    assert_eq!(view.message, None);
+    assert_eq!(view.content, "Read: a.rs");
+
+    store.apply(&key(1, "a"), Event::StopReported).unwrap();
+    assert_eq!(
+        store.apply(&key(1, "a"), complete()).unwrap(),
+        Applied::Closed,
+        "confirmed completion still closes exactly this child"
+    );
+    assert!(children(&store).is_empty());
+}
+
+#[test]
+fn a_replayed_output_does_not_undo_a_stop_report() {
+    let mut store = Store::default();
+    store.apply(&key(1, "a"), output("e1", "x")).unwrap();
+    store.apply(&key(1, "a"), Event::StopReported).unwrap();
+    store.apply(&key(1, "a"), output("e1", "x")).unwrap();
+    assert!(children(&store)[0].stop_reported);
+}
+
+#[test]
+fn unconfirmed_stops_give_way_at_the_limit_and_can_return() {
+    let mut store = Store::default();
+    for i in 0..MAX_CHILDREN_PER_PANE {
+        store.apply(&key(1, &format!("c{i}")), start()).unwrap();
+    }
+    store.apply(&key(1, "c3"), Event::StopReported).unwrap();
+    store.apply(&key(1, "new"), start()).unwrap();
+    let live = children(&store);
+    assert_eq!(live.len(), MAX_CHILDREN_PER_PANE);
+    assert!(!live.iter().any(|v| v.child == "c3"));
+    assert!(live.iter().any(|v| v.child == "new"));
+    assert_eq!(
+        store.apply(&key(1, "c4"), Event::StopReported).unwrap(),
+        Applied::Changed
+    );
+    store
+        .apply(&key(1, "c3"), output("back", "resumed"))
+        .unwrap();
+    assert!(children(&store).iter().any(|v| v.child == "c3"));
+}

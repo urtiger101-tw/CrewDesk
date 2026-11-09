@@ -37,6 +37,7 @@ pub struct State {
     pub diagnostics: serde_json::Value,
     pub events: crate::events::Journal,
     pub metadata: crate::metadata::Store,
+    pub subagents: crate::subagent::Store,
     /// Canonical checkouts reserved by an in-flight removal; pane creation shares this lock.
     pub removing_worktrees: std::collections::HashSet<std::path::PathBuf>,
     pub cfg: Config,
@@ -129,6 +130,7 @@ pub(crate) fn test_state() -> State {
         diagnostics: crate::doctor::snapshot(),
         events: crate::events::Journal::default(),
         metadata: crate::metadata::Store::default(),
+        subagents: crate::subagent::Store::default(),
         removing_worktrees: Default::default(),
         cfg,
         bindings,
@@ -1073,6 +1075,7 @@ impl State {
         if self.panes.contains_key(&pid) || self.locate(pid).is_none() {
             return false;
         }
+        self.subagents.pane_removed(pid);
         self.desktop.pane_removed(pid);
         self.pane_exited(pid);
         true
@@ -1166,6 +1169,7 @@ impl State {
     /// Remove a pane (after its process exited or it was killed) and clean up empty windows/sessions.
     pub fn pane_exited(&mut self, pid: usize) {
         if let Some(mut p) = self.panes.remove(&pid) {
+            self.subagents.pane_removed(pid);
             self.desktop.pane_removed(pid);
             self.events
                 .record("pane.closed", Some(pid), serde_json::json!({}));
@@ -1270,6 +1274,7 @@ impl State {
             );
             for pid in w.panes() {
                 if let Some(mut p) = self.panes.remove(&pid) {
+                    self.subagents.pane_removed(pid);
                     self.desktop.pane_removed(pid);
                     self.events
                         .record("pane.closed", Some(pid), serde_json::json!({}));
@@ -2263,6 +2268,7 @@ pub fn run() -> Result<()> {
         diagnostics: crate::doctor::snapshot(),
         events: crate::events::Journal::default(),
         metadata: crate::metadata::Store::default(),
+        subagents: crate::subagent::Store::default(),
         removing_worktrees: Default::default(),
         cfg,
         bindings,

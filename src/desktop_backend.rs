@@ -546,6 +546,22 @@ fn reader(
                 }
                 wake(&shared);
             }
+            grid::GridServerMessage::Subagents(snapshot) => {
+                if !welcome
+                    .enabled_capabilities
+                    .iter()
+                    .any(|value| value == "subagents")
+                    || !snapshot.validate()
+                {
+                    break;
+                }
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .state
+                    .subagents = Some(Arc::new(snapshot));
+                wake(&shared);
+            }
             grid::GridServerMessage::HistoryPage(_) => {}
             grid::GridServerMessage::ResyncRequired(reason) => {
                 let _ = assembler.finish_eof();
@@ -680,6 +696,7 @@ impl Backend {
                     "move_pane",
                     "pane_resize",
                     "clipboard",
+                    "subagents",
                 ]
                 .map(str::to_owned)
                 .to_vec(),

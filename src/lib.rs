@@ -65,6 +65,8 @@ mod remote;
 mod render;
 mod semantic;
 mod server;
+mod subagent;
+mod subagent_launch;
 mod theme;
 mod workspace;
 mod worktree;
@@ -120,8 +122,15 @@ fn help_args(args: &[String]) -> Option<Vec<String>> {
     if api::cli::API_COMMANDS.contains(&sub) && sub != "api" {
         return None;
     }
-    if sub == "integration" && args.get(1).is_some_and(|arg| arg == "codex-progress") {
-        return None; // this adapter parses its own file/title values and help flags.
+    if sub == "integration"
+        && args.get(1).is_some_and(|arg| {
+            matches!(
+                arg.as_str(),
+                "codex-progress" | "subagent" | "subagent-hook"
+            )
+        })
+    {
+        return None; // these adapters parse their own values and help flags.
     }
     let split = matches!(sub, "split-window" | "splitw");
     let binding = matches!(sub, "bind-key" | "bind");

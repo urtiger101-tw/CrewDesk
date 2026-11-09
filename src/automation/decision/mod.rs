@@ -3,8 +3,21 @@ mod local;
 mod types;
 pub use types::{
     CONTROLLER_EFFORT, CONTROLLER_EFFORTS, CONTROLLER_ENDPOINT, CONTROLLER_MODEL,
-    CONTROLLER_MODELS, Config, Decision, Kind, Mode,
+    CONTROLLER_MODELS, Config, ControllerStatus, Decision, Kind, Mode, controller_status,
 };
+
+/// Reads controller status from an optional path; returns offline defaults if None.
+pub fn controller_status_from_path(path: Option<&Path>) -> Result<ControllerStatus> {
+    if let Some(path) = path {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("read config {}", path.display()))?;
+        let config: Config = serde_json::from_slice(&bytes).context("invalid config JSON")?;
+        validate(&config)?;
+        Ok(controller_status(Some(&config)))
+    } else {
+        Ok(controller_status(None))
+    }
+}
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
