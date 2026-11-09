@@ -127,7 +127,7 @@ fn flag_target(a: &Args, current: Option<usize>) -> Result<Option<usize>, String
         (Some(_), true) => Err("use only one of --pane or --current".into()),
         (Some(p), false) => pane_id(p).map(Some),
         (None, true) => current.map(Some).ok_or_else(|| {
-            "--current needs CREWDESK_PANE_ID (run inside a crewdesk-cli pane)".to_string()
+            "--current needs CREWDESK_PANE_ID (run inside a crewdesk-hub pane)".to_string()
         }),
         (None, false) => Ok(None),
     }
@@ -181,15 +181,17 @@ fn pane_current(rest: &[String], current: Option<usize>) -> Result<Request, Stri
 }
 
 fn pane_split(rest: &[String], current: Option<usize>) -> Result<Request, String> {
-    const USAGE: &str = "pane split [TARGET] --direction right|down [--ratio F] [--cwd PATH] [--focus|--no-focus] [--command TEXT]";
+    const USAGE: &str = "pane split [TARGET] --direction right|down [--ratio F] [--cwd PATH] [--focus|--no-focus] [--command TEXT|--profile NAME]";
     let mut opts = SPLIT_OPTS.to_vec();
     opts.push(val("command"));
+    opts.push(val("profile"));
     let a = scan(rest, &opts)?;
     a.exclusive(&["focus", "no-focus"])?;
     let words = a.words();
     check_count(&words, 0, 1, USAGE)?;
     let pane = target_of(&a, words.first().map(String::as_str), current)?.or(current);
     crate::workspace::check_command(a.get("command")).map_err(|e| e.message)?;
+    a.exclusive(&["command", "profile"])?;
     Ok(Request::PaneSplit {
         pane,
         direction: split_direction(a.get("direction"))?,
@@ -197,6 +199,7 @@ fn pane_split(rest: &[String], current: Option<usize>) -> Result<Request, String
         cwd: a.get("cwd").map(str::to_string),
         focus: a.has("focus"),
         command: a.get("command").map(str::to_string),
+        profile: a.get("profile").map(str::to_string),
     })
 }
 
@@ -206,7 +209,7 @@ fn pane_focus(rest: &[String], current: Option<usize>) -> Result<Request, String
     let a = scan(rest, &[val("direction"), val("pane"), flag("current")])?;
     let Some(dir) = a.get("direction") else {
         if a.has("pane") || a.has("current") {
-            return Err(format!("usage: crewdesk-cli {DIR_USAGE}"));
+            return Err(format!("usage: crewdesk-hub {DIR_USAGE}"));
         }
         return Ok(Request::PaneFocus {
             pane: one_id(&a.words(), ID_USAGE)?,
@@ -333,7 +336,7 @@ fn pane_wait_output(rest: &[String]) -> Result<Request, String> {
     let pattern = match (a.get("match"), a.get("regex")) {
         (Some(text), _) => Pattern::Match(text.to_string()),
         (None, Some(pat)) => Pattern::Regex(regex_arg(pat)?),
-        (None, None) => return Err(format!("usage: crewdesk-cli {USAGE}")),
+        (None, None) => return Err(format!("usage: crewdesk-hub {USAGE}")),
     };
     Ok(Request::PaneWaitOutput {
         pane: one_id(&a.words(), USAGE)?,

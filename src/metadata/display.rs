@@ -311,6 +311,11 @@ pub fn pane(st: &State, pid: usize, lang: Lang) -> Option<PaneDisplay> {
         kind,
         &w.name,
     );
+    let profile_title = p
+        .profile
+        .as_ref()
+        .map(|profile| format!("{title} · {profile}"));
+    let title = profile_title.as_deref().unwrap_or(title);
     let semantic = crate::semantic::pane(p, &st.cfg);
     let status = semantic.status;
     let default_state = semantic.word(lang);
@@ -333,6 +338,7 @@ pub fn pane(st: &State, pid: usize, lang: Lang) -> Option<PaneDisplay> {
         ("tab", w.name.as_str()),
         ("state", status.as_str()),
         ("state_text", state_label),
+        ("profile", p.profile.as_deref().unwrap_or("")),
     ] {
         values.insert(key.into(), value.to_string());
     }
@@ -414,6 +420,46 @@ pub fn workspace(st: &State, si: usize) -> WorkspaceDisplay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_title_suffix_and_template_keep_none_unchanged() {
+        use std::sync::{Arc, Mutex};
+        struct Cleanup(crate::server::Shared);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut st = crate::api::lock(&self.0);
+                if !st.sessions.is_empty() {
+                    st.kill_session(0);
+                }
+            }
+        }
+        let mut st = crate::server::test_state();
+        st.cfg.shell = Some(
+            if cfg!(windows) {
+                "cmd.exe /Q"
+            } else {
+                "/bin/sh"
+            }
+            .into(),
+        );
+        let shared = Arc::new(Mutex::new(st));
+        let _cleanup = Cleanup(shared.clone());
+        let mut st = crate::api::lock(&shared);
+        st.new_session(&shared, Some("profile-title".into()), 100, 30, None)
+            .unwrap();
+        let id = st.active_pane(0);
+        let legacy = pane(&st, id, Lang::En).unwrap().title;
+        st.panes.get_mut(&id).unwrap().profile = Some("work".into());
+        assert_eq!(
+            pane(&st, id, Lang::En).unwrap().title,
+            format!("{legacy} · work")
+        );
+        st.cfg.pane_template = "$profile".into();
+        assert_eq!(pane(&st, id, Lang::En).unwrap().title, "work");
+        st.cfg.pane_template.clear();
+        st.panes.get_mut(&id).unwrap().profile = None;
+        assert_eq!(pane(&st, id, Lang::En).unwrap().title, legacy);
+    }
 
     #[test]
     fn additive_state_and_identity_metadata_preserve_canonical_authority() {

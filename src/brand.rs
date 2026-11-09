@@ -239,14 +239,31 @@ pub(crate) fn cli_executable() -> anyhow::Result<PathBuf> {
         .to_owned();
     #[cfg(test)]
     let bin = paths()?.test_package_bin.clone().unwrap_or(bin);
+    cli_executable_in(&bin)
+}
+
+fn cli_executable_in(bin: &Path) -> anyhow::Result<PathBuf> {
     let bin = bin.canonicalize()?;
-    let candidate = bin.join(if cfg!(windows) {
+    let hub = bin.join(if cfg!(windows) {
+        "crewdesk-hub.exe"
+    } else {
+        "crewdesk-hub"
+    });
+    let alias = bin.join(if cfg!(windows) {
         "crewdesk-cli.exe"
     } else {
         "crewdesk-cli"
     });
+    let candidate = match std::fs::symlink_metadata(&hub) {
+        Ok(_) => &hub,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => &alias,
+        Err(e) => return Err(e.into()),
+    };
     let cli = candidate.canonicalize().map_err(|e| {
-        anyhow::anyhow!("missing packaged CrewDesk CLI {}: {e}", candidate.display())
+        anyhow::anyhow!(
+            "missing packaged crewdesk-hub (or compatibility crewdesk-cli) in {}: {e}",
+            bin.display()
+        )
     })?;
     anyhow::ensure!(
         cli.is_file()
@@ -340,6 +357,41 @@ pub(crate) fn configure_child(command: &mut std::process::Command) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_cli_prefers_hub_falls_back_to_alias_and_names_missing_hub() {
+        let root = std::env::temp_dir().join(format!(
+            "crewdesk-cli-resolution-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = |name: &str| root.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(exe("crew"), []).unwrap();
+        let error = cli_executable_in(&root).unwrap_err().to_string();
+        assert!(error.contains("crewdesk-hub"));
+        std::fs::write(exe("crewdesk-cli"), []).unwrap();
+        assert_eq!(
+            cli_executable_in(&root).unwrap(),
+            exe("crewdesk-cli").canonicalize().unwrap()
+        );
+        std::fs::write(exe("crewdesk-hub"), []).unwrap();
+        assert_eq!(
+            cli_executable_in(&root).unwrap(),
+            exe("crewdesk-hub").canonicalize().unwrap()
+        );
+        std::fs::remove_file(exe("crewdesk-cli")).unwrap();
+        assert_eq!(
+            cli_executable_in(&root).unwrap(),
+            exe("crewdesk-hub").canonicalize().unwrap()
+        );
+        std::fs::remove_file(exe("crew")).unwrap();
+        assert!(cli_executable_in(&root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn env_names_are_crewdesk_only() {

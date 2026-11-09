@@ -1,30 +1,46 @@
-//! Shell chrome: titlebar, status bar, empty pane state and modal dialogs. Each
-//! element paints itself and registers its hit regions through [`Canvas`], so painting and
-//! hit-testing share one set of rectangles. Geometry and labels follow `ui/components/*.slint`;
-//! every label goes through `canvas.t` or [`pick`], so both languages share one code path.
+//! Shell chrome: titlebar, status bar and empty pane state. Each element paints itself and
+//! registers its hit regions through [`Canvas`], so painting and hit-testing share one set of
+//! rectangles. Popup menus, caption buttons and modal dialogs live in `menu`, `caption` and
+//! `dialogs`. Geometry and labels follow `ui/components/*.slint`; every label goes through
+//! `canvas.t` or [`pick`], so both languages share one code path.
 use super::canvas::{ButtonKind, Canvas, SMALL_SIZE, TINY_SIZE, UI_SIZE, UiAction, hit_at};
-use super::model::{AgentModel, ChromeModel, Dialog, RenameField, TabModel};
-use super::paint::{self, TextSpec};
+use super::caption::CAPTION_W;
+pub(super) use super::caption::{caption_buttons, window_frame};
+pub(super) use super::dialogs::dialog;
+pub(super) use super::menu::{MenuItem, menu, menu_items};
+use super::model::{ChromeModel, Dialog, TabModel};
+use super::paint::{self, Face, TextSpec};
 use super::prefs::FONT_DEFAULT;
-use super::theme::{state_color, to_color};
+use super::theme::state_color;
+use acme_theme::{ColorTokens, ThemeColor};
 
 const PAD: f32 = 10.0;
-const SPACING: f32 = 8.0;
-const TITLEBAR_H: f32 = 46.0;
-const TITLEBAR_LEFT: f32 = 12.0;
-const TITLEBAR_RIGHT: f32 = 10.0;
+pub(super) const SPACING: f32 = 8.0;
+/// Height of the titlebar; the body, dialogs and menus start below it.
+pub(super) const TITLEBAR_H: f32 = 32.0;
+const TOGGLE_X: f32 = 4.0;
+const RIGHT_PAD: f32 = 4.0;
 const STATUSBAR_H: f32 = 30.0;
 const SIDEBAR_W: f32 = 280.0;
 pub(super) const CONTROL_H: f32 = 28.0;
-const LANG_W: f32 = 34.0;
-const BRAND_SIZE: f32 = 14.0;
+pub(super) const BRAND_SIZE: f32 = 14.0;
+const BRAND_MIN_W: f32 = 900.0;
+const BRAND_SPEC: TextSpec = TextSpec::ui(BRAND_SIZE).bold();
 pub(super) const HEADER_SIZE: f32 = 11.0;
-const TAB_H: f32 = 26.0;
-const TAB_GAP: f32 = 4.0;
+const TAB_H: f32 = 28.0;
+const TAB_TOP: f32 = 4.0;
+const TAB_GAP: f32 = 2.0;
 const TAB_TEXT_X: f32 = 30.0;
-const TAB_PAD: f32 = 56.0;
-const TAB_MAX_W: f32 = 240.0;
-const TAB_MIN_W: f32 = 72.0;
+const TAB_PAD: f32 = 74.0;
+const TAB_MAX_W: f32 = 220.0;
+const TAB_MIN_W: f32 = 88.0;
+const TAB_RADIUS: f32 = 8.0;
+const CLOSE_BTN: f32 = 20.0;
+const HOST_STRIP_H: f32 = 2.0;
+const HOST_NAME_MIN_W: f32 = 160.0;
+const NEWTAB_W: f32 = 28.0;
+const DROPDOWN_W: f32 = 20.0;
+const OVERFLOW_W: f32 = 32.0;
 pub(super) const CHIP_H: f32 = 20.0;
 pub(super) const CHIP_GAP: f32 = 10.0;
 pub(super) const SIDEBAR_PAD: f32 = 12.0;
@@ -36,16 +52,6 @@ pub(super) const AGENT_H: f32 = 34.0;
 pub(super) const RECENT_H: f32 = 40.0;
 pub(super) const REFRESH_W: f32 = 28.0;
 pub(super) const REFRESH_H: f32 = 22.0;
-const DIALOG_MARGIN: f32 = 20.0;
-const DIALOG_MAX_W: f32 = 420.0;
-const DIALOG_PAD: f32 = 16.0;
-const DIALOG_GAP: f32 = 12.0;
-const TITLE_H: f32 = 22.0;
-const LINE_H: f32 = 18.0;
-const FIELD_H: f32 = 32.0;
-const FIELD_INSET: f32 = 8.0;
-const CARET_W: f32 = 1.0;
-const BACKDROP_ALPHA: f32 = 0.7;
 const ATTENTION_PAD: f32 = 12.0;
 const ATTENTION_FILL: f32 = 0.2;
 const ATTENTION_HOVER_FILL: f32 = 0.3;
@@ -66,15 +72,15 @@ pub struct ShellLayout {
     pub statusbar: [f32; 4],
 }
 
-/// Window padding 10, spacing 8, titlebar 46, statusbar 30, sidebar 280 (only when open).
-/// Sizes are clamped so a tiny window never yields a negative rectangle.
+/// Titlebar flush with the window top (32 tall, no padding); sidebar, panes and statusbar keep
+/// the window padding 10, spacing 8, statusbar 30, sidebar 280 (only when open). Sizes are
+/// clamped so a tiny window never yields a negative rectangle.
 pub fn layout(width: f32, height: f32, sidebar_open: bool) -> ShellLayout {
     let inner_w = (width - 2.0 * PAD).max(0.0);
     let inner_h = (height - 2.0 * PAD).max(0.0);
-    let titlebar_h = TITLEBAR_H.min(inner_h);
-    let statusbar_h = STATUSBAR_H.min(inner_h - titlebar_h);
+    let statusbar_h = STATUSBAR_H.min(inner_h);
     let status_y = PAD + inner_h - statusbar_h;
-    let body_top = (PAD + titlebar_h + SPACING).min(status_y);
+    let body_top = (TITLEBAR_H + SPACING).min(status_y);
     let body_bottom = (status_y - SPACING).max(body_top);
     let body_h = body_bottom - body_top;
     let (sidebar, pane_left) = if sidebar_open {
@@ -85,7 +91,7 @@ pub fn layout(width: f32, height: f32, sidebar_open: bool) -> ShellLayout {
     };
     let panes_w = (PAD + inner_w - pane_left).max(0.0);
     ShellLayout {
-        titlebar: [PAD, PAD, inner_w, titlebar_h],
+        titlebar: [0.0, 0.0, width.max(0.0), TITLEBAR_H.min(height.max(0.0))],
         sidebar,
         panes: [pane_left, body_top, panes_w, body_h],
         statusbar: [PAD, status_y, inner_w, statusbar_h],
@@ -93,7 +99,7 @@ pub fn layout(width: f32, height: f32, sidebar_open: bool) -> ShellLayout {
 }
 
 /// Pick the label for the active language.
-fn pick(zh: bool, en: &'static str, zh_text: &'static str) -> &'static str {
+pub(super) fn pick(zh: bool, en: &'static str, zh_text: &'static str) -> &'static str {
     if zh { zh_text } else { en }
 }
 
@@ -116,36 +122,26 @@ pub(super) fn fits(rect: [f32; 4], clip: [f32; 4]) -> bool {
 
 /// One clickable chrome control: label, look, click action and an optional fixed width.
 #[derive(Clone, Debug, PartialEq)]
-struct ChromeButton {
+pub(super) struct ChromeButton {
     text: String,
     kind: ButtonKind,
     action: UiAction,
-    fixed_w: Option<f32>,
 }
 
 impl ChromeButton {
-    fn new(text: &str, kind: ButtonKind, action: UiAction) -> Self {
+    pub(super) fn new(text: &str, kind: ButtonKind, action: UiAction) -> Self {
         Self {
             text: text.to_owned(),
             kind,
             action,
-            fixed_w: None,
         }
     }
 
-    fn with_width(mut self, width: f32) -> Self {
-        self.fixed_w = Some(width);
-        self
+    pub(super) fn width(&self, canvas: &mut Canvas<'_>) -> f32 {
+        canvas.button_width(&self.text, self.kind)
     }
 
-    fn width(&self, canvas: &mut Canvas<'_>) -> f32 {
-        match self.fixed_w {
-            Some(w) => w,
-            None => canvas.button_width(&self.text, self.kind),
-        }
-    }
-
-    fn draw(&self, canvas: &mut Canvas<'_>, rect: [f32; 4]) {
+    pub(super) fn draw(&self, canvas: &mut Canvas<'_>, rect: [f32; 4]) {
         canvas.button(rect, &self.text, self.kind, self.action.clone());
     }
 }
@@ -155,84 +151,144 @@ fn sidebar_toggle(open: bool) -> ChromeButton {
     ChromeButton::new(text, ButtonKind::Icon, UiAction::ToggleSidebar)
 }
 
-/// The right-hand action group of the titlebar, left to right.
-fn titlebar_actions(zh: bool, autofocus: &str) -> Vec<ChromeButton> {
-    let af_kind = if autofocus == "off" {
-        ButtonKind::Ghost
-    } else {
-        ButtonKind::Accent
-    };
-    let af_text = format!("{}{autofocus}", pick(zh, "AutoFocus: ", "自動焦點："));
-    let lang = if zh { "EN" } else { "中" };
-    vec![
-        ChromeButton::new(
-            pick(zh, "+ Tab", "+ 分頁"),
-            ButtonKind::Ghost,
-            UiAction::NewTab,
-        ),
-        ChromeButton::new(
-            pick(zh, "+ Pane", "+ 窗格"),
-            ButtonKind::Ghost,
-            UiAction::NewPane,
-        ),
-        ChromeButton::new(&af_text, af_kind, UiAction::ToggleAutofocus),
-        ChromeButton::new(lang, ButtonKind::Ghost, UiAction::ToggleLanguage).with_width(LANG_W),
-        ChromeButton::new("ⓘ", ButtonKind::Icon, UiAction::OpenAbout),
-        // U+23FB has no glyph in the Windows symbol fonts; U+23CF (eject) does.
-        ChromeButton::new("⏏", ButtonKind::Icon, UiAction::OpenQuit),
-    ]
+/// Where the titlebar controls sit. Computed once so drawing, hit registration and the popup
+/// menus agree on the same rectangles.
+pub(super) struct BarSlots {
+    toggle: [f32; 4],
+    brand: Option<[f32; 4]>,
+    /// Y of the tab row (the tabs hang from the bar's top edge).
+    tab_y: f32,
+    tabs_x: f32,
+    /// Per tab, in order; `None` = hidden because nothing smaller fits.
+    tab_widths: Vec<Option<f32>>,
+    new_tab: [f32; 4],
+    pub(super) dropdown: [f32; 4],
+    chip: Option<([f32; 4], String)>,
+    pub(super) overflow: [f32; 4],
 }
 
-/// Header: sidebar toggle, brand, tabs, the "needs you" chip, then the right-aligned action
-/// group. The tooltip for a hovered control is drawn last, outside the bar's clip.
+/// Lays out the bar `rect`: `☰`, optional brand, tabs with `+` and `▾` after the last visible
+/// tab, then on the right the "needs you" chip and `⋯`. Caption buttons sit beyond `⋯` when
+/// `custom_caption` is set; their 3×46 width is reserved here.
+pub(super) fn bar_slots(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) -> BarSlots {
+    let y = rect[1] + (rect[3] - CONTROL_H) / 2.0;
+    let toggle_w = sidebar_toggle(model.sidebar_open).width(canvas);
+    let toggle = [rect[0] + TOGGLE_X, y, toggle_w, CONTROL_H];
+    let mut x = toggle[0] + toggle_w + TAB_GAP;
+    let brand = (rect[2] >= BRAND_MIN_W).then(|| {
+        let w = canvas.painter.measure("CrewDesk", BRAND_SPEC).width;
+        let slot = [x, rect[1], w, rect[3]];
+        x += w + SPACING;
+        slot
+    });
+    let caption_w = if model.custom_caption {
+        3.0 * CAPTION_W
+    } else {
+        0.0
+    };
+    let right_end = rect[0] + rect[2] - caption_w - RIGHT_PAD;
+    let overflow = [right_end - OVERFLOW_W, y, OVERFLOW_W, CONTROL_H];
+    let chip = if model.attention > 0 {
+        let text = attention_text(canvas.zh, model.attention);
+        let w = attention_chip_width(canvas, &text);
+        Some(([overflow[0] - SPACING - w, y, w, CONTROL_H], text))
+    } else {
+        None
+    };
+    let group_left = chip.as_ref().map_or(overflow[0], |(r, _)| r[0]);
+    // `+` and `▾` (plus their gap) are reserved after the tabs; see the proof in chrome_tests.
+    let plus_w = NEWTAB_W + DROPDOWN_W + TAB_GAP;
+    let tabs_avail = (group_left - SPACING - plus_w - x).max(0.0);
+    let tab_widths = tab_widths(canvas, tabs_avail, &model.tabs);
+    let used: f32 = tab_widths
+        .iter()
+        .copied()
+        .flatten()
+        .map(|w| w + TAB_GAP)
+        .sum();
+    let tabs_x = x;
+    let plus_x = tabs_x + used;
+    let tab_y = rect[1] + TAB_TOP;
+    BarSlots {
+        toggle,
+        brand,
+        tab_y,
+        tabs_x,
+        tab_widths,
+        new_tab: [plus_x, tab_y, NEWTAB_W, TAB_H],
+        dropdown: [plus_x + NEWTAB_W, tab_y, DROPDOWN_W, TAB_H],
+        chip,
+        overflow,
+    }
+}
+
+/// Titlebar: a `TitleDrag` hit over the whole bar comes first, so any pixel without a control
+/// drags the window. While a dialog is open the controls are drawn dimmed without hits (only
+/// the drag area and caption buttons stay live). The tooltip is drawn last, outside the clip.
 pub fn titlebar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) {
     let c = canvas.theme.colors;
-    let radius = canvas.theme.radii.lg;
-    canvas.panel(rect, c.surface, c.border, radius);
+    canvas.fill(rect, c.muted, 0.0);
+    // Bottom rule under the bar; the active tab paints over it so it reads as joined to the body.
+    canvas.fill(
+        [rect[0], rect[1] + rect[3] - 1.0, rect[2], 1.0],
+        c.border,
+        0.0,
+    );
+    canvas.hit(rect, UiAction::TitleDrag);
     paint::push_clip(canvas.scene, rect);
-    let hits_from = canvas.hits.len();
-    let y = rect[1] + (rect[3] - CONTROL_H) / 2.0;
-    let mut x = rect[0] + TITLEBAR_LEFT;
-    let toggle = sidebar_toggle(model.sidebar_open);
-    let toggle_w = toggle.width(canvas);
-    toggle.draw(canvas, [x, y, toggle_w, CONTROL_H]);
-    x += toggle_w + SPACING;
-    let brand = TextSpec::ui(BRAND_SIZE).bold();
-    let brand_w = canvas.painter.measure("CrewDesk", brand).width;
-    canvas.label(
-        [x, rect[1], brand_w, rect[3]],
-        "CrewDesk",
-        brand,
-        c.foreground,
-    );
-    x += brand_w + SPACING;
-    let actions = titlebar_actions(canvas.zh, &model.autofocus);
-    let widths: Vec<f32> = actions.iter().map(|b| b.width(canvas)).collect();
-    let gaps = SPACING * actions.len().saturating_sub(1) as f32;
-    let total: f32 = widths.iter().sum::<f32>() + gaps;
-    let right_start = rect[0] + rect[2] - TITLEBAR_RIGHT - total;
-    let attention = (model.attention > 0).then(|| attention_text(canvas.zh, model.attention));
-    let chip_slot = attention
-        .as_deref()
-        .map_or(0.0, |text| attention_chip_width(canvas, text) + SPACING);
-    let tabs_w = (right_start - chip_slot - SPACING - x).max(0.0);
-    tab_strip(
-        canvas,
-        [x, rect[1], tabs_w, rect[3]],
-        &model.tabs,
-        &model.agents,
-    );
-    if let Some(text) = attention.as_deref() {
-        let w = attention_chip_width(canvas, text);
-        attention_chip(canvas, [right_start - SPACING - w, y, w, CONTROL_H], text);
+    let bar_hits = canvas.hits.len();
+    let slots = bar_slots(canvas, rect, model);
+    if let Some(brand) = slots.brand {
+        canvas.label(brand, "CrewDesk", BRAND_SPEC, c.foreground);
     }
-    let mut bx = right_start;
-    for (button, w) in actions.iter().zip(widths) {
-        button.draw(canvas, [bx, y, w, CONTROL_H]);
-        bx += w + SPACING;
+    sidebar_toggle(model.sidebar_open).draw(canvas, slots.toggle);
+    tab_strip(canvas, &slots, model);
+    canvas.button(slots.new_tab, "+", ButtonKind::Ghost, UiAction::NewTab);
+    canvas.button(
+        slots.dropdown,
+        "▾",
+        ButtonKind::Ghost,
+        UiAction::ToggleNewTabMenu,
+    );
+    if let Some((chip_rect, text)) = &slots.chip {
+        attention_chip(canvas, *chip_rect, text);
+    }
+    canvas.button(
+        slots.overflow,
+        "⋯",
+        ButtonKind::Icon,
+        UiAction::ToggleOverflowMenu,
+    );
+    if model.dialog != Dialog::None {
+        canvas.hits.truncate(bar_hits);
+        canvas.fill(rect, c.muted.with_alpha(0.5), 0.0);
     }
     paint::pop_clip(canvas.scene);
-    titlebar_tooltip(canvas, rect, hits_from, model);
+    titlebar_tooltip(canvas, rect, bar_hits, model);
+}
+
+/// Stable hue index (0..6) for a remote machine name: fnv1a(name) % 6. Indexes the six accent
+/// tokens in [`host_color`].
+pub(crate) fn host_hue(name: &str) -> u8 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in name.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    (hash % 6) as u8
+}
+
+/// Strip colour for a remote tab: `[info, success, warning, danger, accent, primary]`.
+fn host_color(colors: &ColorTokens, hue: u8) -> ThemeColor {
+    let palette = [
+        colors.info,
+        colors.success,
+        colors.warning,
+        colors.danger,
+        colors.accent,
+        colors.primary,
+    ];
+    palette[usize::from(hue) % palette.len()]
 }
 
 /// Label of the "needs you" chip, e.g. "● Needs you 2" or "● 需要你 2".
@@ -258,18 +314,34 @@ fn attention_chip(canvas: &mut Canvas<'_>, rect: [f32; 4], text: &str) {
 }
 
 /// Name and shortcut shown on hover for a titlebar control; `None` when it has no tooltip.
-fn tooltip_text(zh: bool, action: &UiAction) -> Option<String> {
-    let (en, zh_name, keys) = match action {
-        UiAction::ToggleSidebar => ("Toggle sidebar", "切換側邊欄", "Ctrl+Shift+B"),
-        UiAction::NewTab => ("New tab", "新分頁", "Ctrl+Shift+T"),
-        UiAction::NewPane => ("New pane", "新窗格", "Alt+Shift+D"),
-        UiAction::ToggleAutofocus => ("AutoFocus", "自動焦點", ""),
-        UiAction::ToggleLanguage => ("Switch language", "切換語言", "Ctrl+Shift+L"),
-        UiAction::OpenAbout => ("About", "關於", ""),
-        UiAction::OpenQuit => ("Quit all sessions", "結束全部工作階段", ""),
-        UiAction::NextAttention => ("Next agent", "下一位代理", "Ctrl+Shift+A"),
-        _ => return None,
-    };
+fn tooltip_text(zh: bool, action: &UiAction, model: &ChromeModel) -> Option<String> {
+    let (en, zh_name, keys) =
+        match action {
+            UiAction::ToggleSidebar => ("Toggle sidebar", "切換側邊欄", "Ctrl+Shift+B"),
+            UiAction::NewTab => ("New tab", "新分頁", "Ctrl+Shift+T"),
+            UiAction::NewPane => ("New pane", "新窗格", "Alt+Shift+D"),
+            UiAction::ToggleAutofocus => ("AutoFocus", "自動焦點", ""),
+            UiAction::ToggleLanguage => ("Switch language", "切換語言", "Ctrl+Shift+L"),
+            UiAction::OpenAbout => ("About", "關於", ""),
+            UiAction::OpenQuit => ("Quit all sessions", "結束全部工作階段", ""),
+            UiAction::NextAttention => ("Next agent", "下一位代理", "Ctrl+Shift+A"),
+            UiAction::WindowMinimize => ("Minimize", "最小化", ""),
+            UiAction::WindowToggleMaximize if model.maximized => ("Restore Down", "還原", ""),
+            UiAction::WindowToggleMaximize => ("Maximize", "最大化", ""),
+            UiAction::WindowClose => ("Close", "關閉", "Alt+F4"),
+            UiAction::CloseTab(_) => ("Close tab", "關閉分頁", ""),
+            UiAction::ToggleNewTabMenu => ("New tab menu", "新分頁選單", "Ctrl+Shift+Space"),
+            UiAction::ToggleOverflowMenu => ("More", "更多", ""),
+            UiAction::SwitchTab(id) => {
+                return model.tabs.iter().find(|tab| tab.tab_id == *id).map(|tab| {
+                    match &tab.host {
+                        Some(host) => format!("{} › {}", host.name, tab.title),
+                        None => tab.title.clone(),
+                    }
+                });
+            }
+            _ => return None,
+        };
     let name = pick(zh, en, zh_name);
     Some(if keys.is_empty() {
         name.to_owned()
@@ -280,7 +352,7 @@ fn tooltip_text(zh: bool, action: &UiAction) -> Option<String> {
 
 /// Tooltip below the titlebar control under the pointer. It is drawn after the bar's clip
 /// so it is not cut off, registers no hit, and stays hidden while a dialog is open.
-fn titlebar_tooltip(
+pub(super) fn titlebar_tooltip(
     canvas: &mut Canvas<'_>,
     titlebar: [f32; 4],
     hits_from: usize,
@@ -296,7 +368,7 @@ fn titlebar_tooltip(
         return;
     };
     let (anchor, action) = (hit.rect, hit.action.clone());
-    let Some(text) = tooltip_text(canvas.zh, &action) else {
+    let Some(text) = tooltip_text(canvas.zh, &action, model) else {
         return;
     };
     let spec = TextSpec::ui(SMALL_SIZE);
@@ -311,18 +383,14 @@ fn titlebar_tooltip(
 
 /// Capsule tabs from the left edge. Tabs shrink (titles elide) to share the strip; when
 /// even the minimum width overflows, trailing tabs are dropped but the active tab stays.
-fn tab_strip(canvas: &mut Canvas<'_>, area: [f32; 4], tabs: &[TabModel], agents: &[AgentModel]) {
-    let y = area[1] + (area[3] - TAB_H) / 2.0;
-    let widths = tab_widths(canvas, area[2], tabs);
-    let mut x = area[0];
-    for (tab, w) in tabs.iter().zip(widths) {
-        if let Some(w) = w {
-            let agent = agents
-                .iter()
-                .find(|a| a.tab_id == tab.tab_id && a.agent.is_some());
-            draw_tab(canvas, [x, y, w, TAB_H], tab, agent);
-            x += w + TAB_GAP;
-        }
+fn tab_strip(canvas: &mut Canvas<'_>, slots: &BarSlots, model: &ChromeModel) {
+    let mut x = slots.tabs_x;
+    for (tab, width) in model.tabs.iter().zip(&slots.tab_widths) {
+        let Some(w) = *width else {
+            continue;
+        };
+        draw_tab(canvas, [x, slots.tab_y, w, TAB_H], tab, model);
+        x += w + TAB_GAP;
     }
 }
 
@@ -369,18 +437,51 @@ fn tab_widths(canvas: &mut Canvas<'_>, available: f32, tabs: &[TabModel]) -> Vec
         .collect()
 }
 
-fn draw_tab(canvas: &mut Canvas<'_>, r: [f32; 4], tab: &TabModel, agent: Option<&AgentModel>) {
+/// One tab. The active and hovered tabs are drawn as a top-rounded capsule: the rounded panel
+/// is clipped to the tab rectangle so its bottom is flat and joins the body below. Remote tabs
+/// get a coloured strip on top. The close × appears only on the active or hovered tab, when
+/// the daemon can close tabs.
+fn draw_tab(canvas: &mut Canvas<'_>, r: [f32; 4], tab: &TabModel, model: &ChromeModel) {
     let c = canvas.theme.colors;
-    let (fill, edge, fg) = if tab.active {
-        (c.secondary, c.ring.with_alpha(0.45), c.foreground)
-    } else if canvas.hovered(r) {
-        (c.ghost_hover, c.border, c.foreground)
+    let hovered = canvas.hovered(r);
+    let fill = if tab.active {
+        Some(c.background)
+    } else if hovered {
+        Some(c.ghost_hover)
     } else {
-        (c.muted, c.border, c.foreground)
+        None
     };
-    canvas.panel(r, fill, edge, canvas.theme.radii.md);
+    if let Some(fill) = fill {
+        let edge = if tab.active { c.border } else { fill };
+        paint::push_clip(canvas.scene, r);
+        canvas.panel(
+            [r[0], r[1], r[2], r[3] + TAB_RADIUS],
+            fill,
+            edge,
+            TAB_RADIUS,
+        );
+        paint::pop_clip(canvas.scene);
+    }
+    if let Some(host) = &tab.host {
+        let strip = [
+            r[0] + TAB_RADIUS / 2.0,
+            r[1],
+            r[2] - TAB_RADIUS,
+            HOST_STRIP_H,
+        ];
+        canvas.fill(strip, host_color(&c, host.hue), 0.0);
+    }
+    let agent = model
+        .agents
+        .iter()
+        .find(|a| a.tab_id == tab.tab_id && a.agent.is_some());
     let state = tab.state.unwrap_or_default();
     let dot_color = state_color(canvas.theme, state);
+    let fg = if model.window_focused {
+        c.foreground
+    } else {
+        c.muted_foreground
+    };
     if r[2] >= TAB_PAD {
         let glyph = match agent.and_then(|a| a.agent.as_deref()) {
             Some("claude") => "C",
@@ -390,24 +491,59 @@ fn draw_tab(canvas: &mut Canvas<'_>, r: [f32; 4], tab: &TabModel, agent: Option<
             None => ">",
         };
         canvas.label_centered(
-            [r[0] + 7.0, r[1], 16.0, r[3]],
+            [r[0] + 8.0, r[1], 16.0, r[3]],
             glyph,
             TextSpec::ui(SMALL_SIZE).bold(),
             c.muted_foreground,
         );
         canvas.label_centered(
-            [r[0] + r[2] - 22.0, r[1], 16.0, r[3]],
+            [r[0] + r[2] - 4.0 - CLOSE_BTN - 2.0 - 14.0, r[1], 14.0, r[3]],
             super::theme::state_glyph(state),
             TextSpec {
-                face: paint::Face::Symbol,
+                face: Face::Symbol,
                 ..TextSpec::ui(SMALL_SIZE)
             },
             dot_color,
         );
     }
-    let label_rect = [r[0] + TAB_TEXT_X, r[1], (r[2] - TAB_PAD).max(0.0), r[3]];
-    canvas.label(label_rect, &tab.title, TextSpec::ui(UI_SIZE), fg);
+    draw_tab_title(canvas, r, tab, fg);
     canvas.hit(r, UiAction::SwitchTab(tab.tab_id));
+    let show_close = model.can_close_tab && (tab.active || hovered);
+    if show_close {
+        let close = [
+            r[0] + r[2] - 4.0 - CLOSE_BTN,
+            r[1] + (r[3] - CLOSE_BTN) / 2.0,
+            CLOSE_BTN,
+            CLOSE_BTN,
+        ];
+        if canvas.hovered(close) {
+            canvas.panel(
+                close,
+                c.ghost_pressed,
+                c.ghost_pressed,
+                canvas.theme.radii.sm,
+            );
+        }
+        canvas.label_centered(close, "×", TextSpec::ui(UI_SIZE), c.muted_foreground);
+        canvas.hit(close, UiAction::CloseTab(tab.tab_id));
+    }
+}
+
+/// Title elided to the tab's text slot; on a wide remote tab a muted `· host` suffix is kept
+/// on the right and the title yields the space.
+fn draw_tab_title(canvas: &mut Canvas<'_>, r: [f32; 4], tab: &TabModel, fg: ThemeColor) {
+    let c = canvas.theme.colors;
+    let mut text_w = (r[2] - TAB_PAD).max(0.0);
+    if let Some(host) = tab.host.as_ref().filter(|_| r[2] >= HOST_NAME_MIN_W) {
+        let suffix = format!(" · {}", host.name);
+        let spec = TextSpec::ui(SMALL_SIZE);
+        let suffix_w = canvas.painter.measure(&suffix, spec).width.min(text_w);
+        let x = r[0] + TAB_TEXT_X + text_w - suffix_w;
+        canvas.label([x, r[1], suffix_w, r[3]], &suffix, spec, c.muted_foreground);
+        text_w -= suffix_w;
+    }
+    let title_rect = [r[0] + TAB_TEXT_X, r[1], text_w, r[3]];
+    canvas.label(title_rect, &tab.title, TextSpec::ui(UI_SIZE), fg);
 }
 
 /// Sidebar column: content x/width plus the rectangle that clips and bounds its hits.
@@ -550,340 +686,6 @@ fn draw_notice(canvas: &mut Canvas<'_>, area: [f32; 4], text: &str) {
     let x = area[0] + area[2] - w;
     let warning = canvas.theme.colors.warning;
     canvas.label([x, area[1], w, area[3]], text, spec, warning);
-}
-
-/// One line of dialog content. The tone picks its font and colour.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Tone {
-    Title,
-    Body,
-    Muted,
-    Danger,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum DialogPart {
-    Line(String, Tone),
-    Field(RenameField),
-    Buttons(Vec<ChromeButton>),
-}
-
-fn part_height(part: &DialogPart) -> f32 {
-    match part {
-        DialogPart::Line(_, Tone::Title) => TITLE_H,
-        DialogPart::Line(..) => LINE_H,
-        DialogPart::Field(_) => FIELD_H,
-        DialogPart::Buttons(_) => CONTROL_H,
-    }
-}
-
-/// The content of each dialog, in top-to-bottom order.
-fn dialog_parts(zh: bool, dialog: &Dialog) -> Vec<DialogPart> {
-    match dialog {
-        Dialog::None => Vec::new(),
-        // r11: real dialog body by implementer B.
-        Dialog::CloseTab { .. } => Vec::new(),
-        Dialog::Quit => quit_parts(zh),
-        Dialog::About => about_parts(zh),
-        Dialog::Settings => vec![
-            DialogPart::Line(pick(zh, "Settings", "設定").into(), Tone::Title),
-            DialogPart::Buttons(vec![ChromeButton::new(
-                pick(zh, "Switch to 中文", "Switch to English"),
-                ButtonKind::Ghost,
-                UiAction::ToggleLanguage,
-            )]),
-            DialogPart::Line(
-                pick(zh, "Terminal font size", "終端字級").into(),
-                Tone::Body,
-            ),
-            DialogPart::Buttons(vec![
-                ChromeButton::new("−", ButtonKind::Ghost, UiAction::FontZoom(-1)),
-                ChromeButton::new(
-                    pick(zh, "Reset", "重設"),
-                    ButtonKind::Ghost,
-                    UiAction::FontZoom(0),
-                ),
-                ChromeButton::new("+", ButtonKind::Ghost, UiAction::FontZoom(1)),
-            ]),
-            DialogPart::Buttons(vec![ChromeButton::new(
-                pick(zh, "Toggle snap ◫", "切換磁吸 ◫"),
-                ButtonKind::Ghost,
-                UiAction::ToggleSnap,
-            )]),
-            DialogPart::Buttons(vec![cancel_button(zh)]),
-        ],
-        Dialog::Machines => vec![
-            DialogPart::Line(pick(zh, "Add machine", "新增機器").into(), Tone::Title),
-            DialogPart::Line(
-                pick(
-                    zh,
-                    "Use an existing SSH alias in a terminal:",
-                    "在終端使用已設定的 SSH 別名：",
-                )
-                .into(),
-                Tone::Body,
-            ),
-            DialogPart::Line("crewdesk-cli machine add HOST".into(), Tone::Muted),
-            DialogPart::Line("crewdesk-cli machine list".into(), Tone::Muted),
-            DialogPart::Line("crewdesk-cli federation".into(), Tone::Muted),
-            DialogPart::Line(
-                pick(
-                    zh,
-                    "Remote daemon and SSH must be set up first.",
-                    "請先設定 SSH 並啟動遠端常駐程式。",
-                )
-                .into(),
-                Tone::Body,
-            ),
-            DialogPart::Line(
-                pick(
-                    zh,
-                    "This dialog does not connect or save machines.",
-                    "此視窗不會連線或儲存機器。",
-                )
-                .into(),
-                Tone::Muted,
-            ),
-            DialogPart::Buttons(vec![cancel_button(zh)]),
-        ],
-        Dialog::Rename(field) => rename_parts(zh, field),
-        Dialog::ClosePane { pane_id, title } => close_pane_parts(zh, *pane_id, title),
-    }
-}
-
-fn close_pane_parts(zh: bool, pane_id: u64, title: &str) -> Vec<DialogPart> {
-    let heading = if zh {
-        format!("關閉窗格「{title}」？")
-    } else {
-        format!("Close pane \"{title}\"?")
-    };
-    let body = pick(
-        zh,
-        "Its process is stopped. Other panes keep running.",
-        "會停止此窗格的程式，其他窗格不受影響。",
-    );
-    let close = ChromeButton::new(
-        pick(zh, "Close pane", "關閉窗格"),
-        ButtonKind::Accent,
-        UiAction::ConfirmClosePane(pane_id),
-    );
-    vec![
-        DialogPart::Line(heading, Tone::Title),
-        DialogPart::Line(body.into(), Tone::Body),
-        DialogPart::Buttons(vec![cancel_button(zh), close]),
-    ]
-}
-
-fn cancel_button(zh: bool) -> ChromeButton {
-    ChromeButton::new(
-        pick(zh, "Cancel", "取消"),
-        ButtonKind::Metal,
-        UiAction::CloseDialog,
-    )
-}
-
-fn quit_parts(zh: bool) -> Vec<DialogPart> {
-    let title = pick(zh, "Quit all sessions?", "結束全部工作階段？");
-    let body = pick(
-        zh,
-        "This stops the daemon and every pane.",
-        "這會停止常駐程式和所有窗格。",
-    );
-    let quit_all = ChromeButton::new(
-        pick(zh, "Quit all", "全部結束"),
-        ButtonKind::Accent,
-        UiAction::QuitAll,
-    );
-    vec![
-        DialogPart::Line(title.into(), Tone::Title),
-        DialogPart::Line(body.into(), Tone::Body),
-        DialogPart::Buttons(vec![cancel_button(zh), quit_all]),
-    ]
-}
-
-fn about_parts(zh: bool) -> Vec<DialogPart> {
-    let title = pick(zh, "About CrewDesk", "關於 CrewDesk");
-    let body = pick(
-        zh,
-        "Native desktop workspaces for coding agent teams.",
-        "為程式代理團隊打造的原生桌面工作區。",
-    );
-    let close = ChromeButton::new(
-        pick(zh, "Close", "關閉"),
-        ButtonKind::Metal,
-        UiAction::CloseDialog,
-    );
-    let mut parts = vec![
-        DialogPart::Line(title.into(), Tone::Title),
-        DialogPart::Line(body.into(), Tone::Body),
-        DialogPart::Line("Built with AcmeUI-Native".into(), Tone::Muted),
-    ];
-    parts.push(DialogPart::Line(
-        pick(zh, "Keyboard shortcuts", "鍵盤快捷鍵").into(),
-        Tone::Title,
-    ));
-    for (keys, en, zh_text) in super::shortcuts::HELP {
-        let label = if zh { zh_text } else { en };
-        parts.push(DialogPart::Line(format!("{keys}  {label}"), Tone::Body));
-    }
-    parts.push(DialogPart::Buttons(vec![close]));
-    parts
-}
-
-fn rename_parts(zh: bool, field: &RenameField) -> Vec<DialogPart> {
-    let mut parts = vec![
-        DialogPart::Line(pick(zh, "Rename tab", "重新命名分頁").into(), Tone::Title),
-        DialogPart::Field(field.clone()),
-    ];
-    if !field.error.is_empty() {
-        parts.push(DialogPart::Line(field.error.clone(), Tone::Danger));
-    }
-    let rename = ChromeButton::new(
-        pick(zh, "Rename", "重新命名"),
-        ButtonKind::Accent,
-        UiAction::SubmitRename,
-    );
-    parts.push(DialogPart::Buttons(vec![cancel_button(zh), rename]));
-    parts
-}
-
-/// Drop body lines from the end (keeping titles, fields and buttons) until the card fits
-/// `available` height, so a long list such as the About shortcuts never pushes the
-/// buttons off a small window.
-fn fit_parts(mut parts: Vec<DialogPart>, available: f32) -> Vec<DialogPart> {
-    while card_height(&parts) > available {
-        let Some(index) = parts
-            .iter()
-            .rposition(|part| matches!(part, DialogPart::Line(_, Tone::Body)))
-        else {
-            break;
-        };
-        parts.remove(index);
-    }
-    parts
-}
-
-fn card_height(parts: &[DialogPart]) -> f32 {
-    let content: f32 = parts.iter().map(part_height).sum();
-    let gaps = DIALOG_GAP * parts.len().saturating_sub(1) as f32;
-    2.0 * DIALOG_PAD + content + gaps
-}
-
-/// Modal: a dim backdrop (click closes), a centred card (swallows clicks) and its content.
-/// Returns the IME caret rect for the rename field, else `None`. Draws nothing for
-/// `Dialog::None`.
-pub fn dialog(canvas: &mut Canvas<'_>, window: [f32; 4], model: &ChromeModel) -> Option<[f32; 4]> {
-    let parts = dialog_parts(canvas.zh, &model.dialog);
-    if parts.is_empty() {
-        return None;
-    }
-    let c = canvas.theme.colors;
-    canvas.fill(window, c.background.with_alpha(BACKDROP_ALPHA), 0.0);
-    canvas.hit(window, UiAction::CloseDialog);
-    let card_w = (window[2] - 2.0 * DIALOG_MARGIN).clamp(0.0, DIALOG_MAX_W);
-    let parts = fit_parts(parts, window[3] - 2.0 * DIALOG_MARGIN);
-    let card_h = card_height(&parts);
-    let card_x = window[0] + ((window[2] - card_w) / 2.0).max(0.0);
-    let card_y = window[1] + ((window[3] - card_h) / 2.0).max(0.0);
-    let card = [card_x, card_y, card_w, card_h];
-    let radius = canvas.theme.radii.lg;
-    canvas.panel(card, c.surface_overlay, c.border, radius);
-    canvas.hit(card, UiAction::Swallow);
-    draw_parts(canvas, card, &parts)
-}
-
-/// Stacks the dialog parts inside `card`; returns the caret rect if a field was drawn.
-fn draw_parts(canvas: &mut Canvas<'_>, card: [f32; 4], parts: &[DialogPart]) -> Option<[f32; 4]> {
-    let inner_x = card[0] + DIALOG_PAD;
-    let inner_w = (card[2] - 2.0 * DIALOG_PAD).max(0.0);
-    let mut y = card[1] + DIALOG_PAD;
-    let mut caret = None;
-    for (i, part) in parts.iter().enumerate() {
-        if i > 0 {
-            y += DIALOG_GAP;
-        }
-        let rect = [inner_x, y, inner_w, part_height(part)];
-        match part {
-            DialogPart::Line(text, tone) => draw_line(canvas, rect, text, *tone),
-            DialogPart::Field(field) => caret = Some(draw_field(canvas, rect, field)),
-            DialogPart::Buttons(buttons) => draw_buttons(canvas, rect, buttons),
-        }
-        y += rect[3];
-    }
-    caret
-}
-
-fn draw_line(canvas: &mut Canvas<'_>, rect: [f32; 4], text: &str, tone: Tone) {
-    let c = canvas.theme.colors;
-    let (spec, color) = match tone {
-        Tone::Title => (TextSpec::ui(BRAND_SIZE).bold(), c.foreground),
-        Tone::Body => (TextSpec::ui(UI_SIZE), c.muted_foreground),
-        Tone::Muted => (TextSpec::ui(SMALL_SIZE), c.muted_foreground),
-        Tone::Danger => (TextSpec::ui(SMALL_SIZE), c.danger),
-    };
-    canvas.label(rect, text, spec, color);
-}
-
-/// Right-aligned button row, as in the Slint dialogs.
-fn draw_buttons(canvas: &mut Canvas<'_>, row: [f32; 4], buttons: &[ChromeButton]) {
-    let widths: Vec<f32> = buttons.iter().map(|b| b.width(canvas)).collect();
-    let gaps = SPACING * buttons.len().saturating_sub(1) as f32;
-    let total: f32 = widths.iter().sum::<f32>() + gaps;
-    let mut x = row[0] + (row[2] - total).max(0.0);
-    for (button, w) in buttons.iter().zip(widths) {
-        button.draw(canvas, [x, row[1], w, row[3]]);
-        x += w + SPACING;
-    }
-}
-
-/// The rename field: input fill, ring edge, text with the IME preedit at the caret.
-/// Returns the caret bar, which doubles as the IME caret rect.
-fn draw_field(canvas: &mut Canvas<'_>, r: [f32; 4], field: &RenameField) -> [f32; 4] {
-    let c = canvas.theme.colors;
-    canvas.panel(r, c.input, c.ring, canvas.theme.radii.sm);
-    let inner = [
-        r[0] + FIELD_INSET,
-        r[1],
-        (r[2] - 2.0 * FIELD_INSET).max(0.0),
-        r[3],
-    ];
-    let spec = TextSpec::ui(UI_SIZE);
-    let chars = field.text.chars().count();
-    let caret = field.caret.min(chars);
-    let before: String = field.text.chars().take(caret).collect();
-    let after: String = field.text.chars().skip(caret).collect();
-    let before_w = canvas.painter.measure(&before, spec).width;
-    let preedit_w = canvas.painter.measure(&field.preedit, spec).width;
-    let caret_rel = before_w + preedit_w;
-    // Scroll the text so the caret stays inside the field.
-    let origin_x = inner[0] - (caret_rel - inner[2]).max(0.0);
-    let line_h = canvas.painter.measure("Ag", spec).height;
-    let text_y = r[1] + (r[3] - line_h) / 2.0;
-    paint::push_clip(canvas.scene, inner);
-    let mut x = origin_x;
-    let ink = to_color(c.foreground);
-    x += canvas
-        .painter
-        .text(canvas.scene, &before, spec, (x, text_y), ink);
-    if !field.preedit.is_empty() {
-        canvas
-            .painter
-            .text(canvas.scene, &field.preedit, spec, (x, text_y), ink);
-        canvas.fill(
-            [x, text_y + line_h - 1.0, preedit_w, 1.0],
-            c.foreground,
-            0.0,
-        );
-    }
-    x += preedit_w;
-    canvas
-        .painter
-        .text(canvas.scene, &after, spec, (x, text_y), ink);
-    paint::pop_clip(canvas.scene);
-    let caret_x = origin_x + caret_rel;
-    let bar = [caret_x, r[1] + 6.0, CARET_W, r[3] - 12.0];
-    canvas.fill(bar, c.foreground, 0.0);
-    bar
 }
 
 #[cfg(test)]

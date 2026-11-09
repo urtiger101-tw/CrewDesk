@@ -22,6 +22,7 @@ pub const DEFAULT_TIMEOUT: u64 = 15_000;
 pub struct Budget {
     timeout_ms: u64,
     cancelled: Arc<AtomicBool>,
+    lan: crate::net::client::RemoteControl,
 }
 
 impl Budget {
@@ -29,10 +30,12 @@ impl Budget {
         Self {
             timeout_ms,
             cancelled: Arc::new(AtomicBool::new(false)),
+            lan: crate::net::client::RemoteControl::default(),
         }
     }
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.lan.cancel();
     }
 }
 
@@ -106,6 +109,20 @@ pub fn remote(
 ) -> Result<Value> {
     let budget = budget.into();
     machine.validate()?;
+    if machine.kind == super::store::MachineKind::Lan {
+        let request = if summary {
+            crate::api::Request::FederationSnapshot
+        } else {
+            crate::api::cli::parse(args, None)
+                .map_err(|e| anyhow::anyhow!("invalid remote command: {e}"))?
+        };
+        return crate::net::client::remote(
+            machine,
+            &request,
+            Duration::from_millis(budget.timeout_ms),
+            Some(&budget.lan),
+        );
+    }
     let mut command = ssh(machine, budget.timeout_ms, false, false);
     command.arg(format!("exec {} '__remote-api'", quote(&machine.binary)));
     let request = if summary {

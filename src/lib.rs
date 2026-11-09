@@ -29,6 +29,8 @@ mod desktop_acme;
 #[cfg(feature = "desktop")]
 mod desktop_backend;
 #[cfg(feature = "desktop")]
+mod desktop_hubs;
+#[cfg(feature = "desktop")]
 mod desktop_index_worker;
 #[cfg(all(windows, feature = "desktop"))]
 pub mod desktop_lifecycle;
@@ -50,12 +52,14 @@ mod ipc;
 mod keys;
 mod layout;
 mod metadata;
+pub mod net;
 #[cfg(windows)]
 mod pane_utf8;
 mod persist;
 mod plugins;
 mod process_path;
 mod process_tree;
+pub mod profile;
 mod proto;
 mod remote;
 mod render;
@@ -80,6 +84,7 @@ pub fn desktop_run(
     let mut backend = desktop_backend::Backend::new()?;
     let index = desktop_index_worker::IndexWorker::start(backend.sessions_handle());
     backend.set_session_refresh_callback(index.refresh_callback());
+    let backend = desktop_hubs::HubSet::with_local(backend);
     let zh = i18n::Lang::detect() == Some(i18n::Lang::ZhTw);
     let result = {
         #[allow(unused_mut)]
@@ -249,6 +254,14 @@ pub fn run() {
         },
         "server" if args.len() == 1 => server::run(),
         "doctor" => doctor::run(&args[1..]),
+        "lan" => match net::cli::run(&args[1..]) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
+        "profile" => match profile::cli::run(&args[1..]) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
         "orchestrator" => automation::orchestrator::run(&args[1..]),
         "decision" => automation::decision_cli::run(&args[1..]),
         "workflow" => automation::workflow::run(&args[1..]),
@@ -262,14 +275,14 @@ pub fn run() {
         },
         "api" if args.get(1).is_some_and(|s| s == "serve") => {
             if args.len() != 2 {
-                Err(anyhow::anyhow!("usage: crewdesk-cli api serve"))
+                Err(anyhow::anyhow!("usage: crewdesk-hub api serve"))
             } else {
                 bridge::serve()
             }
         }
         "api" if args.get(1).is_some_and(|s| s == "schema") => {
             if args.len() != 2 {
-                Err(anyhow::anyhow!("usage: crewdesk-cli api schema"))
+                Err(anyhow::anyhow!("usage: crewdesk-hub api schema"))
             } else {
                 println!("{}", bridge::schema());
                 Ok(())
@@ -328,17 +341,17 @@ pub fn run() {
         "new" | "new-session" => client::attach(flag(&args, "-s"), true),
         "attach" | "a" | "attach-session" => client::attach(flag(&args, "-t"), false),
         "attach-workspace" if args.len() == 2 => client::attach_workspace(&args[1]),
-        "attach-workspace" => Err(anyhow::anyhow!("usage: crewdesk-cli attach-workspace wN")),
+        "attach-workspace" => Err(anyhow::anyhow!("usage: crewdesk-hub attach-workspace wN")),
         "__attach-workspace-epoch" if args.len() == 3 => {
             client::attach_workspace_epoch(&args[1], &args[2])
         }
         "__attach-workspace-epoch" => Err(anyhow::anyhow!(
-            "usage: crewdesk-cli __attach-workspace-epoch wN EXPECTED_EPOCH"
+            "usage: crewdesk-hub __attach-workspace-epoch wN EXPECTED_EPOCH"
         )),
         "ls" | "list-sessions" => client::simple(Command::List),
         "kill-session" => match flag(&args, "-t") {
             Some(s) => client::simple(Command::Kill { session: s }),
-            None => Err(anyhow::anyhow!("usage: crewdesk-cli kill-session -t NAME")),
+            None => Err(anyhow::anyhow!("usage: crewdesk-hub kill-session -t NAME")),
         },
         "kill-server" => client::simple(Command::KillServer),
         "keys" | "list-keys" => {
@@ -346,17 +359,18 @@ pub fn run() {
             Ok(())
         }
         "-V" | "--version" | "version" => {
-            println!("crewdesk-cli {}", env!("CARGO_PKG_VERSION"));
+            println!("crewdesk-hub {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "-h" | "--help" | "help" => {
             println!("{}", tr(lang, "cli.help"));
             println!(
-                "\ncrewdesk-cli workspace|tab|worktree|events|integration|plugin --help\n{}",
+                "\ncrewdesk-hub workspace|tab|worktree|events|integration|plugin --help\n{}",
                 bridge::HELP
             );
             println!("\n{}", remote::HELP);
             println!("\n{}", automation::HELP);
+            println!("\n{}", net::cli::HELP);
             Ok(())
         }
         _ => {
@@ -527,12 +541,12 @@ mod tests {
             .collect()
     }
 
-    /// Usage lines (`crewdesk-cli new [-d] [-s NAME]`, `pane split [TARGET] ...`): the command
-    /// words (`crewdesk-cli new`, `pane split`) are never translated. The first line is a title;
+    /// Usage lines (`crewdesk-hub new [-d] [-s NAME]`, `pane split [TARGET] ...`): the command
+    /// words (`crewdesk-hub new`, `pane split`) are never translated. The first line is a title;
     /// prose lines (ending in a period) are not usage lines.
     fn usage_heads(text: &str) -> Vec<String> {
         const GROUPS: [&str; 6] = [
-            "crewdesk-cli ",
+            "crewdesk-hub ",
             "pane ",
             "agent ",
             "api ",
@@ -560,12 +574,12 @@ mod tests {
     fn english_help_keeps_its_original_first_lines() {
         assert!(
             tr(Lang::En, "cli.help")
-                .starts_with("crewdesk-cli - a cross-platform terminal multiplexer")
+                .starts_with("crewdesk-hub - a cross-platform terminal multiplexer")
         );
         assert!(tr(Lang::En, "cli.keys").starts_with("Prefix: Ctrl-b (configurable), then:"));
         assert!(
             tr(Lang::En, "cli.api_help")
-                .starts_with("crewdesk-cli pane|agent|api|session|server  (herdr-style")
+                .starts_with("crewdesk-hub pane|agent|api|session|server  (herdr-style")
         );
     }
 

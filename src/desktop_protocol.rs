@@ -23,6 +23,41 @@ pub struct GridVersion {
     pub minor: u16,
 }
 
+#[cfg(test)]
+mod profile_wire_tests {
+    use super::GridAction;
+
+    #[test]
+    fn profile_none_preserves_legacy_new_pane_and_tab_bytes() {
+        for (action, legacy) in [
+            (
+                GridAction::NewPane {
+                    pane_id: 3,
+                    profile: None,
+                },
+                r#"{"type":"new_pane","pane_id":3}"#,
+            ),
+            (
+                GridAction::NewTab {
+                    workspace_id: 1,
+                    profile: None,
+                },
+                r#"{"type":"new_tab","workspace_id":1}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&action).unwrap(), legacy);
+            assert_eq!(serde_json::from_str::<GridAction>(legacy).unwrap(), action);
+        }
+        let action = GridAction::NewPane {
+            pane_id: 3,
+            profile: Some("work".into()),
+        };
+        let json = serde_json::to_string(&action).unwrap();
+        assert!(json.contains("\"profile\":\"work\""));
+        assert_eq!(serde_json::from_str::<GridAction>(&json).unwrap(), action);
+    }
+}
+
 pub const GRID_VERSION: GridVersion = GridVersion { major: 1, minor: 0 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -673,9 +708,13 @@ impl GridControls {
 pub enum GridAction {
     NewPane {
         pane_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
     NewTab {
         workspace_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
     Layout {
         pane_id: u64,
@@ -709,6 +748,12 @@ pub enum GridAction {
     /// pane's process, so the daemon refuses it unless the user confirmed.
     ClosePane {
         pane_id: u64,
+        confirmed: bool,
+    },
+    /// Close one tab of the viewer's workspace by stable ID and kill its panes. Like
+    /// `ClosePane`, the daemon refuses it unless the user confirmed.
+    CloseTab {
+        tab_id: u64,
         confirmed: bool,
     },
     /// Swap two panes of the same tab (move a pane to another pane's slot). PTYs,
@@ -3132,8 +3177,14 @@ mod tests {
     #[test]
     fn typed_action_resume_and_fixed_failure_codes_roundtrip_without_launch_fields() {
         for action in [
-            GridAction::NewPane { pane_id: 3 },
-            GridAction::NewTab { workspace_id: 1 },
+            GridAction::NewPane {
+                pane_id: 3,
+                profile: None,
+            },
+            GridAction::NewTab {
+                workspace_id: 1,
+                profile: None,
+            },
             GridAction::Layout {
                 pane_id: 3,
                 name: "main-vertical".into(),
@@ -3154,6 +3205,10 @@ mod tests {
             },
             GridAction::ClosePane {
                 pane_id: 3,
+                confirmed: true,
+            },
+            GridAction::CloseTab {
+                tab_id: 2,
                 confirmed: true,
             },
             GridAction::SwapPanes {

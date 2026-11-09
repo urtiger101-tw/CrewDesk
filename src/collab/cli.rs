@@ -5,16 +5,16 @@ use crate::api::Request as ApiRequest;
 use std::collections::BTreeMap;
 
 pub(crate) const HELP: &str = "\
-crewdesk-cli collab schema | agents
-crewdesk-cli collab register --provider codex|claude|generic [--role R] [--cap C ...] [--max-parallel 1..8]
-crewdesk-cli collab heartbeat --instance ID
-crewdesk-cli task create --title T [--detail D] [--key K] [--cap C ...] [--dep T-N ...] [--scope PATH ...] [--priority 0..100] [--max-attempts 1..10] [--to AGENT] [--parent T-N]
-crewdesk-cli task list [--status S] | get ID
-crewdesk-cli task claim ID | accept ID
-crewdesk-cli task progress ID --lease TOKEN [--blocked] [--note N]
-crewdesk-cli task complete ID --lease TOKEN [--review] [--note N] | fail ID --lease TOKEN [--note N]
-crewdesk-cli task approve ID | revise ID [--note N]        (human or another agent)
-crewdesk-cli task pause|resume|takeover|cancel|done ID | reassign ID [--to AGENT]   (human only)
+crewdesk-hub collab schema | agents
+crewdesk-hub collab register --provider codex|claude|generic [--role R] [--cap C ...] [--max-parallel 1..8]
+crewdesk-hub collab heartbeat --instance ID
+crewdesk-hub task create --title T [--detail D] [--key K] [--cap C ...] [--dep T-N ...] [--scope PATH ...] [--priority 0..100] [--max-attempts 1..10] [--to AGENT] [--parent T-N]
+crewdesk-hub task list [--status S] | get ID
+crewdesk-hub task claim ID | accept ID
+crewdesk-hub task progress ID --lease TOKEN [--blocked] [--note N]
+crewdesk-hub task complete ID --lease TOKEN [--review] [--note N] | fail ID --lease TOKEN [--note N]
+crewdesk-hub task approve ID | revise ID [--note N]        (human or another agent)
+crewdesk-hub task pause|resume|takeover|cancel|done ID | reassign ID [--to AGENT]   (human only)
 
 Agent calls must run inside a pane whose live reported agent name is the agent id.
 Task offers arrive as Inbox handoff messages from `crewdesk`; a task is received only after `task accept`.

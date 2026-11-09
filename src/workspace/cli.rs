@@ -123,6 +123,7 @@ pub fn parse(
             "--cwd",
             "--env",
             "--command",
+            "--profile",
             "--focus",
             "--no-focus",
         ]);
@@ -179,8 +180,12 @@ pub fn parse(
                 super::valid_name(name, if workspace { 'w' } else { 't' })
                     .map_err(|e| e.message)?;
             }
-            let cwd = caller_path(a.values.remove("--cwd"), workspace)?;
+            let profile = a.values.remove("--profile");
+            let cwd = caller_path(a.values.remove("--cwd"), workspace && profile.is_none())?;
             let command = a.values.remove("--command");
+            if profile.is_some() && command.is_some() {
+                return Err("--command and --profile are mutually exclusive".into());
+            }
             super::check_command(command.as_deref()).map_err(|e| e.message)?;
             if workspace {
                 Request::WorkspaceCreate {
@@ -188,6 +193,7 @@ pub fn parse(
                     cwd,
                     env: a.env,
                     command,
+                    profile,
                     focus: a.focus,
                 }
             } else {
@@ -197,6 +203,7 @@ pub fn parse(
                     cwd,
                     env: a.env,
                     command,
+                    profile,
                     focus: a.focus,
                     current,
                 }

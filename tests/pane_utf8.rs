@@ -111,7 +111,7 @@ fn bootstrap_preserves_shell_commands_and_child_console_encoding() {
                 // before the packaged host can report the natural exit status.
             }
         });
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_crewdesk-cli"));
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_crewdesk-hub"));
         command.arg("__pane_utf8");
         command.arg(shell);
         for arg in args {

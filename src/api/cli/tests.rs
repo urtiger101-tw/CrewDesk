@@ -24,6 +24,17 @@ fn is_err(xs: &[&str]) -> bool {
 }
 
 #[test]
+fn remote_profile_list_routes_without_exposing_management_commands() {
+    assert_eq!(run(&["profile", "list"]), Ok(Request::ProfileList));
+    assert_eq!(
+        run(&["profile", "list", "--json"]),
+        Ok(Request::ProfileList)
+    );
+    assert!(run(&["profile", "add", "work"]).is_err());
+    assert!(run(&["profile", "remove", "work"]).is_err());
+}
+
+#[test]
 fn help_and_missing_subcommand_return_help_text() {
     assert_eq!(run(&["pane"]), Err(HELP.to_string()));
     assert_eq!(run(&["agent", "--help"]), Err(HELP.to_string()));
@@ -40,7 +51,7 @@ fn help_and_missing_subcommand_return_help_text() {
 fn missing_pane_id_reports_the_current_cli_executable() {
     assert_eq!(
         run(&["pane", "get"]),
-        Err("usage: crewdesk-cli pane get <id>".into())
+        Err("usage: crewdesk-hub pane get <id>".into())
     );
 }
 

@@ -1,8 +1,8 @@
 [package]
 name = "crew"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
-default-run = "crewdesk-cli"
+default-run = "crewdesk-hub"
 description = "Native desktop workspaces for coding agent teams"
 license = "MIT"
 repository = "https://github.com/urtiger101-tw/CrewDesk"
@@ -26,8 +26,13 @@ path = "src/desktop_main.rs"
 required-features = ["desktop"]
 
 [[bin]]
-name = "crewdesk-cli"
+name = "crewdesk-hub"
 path = "src/main.rs"
+
+# Compatibility alias for the pre-r11 name; remove one release after 0.7.0.
+[[bin]]
+name = "crewdesk-cli"
+path = "src/cli_alias.rs"
 
 [[bin]]
 name = "crew"
@@ -48,12 +53,20 @@ unicode-width = "0.2.2"
 vt100 = "0.16.2"
 crewdesk-sessions = { path = "crates/crewdesk-sessions" }
 
+# LAN transport (r11). TLS uses ring explicitly: rustls' default aws-lc-rs provider
+# needs NASM/CMake on Windows MSVC and a cross C toolchain on aarch64 Linux.
+rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
+hmac = "0.12.1"
+subtle = "2.6.1"
+getrandom = "0.3.4"
+
 # Desktop shell: AcmeUI-Native (wgpu with a CPU fallback; system fonts only).
 # Sibling checkout during development; pin a git rev before CI.
-acme-core = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "99e8b160da10d7e69f247c438a3ca0cd4cee0ee5", optional = true }
-acme-text = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "99e8b160da10d7e69f247c438a3ca0cd4cee0ee5", optional = true }
-acme-theme = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "99e8b160da10d7e69f247c438a3ca0cd4cee0ee5", optional = true }
-acme-platform = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "99e8b160da10d7e69f247c438a3ca0cd4cee0ee5", optional = true }
+acme-core = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "58874a32c7509de11d647de1dcab290287eb7ac2", optional = true }
+acme-text = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "58874a32c7509de11d647de1dcab290287eb7ac2", optional = true }
+acme-theme = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "58874a32c7509de11d647de1dcab290287eb7ac2", optional = true }
+acme-platform = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "58874a32c7509de11d647de1dcab290287eb7ac2", optional = true }
 
 
 [target.'cfg(unix)'.dependencies]
@@ -65,4 +78,4 @@ codegen-units = 1
 strip = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }

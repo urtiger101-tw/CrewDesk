@@ -56,6 +56,10 @@ fn ctrl_shift(key: PlatformKey, ch: Option<char>) -> Option<UiAction> {
     if key == PlatformKey::Tab {
         return Some(UiAction::CycleTab(false));
     }
+    // Windows Terminal's new-tab-menu chord. Plain Ctrl+Space stays with the terminal.
+    if key == PlatformKey::Space || ch == Some(' ') {
+        return Some(UiAction::ToggleNewTabMenu);
+    }
     match ch? {
         't' => Some(UiAction::NewTab),
         'w' => Some(UiAction::CloseFocusedPane),
@@ -162,6 +166,11 @@ pub const HELP: &[(&str, &str, &str)] = &[
     ("Alt+Shift+D", "New pane", "新窗格"),
     ("Ctrl+Shift+T", "New tab", "新分頁"),
     (
+        "Ctrl+Shift+Space",
+        "Open the new-tab menu",
+        "開啟新分頁選單",
+    ),
+    (
         "Ctrl+Shift+A",
         "Next agent that needs you",
         "下一位需要你的代理",
@@ -215,6 +224,25 @@ mod tests {
         assert_eq!(
             chord(PlatformKey::Other, Some("l"), ctrl_shift),
             Some(UiAction::ToggleLanguage)
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_space_toggles_the_new_tab_menu() {
+        let ctrl_shift = (true, false, true);
+        assert_eq!(
+            chord(PlatformKey::Space, Some(" "), ctrl_shift),
+            Some(UiAction::ToggleNewTabMenu)
+        );
+        // The key name alone is enough when the platform reports no character for Space.
+        assert_eq!(
+            chord(PlatformKey::Space, None, ctrl_shift),
+            Some(UiAction::ToggleNewTabMenu)
+        );
+        // Alt+Ctrl+Shift+Space is a different chord (AltGr territory on Windows).
+        assert_eq!(
+            chord(PlatformKey::Space, Some(" "), (true, true, true)),
+            None
         );
     }
 
@@ -351,6 +379,10 @@ mod tests {
             (PlatformKey::Other, Some("="), (true, true, false)),
             (PlatformKey::Tab, None, (true, true, false)),
             (PlatformKey::Other, None, (true, false, true)),
+            (PlatformKey::Space, Some(" "), (true, false, false)),
+            (PlatformKey::Space, None, (true, false, false)),
+            (PlatformKey::Space, Some(" "), (false, true, true)),
+            (PlatformKey::Space, Some(" "), NO_MODS),
         ];
         for &(key, ch, mods) in unbound {
             assert_eq!(

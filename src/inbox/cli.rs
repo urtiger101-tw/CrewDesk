@@ -8,12 +8,12 @@ use std::io::Read;
 use std::path::Path;
 
 pub(crate) const HELP: &str = "\
-crewdesk-cli peer list
-crewdesk-cli msg send --from NAME --to NAME --key KEY --kind handoff|review|question|answer|done --summary TEXT [--reply-to ID] [--repo-root ABSOLUTE_PATH --file RELATIVE_PATH ...]
-crewdesk-cli msg list --to NAME [--open | --unread] [--after CURSOR] [--limit 1..100]
-crewdesk-cli msg read ID
-crewdesk-cli msg ack ID --by NAME --stage read [--note TEXT]
-crewdesk-cli msg ack ID --by NAME --stage done --result ok|failed [--note TEXT]
+crewdesk-hub peer list
+crewdesk-hub msg send --from NAME --to NAME --key KEY --kind handoff|review|question|answer|done --summary TEXT [--reply-to ID] [--repo-root ABSOLUTE_PATH --file RELATIVE_PATH ...]
+crewdesk-hub msg list --to NAME [--open | --unread] [--after CURSOR] [--limit 1..100]
+crewdesk-hub msg read ID
+crewdesk-hub msg ack ID --by NAME --stage read [--note TEXT]
+crewdesk-hub msg ack ID --by NAME --stage done --result ok|failed [--note TEXT]
 
 Send uses CREWDESK_PANE_ID to check the caller's live reported peer name.
 Artifact paths use / and stay within the explicit --repo-root; the frontend records SHA-256 and byte length.

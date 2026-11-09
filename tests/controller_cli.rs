@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::process::{Command, Stdio};
 
 fn command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_crewdesk-cli"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crewdesk-hub"));
     // A valid private namespace lets startup validation run while ensuring these foreground
     // commands never address the user's server.
     command.env(

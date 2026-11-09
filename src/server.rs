@@ -101,6 +101,9 @@ fn pane_user_env(env: &BTreeMap<String, String>) -> impl Iterator<Item = (&Strin
 /// Options for creating one side of a split.
 #[derive(Default)]
 pub(crate) struct SplitOptions {
+    pub env: BTreeMap<String, String>,
+    pub profile: Option<String>,
+    pub profile_env: Option<BTreeMap<String, String>>,
     pub ratio: Option<f32>,
     pub cwd: Option<String>,
     pub focus: bool,
@@ -602,6 +605,7 @@ impl State {
             agent: None,
             resume_requested: false,
             restored_shell: false,
+            profile: None,
             detected_agent: None,
             label: None,
             cwd: start_dir,
@@ -737,7 +741,12 @@ impl State {
         launch: Launch,
         focus: bool,
     ) -> Result<String> {
-        let Launch { env, shell } = launch;
+        let Launch {
+            env,
+            shell,
+            profile,
+            profile_env,
+        } = launch;
         let name = match name {
             Some(n) => {
                 if self.sidx(&n).is_some() {
@@ -776,6 +785,8 @@ impl State {
             None,
             Launch {
                 shell,
+                profile,
+                profile_env,
                 ..Launch::default()
             },
             true,
@@ -834,7 +845,12 @@ impl State {
     ) -> Result<usize> {
         let area = self.pane_area(&self.sessions[si]);
         let cwd = cwd.or_else(|| self.sessions[si].cwd.clone());
-        let env = crate::workspace::merged_env(&self.sessions[si].env, launch.env);
+        let explicit_env = launch.env;
+        let profile = launch.profile;
+        let workspace_env =
+            crate::workspace::merged_env(&self.sessions[si].env, explicit_env.clone());
+        let env =
+            crate::workspace::merged_env(&launch.profile_env.unwrap_or_default(), workspace_env);
         let tid = self.allocate_tab_id()?;
         let id = if env.is_empty() && launch.shell.is_none() {
             self.spawn_pane(shared, area.h, area.w, cwd.as_deref())?
@@ -848,6 +864,11 @@ impl State {
                 launch.shell.as_deref(),
             )?
         };
+        let pane = self.panes.get_mut(&id).expect("newly spawned pane");
+        if profile.is_some() {
+            pane.env = explicit_env;
+        }
+        pane.profile = profile;
         let manual = name.is_some();
         let name = name.unwrap_or_else(|| self.shell_name());
         let s = &mut self.sessions[si];
@@ -953,11 +974,44 @@ impl State {
             .cwd
             .or_else(|| self.panes.get(&pid).and_then(|p| p.cwd.clone()))
             .or_else(|| self.sessions[si].cwd.clone());
-        let env = self
+        let inherited_env = self
             .panes
             .get(&pid)
             .map(|p| p.env.clone())
             .unwrap_or_default();
+        let requested_profile = opts.profile.is_some();
+        let profile = opts
+            .profile
+            .or_else(|| self.panes.get(&pid).and_then(|p| p.profile.clone()));
+        let explicit_env = if profile.is_some() {
+            crate::workspace::merged_env(&inherited_env, opts.env)
+        } else {
+            let mut env = inherited_env;
+            env.extend(opts.env);
+            env
+        };
+        let profile_env = match opts.profile_env {
+            Some(env) => env,
+            None => match profile.as_deref() {
+                Some(name) => {
+                    match crate::profile::resolve(self, name, BTreeMap::new(), None, cwd.clone()) {
+                        Ok(resolved) => resolved.env,
+                        Err(error) if !requested_profile && error.code == "profile_not_found" => {
+                            BTreeMap::new()
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                None => BTreeMap::new(),
+            },
+        };
+        let env = if profile.is_some() {
+            let workspace_env =
+                crate::workspace::merged_env(&self.sessions[si].env, explicit_env.clone());
+            crate::workspace::merged_env(&profile_env, workspace_env)
+        } else {
+            explicit_env.clone()
+        };
         let id = self.spawn_pane_with_shell(
             shared,
             body.h,
@@ -966,6 +1020,11 @@ impl State {
             &env,
             opts.shell.as_deref(),
         )?;
+        let pane = self.panes.get_mut(&id).expect("newly spawned split pane");
+        if profile.is_some() {
+            pane.env = explicit_env;
+        }
+        pane.profile = profile;
         let w = &mut self.sessions[si].windows[wi];
         w.layout = preview.layout;
         w.layout_preset = None;
@@ -2193,6 +2252,7 @@ pub fn run() -> Result<()> {
     crate::log!("server starting, pid {}", std::process::id());
     enable_child_ctrl_c();
     let listener = ipc::listen().inspect_err(|e| crate::log!("listen failed: {e}"))?;
+    let _lan = crate::net::server::start(crate::ipc::base_name());
     let (tx, rx) = mpsc::channel();
     let cfg = Config::load()?;
     let (bindings, _) = cfg.bindings();

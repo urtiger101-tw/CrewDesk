@@ -8,11 +8,14 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-/// One-shot process launch options; never persisted or inherited by split panes.
+/// Explicit launch overrides and transient resolved profile defaults.
 #[derive(Default)]
 pub(crate) struct Launch {
     pub env: BTreeMap<String, String>,
     pub shell: Option<Vec<String>>,
+    pub profile: Option<String>,
+    /// Runtime defaults only; never copied into Session.env or persisted Pane.env.
+    pub profile_env: Option<BTreeMap<String, String>>,
 }
 
 /// Terminal titles are untrusted display hints, not agent identity or lifecycle reports.
@@ -90,6 +93,8 @@ pub struct Pane {
     pub cwd: Option<String>,
     /// Explicit environment overrides, inherited by splits and persisted with the pane.
     pub env: BTreeMap<String, String>,
+    /// Profile name only; env keeps explicit overrides for profile panes.
+    pub profile: Option<String>,
     /// Validated plugin directories actually prepended when this pane was started.
     pub plugin_path_dirs: Vec<String>,
     /// Problems encountered while resolving this pane's plugin directories.

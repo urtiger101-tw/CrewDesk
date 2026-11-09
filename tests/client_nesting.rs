@@ -75,7 +75,7 @@ impl Server {
             clear
                 .map(|key| format!("Remove-Item Env:{key}; "))
                 .unwrap_or_default(),
-            env!("CARGO_BIN_EXE_crewdesk-cli").replace('\'', "''"),
+            env!("CARGO_BIN_EXE_crewdesk-hub").replace('\'', "''"),
             quote(&output),
             quote(&done),
         );
@@ -220,7 +220,7 @@ fn stale_server_marker_attaches_after_isolated_restart() {
             let _ = tx.send(bytes[..size].to_vec());
         }
     });
-    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_crewdesk-cli"));
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_crewdesk-hub"));
     command.args(["attach", "-t", "after-restart"]);
     command.env("CREWDESK_HOME", &server.root);
     command.env("CREWDESK_SOCKET", &server.socket);

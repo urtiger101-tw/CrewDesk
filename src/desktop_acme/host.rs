@@ -1,11 +1,15 @@
 //! The AcmeUI `Application`: owns the controller, paints each frame and routes platform
 //! events to it. Runs on the UI thread; other threads reach it only through the `Waker`.
-use super::app::{App, PasteRequest};
+use super::app::{App, PasteRequest, tab_pane_key};
 use super::canvas::{self, Canvas, Direction, Hit, Pointer, UiAction};
 use super::chrome;
 use super::drag::HeaderDrag;
+use super::frame;
 use super::input::KeyInput;
-use super::model::{AgentModel, ChromeModel, Dialog, NodeKey, RecentGroup, RenameField, TabModel};
+use super::model::{
+    AgentModel, ChromeModel, Dialog, HostBadge, MenuKind, MenuState, NewTabMenu, NodeKey,
+    RecentGroup, RenameField, TabModel,
+};
 use super::paint::{Fonts, Painter, TextSpec};
 use super::prefs::{self, Prefs};
 use super::shortcuts;
@@ -30,7 +34,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CARET_PERIOD: Duration = Duration::from_millis(530);
-const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 enum ClipboardResult {
     Agent(
@@ -71,6 +74,9 @@ enum Press {
     Pane(u64, &'static str),
     /// Left press on a pane frame outside its grid: focus, and maybe a drag to move it.
     Header(HeaderDrag),
+    /// Left press on the titlebar's drag area: a click (maximize on double click) or, once
+    /// the pointer travels past the threshold, a window move.
+    Caption(frame::TitlePress),
 }
 
 pub struct Host {
@@ -114,6 +120,14 @@ pub struct Host {
     clipboard: Option<Clipboard>,
     clipboard_paths: (Sender<ClipboardResult>, Receiver<ClipboardResult>),
     clipboard_reader: fn() -> Result<Option<Vec<PathBuf>>, String>,
+    /// The window is maximized, as last reported by `PlatformEvent::MaximizedChanged`.
+    maximized: bool,
+    /// The open `▾` new-tab menu or `⋯` overflow menu, with its keyboard selection.
+    menu: Option<MenuState>,
+    /// Recent titlebar clicks, for double-click to maximize.
+    title_clicks: frame::TitleClicks,
+    /// CrewDesk owns the caption and resize edges (true on Windows, `custom_caption`).
+    own_caption: bool,
 }
 
 impl Host {
@@ -153,7 +167,18 @@ impl Host {
             clipboard: Clipboard::new().ok(),
             clipboard_paths: channel(),
             clipboard_reader: || crate::clipboard::read_paths().map_err(|e| format!("{e:#}")),
+            maximized: false,
+            menu: None,
+            title_clicks: frame::TitleClicks::default(),
+            own_caption: cfg!(windows),
         }
+    }
+
+    /// CrewDesk draws its own caption buttons, resize edges and titlebar drag only on Windows,
+    /// where the window is created without decorations (see `mod.rs`). Elsewhere the native
+    /// frame does all of that and the titlebar is inert.
+    fn custom_caption(&self) -> bool {
+        self.own_caption
     }
 
     /// Apply saved preferences (sidebar, language, font size, collapsed groups).
@@ -294,6 +319,14 @@ impl Host {
         if let Dialog::Rename(field) = &mut dialog {
             field.error = self.app.rename_error.clone();
         }
+        let tab_host = s
+            .hubs
+            .iter()
+            .find(|hub| hub.id == s.active_hub && hub.lan)
+            .map(|hub| HostBadge {
+                name: hub.label.clone(),
+                hue: chrome::host_hue(&hub.label),
+            });
         ChromeModel {
             zh: self.app.zh,
             sidebar_open: self.sidebar_open,
@@ -314,7 +347,7 @@ impl Host {
                         title: t.title.clone(),
                         state: t.state,
                         active: f.active_tab == Some(t.tab_id),
-                        host: None,
+                        host: tab_host.clone(),
                     })
                     .collect()
             }),
@@ -327,13 +360,14 @@ impl Host {
             tree_scroll: self.tree_scroll,
             attention: self.attention_targets().len(),
             font_size: self.painter.mono_size,
-            // r11 titlebar: wired by implementer B (spec-titlebar.md C2).
-            maximized: false,
-            window_focused: true,
-            custom_caption: false,
-            can_close_tab: false,
-            menu: None,
-            new_tab_menu: super::model::NewTabMenu::placeholder(),
+            maximized: self.maximized,
+            window_focused: self.app.window_focused,
+            custom_caption: self.custom_caption(),
+            // The daemon advertises `close_tab` (desktop_backend hello); an older daemon
+            // answers the action with "not supported" instead of closing anything.
+            can_close_tab: true,
+            menu: self.menu,
+            new_tab_menu: NewTabMenu::from_hubs(&s.hubs),
             no_panes,
             dialog,
         }
@@ -418,9 +452,22 @@ impl Host {
         }
         chrome::statusbar(&mut canvas, layout.statusbar, &model);
         // Drawn after the panes so its tooltips sit on top; its hits do not overlap theirs.
+        let title_h = layout.titlebar[3];
         chrome::titlebar(&mut canvas, layout.titlebar, &model);
-        if let Some(rect) = chrome::dialog(&mut canvas, [0.0, 0.0, width, height], &model) {
+        if model.custom_caption {
+            chrome::caption_buttons(&mut canvas, width, &model);
+        }
+        if model.menu.is_some() {
+            chrome::menu(&mut canvas, [0.0, 0.0, width, height], &model);
+        }
+        // Dialogs cover the body only, so the titlebar keeps its drag area and caption buttons.
+        let body = [0.0, title_h, width, (height - title_h).max(0.0)];
+        if let Some(rect) = chrome::dialog(&mut canvas, body, &model) {
             ime = Some(rect);
+        }
+        // The 1px outline hides the DWM shadow edge of a frameless window; a native frame has its own.
+        if model.custom_caption {
+            chrome::window_frame(&mut canvas, [0.0, 0.0, width, height], model.maximized);
         }
         self.hits = canvas.hits;
         self.sidebar = metrics;
@@ -445,6 +492,10 @@ impl Host {
     // ── Actions ─────────────────────────────────────────────────────────────────────
 
     fn run_action(&mut self, action: UiAction) {
+        // Any action outside the open menu's own controls dismisses the menu first.
+        if self.menu.is_some() && !keeps_menu_open(&action) {
+            self.menu = None;
+        }
         match action {
             UiAction::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
@@ -562,19 +613,54 @@ impl Host {
             UiAction::CycleTab(forward) => {
                 self.cycle_tab(forward);
             }
-            UiAction::PaneBody(_) | UiAction::Swallow => {}
-            // r11 titlebar: implemented by B (spec-titlebar.md B4).
-            UiAction::WindowMinimize
-            | UiAction::WindowToggleMaximize
-            | UiAction::WindowClose
-            | UiAction::TitleDrag
-            | UiAction::CloseTab(_)
-            | UiAction::ConfirmCloseTab(_)
-            | UiAction::ToggleNewTabMenu
-            | UiAction::ToggleOverflowMenu
-            | UiAction::CloseMenu
-            | UiAction::NewTabFrom(_)
-            | UiAction::SelectMenuItem(_) => {}
+            UiAction::PaneBody(_) | UiAction::Swallow | UiAction::TitleDrag => {}
+            UiAction::WindowMinimize => self.requests.push(WindowRequest::Minimize),
+            UiAction::WindowToggleMaximize => self.requests.push(WindowRequest::ToggleMaximize),
+            // Same as the native close button: the window closes, the daemon keeps running.
+            UiAction::WindowClose => self.requests.push(WindowRequest::Close),
+            UiAction::CloseTab(tab_id) => self.ask_close_tab(tab_id),
+            UiAction::ConfirmCloseTab(tab_id) => {
+                self.set_dialog(Dialog::None);
+                self.app.send(GuiAction::CloseTab {
+                    tab_id,
+                    confirmed: true,
+                });
+            }
+            UiAction::ToggleNewTabMenu => {
+                if self.menu.is_none_or(|menu| menu.kind != MenuKind::NewTab) {
+                    self.app.send(GuiAction::RefreshHubs);
+                }
+                self.toggle_menu(MenuKind::NewTab);
+            }
+            UiAction::ToggleOverflowMenu => self.toggle_menu(MenuKind::Overflow),
+            // The top of run_action already dismissed the menu.
+            UiAction::CloseMenu => {}
+            UiAction::NewTabFrom(id) => {
+                self.menu = None;
+                let menu = NewTabMenu::from_hubs(&self.app.state.hubs);
+                if menu
+                    .entries
+                    .iter()
+                    .any(|entry| entry.id == id && entry.enabled)
+                {
+                    if id == "local:default" {
+                        if self.app.state.active_hub != "local" {
+                            self.app.send(GuiAction::SwitchHub {
+                                hub: "local".into(),
+                            });
+                        }
+                        self.app.send(GuiAction::NewTab);
+                    } else if let Some((hub, profile)) = id.split_once('\u{1f}') {
+                        if self.app.state.active_hub != hub {
+                            self.app.send(GuiAction::SwitchHub { hub: hub.into() });
+                        }
+                        self.app.send(GuiAction::NewTabWith {
+                            profile: (!profile.is_empty()).then(|| profile.into()),
+                        });
+                    }
+                }
+            }
+            UiAction::SelectMenuItem(index) => self.select_menu_item(index),
         }
     }
 
@@ -697,11 +783,106 @@ impl Host {
         self.set_dialog(Dialog::ClosePane { pane_id, title });
     }
 
+    fn ask_close_tab(&mut self, tab_id: u64) {
+        let frame = self.app.state.frame.as_deref();
+        let title = frame
+            .and_then(|f| f.tabs.iter().find(|t| t.tab_id == tab_id))
+            .map_or_else(
+                || {
+                    let word = if self.app.zh { "分頁" } else { "Tab" };
+                    format!("{word} {tab_id}")
+                },
+                |t| t.title.clone(),
+            );
+        // The daemon exits when its last tab closes, so the dialog must say so.
+        let is_last =
+            frame.is_some_and(|f| matches!(f.tabs.as_slice(), [only] if only.tab_id == tab_id));
+        let panes = frame
+            .filter(|f| f.active_tab == Some(tab_id))
+            .map(|f| tab_pane_key(f).1.len())
+            .filter(|&count| count > 0);
+        self.set_dialog(Dialog::CloseTab {
+            tab_id,
+            title,
+            panes,
+            is_last,
+        });
+    }
+
+    /// `▾` and `⋯` toggle their own menu; pressing the other one switches to it.
+    fn toggle_menu(&mut self, kind: MenuKind) {
+        self.menu = match self.menu {
+            Some(open) if open.kind == kind => None,
+            _ => Some(MenuState { kind, selected: 0 }),
+        };
+    }
+
+    /// Rows of the open menu, built from the same model the titlebar draws.
+    fn current_menu_items(&mut self) -> Vec<chrome::MenuItem> {
+        let Some(kind) = self.menu.map(|open| open.kind) else {
+            return Vec::new();
+        };
+        let model = self.chrome_model(false);
+        chrome::menu_items(kind, &model)
+    }
+
+    /// Runs row `index` of the open menu and closes the menu. Disabled rows do nothing.
+    fn select_menu_item(&mut self, index: usize) {
+        let items = self.current_menu_items();
+        self.menu = None;
+        if let Some(item) = items.get(index).filter(|item| item.enabled) {
+            self.run_action(item.action.clone());
+        }
+    }
+
+    /// Keys while a popup menu is open: arrows and Home/End move the selection, Enter runs
+    /// it, Escape closes it. Every other key is swallowed, so none reaches the terminal.
+    fn menu_key(&mut self, key: PlatformKey) {
+        let Some(open) = self.menu else {
+            return;
+        };
+        let enabled: Vec<bool> = self
+            .current_menu_items()
+            .iter()
+            .map(|item| item.enabled)
+            .collect();
+        match key {
+            PlatformKey::Escape => self.menu = None,
+            PlatformKey::ArrowDown | PlatformKey::ArrowUp => {
+                let forward = key == PlatformKey::ArrowDown;
+                let next = frame::step_selection(&enabled, open.selected, forward);
+                self.set_menu_selection(next);
+            }
+            PlatformKey::Home | PlatformKey::End => {
+                let last = key == PlatformKey::End;
+                if let Some(index) = frame::edge_selection(&enabled, last) {
+                    self.set_menu_selection(index);
+                }
+            }
+            PlatformKey::Enter => self.select_menu_item(open.selected),
+            _ => {}
+        }
+    }
+
+    fn set_menu_selection(&mut self, selected: usize) {
+        if let Some(open) = &mut self.menu {
+            open.selected = selected;
+        }
+    }
+
+    /// The resize direction under `point`, when CrewDesk owns the window frame.
+    fn resize_edge(&self, point: (f32, f32)) -> Option<acme_platform::ResizeEdge> {
+        if !self.custom_caption() {
+            return None;
+        }
+        frame::edge_at(self.size.0, self.size.1, point, self.maximized)
+    }
+
     /// A second click on the same tab within the double-click time renames it.
     fn switch_tab(&mut self, tab_id: u64) {
         let now = Instant::now();
         match self.last_tab_click {
-            Some((id, at)) if id == tab_id && now - at < DOUBLE_CLICK => {
+            Some((id, at)) if id == tab_id && now - at < frame::DOUBLE_CLICK => {
                 self.last_tab_click = None;
                 self.begin_rename(tab_id);
             }
@@ -790,7 +971,16 @@ impl Host {
             }
             // Another button released mid-drag: keep the drag.
             Some(Press::Header(drag)) => self.press = Some(Press::Header(drag)),
-            Some(Press::Chrome(_)) | None => {}
+            // Released before the pointer travelled far enough to move the window: a click.
+            Some(Press::Caption(press)) if button == 0 => {
+                if self
+                    .title_clicks
+                    .click(Instant::now(), press.origin, frame::DOUBLE_CLICK)
+                {
+                    self.run_action(UiAction::WindowToggleMaximize);
+                }
+            }
+            Some(Press::Caption(_) | Press::Chrome(_)) | None => {}
         }
         true
     }
@@ -802,6 +992,16 @@ impl Host {
             self.cancel_drag();
             return;
         }
+        // Resize bands come before hit testing, so they also work while a dialog is open.
+        if button == 0
+            && let Some(edge) = self.resize_edge(point)
+        {
+            self.requests.push(WindowRequest::DragResize(edge));
+            // The OS move/resize loop takes the pointer and swallows the release.
+            self.press = None;
+            self.pointer.pressed = false;
+            return;
+        }
         let action = canvas::hit_at(&self.hits, point).map(|h| h.action.clone());
         self.press = match action {
             Some(UiAction::PaneBody(pane_id)) if !self.modal() => {
@@ -811,6 +1011,30 @@ impl Host {
             Some(UiAction::FocusPane(pane_id)) if !self.modal() => {
                 self.focus_pane(pane_id);
                 (button == 0).then(|| Press::Header(HeaderDrag::new(pane_id, point)))
+            }
+            // With native decorations the titlebar is not ours to drag: a press only dismisses
+            // an open menu, as any click outside it does.
+            Some(UiAction::TitleDrag) if !self.custom_caption() => {
+                self.menu = None;
+                None
+            }
+            // Only the press is recorded here; the window move starts once the pointer leaves
+            // the threshold (see `caption_moved`), because the OS loop would eat the release.
+            Some(UiAction::TitleDrag) if button == 0 => {
+                self.menu = None;
+                Some(Press::Caption(frame::TitlePress { origin: point }))
+            }
+            Some(UiAction::TitleDrag) if button == 1 => {
+                self.requests.push(WindowRequest::ShowSystemMenu {
+                    x: point.0,
+                    y: point.1,
+                });
+                None
+            }
+            // Middle click on a tab closes it, like the tab's ×.
+            Some(UiAction::SwitchTab(tab_id)) if button == 2 => {
+                self.run_action(UiAction::CloseTab(tab_id));
+                None
             }
             Some(action) if button == 0 => Some(Press::Chrome(action)),
             _ => None,
@@ -839,9 +1063,25 @@ impl Host {
         }
     }
 
+    /// A titlebar press becomes a window move once the pointer leaves the threshold. The OS
+    /// move loop swallows the release, so the press is dropped at that point; a press whose
+    /// button is already up never starts a move.
+    fn caption_moved(&mut self, press: frame::TitlePress, point: (f32, f32)) {
+        if !self.pointer.pressed {
+            self.press = None;
+        } else if frame::exceeds_threshold(press.origin, point) {
+            self.press = None;
+            self.pointer.pressed = false;
+            self.requests.push(WindowRequest::DragMove);
+        }
+    }
+
     fn pointer_moved(&mut self, point: (f32, f32)) -> bool {
         let before = self.hovered();
         self.pointer.pos = Some(point);
+        if let Some(Press::Caption(press)) = self.press {
+            self.caption_moved(press, point);
+        }
         if let Some(Press::Header(drag)) = &mut self.press {
             let over = pane_under(&self.hits, point);
             let changed = drag.moved(point, over);
@@ -852,6 +1092,15 @@ impl Host {
             };
             self.set_cursor(icon);
             return changed;
+        }
+        // Hovering a menu row selects it, as the keyboard would.
+        if let Some(open) = self.menu
+            && let Some(UiAction::SelectMenuItem(index)) =
+                canvas::hit_at(&self.hits, point).map(|h| h.action.clone())
+            && open.selected != index
+        {
+            self.set_menu_selection(index);
+            return true;
         }
         self.sync_cursor(point);
         if let Some(Press::Pane(pane_id, _)) = self.press
@@ -873,6 +1122,10 @@ impl Host {
 
     /// I-beam over a terminal grid (selection works there), arrow elsewhere.
     fn sync_cursor(&mut self, point: (f32, f32)) {
+        if let Some(edge) = self.resize_edge(point) {
+            self.set_cursor(frame::edge_cursor(edge));
+            return;
+        }
         let over_grid = !self.modal()
             && self
                 .bodies
@@ -1012,7 +1265,7 @@ impl Host {
             Dialog::About | Dialog::Settings | Dialog::Machines if key == PlatformKey::Enter => {
                 self.run_action(UiAction::CloseDialog);
             }
-            Dialog::ClosePane { .. } if key == PlatformKey::Enter => {
+            Dialog::ClosePane { .. } | Dialog::CloseTab { .. } if key == PlatformKey::Enter => {
                 self.run_action(UiAction::CloseDialog);
             }
             _ => {}
@@ -1101,6 +1354,17 @@ impl Host {
                     })
                 }))
     }
+}
+
+/// Actions that leave an open popup menu open: its own toggles and its rows.
+fn keeps_menu_open(action: &UiAction) -> bool {
+    matches!(
+        action,
+        UiAction::ToggleNewTabMenu
+            | UiAction::ToggleOverflowMenu
+            | UiAction::NewTabFrom(_)
+            | UiAction::SelectMenuItem(_)
+    )
 }
 
 fn offset(r: [f32; 4], (x, y): (f32, f32)) -> [f32; 4] {
@@ -1198,6 +1462,10 @@ impl Application for Host {
     fn event(&mut self, event: PlatformEvent) -> bool {
         let redraw = match event {
             PlatformEvent::Resized { .. } => true,
+            PlatformEvent::MaximizedChanged { maximized, .. } => {
+                self.maximized = maximized;
+                true
+            }
             PlatformEvent::PointerMoved { x, y, .. } => self.pointer_moved((x, y)),
             PlatformEvent::PointerButton {
                 pressed,
@@ -1223,7 +1491,10 @@ impl Application for Host {
                 ..
             } => {
                 self.shift = shift;
-                if key == PlatformKey::Escape && self.cancel_drag() {
+                if self.menu.is_some() {
+                    // An open menu takes every key, so none reaches the terminal or the dialog.
+                    self.menu_key(key);
+                } else if key == PlatformKey::Escape && self.cancel_drag() {
                     // Escape only cancels the drag; it does not reach the terminal.
                 } else if !self.modal()
                     && self.press.is_none()
@@ -1252,7 +1523,9 @@ impl Application for Host {
                 self.shift = shift;
                 false
             }
-            PlatformEvent::ImePreedit { text, .. } => {
+            // While a menu is open no composition starts and no committed text is typed; the
+            // guards fall through to `_ => false`, so there is no redraw either.
+            PlatformEvent::ImePreedit { text, .. } if self.menu.is_none() => {
                 match &mut self.dialog {
                     Dialog::Rename(field) => field.preedit = text,
                     _ => {
@@ -1267,7 +1540,7 @@ impl Application for Host {
                 }
                 true
             }
-            PlatformEvent::ImeCommit { text, .. } => {
+            PlatformEvent::ImeCommit { text, .. } if self.menu.is_none() => {
                 match &mut self.dialog {
                     Dialog::Rename(field) => {
                         field.preedit.clear();
@@ -1299,6 +1572,10 @@ impl Application for Host {
                 self.app.sync_caret();
                 self.clear_preedit();
                 self.cancel_drag();
+                if matches!(self.press, Some(Press::Caption(_))) {
+                    self.press = None;
+                }
+                self.menu = None;
                 true
             }
             PlatformEvent::FocusChanged { .. } => {
@@ -1391,6 +1668,190 @@ mod tests {
             Host::new(app, Remote::default(), WindowConfig::default()),
             sent,
         )
+    }
+
+    #[test]
+    fn real_hubs_and_profiles_populate_new_tab_menu_with_local_fallback() {
+        use crate::desktop_model::{ConnectionState, HubInfo};
+        let (mut host, _) = host();
+        let fallback = host.chrome_model(false).new_tab_menu;
+        assert_eq!(fallback.entries.len(), 1);
+        assert_eq!(fallback.entries[0].id, "local:default");
+        assert!(fallback.entries[0].enabled);
+        host.app.state.hubs = vec![
+            HubInfo {
+                id: "local".into(),
+                label: "Local".into(),
+                lan: false,
+                connection: ConnectionState::Connected,
+                profiles: vec!["local-work".into()],
+            },
+            HubInfo {
+                id: "m1".into(),
+                label: "devbox".into(),
+                lan: true,
+                connection: ConnectionState::Connected,
+                profiles: vec!["cx1".into(), "cx2".into()],
+            },
+            HubInfo {
+                id: "m2".into(),
+                label: "offline".into(),
+                lan: true,
+                connection: ConnectionState::Unavailable,
+                profiles: vec!["paused".into()],
+            },
+        ];
+        let menu = host.chrome_model(false).new_tab_menu;
+        assert_eq!(
+            menu.entries
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "local:default",
+                "local\u{1f}local-work",
+                "m1\u{1f}",
+                "m1\u{1f}cx1",
+                "m1\u{1f}cx2",
+                "m2\u{1f}",
+                "m2\u{1f}paused"
+            ]
+        );
+        assert!(menu.entries[..5].iter().all(|row| row.enabled));
+        assert!(menu.entries[5..].iter().all(|row| !row.enabled));
+    }
+
+    #[test]
+    fn opening_new_tab_menu_refreshes_hubs_but_closing_it_does_not() {
+        let (mut host, sent) = host();
+        host.run_action(UiAction::ToggleNewTabMenu);
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [GuiAction::RefreshHubs]
+        ));
+        host.run_action(UiAction::ToggleNewTabMenu);
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [GuiAction::RefreshHubs]
+        ));
+        host.run_action(UiAction::ToggleNewTabMenu);
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [GuiAction::RefreshHubs, GuiAction::RefreshHubs]
+        ));
+    }
+
+    #[test]
+    fn new_tab_menu_routes_real_hub_profile_and_ignores_disabled_or_unknown_rows() {
+        use crate::desktop_model::{ConnectionState, HubInfo};
+        let (mut host, sent) = host();
+        host.app.state.hubs = vec![
+            HubInfo {
+                id: "m1".into(),
+                label: "devbox".into(),
+                lan: true,
+                connection: ConnectionState::Connected,
+                profiles: vec!["cx1".into()],
+            },
+            HubInfo {
+                id: "m2".into(),
+                label: "offline".into(),
+                lan: true,
+                connection: ConnectionState::Unavailable,
+                profiles: vec!["paused".into()],
+            },
+        ];
+        host.run_action(UiAction::NewTabFrom("m1\u{1f}cx1".into()));
+        assert!(
+            matches!(sent.lock().unwrap().as_slice(), [GuiAction::SwitchHub { hub }, GuiAction::NewTabWith { profile:Some(profile) }] if hub == "m1" && profile == "cx1")
+        );
+        sent.lock().unwrap().clear();
+        host.run_action(UiAction::NewTabFrom("m2\u{1f}paused".into()));
+        host.run_action(UiAction::NewTabFrom("unknown\u{1f}cx1".into()));
+        assert!(sent.lock().unwrap().is_empty());
+        host.app.state.active_hub = "m1".into();
+        host.run_action(UiAction::NewTabFrom("m1\u{1f}".into()));
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [GuiAction::NewTabWith { profile: None }]
+        ));
+        sent.lock().unwrap().clear();
+        host.run_action(UiAction::NewTabFrom("local:default".into()));
+        assert!(
+            matches!(sent.lock().unwrap().as_slice(), [GuiAction::SwitchHub { hub }, GuiAction::NewTab] if hub == "local")
+        );
+    }
+
+    #[test]
+    fn remote_tabs_receive_host_badges_and_local_tabs_do_not() {
+        use crate::desktop_model::{ConnectionState, HubInfo};
+        let (mut host, _) = host();
+        host.app.state.hubs = vec![HubInfo {
+            id: "m1".into(),
+            label: "devbox".into(),
+            lan: true,
+            connection: ConnectionState::Connected,
+            profiles: vec![],
+        }];
+        host.app.state.active_hub = "m1".into();
+        let model = host.chrome_model(false);
+        assert!(!model.tabs.is_empty());
+        assert!(model.tabs.iter().all(|tab| tab.host
+            == Some(HostBadge {
+                name: "devbox".into(),
+                hue: chrome::host_hue("devbox")
+            })));
+        host.app.state.active_hub = "local".into();
+        assert!(
+            host.chrome_model(false)
+                .tabs
+                .iter()
+                .all(|tab| tab.host.is_none())
+        );
+    }
+
+    #[test]
+    fn every_enabled_real_new_tab_row_has_its_selection_hit() {
+        use crate::desktop_model::{ConnectionState, HubInfo};
+        let (mut host, _) = host();
+        host.app.state.hubs = vec![
+            HubInfo {
+                id: "local".into(),
+                label: "Local".into(),
+                lan: false,
+                connection: ConnectionState::Connected,
+                profiles: vec!["cx".into()],
+            },
+            HubInfo {
+                id: "m1".into(),
+                label: "devbox".into(),
+                lan: true,
+                connection: ConnectionState::Connected,
+                profiles: vec!["remote".into()],
+            },
+            HubInfo {
+                id: "m2".into(),
+                label: "offline".into(),
+                lan: true,
+                connection: ConnectionState::Unavailable,
+                profiles: vec![],
+            },
+        ];
+        open_new_tab_menu(&mut host);
+        for (index, entry) in host
+            .chrome_model(false)
+            .new_tab_menu
+            .entries
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                host.hits
+                    .iter()
+                    .any(|hit| hit.action == UiAction::SelectMenuItem(index)),
+                entry.enabled
+            );
+        }
     }
 
     #[test]
@@ -1637,5 +2098,424 @@ mod tests {
         assert_eq!(Host::named(PlatformKey::Insert), Some(TerminalKey::Insert));
         assert_eq!(Host::named(PlatformKey::Space), None);
         assert_eq!(Host::named(PlatformKey::Other), None);
+    }
+
+    /// First point on the titlebar's middle row that the drag area (and nothing above it) owns.
+    fn blank_titlebar_point(host: &Host) -> (f32, f32) {
+        (0..1280)
+            .step_by(2)
+            .map(|x| (x as f32, 16.0))
+            .find(|&p| {
+                canvas::hit_at(&host.hits, p).map(|h| &h.action) == Some(&UiAction::TitleDrag)
+            })
+            .expect("the titlebar has a blank drag area")
+    }
+
+    fn key_event(key: PlatformKey) -> PlatformEvent {
+        PlatformEvent::Key {
+            window: WindowId(1),
+            key,
+            pressed: true,
+            shift: false,
+            ctrl: false,
+            alt: false,
+            meta: false,
+            repeat: false,
+            text: None,
+            character: None,
+        }
+    }
+
+    #[test]
+    fn caption_actions_map_to_their_window_requests() {
+        let (mut host, _) = host();
+        host.run_action(UiAction::WindowMinimize);
+        host.run_action(UiAction::WindowToggleMaximize);
+        host.run_action(UiAction::WindowClose);
+        assert_eq!(
+            host.requests,
+            vec![
+                WindowRequest::Minimize,
+                WindowRequest::ToggleMaximize,
+                WindowRequest::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_titlebar_press_moves_the_window_only_past_the_threshold_and_only_once() {
+        let (mut host, _) = host();
+        host.paint(1280.0, 800.0);
+        let p = blank_titlebar_point(&host);
+        // A small wobble before release is a click, never a move.
+        let wobble = (p.0 + 2.0, p.1);
+        host.pointer_button(true, p, 0);
+        host.pointer_moved(wobble);
+        host.pointer_button(false, wobble, 0);
+        assert!(!host.requests.contains(&WindowRequest::DragMove));
+        // Past the threshold: one move request, and the press is consumed.
+        host.pointer_button(true, p, 0);
+        host.pointer_moved((p.0 + 10.0, p.1));
+        host.pointer_moved((p.0 + 20.0, p.1));
+        let moves = host
+            .requests
+            .iter()
+            .filter(|r| **r == WindowRequest::DragMove)
+            .count();
+        assert_eq!(moves, 1);
+        assert!(host.press.is_none());
+    }
+
+    #[test]
+    fn a_double_click_on_the_titlebar_requests_a_maximize_toggle() {
+        let (mut host, _) = host();
+        host.paint(1280.0, 800.0);
+        let p = blank_titlebar_point(&host);
+        for _ in 0..2 {
+            host.pointer_button(true, p, 0);
+            host.pointer_button(false, p, 0);
+        }
+        assert_eq!(host.requests, vec![WindowRequest::ToggleMaximize]);
+    }
+
+    #[test]
+    fn a_right_click_on_the_titlebar_requests_the_system_menu_at_that_point() {
+        let (mut host, _) = host();
+        host.paint(1280.0, 800.0);
+        let p = blank_titlebar_point(&host);
+        host.pointer_button(true, p, 1);
+        assert_eq!(
+            host.requests,
+            vec![WindowRequest::ShowSystemMenu { x: p.0, y: p.1 }]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_press_on_the_window_edge_requests_a_resize_and_leaves_no_press_behind() {
+        let (mut host, _) = host();
+        host.size = (1280.0, 800.0);
+        host.paint(1280.0, 800.0);
+        host.pointer_button(true, (2.0, 300.0), 0);
+        assert_eq!(
+            host.requests,
+            vec![WindowRequest::DragResize(acme_platform::ResizeEdge::West)]
+        );
+        assert!(host.press.is_none());
+        assert!(!host.pointer.pressed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hovering_a_window_corner_shows_the_diagonal_resize_cursor() {
+        let (mut host, _) = host();
+        host.size = (1280.0, 800.0);
+        host.paint(1280.0, 800.0);
+        host.pointer_moved((2.0, 2.0));
+        assert_eq!(host.cursor, CursorIcon::ResizeNwSe);
+    }
+
+    #[test]
+    fn maximized_changed_events_update_the_glyph_state() {
+        let (mut host, _) = host();
+        let event = |maximized| PlatformEvent::MaximizedChanged {
+            window: WindowId(1),
+            maximized,
+        };
+        assert!(host.event(event(true)));
+        assert!(host.maximized);
+        assert!(host.event(event(false)));
+        assert!(!host.maximized);
+    }
+
+    #[test]
+    fn an_open_menu_takes_every_key_and_escape_closes_it() {
+        let (mut host, sent) = host();
+        host.menu = Some(MenuState {
+            kind: MenuKind::NewTab,
+            selected: 0,
+        });
+        host.event(key_event(PlatformKey::Other));
+        assert!(host.menu.is_some(), "a letter keeps the menu open");
+        host.event(key_event(PlatformKey::Escape));
+        assert!(host.menu.is_none());
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "nothing reaches the terminal"
+        );
+    }
+
+    #[test]
+    fn new_tab_menu_runs_only_the_enabled_default_shell_row() {
+        let (mut host, sent) = host();
+        host.run_action(UiAction::ToggleNewTabMenu);
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [GuiAction::RefreshHubs]
+        ));
+        sent.lock().unwrap().clear();
+        assert_eq!(host.menu.map(|m| m.kind), Some(MenuKind::NewTab));
+        host.run_action(UiAction::NewTabFrom("local:claude".into()));
+        assert!(host.menu.is_none());
+        assert!(sent.lock().unwrap().is_empty());
+        host.run_action(UiAction::ToggleNewTabMenu);
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [GuiAction::RefreshHubs]
+        ));
+        sent.lock().unwrap().clear();
+        host.run_action(UiAction::NewTabFrom("local:default".into()));
+        assert!(host.menu.is_none());
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [GuiAction::NewTab]
+        ));
+    }
+
+    #[test]
+    fn closing_a_tab_asks_first_and_then_sends_a_confirmed_close() {
+        let (mut host, sent) = host();
+        host.run_action(UiAction::CloseTab(1));
+        assert!(matches!(host.dialog, Dialog::CloseTab { tab_id: 1, .. }));
+        assert!(sent.lock().unwrap().is_empty());
+        host.run_action(UiAction::ConfirmCloseTab(1));
+        assert_eq!(host.dialog, Dialog::None);
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [GuiAction::CloseTab {
+                tab_id: 1,
+                confirmed: true
+            }]
+        ));
+    }
+
+    #[test]
+    fn middle_click_on_a_tab_asks_to_close_that_tab() {
+        let (mut host, _) = host();
+        host.paint(1280.0, 800.0);
+        let (tab_id, rect) = host
+            .hits
+            .iter()
+            .find_map(|h| match h.action {
+                UiAction::SwitchTab(id) => Some((id, h.rect)),
+                _ => None,
+            })
+            .expect("the sample frame has a tab");
+        let p = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        host.pointer_button(true, p, 2);
+        assert!(matches!(
+            host.dialog,
+            Dialog::CloseTab { tab_id: id, .. } if id == tab_id
+        ));
+        host.pointer_button(false, p, 2);
+        assert!(host.press.is_none());
+    }
+
+    #[test]
+    fn losing_focus_drops_a_titlebar_press_and_closes_the_menu() {
+        let (mut host, _) = host();
+        host.paint(1280.0, 800.0);
+        let p = blank_titlebar_point(&host);
+        host.pointer_button(true, p, 0);
+        host.menu = Some(MenuState {
+            kind: MenuKind::Overflow,
+            selected: 0,
+        });
+        host.event(PlatformEvent::FocusChanged {
+            window: WindowId(1),
+            gained: false,
+            node_id: 0,
+        });
+        assert!(host.press.is_none());
+        assert!(host.menu.is_none());
+    }
+
+    fn ime_commit(text: &str) -> PlatformEvent {
+        PlatformEvent::ImeCommit {
+            window: WindowId(1),
+            text: text.into(),
+        }
+    }
+
+    fn ime_preedit(text: &str) -> PlatformEvent {
+        PlatformEvent::ImePreedit {
+            window: WindowId(1),
+            text: text.into(),
+            cursor: None,
+        }
+    }
+
+    #[test]
+    fn ime_input_reaches_the_pane_when_no_menu_is_open() {
+        let (mut host, sent) = host();
+        host.event(ime_preedit("ni"));
+        assert_eq!(host.preedit, "ni");
+        host.event(ime_commit("你"));
+        assert!(host.preedit.is_empty());
+        assert!(!sent.lock().unwrap().is_empty(), "control: text is sent");
+    }
+
+    #[test]
+    fn ime_input_is_ignored_while_a_menu_is_open() {
+        let (mut host, sent) = host();
+        host.menu = Some(MenuState {
+            kind: MenuKind::Overflow,
+            selected: 0,
+        });
+        host.event(ime_preedit("ni"));
+        assert!(
+            host.preedit.is_empty(),
+            "no composition starts under a menu"
+        );
+        host.event(ime_commit("你"));
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "committed text never reaches the pane"
+        );
+        assert!(host.menu.is_some(), "IME input does not close the menu");
+    }
+
+    fn open_new_tab_menu(host: &mut Host) {
+        host.paint(1280.0, 800.0);
+        host.run_action(UiAction::ToggleNewTabMenu);
+        host.paint(1280.0, 800.0);
+    }
+
+    /// Centre of the painted hit that runs `action`.
+    fn hit_centre(host: &Host, action: &UiAction) -> (f32, f32) {
+        let rect = host
+            .hits
+            .iter()
+            .find(|h| &h.action == action)
+            .unwrap_or_else(|| panic!("no hit for {action:?}"))
+            .rect;
+        (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0)
+    }
+
+    #[test]
+    fn hovering_a_new_tab_settings_row_selects_it_so_enter_opens_settings() {
+        let (mut host, sent) = host();
+        open_new_tab_menu(&mut host);
+        let settings = host.chrome_model(false).new_tab_menu.entries.len();
+        host.pointer_moved(hit_centre(&host, &UiAction::SelectMenuItem(settings)));
+        assert_eq!(host.menu.map(|m| m.selected), Some(settings));
+        host.event(key_event(PlatformKey::Enter));
+        assert!(host.menu.is_none());
+        assert_eq!(host.dialog, Dialog::Settings);
+        // Painting may send viewport updates; only a NewTab would mean Enter ran row 0.
+        assert!(
+            !sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| matches!(a, GuiAction::NewTab)),
+            "Enter did not run the default shell row"
+        );
+    }
+
+    #[test]
+    fn hovering_a_disabled_new_tab_row_leaves_the_selection_alone() {
+        let (mut host, _) = host();
+        host.app.state.hubs = vec![crate::desktop_model::HubInfo {
+            id: "m1".into(),
+            label: "offline".into(),
+            lan: true,
+            connection: crate::desktop_model::ConnectionState::Unavailable,
+            profiles: vec![],
+        }];
+        open_new_tab_menu(&mut host);
+        // The remote default row is disabled after its machine heading.
+        let (x, y) = hit_centre(&host, &UiAction::SelectMenuItem(0));
+        host.pointer_moved((
+            x,
+            y + super::super::menu::MENU_ROW_H + super::super::menu::MENU_HEADER_H,
+        ));
+        assert_eq!(host.menu.map(|m| m.selected), Some(0));
+    }
+
+    #[test]
+    fn closing_the_only_tab_flags_the_last_tab_and_reports_known_panes() {
+        let (mut host, _) = host();
+        host.run_action(UiAction::CloseTab(1));
+        assert!(matches!(
+            host.dialog,
+            Dialog::CloseTab {
+                tab_id: 1,
+                panes: Some(2),
+                is_last: false,
+                ..
+            }
+        ));
+        // Tab 2 is not the active tab, so the frame does not give its pane count.
+        host.run_action(UiAction::CloseTab(2));
+        assert!(matches!(
+            host.dialog,
+            Dialog::CloseTab {
+                tab_id: 2,
+                panes: None,
+                is_last: false,
+                ..
+            }
+        ));
+        let mut only = super::super::snapshot::sample_frame();
+        only.tabs.truncate(1);
+        host.app.state.frame = Some(Arc::new(only));
+        host.run_action(UiAction::CloseTab(1));
+        assert!(matches!(
+            host.dialog,
+            Dialog::CloseTab {
+                tab_id: 1,
+                panes: Some(2),
+                is_last: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn enter_still_cancels_the_last_tab_dialog() {
+        let (mut host, sent) = host();
+        let mut only = super::super::snapshot::sample_frame();
+        only.tabs.truncate(1);
+        host.app.state.frame = Some(Arc::new(only));
+        host.run_action(UiAction::CloseTab(1));
+        host.event(key_event(PlatformKey::Enter));
+        assert_eq!(host.dialog, Dialog::None);
+        assert!(sent.lock().unwrap().is_empty(), "no close is sent");
+    }
+
+    #[test]
+    fn with_native_decorations_the_titlebar_drag_area_does_nothing() {
+        let (mut host, _) = host();
+        host.own_caption = false;
+        host.paint(1280.0, 800.0);
+        let p = blank_titlebar_point(&host);
+        // Drag past the threshold, a double click and a right click: none is ours to handle.
+        host.pointer_button(true, p, 0);
+        host.pointer_moved((p.0 + 20.0, p.1));
+        host.pointer_button(false, p, 0);
+        for _ in 0..2 {
+            host.pointer_button(true, p, 0);
+            host.pointer_button(false, p, 0);
+        }
+        host.pointer_button(true, p, 1);
+        host.pointer_button(false, p, 1);
+        assert!(host.requests.is_empty(), "{:?}", host.requests);
+        assert!(host.press.is_none());
+    }
+
+    #[test]
+    fn the_window_outline_is_drawn_only_with_the_custom_caption() {
+        let (mut host, _) = host();
+        let window = crate::desktop_acme::paint::rect([0.0, 0.0, 1280.0, 800.0]);
+        let has_outline = |host: &mut Host| {
+            host.paint(1280.0, 800.0).commands().iter().any(|cmd| {
+                matches!(cmd, acme_core::DrawCommand::Quad(q)
+                    if q.border_width == 1.0 && q.rect == window)
+            })
+        };
+        assert!(has_outline(&mut host), "custom caption draws the outline");
+        host.own_caption = false;
+        assert!(!has_outline(&mut host), "native frame draws no outline");
     }
 }

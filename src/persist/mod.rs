@@ -492,12 +492,35 @@ fn build_windows(
             {
                 return Err(format!("saved pane cwd no longer exists: {:?}", leaf.cwd));
             }
-            let env = crate::workspace::merged_env(&s.env, leaf.env.clone());
+            let explicit_env = crate::workspace::merged_env(&s.env, leaf.env.clone());
+            let (env, missing_profile) = if let Some(name) = leaf.profile.as_deref() {
+                match crate::profile::resolve(st, name, Default::default(), None, leaf.cwd.clone())
+                {
+                    Ok(resolved) => (
+                        crate::workspace::merged_env(&resolved.env, explicit_env),
+                        false,
+                    ),
+                    Err(error) if error.code == "profile_not_found" => (explicit_env, true),
+                    Err(error) => return Err(format!("restore profile: {}", error.message)),
+                }
+            } else {
+                (explicit_env, false)
+            };
             let id = st
                 .spawn_pane_with_env(shared, rows, cols, leaf.cwd.as_deref(), &env)
                 .map_err(|e| format!("spawn pane: {e}"))?;
             spawned.push(id);
             apply_leaf(st, id, leaf, names);
+            if let Some(pane) = st.panes.get_mut(&id) {
+                pane.profile = leaf.profile.clone();
+                if pane.profile.is_some() {
+                    pane.env = leaf.env.clone();
+                }
+                if missing_profile {
+                    let label = pane.label.as_deref().unwrap_or("shell");
+                    pane.label = Some(format!("{label} [profile unavailable]"));
+                }
+            }
             Ok(id)
         };
         let layout = snapshot::rebuild(&w.layout, &mut spawn_leaf)?;

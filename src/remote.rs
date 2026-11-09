@@ -1,6 +1,6 @@
 //! Saved SSH machines and a client-side federated workspace/agent view.
 mod dashboard;
-mod store;
+pub(crate) mod store;
 mod transport;
 
 use anyhow::{Context, Result, bail};
@@ -12,18 +12,19 @@ use store::Machine;
 pub use transport::serve as transport_serve;
 
 pub const HELP: &str = r#"SSH MACHINES (native OpenSSH, no remote installation or server restart):
-  crewdesk-cli machine add HOST [--label TEXT] [--binary ABSOLUTE_PATH|crewdesk-cli]
+  crewdesk-hub machine add HOST [--label TEXT] [--binary ABSOLUTE_PATH|crewdesk-cli]
                         [--socket NAME] [--ssh-config PATH] [--no-probe]
-  crewdesk-cli machine list [--json]
-  crewdesk-cli machine rename ID|LABEL --label TEXT
-  crewdesk-cli machine enable|disable|remove ID|LABEL
-  crewdesk-cli machine status [ID|LABEL] [--timeout-ms N] [--json]
-  crewdesk-cli machine reconnect ID|LABEL [--timeout-ms N]
-  crewdesk-cli machine attach ID|LABEL [--workspace NAME]
-  crewdesk-cli --machine ID|LABEL [--timeout-ms N] workspace|tab|pane|agent|worktree|events ...
-  crewdesk-cli --machine ID|LABEL api snapshot
-  crewdesk-cli federation [list|workspaces|agents] [--timeout-ms N] [--json]
-  crewdesk-cli federation watch [--timeout-ms N]
+  crewdesk-hub machine add lan://HOST:PORT [--label TEXT] --code - --fingerprint sha256:...
+  crewdesk-hub machine list [--json]
+  crewdesk-hub machine rename ID|LABEL --label TEXT
+  crewdesk-hub machine enable|disable|remove ID|LABEL
+  crewdesk-hub machine status [ID|LABEL] [--timeout-ms N] [--json]
+  crewdesk-hub machine reconnect ID|LABEL [--timeout-ms N]
+  crewdesk-hub machine attach ID|LABEL [--workspace NAME]
+  crewdesk-hub --machine ID|LABEL [--timeout-ms N] workspace|tab|pane|agent|worktree|events ...
+  crewdesk-hub --machine ID|LABEL api snapshot
+  crewdesk-hub federation [list|workspaces|agents] [--timeout-ms N] [--json]
+  crewdesk-hub federation watch [--timeout-ms N]
 HOST is a saved OpenSSH alias or user@host; set ports/keys in SSH config.
 The remote POSIX host must already have this Crew version and a running daemon.
 `--machine` never falls back to Local and never retries a possibly delivered request.
@@ -79,7 +80,7 @@ fn timeout(value: &str) -> Result<u64> {
 fn route(args: &[String]) -> Result<Value> {
     let (selector, rest) = args
         .split_first()
-        .context("usage: crewdesk-cli --machine ID|LABEL COMMAND ...")?;
+        .context("usage: crewdesk-hub --machine ID|LABEL COMMAND ...")?;
     let (duration, rest) = if rest.first().is_some_and(|s| s == "--timeout-ms") {
         (
             timeout(rest.get(1).context("missing timeout-ms")?)?,
@@ -109,15 +110,33 @@ fn machine_cli(args: &[String]) -> Result<i32> {
     match command.as_str() {
         "list" => {
             if !rest.is_empty() && rest != ["--json"] {
-                bail!("usage: crewdesk-cli machine list [--json]");
+                bail!("usage: crewdesk-hub machine list [--json]");
             }
-            print_result(json!({"machines": store::load(&path)?.machines}));
+            let machines = store::load(&path)?
+                .machines
+                .into_iter()
+                .map(|machine| {
+                    let kind = machine.kind;
+                    let mut value = serde_json::to_value(machine)?;
+                    value["kind"] = json!(kind);
+                    Ok(value)
+                })
+                .collect::<Result<Vec<Value>>>()?;
+            print_result(json!({"machines": machines}));
         }
         "add" => {
             let (destination, options) = rest
                 .split_first()
-                .context("machine add needs an SSH target")?;
+                .context("machine add needs an SSH or lan:// target")?;
+            if destination.starts_with("lan://") {
+                let machine = crate::net::client::pair::run(destination, options)?;
+                let saved = store::edit(&path, |catalog| catalog.add(machine))?;
+                print_result(json!({"machine":saved,"probed":true}));
+                return Ok(0);
+            }
             let mut machine = Machine {
+                kind: store::MachineKind::Ssh,
+                lan: None,
                 id: "m1".into(),
                 label: destination.clone(),
                 destination: destination.clone(),
@@ -174,7 +193,7 @@ fn machine_cli(args: &[String]) -> Result<i32> {
                 .context("machine operation needs an id or label")?;
             let label = if command == "rename" {
                 if rest.len() != 3 || rest[1] != "--label" {
-                    bail!("usage: crewdesk-cli machine rename ID --label TEXT");
+                    bail!("usage: crewdesk-hub machine rename ID --label TEXT");
                 }
                 store::validate_label(&rest[2])?;
                 Some(rest[2].clone())
@@ -184,6 +203,7 @@ fn machine_cli(args: &[String]) -> Result<i32> {
                 }
                 None
             };
+            let mut removed_hub = None;
             let result = store::edit(&path, |catalog| {
                 let id = catalog.select(selector, false)?.id.clone();
                 let index = catalog.machines.iter().position(|m| m.id == id).unwrap();
@@ -197,12 +217,25 @@ fn machine_cli(args: &[String]) -> Result<i32> {
                     }
                     catalog.machines[index].label = label;
                 } else if command == "remove" {
+                    removed_hub = catalog.machines[index]
+                        .lan
+                        .as_ref()
+                        .map(|lan| lan.hub_id.clone());
                     catalog.machines.remove(index);
+                    removed_hub = removed_hub.take().filter(|hub| {
+                        !catalog.machines.iter().any(|machine| {
+                            machine.kind == store::MachineKind::Lan
+                                && machine.lan.as_ref().is_some_and(|lan| &lan.hub_id == hub)
+                        })
+                    });
                 } else {
                     catalog.machines[index].enabled = command == "enable";
                 }
                 Ok(json!({"machine_id":id,"operation":command}))
             })?;
+            if let Some(hub) = removed_hub {
+                crate::net::client::store::remove_at(&crate::net::paths::lan_dir()?, &hub)?;
+            }
             print_result(result);
         }
         "status" | "probe" | "reconnect" => {
@@ -229,7 +262,7 @@ fn machine_cli(args: &[String]) -> Result<i32> {
             let workspace = match &rest[1..] {
                 [] => None,
                 [flag, value] if flag == "--workspace" => Some(value.as_str()),
-                _ => bail!("usage: crewdesk-cli machine attach ID|LABEL [--workspace NAME]"),
+                _ => bail!("usage: crewdesk-hub machine attach ID|LABEL [--workspace NAME]"),
             };
             let catalog = store::load(&path)?;
             return attach(
@@ -387,6 +420,11 @@ pub(super) enum AttachTarget<'a> {
 }
 
 pub(super) fn attach(machine: Option<&Machine>, target: AttachTarget<'_>) -> Result<i32> {
+    if machine.is_some_and(|m| m.kind == store::MachineKind::Lan) {
+        bail!(
+            "LAN terminal attachment is not supported in this version; use the CrewDesk desktop app"
+        );
+    }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("attach requires an interactive terminal");
     }

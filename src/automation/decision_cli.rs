@@ -5,9 +5,9 @@ use std::io::Read;
 use std::path::Path;
 
 pub const HELP: &str = "\
-crewdesk-cli decision status [--config FILE]
-crewdesk-cli decision examples
-crewdesk-cli decision route|skills|retrieve|recall|remember|compress --input FILE|- [--config FILE] [--mode local|auto|luna]
+crewdesk-hub decision status [--config FILE]
+crewdesk-hub decision examples
+crewdesk-hub decision route|skills|retrieve|recall|remember|compress --input FILE|- [--config FILE] [--mode local|auto|luna]
     [--controller-model ID] [--controller-effort LEVEL]
 
 JSON goes to stdout. Use --input - for stdin; --opt=value accepts option-like file names.

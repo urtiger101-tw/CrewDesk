@@ -27,6 +27,7 @@ const CAPABILITIES: &[&str] = &[
     "composition",
     "new_pane",
     "new_tab",
+    "profile",
     "layout",
     "autofocus",
     "resume",
@@ -34,6 +35,7 @@ const CAPABILITIES: &[&str] = &[
     "controls",
     "rename",
     "close_pane",
+    "close_tab",
     "move_pane",
     "clipboard",
 ];
@@ -1256,6 +1258,7 @@ fn capability(message: &GridClientMessage) -> &'static str {
             GridAction::InvokeControl { .. } | GridAction::SetCopyBuffer { .. } => "controls",
             GridAction::RenameTab { .. } | GridAction::RenameWorkspace { .. } => "rename",
             GridAction::ClosePane { .. } => "close_pane",
+            GridAction::CloseTab { .. } => "close_tab",
             GridAction::SwapPanes { .. } => "move_pane",
         },
         GridClientMessage::Resume { .. } => "resume",
@@ -1687,7 +1690,7 @@ fn action(
                 return Err(GridError::StaleTarget);
             }
             match action {
-                GridAction::NewPane { pane_id } => {
+                GridAction::NewPane { pane_id, profile } => {
                     let pane = usize::try_from(pane_id).map_err(|_| GridError::StaleTarget)?;
                     let (si, wi) = state.locate(pane).ok_or(GridError::StaleTarget)?;
                     if !state.panes.contains_key(&pane)
@@ -1699,6 +1702,17 @@ fn action(
                     {
                         return Err(GridError::LimitExceeded);
                     }
+                    let resolved = profile
+                        .as_deref()
+                        .map(|name| {
+                            crate::profile::resolve(&state, name, Default::default(), None, None)
+                        })
+                        .transpose()
+                        .map_err(|_| GridError::InvalidRequest)?;
+                    let command = resolved.as_ref().map(|p| p.command.clone());
+                    let shell = crate::workspace::startup_shell(&state, command.as_deref())
+                        .map_err(|_| GridError::SpawnFailed)?;
+                    let native_startup = shell.is_some();
                     let created = state
                         .split_pane(
                             shared,
@@ -1706,13 +1720,21 @@ fn action(
                             crate::layout::Dir::H,
                             super::SplitOptions {
                                 focus: true,
+                                cwd: resolved.as_ref().and_then(|p| p.cwd.clone()),
+                                profile,
+                                profile_env: resolved.map(|p| p.env),
+                                shell,
                                 ..Default::default()
                             },
                         )
                         .map_err(|_| GridError::SpawnFailed)?;
                     target_pane = Some(created as u64);
+                    super::State::submit_startup(shared, created, command, native_startup);
                 }
-                GridAction::NewTab { workspace_id } => {
+                GridAction::NewTab {
+                    workspace_id,
+                    profile,
+                } => {
                     let workspace =
                         usize::try_from(workspace_id).map_err(|_| GridError::StaleTarget)?;
                     let si = state
@@ -1732,10 +1754,40 @@ fn action(
                     {
                         return Err(GridError::LimitExceeded);
                     }
+                    let resolved = profile
+                        .as_deref()
+                        .map(|name| {
+                            crate::profile::resolve(&state, name, Default::default(), None, None)
+                        })
+                        .transpose()
+                        .map_err(|_| GridError::InvalidRequest)?;
+                    let command = resolved.as_ref().map(|p| p.command.clone());
+                    let shell = crate::workspace::startup_shell(&state, command.as_deref())
+                        .map_err(|_| GridError::SpawnFailed)?;
+                    let native_startup = shell.is_some();
+                    let cwd = resolved.as_ref().and_then(|p| p.cwd.clone());
                     state
-                        .new_tab(shared, si, None, None, super::Launch::default(), true)
+                        .new_tab(
+                            shared,
+                            si,
+                            None,
+                            cwd,
+                            super::Launch {
+                                profile,
+                                profile_env: resolved.map(|p| p.env),
+                                shell,
+                                ..Default::default()
+                            },
+                            true,
+                        )
                         .map_err(|_| GridError::SpawnFailed)?;
                     target_pane = Some(state.active_pane(si) as u64);
+                    super::State::submit_startup(
+                        shared,
+                        state.active_pane(si),
+                        command,
+                        native_startup,
+                    );
                 }
                 GridAction::Layout { pane_id, name } => {
                     if name.len() > 32 {
@@ -1876,6 +1928,33 @@ fn action(
                         || !(state.kill_pane(pane) || state.remove_orphan_leaf(pane))
                     {
                         return Err(GridError::StaleTarget);
+                    }
+                    target_pane = retarget_after_close(&mut state, id, workspace);
+                }
+                GridAction::CloseTab { tab_id, confirmed } => {
+                    // Same policy as ClosePane: closing kills the tab's processes, so always confirmed.
+                    if !confirmed {
+                        return Err(GridError::InvalidRequest);
+                    }
+                    let tab = usize::try_from(tab_id).map_err(|_| GridError::StaleTarget)?;
+                    let workspace = state.desktop.clients[&id].workspace;
+                    let si = state
+                        .sessions
+                        .iter()
+                        .position(|s| s.id == workspace)
+                        .ok_or(GridError::StaleTarget)?;
+                    let wi = state.sessions[si]
+                        .windows
+                        .iter()
+                        .position(|w| w.id == tab)
+                        .ok_or(GridError::StaleTarget)?;
+                    // Same teardown as the CLI `tab close`: kill every pane of the tab. An orphan
+                    // leaf (its process already gone) is unlinked, so the GUI can always clear it.
+                    // The tab disappears when its last leaf exits.
+                    for pane in state.sessions[si].windows[wi].panes() {
+                        if !(state.kill_pane(pane) || state.remove_orphan_leaf(pane)) {
+                            return Err(GridError::StaleTarget);
+                        }
                     }
                     target_pane = retarget_after_close(&mut state, id, workspace);
                 }
@@ -3813,6 +3892,82 @@ mod tests {
             action(&shared, 1, close(7, true)),
             Err(GridError::StaleTarget)
         );
+    }
+
+    /// Closing a tab: explicit capability, confirmation, stable-ID scoping, and the same
+    /// teardown as the CLI `tab close` (every pane of the tab is killed).
+    #[test]
+    fn close_tab_is_confirmed_scoped_and_kills_every_pane_of_the_tab() {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        state.desktop.clients.insert(1, subscription(&[]));
+        let epoch = state.events.epoch().to_owned();
+        let shared = Arc::new(Mutex::new(state));
+        let send = |action_value: GridAction| GridClientMessage::Action {
+            request_id: 1,
+            daemon_epoch: epoch.clone(),
+            action: action_value,
+        };
+        let tab_id = {
+            let state = shared.lock().unwrap();
+            state.sessions[0].windows[0].id as u64
+        };
+        let close = |tab_id, confirmed| send(GridAction::CloseTab { tab_id, confirmed });
+        assert_eq!(
+            action(&shared, 1, close(tab_id, true)),
+            Err(GridError::UnsupportedCapability)
+        );
+        shared
+            .lock()
+            .unwrap()
+            .desktop
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .capabilities
+            .push("close_tab".into());
+
+        // Closing needs explicit confirmation and an existing tab.
+        assert_eq!(
+            action(&shared, 1, close(tab_id, false)),
+            Err(GridError::InvalidRequest)
+        );
+        assert_eq!(
+            action(&shared, 1, close(9999, true)),
+            Err(GridError::StaleTarget)
+        );
+        assert!(
+            [9, 3, 7]
+                .iter()
+                .all(|pid| shared.lock().unwrap().panes.contains_key(pid))
+        );
+
+        // A tab of another workspace is out of reach.
+        shared
+            .lock()
+            .unwrap()
+            .desktop
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .workspace = 99;
+        assert_eq!(
+            action(&shared, 1, close(tab_id, true)),
+            Err(GridError::StaleTarget)
+        );
+        shared
+            .lock()
+            .unwrap()
+            .desktop
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .workspace = 1;
+
+        // The confirmed close kills all three panes; the emptied workspace is removed.
+        assert!(action(&shared, 1, close(tab_id, true)).is_ok());
+        let state = shared.lock().unwrap();
+        assert!([9, 3, 7].iter().all(|pid| !state.panes.contains_key(pid)));
+        assert!(state.sessions.iter().all(|s| s.windows.is_empty()));
     }
 
     /// Renames: explicit capability, the protocol's own validation, stable-ID scoping

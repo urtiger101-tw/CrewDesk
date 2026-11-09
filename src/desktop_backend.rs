@@ -12,6 +12,12 @@ use std::sync::{Arc, Mutex, mpsc};
 
 const QUEUE: usize = 128;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HubTarget {
+    Local,
+    Lan { machine_id: String },
+}
+
 /// Values must already be sanitized by the session index.
 #[derive(Clone)]
 pub struct SessionEntry {
@@ -24,6 +30,7 @@ pub trait SessionSource: Send + Sync {
 }
 
 struct Shared {
+    endpoint: Option<String>,
     state: GuiState,
     changed: bool,
     closed: bool,
@@ -225,7 +232,15 @@ fn api_call(
     shared: &Arc<Mutex<Shared>>,
     request: crate::api::Request,
 ) -> Result<crate::api::Reply, ()> {
-    let stream = Arc::new(crate::client::connect(true, crate::i18n::Lang::En).map_err(|_| ())?);
+    let endpoint = shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .endpoint
+        .clone();
+    let stream = Arc::new(
+        crate::client::connect_to(endpoint.as_deref(), true, crate::i18n::Lang::En)
+            .map_err(|_| ())?,
+    );
     if !install_stream(shared, stream.clone()) {
         return Err(());
     }
@@ -300,6 +315,7 @@ fn startup(shared: &Arc<Mutex<Shared>>) -> Result<(), ()> {
                 cwd: None,
                 env: BTreeMap::new(),
                 command: None,
+                profile: None,
                 focus: true,
             }),
         )?;
@@ -575,13 +591,27 @@ impl Backend {
     }
 
     pub fn with_sessions(source: Option<Arc<dyn SessionSource>>) -> anyhow::Result<Self> {
+        Self::with_target(HubTarget::Local, source)
+    }
+
+    pub fn with_target(
+        target: HubTarget,
+        source: Option<Arc<dyn SessionSource>>,
+    ) -> anyhow::Result<Self> {
         crate::brand::paths().map_err(|_| anyhow::anyhow!("Invalid CrewDesk private paths"))?;
         crate::ipc::validate_base_name(&crate::ipc::base_name())
             .map_err(|_| anyhow::anyhow!("Invalid CrewDesk private socket"))?;
-        crate::brand::cli_executable()
-            .map_err(|_| anyhow::anyhow!("Packaged CrewDesk CLI unavailable"))?;
+        let endpoint = match &target {
+            HubTarget::Local => {
+                crate::brand::cli_executable()
+                    .map_err(|_| anyhow::anyhow!("Packaged CrewDesk CLI unavailable"))?;
+                None
+            }
+            HubTarget::Lan { machine_id } => Some(crate::net::client::relay::endpoint(machine_id)?),
+        };
         let (outgoing, receiver) = mpsc::sync_channel(QUEUE);
         let shared = Arc::new(Mutex::new(Shared {
+            endpoint: endpoint.clone(),
             state: GuiState::default(),
             changed: true,
             closed: false,
@@ -601,7 +631,7 @@ impl Backend {
         }));
         let worker_shared = shared.clone();
         let writer = outgoing.clone();
-        if let Some(source) = source {
+        if let Some(source) = source.filter(|_| target == HubTarget::Local) {
             let handle = SessionsHandle {
                 shared: shared.clone(),
             };
@@ -613,13 +643,14 @@ impl Backend {
                 disconnected(&worker_shared, true);
                 return;
             }
-            let stream = match crate::client::connect(true, crate::i18n::Lang::En) {
-                Ok(s) => Arc::new(s),
-                Err(_) => {
-                    disconnected(&worker_shared, true);
-                    return;
-                }
-            };
+            let stream =
+                match crate::client::connect_to(endpoint.as_deref(), true, crate::i18n::Lang::En) {
+                    Ok(s) => Arc::new(s),
+                    Err(_) => {
+                        disconnected(&worker_shared, true);
+                        return;
+                    }
+                };
             if !install_stream(&worker_shared, stream.clone()) {
                 return;
             }
@@ -636,6 +667,7 @@ impl Backend {
                     "composition",
                     "new_pane",
                     "new_tab",
+                    "profile",
                     "rename",
                     "layout",
                     "autofocus",
@@ -643,6 +675,7 @@ impl Backend {
                     "quit_all",
                     "controls",
                     "close_pane",
+                    "close_tab",
                     "move_pane",
                     "clipboard",
                 ]
@@ -711,6 +744,14 @@ impl DesktopBackend for Backend {
     }
 
     fn send(&mut self, action: GuiAction) -> Result<(), String> {
+        let (action, profile) = match action {
+            GuiAction::NewPaneWith { profile } => (GuiAction::NewPane, profile),
+            GuiAction::NewTabWith { profile } => (GuiAction::NewTab, profile),
+            GuiAction::SwitchHub { .. } | GuiAction::RefreshHubs => {
+                return Err("Hub selection is managed by the hub set".into());
+            }
+            action => (action, None),
+        };
         if matches!(action, GuiAction::RefreshSessions) {
             let callback = self
                 .shared
@@ -727,6 +768,9 @@ impl DesktopBackend for Backend {
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         if s.closed || s.state.connection != ConnectionState::Connected {
             return Err("Desktop connection unavailable".into());
+        }
+        if profile.is_some() && !s.capabilities.iter().any(|cap| cap == "profile") {
+            return Err("Agent profiles are not supported by this hub".into());
         }
         let frame = s.state.frame.clone().ok_or("No current desktop frame")?;
         let resume_key = if let GuiAction::Resume { id, .. } = &action {
@@ -750,6 +794,7 @@ impl DesktopBackend for Backend {
             GuiAction::NewPane => "new_pane",
             GuiAction::NewTab => "new_tab",
             GuiAction::ClosePane { .. } => "close_pane",
+            GuiAction::CloseTab { .. } => "close_tab",
             GuiAction::SwapPanes { .. } => "move_pane",
             GuiAction::RenameTab { .. } | GuiAction::RenameWorkspace { .. } => "rename",
             GuiAction::Layout { .. } => "layout",
@@ -757,6 +802,10 @@ impl DesktopBackend for Backend {
             GuiAction::Resume { .. } => "resume",
             GuiAction::QuitAll => "quit_all",
             GuiAction::InvokeControl { .. } | GuiAction::SetCopyBuffer { .. } => "controls",
+            GuiAction::SwitchHub { .. }
+            | GuiAction::RefreshHubs
+            | GuiAction::NewPaneWith { .. }
+            | GuiAction::NewTabWith { .. } => return Err("Invalid hub action routing".into()),
         };
         if !s.capabilities.iter().any(|item| item == capability) {
             return Err("Desktop action is not supported by the daemon".into());
@@ -906,6 +955,7 @@ impl DesktopBackend for Backend {
                 daemon_epoch: frame.daemon_epoch.clone(),
                 action: GridAction::NewPane {
                     pane_id: frame.active_pane.ok_or("No active pane")?,
+                    profile,
                 },
             },
             GuiAction::NewTab => Message::Action {
@@ -913,6 +963,7 @@ impl DesktopBackend for Backend {
                 daemon_epoch: frame.daemon_epoch.clone(),
                 action: GridAction::NewTab {
                     workspace_id: frame.active_workspace.ok_or("No active workspace")?,
+                    profile,
                 },
             },
             GuiAction::ClosePane { pane_id, confirmed } => {
@@ -926,6 +977,20 @@ impl DesktopBackend for Backend {
                     request_id: id,
                     daemon_epoch: frame.daemon_epoch.clone(),
                     action: GridAction::ClosePane { pane_id, confirmed },
+                }
+            }
+            GuiAction::CloseTab { tab_id, confirmed } => {
+                // Same policy as ClosePane: closing kills the tab's processes, so the shell asks first.
+                if !confirmed {
+                    return Err("Closing a tab needs confirmation".into());
+                }
+                if !frame.tabs.iter().any(|t| t.tab_id == tab_id) {
+                    return Err("Stale tab".into());
+                }
+                Message::Action {
+                    request_id: id,
+                    daemon_epoch: frame.daemon_epoch.clone(),
+                    action: GridAction::CloseTab { tab_id, confirmed },
                 }
             }
             GuiAction::SwapPanes {
@@ -1072,6 +1137,10 @@ impl DesktopBackend for Backend {
                 explicit_confirmation: true,
             },
             GuiAction::RefreshSessions => return Ok(()),
+            GuiAction::SwitchHub { .. }
+            | GuiAction::RefreshHubs
+            | GuiAction::NewPaneWith { .. }
+            | GuiAction::NewTabWith { .. } => return Err("Invalid hub action routing".into()),
         };
         self.outgoing
             .try_send(message)
@@ -1196,6 +1265,7 @@ mod tests {
     fn handle(counter: Arc<AtomicUsize>) -> (SessionsHandle, mpsc::Receiver<Message>) {
         let (sender, receiver) = mpsc::sync_channel(QUEUE);
         let shared = Arc::new(Mutex::new(Shared {
+            endpoint: None,
             state: GuiState::default(),
             changed: false,
             closed: false,
@@ -1475,6 +1545,97 @@ mod tests {
             } if name == "主工作區"
         ));
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn close_tab_requires_confirmation_a_live_tab_and_the_capability() {
+        let (handle, receiver) = handle(Arc::new(AtomicUsize::new(0)));
+        {
+            let mut s = handle.shared.lock().unwrap();
+            s.state.connection = ConnectionState::Connected;
+            s.state.frame = Some(Arc::new(rename_frame()));
+        }
+        let mut backend = Backend {
+            outgoing: handle.shared.lock().unwrap().wake_writer.clone(),
+            shared: handle.shared.clone(),
+        };
+        let close = |tab_id, confirmed| GuiAction::CloseTab { tab_id, confirmed };
+        // Unadvertised capability fails locally, mirroring the rename test.
+        assert!(backend.send(close(4, true)).is_err());
+        handle
+            .shared
+            .lock()
+            .unwrap()
+            .capabilities
+            .push("close_tab".into());
+        assert!(backend.send(close(4, false)).is_err());
+        assert!(backend.send(close(99, true)).is_err());
+        assert!(receiver.try_recv().is_err());
+        backend.send(close(4, true)).unwrap();
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Message::Action {
+                action: GridAction::CloseTab {
+                    tab_id: 4,
+                    confirmed: true,
+                },
+                ..
+            }
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn profile_actions_require_capability_and_preserve_legacy_none() {
+        let (handle, receiver) = handle(Arc::new(AtomicUsize::new(0)));
+        {
+            let mut s = handle.shared.lock().unwrap();
+            s.state.connection = ConnectionState::Connected;
+            s.state.frame = Some(Arc::new(rename_frame()));
+            s.capabilities = vec!["new_pane".into(), "new_tab".into()];
+        }
+        let mut backend = Backend {
+            outgoing: handle.shared.lock().unwrap().wake_writer.clone(),
+            shared: handle.shared.clone(),
+        };
+        assert!(
+            backend
+                .send(GuiAction::NewPaneWith {
+                    profile: Some("account-a".into())
+                })
+                .is_err()
+        );
+        assert!(receiver.try_recv().is_err());
+        backend.send(GuiAction::NewPane).unwrap();
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Message::Action {
+                action: GridAction::NewPane { profile: None, .. },
+                ..
+            }
+        ));
+        handle
+            .shared
+            .lock()
+            .unwrap()
+            .capabilities
+            .push("profile".into());
+        backend
+            .send(GuiAction::NewPaneWith {
+                profile: Some("account-a".into()),
+            })
+            .unwrap();
+        assert!(
+            matches!(receiver.try_recv().unwrap(), Message::Action { action: GridAction::NewPane { profile: Some(profile), .. }, .. } if profile == "account-a")
+        );
+        backend
+            .send(GuiAction::NewTabWith {
+                profile: Some("account-b".into()),
+            })
+            .unwrap();
+        assert!(
+            matches!(receiver.try_recv().unwrap(), Message::Action { action: GridAction::NewTab { profile: Some(profile), .. }, .. } if profile == "account-b")
+        );
     }
 
     #[test]

@@ -6,13 +6,17 @@
 
 mod app;
 mod canvas;
+mod caption;
 mod caret;
 mod chrome;
+mod dialogs;
 mod drag;
+mod frame;
 mod geometry;
 mod grid;
 mod host;
 mod input;
+mod menu;
 mod model;
 mod paint;
 mod palette;
@@ -54,6 +58,10 @@ impl Shell {
             height: 800.0,
             min_width: Some(720.0),
             min_height: Some(440.0),
+            // Windows draws its own titlebar (host.rs `custom_caption`); the other platforms
+            // keep the native one and CrewDesk's caption and edge code stays off.
+            decorations: !cfg!(windows),
+            undecorated_shadow: true,
             ..acme_platform::WindowConfig::default()
         };
         Ok(Self {

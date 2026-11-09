@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub use cli::parse;
-pub const HELP: &str = "crewdesk-cli worktree list [--repo PATH]\ncrewdesk-cli worktree create --path PATH --branch NAME [--repo PATH] [--base REF] [--name NAME] [--focus | --no-focus] [--no-open]\ncrewdesk-cli worktree open (--path PATH | --branch NAME) [--repo PATH] [--name NAME] [--focus | --no-focus]\ncrewdesk-cli worktree remove --path PATH [--repo PATH]\n\nCreates normal Git worktrees and opens them as workspaces by default. Removal refuses active, dirty, ignored-file, locked and primary checkouts; branches are kept. --cwd is an alias for --repo, --label for --name.";
+pub const HELP: &str = "crewdesk-hub worktree list [--repo PATH]\ncrewdesk-hub worktree create --path PATH --branch NAME [--repo PATH] [--base REF] [--name NAME] [--focus | --no-focus] [--no-open]\ncrewdesk-hub worktree open (--path PATH | --branch NAME) [--repo PATH] [--name NAME] [--focus | --no-focus]\ncrewdesk-hub worktree remove --path PATH [--repo PATH]\n\nCreates normal Git worktrees and opens them as workspaces by default. Removal refuses active, dirty, ignored-file, locked and primary checkouts; branches are kept. --cwd is an alias for --repo, --label for --name.";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Request {
@@ -277,6 +277,7 @@ fn open_workspace(
             shared,
             crate::workspace::Request::WorkspaceCreate {
                 name,
+                profile: None,
                 cwd: Some(path_text.to_string()),
                 env: Default::default(),
                 command: None,

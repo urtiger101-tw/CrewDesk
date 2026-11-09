@@ -1,5 +1,6 @@
 //! Plain data the chrome draws, built once per frame from the controller. Chrome painting
 //! depends only on this, so it is unit tested without a daemon or a window.
+use crate::desktop_model::{ConnectionState, HubInfo};
 use crate::desktop_protocol::PaneState;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -40,6 +41,46 @@ pub struct NewTabEntry {
 }
 
 impl NewTabMenu {
+    pub fn from_hubs(hubs: &[HubInfo]) -> Self {
+        let mut entries = Vec::new();
+        if !hubs.iter().any(|hub| hub.id == "local") {
+            entries.push(NewTabEntry {
+                id: "local:default".into(),
+                machine: "Local".into(),
+                machine_is_local: true,
+                profile: "Default shell".into(),
+                agent: Some(">".into()),
+                enabled: true,
+            });
+        }
+        for hub in hubs {
+            let local = hub.id == "local";
+            let enabled = hub.connection == ConnectionState::Connected;
+            entries.push(NewTabEntry {
+                id: if local {
+                    "local:default".into()
+                } else {
+                    format!("{}\u{1f}", hub.id)
+                },
+                machine: hub.label.clone(),
+                machine_is_local: local,
+                profile: "Default shell".into(),
+                agent: Some(">".into()),
+                enabled,
+            });
+            entries.extend(hub.profiles.iter().map(|profile| NewTabEntry {
+                id: format!("{}\u{1f}{profile}", hub.id),
+                machine: hub.label.clone(),
+                machine_is_local: local,
+                profile: profile.clone(),
+                agent: None,
+                enabled,
+            }));
+        }
+        Self { entries }
+    }
+
+    #[cfg(test)]
     /// Local default shell (enabled) plus disabled agent rows until hub profiles exist.
     pub fn placeholder() -> Self {
         let row = |id: &str, profile: &str, agent: &str, enabled: bool| NewTabEntry {
@@ -164,10 +205,13 @@ pub enum Dialog {
         pane_id: u64,
         title: String,
     },
-    /// Confirm closing one tab and all its panes.
+    /// Confirm closing one tab and all its panes. `panes` is the pane count when the frame
+    /// shows it (the active tab); `is_last` warns that the daemon exits with the last tab.
     CloseTab {
         tab_id: u64,
         title: String,
+        panes: Option<usize>,
+        is_last: bool,
     },
 }
 

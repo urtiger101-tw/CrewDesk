@@ -35,7 +35,19 @@ pub(super) fn layout_op(shared: &Shared, req: Request) -> ApiResult {
             cwd,
             focus,
             command,
-        } => split(shared, pane, direction, ratio, cwd, focus, command),
+            profile,
+        } => split(
+            shared,
+            SplitRequest {
+                pane,
+                direction,
+                ratio,
+                cwd,
+                focus,
+                command,
+                profile,
+            },
+        ),
         Request::PaneFocus { pane } => focus(shared, pane),
         Request::PaneFocusDirection { pane, direction } => focus_direction(shared, pane, direction),
         Request::PaneZoom { pane, mode } => zoom(shared, pane, mode),
@@ -106,22 +118,48 @@ fn existing_share(ratio: Option<f32>) -> Result<Option<f32>, ApiError> {
     }
 }
 
-fn split(
-    shared: &Shared,
+struct SplitRequest {
     pane: Option<usize>,
     direction: Direction,
     ratio: Option<f32>,
     cwd: Option<String>,
     focus: bool,
     command: Option<String>,
-) -> ApiResult {
+    profile: Option<String>,
+}
+
+fn split(shared: &Shared, request: SplitRequest) -> ApiResult {
+    let SplitRequest {
+        pane,
+        direction,
+        ratio,
+        cwd,
+        focus,
+        command,
+        profile,
+    } = request;
     let dir = split_dir(direction)?;
     let share = existing_share(ratio)?;
     crate::workspace::check_command(command.as_deref())?;
+    if profile.is_some() && command.is_some() {
+        return Err(ApiError::invalid(
+            "--command and --profile are mutually exclusive",
+        ));
+    }
+    let mut command = command;
+    let mut cwd = cwd;
     let _plugin_paths = crate::server::plugin_paths::prepare();
     let (reply, new_id, native_startup) = {
         let mut st = lock(shared);
         let pid = resolve_pane(&st, pane)?;
+        let mut profile_env = None;
+        if let Some(name) = profile.as_deref() {
+            let resolved =
+                crate::profile::resolve(&st, name, Default::default(), command.as_deref(), cwd)?;
+            command = Some(resolved.command);
+            cwd = resolved.cwd;
+            profile_env = Some(resolved.env);
+        }
         let shell = crate::workspace::startup_shell(&st, command.as_deref())?;
         let native_startup = shell.is_some();
         let new_id = st
@@ -130,10 +168,13 @@ fn split(
                 pid,
                 dir,
                 SplitOptions {
+                    env: Default::default(),
                     ratio: share,
                     cwd,
                     focus,
                     shell,
+                    profile,
+                    profile_env,
                 },
             )
             .map_err(|e| ApiError::new("spawn_failed", format!("{e:#}")))?;
@@ -284,6 +325,7 @@ mod tests {
                 cwd: Some(std::env::temp_dir().to_string_lossy().into_owned()),
                 env: BTreeMap::new(),
                 command: None,
+                profile: None,
                 focus: true,
             },
         )
@@ -298,6 +340,7 @@ mod tests {
                 cwd: None,
                 focus: false,
                 command: Some(" ".into()),
+                profile: None,
             },
         )
         .unwrap_err();
@@ -320,6 +363,7 @@ mod tests {
                 cwd: None,
                 focus: false,
                 command: Some(command("API_815")),
+                profile: None,
             },
         )
         .unwrap();
