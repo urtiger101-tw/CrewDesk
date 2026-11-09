@@ -1,0 +1,20 @@
+           Claude Code v2.1.319
+ ▐▛███▛█   Opus 5.5 with medium effort
+▝▜██████▀  Claude Pro
+ ▝▝   ▝▝   D:\CrewDesk
+
+
+
+
+
+
+
+                                 0 tokens
+───────────────────────────────────────────
+❯ image.png"
+  "D:/CrewDesk/target/round9-explorer/two
+  image.png" "D:/CrewDesk/target/round9-
+  gui/clipboard/clipboard-179418084303978
+  2700-34324.png"
+───────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

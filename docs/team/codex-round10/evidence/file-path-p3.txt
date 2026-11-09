@@ -1,0 +1,12 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.3
+     ▀▀▀▀▀▀       [redacted-email] (Google AI Pro)
+    ▀▀▀▀▀▀▀▀      Gemini 3.8 Flash (Medium)
+   ▄▀▀    ▀▀▄     D:/CrewDesk
+  ▄▀▀      ▀▀▄
+
+  ▸ 📎 2 media attached  (ctrl+o to expand)
+───────────────────────────────────────────────────────────────────────────────────────
+> "D:/CrewDesk/target/round10-gui/browser image.png"
+───────────────────────────────────────────────────────────────────────────────────────
+                                                              Gemini 3.8 Flash · medium

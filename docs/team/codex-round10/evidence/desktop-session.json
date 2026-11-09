@@ -1,0 +1,1 @@
+{"version":"2.6","ok":true,"command":"session","data":{"activation":{"environment":"AGENT_DESKTOP_SESSION","value":"run-1794185220660-29692-0"},"artifacts":"events","created_at":1794185220662,"name":"round10","next":"$env:AGENT_DESKTOP_SESSION = 'run-1794185220660-29692-0'","session_id":"run-1794185220660-29692-0","trace":"on"}}

@@ -1,0 +1,23 @@
+{
+  "observed_at": "2026-11-09T00:31:02.2457671Z",
+  "original_release": [
+    {
+      "ProcessId": 45244,
+      "ExecutablePath": "D:\\CrewDesk\\target\\release\\crewdesk.exe"
+    },
+    {
+      "ProcessId": 33712,
+      "ExecutablePath": "D:\\CrewDesk\\target\\release\\crewdesk-cli.exe"
+    },
+    {
+      "ProcessId": 31528,
+      "ExecutablePath": "\\\\?\\D:\\CrewDesk\\target\\release\\crewdesk-cli.exe"
+    },
+    {
+      "ProcessId": 58548,
+      "ExecutablePath": "\\\\?\\D:\\CrewDesk\\target\\release\\crewdesk-cli.exe"
+    }
+  ],
+  "own_remaining": [],
+  "verify_binaries_remaining": []
+}

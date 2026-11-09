@@ -2,6 +2,7 @@
 //! current frame. The AcmeUI host calls these methods; tests drive them directly.
 use super::caret::Blink;
 use super::input::{self, Clip, KeyEvent, KeyInput};
+use super::paste::{self, ClipboardKind, NativePasteKey, PasteOverride, PasteRoute};
 use super::selection::Selection;
 
 /// A caret that has not been touched for this long stops blinking: a full CPU repaint
@@ -9,7 +10,7 @@ use super::selection::Selection;
 const BLINK_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 use crate::desktop_model::{DesktopBackend, GuiAction, GuiState, RenameReply};
 use crate::desktop_protocol::{GridTarget, MouseProtocol, PaneGrid, PointerButton, PointerKind};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 /// A clipboard read the UI must perform; the controller cannot touch the clipboard itself.
@@ -17,8 +18,10 @@ use std::path::PathBuf;
 pub enum PasteRequest {
     /// Paste the clipboard text through the IME field.
     Text,
-    /// The clipboard holds an image: save it off the UI thread, then paste its path here.
-    Image(GridTarget),
+    /// Resolve the canonical occupant through the existing API off the UI thread.
+    Agent(GridTarget, ClipboardKind),
+    /// Read copied files or save an image off-thread, then paste their quoted paths here.
+    Paths(GridTarget, String),
 }
 
 pub struct App {
@@ -52,9 +55,11 @@ pub struct App {
     paste_armed: bool,
     /// Last left press (pane, row, col, time, count), for double and triple clicks.
     last_click: Option<(u64, i32, i32, std::time::Instant, i32)>,
-    /// Whether the clipboard holds an image; replaced in tests so the host clipboard
+    /// Whether the clipboard holds files or an image; replaced in tests so the host clipboard
     /// cannot change their outcome.
-    pub image_probe: fn() -> bool,
+    pub clipboard_probe: fn() -> ClipboardKind,
+    /// Config-only native/path overrides; no GUI control changes this map.
+    pub paste_overrides: BTreeMap<String, PasteOverride>,
     /// A button press forwarded to a mouse-aware app: (pane, button, last reported cell).
     /// Drag motion is reported to the app until the release, as xterm and Windows Terminal do.
     mouse_drag: Option<(u64, PointerButton, (u16, u16))>,
@@ -95,7 +100,8 @@ impl App {
             paste_request: None,
             paste_armed: false,
             last_click: None,
-            image_probe: crate::clipboard::image_available,
+            clipboard_probe: crate::clipboard::paste_kind,
+            paste_overrides: BTreeMap::new(),
             mouse_drag: None,
             mouse_hover: None,
             local_drag: None,
@@ -311,46 +317,135 @@ impl App {
         true
     }
 
-    /// The UI ran a text paste. Its commit, if any, already arrived; an empty clipboard
-    /// must not turn the next typed character into a paste.
-    pub fn paste_finished(&mut self) {
+    /// Finish text paste without arming the next typed character on an empty clipboard.
+    pub fn paste_finished(&mut self, pasted: bool) {
         self.paste_armed = false;
-    }
-
-    /// Ask the UI to paste into `target`: an image becomes its saved PNG path.
-    pub fn request_paste(&mut self, target: GridTarget) {
-        self.selection = None;
-        if (self.image_probe)() {
-            self.paste_request = Some(PasteRequest::Image(target));
-        } else {
-            self.paste_request = Some(PasteRequest::Text);
-            self.paste_armed = true;
+        if !pasted {
+            self.local_notice = Some(if self.zh {
+                "剪貼簿沒有可貼上的文字、圖片或檔案".into()
+            } else {
+                "No text, image or files could be read from the clipboard".into()
+            });
         }
     }
 
-    /// The image read requested by [`PasteRequest::Image`] finished.
-    pub fn image_saved(&mut self, target: GridTarget, result: Result<Option<PathBuf>, String>) {
-        match result {
-            Ok(Some(path)) => {
-                // Same form as the terminal client; forward slashes suit agent path parsers.
-                let path = path.to_string_lossy().replace('\\', "/");
-                self.send(GuiAction::Paste {
-                    target,
-                    text: format!("\"{path}\" "),
-                });
-                self.wake_caret();
-            }
-            // The image vanished between the check and the read: paste text instead.
-            Ok(None) => {
+    /// Text stays local; other formats need the exact pane's canonical occupant.
+    pub fn request_paste(&mut self, target: GridTarget) {
+        self.selection = None;
+        self.local_notice = None;
+        self.paste_armed = false;
+        let kind = (self.clipboard_probe)();
+        if kind == ClipboardKind::Text {
+            self.paste_request = Some(PasteRequest::Text);
+            self.paste_armed = true;
+        } else {
+            self.paste_request = Some(PasteRequest::Agent(target, kind));
+        }
+    }
+
+    pub fn paste_agent_ready(
+        &mut self,
+        target: GridTarget,
+        kind: ClipboardKind,
+        result: Result<Option<String>, String>,
+    ) {
+        let (agent, lookup_error) = match result {
+            Ok(agent) => (agent, None),
+            Err(error) => (
+                None,
+                Some(error.split_whitespace().collect::<Vec<_>>().join(" ")),
+            ),
+        };
+        let agent = agent.as_deref();
+        let route = paste::route(kind, agent, &self.paste_overrides);
+        let profile = paste::profile(agent);
+        let name = profile.map_or(
+            agent.unwrap_or(if self.zh { "終端機" } else { "shell" }),
+            |profile| profile.display_name,
+        );
+        let content = match (kind, self.zh) {
+            (ClipboardKind::Image, true) => "圖片",
+            (ClipboardKind::Files, true) => "檔案",
+            (ClipboardKind::Image, false) => "image",
+            (ClipboardKind::Files, false) => "files",
+            (ClipboardKind::Text, _) => "text",
+        };
+        match route {
+            PasteRoute::Text => {
                 self.paste_request = Some(PasteRequest::Text);
                 self.paste_armed = true;
             }
-            Err(error) => {
-                self.local_notice = Some(if self.zh {
-                    format!("貼上剪貼簿圖片失敗：{error}")
-                } else {
-                    format!("Clipboard image paste failed: {error}")
+            PasteRoute::Path => {
+                let method = if self.zh { "路徑" } else { "path" };
+                let notice = match lookup_error {
+                    Some(error) => format!("{content} → {name} ({method}; agent: {error})"),
+                    None => format!("{content} → {name} ({method})"),
+                };
+                self.paste_request = Some(PasteRequest::Paths(target, notice));
+            }
+            PasteRoute::Raw(key) => {
+                let notice = format!("{content} → {name} ({})", key.shortcut());
+                self.paste_request = None;
+                self.send(GuiAction::Key {
+                    target,
+                    key: crate::desktop_protocol::TerminalKey::Character('v'),
+                    modifiers: crate::desktop_protocol::KeyModifiers {
+                        control: key == NativePasteKey::CtrlV,
+                        alt: key == NativePasteKey::AltV,
+                        shift: false,
+                    },
+                    repeat: false,
                 });
+                if self.local_notice.is_none() {
+                    self.local_notice = Some(notice);
+                }
+                self.wake_caret();
+            }
+        }
+    }
+
+    /// The clipboard read requested by [`PasteRequest::Paths`] finished.
+    pub fn paths_ready(
+        &mut self,
+        target: GridTarget,
+        result: Result<Option<Vec<PathBuf>>, String>,
+    ) -> bool {
+        match result {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                let text = paths
+                    .iter()
+                    .map(|path| {
+                        let path = path.to_string_lossy();
+                        let path = crate::api::display_cwd(&path).replace('\\', "/");
+                        if path.contains(['$', '`']) {
+                            format!("'{}'", path.replace('\'', "''"))
+                        } else {
+                            format!("\"{path}\"")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.send(GuiAction::Paste {
+                    target,
+                    text: format!("{text} "),
+                });
+                self.wake_caret();
+                self.local_notice.is_none()
+            }
+            // The clipboard changed between the probe and read: try its current text.
+            Ok(_) => {
+                self.paste_request = Some(PasteRequest::Text);
+                self.paste_armed = true;
+                false
+            }
+            Err(error) => {
+                let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+                self.local_notice = Some(if self.zh {
+                    format!("貼上剪貼簿圖片或檔案失敗：{error}")
+                } else {
+                    format!("Clipboard image or file paste failed: {error}")
+                });
+                false
             }
         }
     }
@@ -1057,17 +1152,82 @@ mod tests {
     }
 
     #[test]
-    fn an_image_on_the_clipboard_is_read_off_thread() {
+    fn a_shell_image_on_the_clipboard_is_read_off_thread() {
         let (mut app, _) = app();
-        app.image_probe = || true;
+        Arc::make_mut(app.state.frame.as_mut().unwrap()).pane_metadata[0].agent = None;
+        app.clipboard_probe = || ClipboardKind::Image;
         assert!(app.key(KeyInput::Text("v"), true, false, false, false));
-        assert!(matches!(app.paste_request, Some(PasteRequest::Image(ref t)) if t.pane_id == 1));
-        app.image_saved(app.active().unwrap(), Ok(None));
+        assert!(matches!(
+            app.paste_request,
+            Some(PasteRequest::Agent(_, ClipboardKind::Image))
+        ));
+        app.paste_agent_ready(app.active().unwrap(), ClipboardKind::Image, Ok(None));
+        assert!(matches!(app.paste_request, Some(PasteRequest::Paths(ref t, _)) if t.pane_id == 1));
+        app.paths_ready(app.active().unwrap(), Ok(None));
         assert_eq!(
             app.paste_request,
             Some(PasteRequest::Text),
             "no image: fall back to text"
         );
+    }
+
+    #[test]
+    fn image_paste_uses_verified_agent_key_without_bracketed_text() {
+        for (agent, control, alt, sequence) in [
+            ("claude", false, true, b"\x1bv".as_slice()),
+            ("codex", true, false, b"\x16".as_slice()),
+            ("agy", true, false, b"\x16".as_slice()),
+            ("opencode", true, false, b"\x16".as_slice()),
+            ("qwen", false, true, b"\x1bv".as_slice()),
+            ("copilot", true, false, b"\x16".as_slice()),
+        ] {
+            let (mut app, sent) = app();
+            let frame = std::sync::Arc::make_mut(app.state.frame.as_mut().unwrap());
+            frame.pane_metadata[0].agent = Some(format!("display alias for {agent}"));
+            app.clipboard_probe = || ClipboardKind::Image;
+            let target = app.active().unwrap();
+            app.request_paste(target.clone());
+            assert!(matches!(
+                app.paste_request,
+                Some(PasteRequest::Agent(_, ClipboardKind::Image))
+            ));
+            assert!(
+                sent.lock().unwrap().is_empty(),
+                "wait for canonical identity"
+            );
+            Arc::make_mut(app.state.frame.as_mut().unwrap()).active_pane = Some(2);
+            app.paste_agent_ready(target.clone(), ClipboardKind::Image, Ok(Some(agent.into())));
+            assert!(
+                app.paste_request.is_none(),
+                "native route must not read/save paths"
+            );
+            let actions = sent.lock().unwrap();
+            let [
+                GuiAction::Key {
+                    target: actual,
+                    key,
+                    modifiers,
+                    repeat,
+                },
+            ] = actions.as_slice()
+            else {
+                panic!("expected exactly one native key for {agent}: {actions:?}");
+            };
+            assert_eq!(actual, &target);
+            assert_eq!(*key, crate::desktop_protocol::TerminalKey::Character('v'));
+            assert_eq!(modifiers.control, control);
+            assert_eq!(modifiers.alt, alt);
+            assert!(!modifiers.shift && !repeat);
+            assert_eq!(
+                crate::desktop_protocol::key_bytes(*key, *modifiers, false).unwrap(),
+                sequence
+            );
+            assert!(app.local_notice.as_deref().unwrap().contains(if alt {
+                "Alt+V"
+            } else {
+                "Ctrl+V"
+            }));
+        }
     }
 
     #[test]
@@ -1098,7 +1258,7 @@ mod tests {
     #[test]
     fn pasted_text_is_sent_as_a_bracketed_paste() {
         let (mut app, sent) = app();
-        app.image_probe = || false;
+        app.clipboard_probe = || ClipboardKind::Text;
         assert!(app.key(KeyInput::Text("v"), true, false, false, false));
         assert_eq!(app.paste_request.take(), Some(PasteRequest::Text));
         app.text("ab");
@@ -1114,19 +1274,152 @@ mod tests {
     }
 
     #[test]
+    fn copied_files_are_quoted_and_pasted_into_the_requested_pane() {
+        let (mut app, sent) = app();
+        let target = app.active().unwrap();
+        app.paths_ready(
+            target.clone(),
+            Ok(Some(vec![
+                PathBuf::from(r"C:\copied files\one.png"),
+                PathBuf::from(r"\\?\UNC\server\share\two.png"),
+            ])),
+        );
+        assert!(matches!(&sent.lock().unwrap()[0],
+            GuiAction::Paste { target: actual, text } if actual == &target
+                && text == "\"C:/copied files/one.png\" \"//server/share/two.png\" "));
+    }
+
+    #[test]
+    fn dollar_and_backtick_in_file_paths_are_powershell_literals() {
+        let (mut app, sent) = app();
+        app.paths_ready(
+            app.active().unwrap(),
+            Ok(Some(vec![PathBuf::from(
+                r"C:\copied files\$price`one's.png",
+            )])),
+        );
+        assert!(matches!(&sent.lock().unwrap()[0],
+            GuiAction::Paste { text, .. } if text == "'C:/copied files/$price`one''s.png' "));
+    }
+
+    #[test]
+    fn unreadable_clipboard_is_visible_and_does_not_arm_typed_text() {
+        let (mut app, sent) = app();
+        Arc::make_mut(app.state.frame.as_mut().unwrap()).pane_metadata[0].agent = None;
+        app.zh = true;
+        app.clipboard_probe = || ClipboardKind::Image;
+        app.request_paste(app.active().unwrap());
+        app.paste_agent_ready(app.active().unwrap(), ClipboardKind::Image, Ok(None));
+        app.paths_ready(app.active().unwrap(), Ok(None));
+        app.paste_finished(false);
+        assert_eq!(
+            app.local_notice.as_deref(),
+            Some("剪貼簿沒有可貼上的文字、圖片或檔案")
+        );
+        app.text("x");
+        assert!(matches!(&sent.lock().unwrap()[0],
+            GuiAction::TextCommit { text, .. } if text == "x"));
+    }
+
+    #[test]
+    fn path_override_and_file_paste_keep_the_original_target_and_notice() {
+        for kind in [ClipboardKind::Image, ClipboardKind::Files] {
+            let (mut app, sent) = app();
+            app.clipboard_probe = if kind == ClipboardKind::Image {
+                || ClipboardKind::Image
+            } else {
+                || ClipboardKind::Files
+            };
+            app.paste_overrides
+                .insert("codex".into(), PasteOverride::Path);
+            let original = app.active().unwrap();
+            app.request_paste(original.clone());
+            app.paste_agent_ready(original.clone(), kind, Ok(Some("codex".into())));
+            let Some(PasteRequest::Paths(target, notice)) = app.paste_request.take() else {
+                panic!("path route expected");
+            };
+            assert!(notice.contains("Codex (path)"));
+            Arc::make_mut(app.state.frame.as_mut().unwrap()).active_pane = Some(2);
+            assert!(app.paths_ready(target, Ok(Some(vec![PathBuf::from("C:/one image.png")]))));
+            assert!(
+                matches!(&sent.lock().unwrap()[0], GuiAction::Paste {target, ..} if target == &original)
+            );
+        }
+    }
+
+    #[test]
+    fn text_keeps_bracketed_paste_even_with_a_native_override() {
+        let (mut app, sent) = app();
+        app.clipboard_probe = || ClipboardKind::Text;
+        app.paste_overrides
+            .insert("codex".into(), PasteOverride::Raw);
+        app.request_paste(app.active().unwrap());
+        assert_eq!(app.paste_request.take(), Some(PasteRequest::Text));
+        app.text("文字\ntext");
+        assert!(
+            matches!(&sent.lock().unwrap()[0], GuiAction::Paste {text, ..} if text == "文字\ntext")
+        );
+        assert!(app.local_notice.is_none());
+    }
+
+    #[test]
+    fn a_shell_display_label_cannot_select_a_native_profile() {
+        let (mut app, sent) = app();
+        Arc::make_mut(app.state.frame.as_mut().unwrap()).pane_metadata[0].agent =
+            Some("claude".into());
+        app.clipboard_probe = || ClipboardKind::Image;
+        let target = app.active().unwrap();
+        app.request_paste(target.clone());
+        app.paste_agent_ready(target, ClipboardKind::Image, Ok(None));
+        assert!(matches!(app.paste_request, Some(PasteRequest::Paths(_, _))));
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_identity_lookup_uses_paths_and_explains_the_fallback() {
+        let (mut app, sent) = app();
+        let target = app.active().unwrap();
+        app.paste_agent_ready(
+            target,
+            ClipboardKind::Image,
+            Err("API\n unavailable".into()),
+        );
+        let Some(PasteRequest::Paths(_, notice)) = app.paste_request else {
+            panic!("path fallback")
+        };
+        assert!(notice.contains("path; agent: API unavailable"));
+        assert!(!notice.contains('\n'));
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn saved_image_path_has_a_portable_windows_prefix() {
+        let (mut app, sent) = app();
+        app.paths_ready(
+            app.active().unwrap(),
+            Ok(Some(vec![PathBuf::from(r"\\?\C:\shots\a shot.png")])),
+        );
+        assert!(matches!(&sent.lock().unwrap()[0],
+            GuiAction::Paste { text, .. } if text == "\"C:/shots/a shot.png\" "));
+    }
+
+    #[test]
     fn saved_image_pastes_a_quoted_path_and_right_click_pastes() {
         let (mut app, sent) = app();
         let target = app.active().unwrap();
-        app.image_saved(target.clone(), Ok(Some(PathBuf::from(r"C:\x\shot.png"))));
+        app.paths_ready(
+            target.clone(),
+            Ok(Some(vec![PathBuf::from(r"C:\x\shot.png")])),
+        );
         assert!(matches!(&sent.lock().unwrap()[0],
             GuiAction::Paste { text, .. } if text == "\"C:/x/shot.png\" "));
-        app.image_saved(target, Err("denied".into()));
+        app.paths_ready(target, Err("denied\n  decoder error".into()));
         assert!(
             app.local_notice
                 .as_deref()
-                .is_some_and(|n| n.contains("denied"))
+                .is_some_and(|n| n.contains("denied decoder error") && !n.contains('\n'))
         );
-        app.image_probe = || false;
+        app.clipboard_probe = || ClipboardKind::Text;
         assert!(app.pointer(1, 0, 0, "right", "press", false, 1));
         assert!(
             app.paste_request.is_some(),

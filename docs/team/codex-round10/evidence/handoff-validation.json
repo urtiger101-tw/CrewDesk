@@ -1,0 +1,10 @@
+{
+  "handoff_schema": "PASS (local schema-constraint check; jsonschema package unavailable)",
+  "report_hash": "PASS",
+  "owned_source_hashes_and_review": 8,
+  "required_report_fields": "PASS",
+  "cleanup_inventory": "PASS",
+  "core_gui_acceptance": "PASS",
+  "workspace_gate": "BLOCKED by changing unowned source and observed fmt/clippy failure",
+  "no_more_test_retries": true
+}

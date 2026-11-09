@@ -1,0 +1,34 @@
+[
+  {
+    "path": "src/clipboard.rs",
+    "sha256": "46e4130f18cc347542297d570da1cfb594993edb2ffe261463c0f9b31d87a9cc"
+  },
+  {
+    "path": "src/desktop_acme/app.rs",
+    "sha256": "67a82703251083749a20a4fd4a27ce5076653c1efecf0e4208a5525d8a13574f"
+  },
+  {
+    "path": "src/desktop_acme/host.rs",
+    "sha256": "d445d8d167beb98b9c19a68cbf6d9fca3ad5acd59db6703162a3e12c89aef8cd"
+  },
+  {
+    "path": "src/desktop_acme/mod.rs",
+    "sha256": "97afe325f1e074bea3104cde32677c4324d379c892f12e3f93e2afcd236a31f6"
+  },
+  {
+    "path": "src/desktop_acme/prefs.rs",
+    "sha256": "864a7d838789d9c7bd7f44541ee4adc10b2166a9a42bdd1c87b022b8567b01a8"
+  },
+  {
+    "path": "src/desktop_acme/paste.rs",
+    "sha256": "93590b113dd44edf0e431de8a459e0fdbde0814a3fd2fb0d3e912b54e02ff9f1"
+  },
+  {
+    "path": "src/agent_detection.rs",
+    "sha256": "2d6d3ed7f20fc30519490138ef9b4066e15f34aac17ee9be1b03aa0c7f508f53"
+  },
+  {
+    "path": "src/desktop_backend.rs",
+    "sha256": "fbbe7b115b81e041ed31b20b8d325b6c7226a8a336ba52d71ec5fa18af96d7ca"
+  }
+]

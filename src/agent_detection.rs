@@ -132,6 +132,7 @@ fn kind(name: &str) -> Option<&'static str> {
         "sigma" => Some("sigma"),
         "opencode" => Some("opencode"),
         "gemini" => Some("gemini"),
+        "agy" => Some("agy"),
         "grok" => Some("grok"),
         "copilot" => Some("copilot"),
         "cursor-agent" => Some("cursor"),
@@ -533,6 +534,22 @@ mod tests {
             None,
             "generic executable names are ambiguous"
         );
+    }
+
+    #[test]
+    fn antigravity_has_its_own_detected_kind() {
+        assert_eq!(kind("agy"), Some("agy"));
+        assert_eq!(classify("/opt/agy", &[]), Some("agy"));
+        assert_eq!(kind("gemini"), Some("gemini"));
+        assert_eq!(kind("agy-example"), None);
+        let process = |pid, parent, exe: &str| Process {
+            pid,
+            parent,
+            executable: exe.into(),
+            identity: Some(crate::process_tree::fixture(pid, pid as u64, exe)),
+        };
+        let tree = [process(1, 0, "powershell.exe"), process(2, 1, "agy.exe")];
+        assert_eq!(select_descendant(1, &tree).unwrap().agent, "agy");
     }
     #[test]
     fn windows_tree_selection_excludes_unrelated_and_ambiguous_processes() {

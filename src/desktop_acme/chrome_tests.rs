@@ -157,8 +157,129 @@ fn titlebar_labels_follow_the_language() {
         en_texts,
         ["+ Tab", "+ Pane", "AutoFocus: off", "中", "ⓘ", "⏏"]
     );
-    assert_eq!(zh[2].kind, ButtonKind::Metal, "off is not an accent toggle");
+    assert_eq!(zh[2].kind, ButtonKind::Ghost, "off is not an accent toggle");
     assert_eq!(titlebar_actions(false, "tabs")[2].kind, ButtonKind::Accent);
+}
+
+#[test]
+fn agent_tab_chips_keep_their_switch_hit_clear_of_ghost_tools() {
+    let model = ChromeModel {
+        tabs: vec![tab(1, "a long agent task title", true)],
+        agents: vec![AgentModel {
+            pane_id: 1,
+            tab_id: 1,
+            agent: Some("claude".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for width in [800.0, 1280.0, 1920.0] {
+        let (scene, hits) = run(false, |c| {
+            titlebar(c, [10.0, 10.0, width - 20.0, 46.0], &model)
+        });
+        let tab = hits
+            .iter()
+            .find(|h| h.action == UiAction::SwitchTab(1))
+            .unwrap();
+        assert_eq!(
+            hit_at(
+                &hits,
+                (
+                    tab.rect[0] + tab.rect[2] / 2.0,
+                    tab.rect[1] + tab.rect[3] / 2.0
+                )
+            )
+            .unwrap()
+            .action,
+            UiAction::SwitchTab(1)
+        );
+        assert!(
+            hits.iter()
+                .filter(|h| matches!(h.action, UiAction::NewTab | UiAction::NewPane))
+                .all(|h| tab.rect[0] + tab.rect[2] <= h.rect[0])
+        );
+        assert!(scene.validate().is_ok());
+    }
+}
+
+#[test]
+fn statusbar_draws_visible_state_dots_without_adding_input_hits() {
+    let mut model = ChromeModel {
+        connection: "connected",
+        autofocus: "off".into(),
+        font_size: FONT_DEFAULT,
+        ..Default::default()
+    };
+    let area = [10.0, 760.0, 1180.0, 30.0];
+    let (base, _) = run(false, |c| statusbar(c, area, &model));
+    for state in [PaneState::Working, PaneState::Blocked, PaneState::Done] {
+        model.agents.push(AgentModel {
+            state,
+            ..Default::default()
+        });
+    }
+    let (scene, hits) = run(false, |c| statusbar(c, area, &model));
+    let quads = |scene: &Scene| {
+        scene
+            .commands()
+            .iter()
+            .filter(|cmd| matches!(cmd, DrawCommand::Quad(_)))
+            .count()
+    };
+    assert_eq!(quads(&scene), quads(&base) + 3);
+    assert!(
+        hits.is_empty(),
+        "decorative states do not intercept terminal input"
+    );
+    assert!(scene.validate().is_ok());
+}
+
+#[test]
+fn status_dots_are_bounded_and_yield_space_to_a_notice() {
+    let mut model = ChromeModel {
+        connection: "connected",
+        autofocus: "off".into(),
+        font_size: FONT_DEFAULT,
+        agents: vec![
+            AgentModel {
+                state: PaneState::Blocked,
+                ..Default::default()
+            };
+            100
+        ],
+        ..Default::default()
+    };
+    let warning = theme::to_color(theme::theme().colors.warning);
+    for width in [420.0, 720.0, 1280.0] {
+        for notice in ["", "No image or files could be read"] {
+            model.notice = notice.into();
+            let (scene, hits) = run(false, |c| statusbar(c, [10.0, 760.0, width, 30.0], &model));
+            let dots: Vec<_> = scene
+                .commands()
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    DrawCommand::Quad(q) if q.color == warning => Some(q),
+                    _ => None,
+                })
+                .collect();
+            if !notice.is_empty() {
+                assert!(dots.is_empty(), "notice gets all remaining space");
+            }
+            for dot in dots {
+                assert!(
+                    dot.rect.origin.x.get() >= 10.0
+                        && dot.rect.origin.x.get() + dot.rect.size.width.get()
+                            <= 10.0 + width - PAD
+                );
+                assert!(
+                    dot.rect.origin.y.get() >= 760.0
+                        && dot.rect.origin.y.get() + dot.rect.size.height.get() <= 790.0
+                );
+            }
+            assert!(hits.is_empty());
+            assert!(scene.validate().is_ok());
+        }
+    }
 }
 
 #[test]
@@ -626,4 +747,73 @@ fn about_dialog_fits_the_smallest_window_and_keeps_its_button() {
         full.len(),
         "room for all"
     );
+}
+
+#[test]
+fn settings_dialog_routes_existing_typed_actions_and_fits_smallest_window() {
+    for zh in [false, true] {
+        let model = ChromeModel {
+            dialog: Dialog::Settings,
+            ..Default::default()
+        };
+        let window = [0.0, 0.0, 720.0, 440.0];
+        let (scene, hits) = run(zh, |c| {
+            assert!(dialog(c, window, &model).is_none());
+        });
+        let card = rect_of(&hits, &UiAction::Swallow);
+        assert!(fits(card, window));
+        for action in [
+            UiAction::ToggleLanguage,
+            UiAction::FontZoom(-1),
+            UiAction::FontZoom(0),
+            UiAction::FontZoom(1),
+            UiAction::ToggleSnap,
+        ] {
+            let button = rect_of(&hits, &action);
+            assert!(fits(button, card));
+            assert_eq!(
+                super::super::canvas::hit_at(&hits, center(button))
+                    .unwrap()
+                    .action,
+                action
+            );
+        }
+        assert!(scene.validate().is_ok());
+    }
+}
+
+#[test]
+fn machines_dialog_gives_existing_cli_workflow_without_executing_it() {
+    for zh in [false, true] {
+        let parts = dialog_parts(zh, &Dialog::Machines);
+        for command in [
+            "crewdesk-cli machine add HOST",
+            "crewdesk-cli machine list",
+            "crewdesk-cli federation",
+        ] {
+            assert!(
+                parts
+                    .iter()
+                    .any(|part| matches!(part, DialogPart::Line(line, _) if line == command))
+            );
+        }
+        let model = ChromeModel {
+            dialog: Dialog::Machines,
+            ..Default::default()
+        };
+        let window = [0.0, 0.0, 720.0, 440.0];
+        let (scene, hits) = run(zh, |c| {
+            dialog(c, window, &model);
+        });
+        assert!(fits(rect_of(&hits, &UiAction::Swallow), window));
+        assert_eq!(
+            actions(&hits),
+            [
+                UiAction::CloseDialog,
+                UiAction::Swallow,
+                UiAction::CloseDialog
+            ]
+        );
+        assert!(scene.validate().is_ok());
+    }
 }

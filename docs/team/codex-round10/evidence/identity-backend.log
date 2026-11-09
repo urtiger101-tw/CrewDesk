@@ -1,0 +1,17 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.40s
+     Running unittests src\lib.rs (target\debug\deps\crew-9fc97fc008b0780f.exe)
+
+running 4 tests
+test desktop_backend::tests::clipboard_agent_uses_canonical_claude_kind_despite_alice_display_name ... ok
+test desktop_backend::tests::clipboard_agent_prefers_explicit_kind_then_detected_kind_for_the_target ... ok
+test desktop_backend::tests::clipboard_agent_rejects_wrong_epoch_or_invalid_snapshot ... ok
+test desktop_backend::tests::clipboard_agent_does_not_treat_shell_codex_label_as_a_kind ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 1040 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\crewdesk_sessions-411c397fca43e2dd.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.00s
+

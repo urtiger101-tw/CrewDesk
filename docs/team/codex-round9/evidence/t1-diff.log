@@ -1,0 +1,66 @@
+--- round8/geometry-production
++++ round9/geometry-production
+@@ -29,30 +29,11 @@
+     a.0 < b.0.saturating_add(b.1) && b.0 < a.0.saturating_add(a.1)
+ }
+ 
+-/// Count the frames each pane must clear on both axes: a pane's offset is 0 if no frame is
+-/// to its left (or above) on overlapping spans; otherwise it is max(offset of each such frame) + 1.
+-/// This longest-chain offset guarantees that if q is left of p on overlapping rows, then
+-/// col_p >= col_q + cols_q and offset_p >= offset_q + 1, so x_p - (x_q + w_q) >= GAP.
++/// Count the frames each pane must clear on both axes using longest-chain offsets.
++/// First preserve vertical separation for panes with overlapping columns. Then preserve
++/// horizontal separation unless the original rows and their above offsets already guarantee
++/// a vertical gap. This also covers diagonal neighbours whose chrome shifts would overlap.
+ pub fn lanes(rects: &[PaneRect]) -> HashMap<u64, Lanes> {
+-    let mut left_offsets: HashMap<u64, u32> = HashMap::new();
+-    let mut by_col = rects.to_vec();
+-    by_col.sort_by_key(|p| (p.col, p.pane_id));
+-    for pane in &by_col {
+-        let rows = (pane.row, pane.rows);
+-        let max_left = rects
+-            .iter()
+-            .filter(|other| {
+-                other.pane_id != pane.pane_id
+-                    && other.col.saturating_add(other.cols) <= pane.col
+-                    && (other.cols > 0 || other.col < pane.col)
+-                    && overlaps(rows, (other.row, other.rows))
+-            })
+-            .map(|other| left_offsets.get(&other.pane_id).copied().unwrap_or(0))
+-            .max();
+-        let offset = max_left.map_or(0, |m| m + 1);
+-        left_offsets.insert(pane.pane_id, offset);
+-    }
+-
+     let mut above_offsets: HashMap<u64, u32> = HashMap::new();
+     let mut by_row = rects.to_vec();
+     by_row.sort_by_key(|p| (p.row, p.pane_id));
+@@ -70,6 +51,28 @@
+             .max();
+         let offset = max_above.map_or(0, |m| m + 1);
+         above_offsets.insert(pane.pane_id, offset);
++    }
++
++    let mut left_offsets: HashMap<u64, u32> = HashMap::new();
++    let mut by_col = rects.to_vec();
++    by_col.sort_by_key(|p| (p.col, p.pane_id));
++    for pane in &by_col {
++        let max_left = rects
++            .iter()
++            .filter(|other| {
++                let vertically_separated = (other.row.saturating_add(other.rows) <= pane.row
++                    && above_offsets[&other.pane_id] < above_offsets[&pane.pane_id])
++                    || (pane.row.saturating_add(pane.rows) <= other.row
++                        && above_offsets[&pane.pane_id] < above_offsets[&other.pane_id]);
++                other.pane_id != pane.pane_id
++                    && other.col.saturating_add(other.cols) <= pane.col
++                    && (other.cols > 0 || other.col < pane.col)
++                    && !vertically_separated
++            })
++            .map(|other| left_offsets.get(&other.pane_id).copied().unwrap_or(0))
++            .max();
++        let offset = max_left.map_or(0, |m| m + 1);
++        left_offsets.insert(pane.pane_id, offset);
+     }
+ 
+     rects

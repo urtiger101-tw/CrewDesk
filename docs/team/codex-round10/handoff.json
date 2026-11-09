@@ -1,0 +1,269 @@
+{
+  "task_id": "codex-round10",
+  "task_revision": 1,
+  "head_sha": "e89cdf46c4dc22b106a9e8a57044ea7a3b7efd84",
+  "actor_instance": "/root",
+  "receiver_instance": "Claude supervisor",
+  "kind": "handoff",
+  "result": "BLOCKED",
+  "scope": "Eight owned source files; verified profile table, path fallback, overrides and four required GUI cases. Not a claim of native support for every installed CLI.",
+  "simulation": false,
+  "observed_at": "2026-11-09T01:36:20.6541628Z",
+  "acceptance_ids": [
+    "AC1-verified-profiles",
+    "AC2-kind-agent-routing",
+    "AC3-override-text",
+    "AC4-four-live-gui-cases",
+    "AC5-local-gates",
+    "AC6-control-handoff"
+  ],
+  "artifact": {
+    "path": "docs/team/codex-round10/report.md",
+    "sha256": "62710e2242adb6c6231dda530f001a8905379c09ac4d8567164c2a800661b40f"
+  },
+  "source_manifest": "docs/team/codex-round10/evidence/source-manifest.json",
+  "source_files": [
+    {
+      "path": "src/clipboard.rs",
+      "sha256": "46e4130f18cc347542297d570da1cfb594993edb2ffe261463c0f9b31d87a9cc"
+    },
+    {
+      "path": "src/desktop_acme/app.rs",
+      "sha256": "67a82703251083749a20a4fd4a27ce5076653c1efecf0e4208a5525d8a13574f"
+    },
+    {
+      "path": "src/desktop_acme/host.rs",
+      "sha256": "d445d8d167beb98b9c19a68cbf6d9fca3ad5acd59db6703162a3e12c89aef8cd"
+    },
+    {
+      "path": "src/desktop_acme/mod.rs",
+      "sha256": "97afe325f1e074bea3104cde32677c4324d379c892f12e3f93e2afcd236a31f6"
+    },
+    {
+      "path": "src/desktop_acme/prefs.rs",
+      "sha256": "864a7d838789d9c7bd7f44541ee4adc10b2166a9a42bdd1c87b022b8567b01a8"
+    },
+    {
+      "path": "src/desktop_acme/paste.rs",
+      "sha256": "93590b113dd44edf0e431de8a459e0fdbde0814a3fd2fb0d3e912b54e02ff9f1"
+    },
+    {
+      "path": "src/agent_detection.rs",
+      "sha256": "2d6d3ed7f20fc30519490138ef9b4066e15f34aac17ee9be1b03aa0c7f508f53"
+    },
+    {
+      "path": "src/desktop_backend.rs",
+      "sha256": "fbbe7b115b81e041ed31b20b8d325b6c7226a8a336ba52d71ec5fa18af96d7ca"
+    }
+  ],
+  "checks": [
+    {
+      "name": "fmt",
+      "platform": "windows",
+      "exit_code": 0,
+      "cwd": "D:\\CrewDesk",
+      "result": "PASS",
+      "argv": [
+        "cargo",
+        "+1.96.1",
+        "fmt",
+        "--all",
+        "--check"
+      ]
+    },
+    {
+      "name": "clippy",
+      "platform": "windows",
+      "exit_code": 0,
+      "cwd": "D:\\CrewDesk",
+      "result": "PASS",
+      "argv": [
+        "cargo",
+        "+1.96.1",
+        "clippy",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ]
+    },
+    {
+      "name": "desktop",
+      "platform": "windows",
+      "exit_code": 0,
+      "cwd": "D:\\CrewDesk",
+      "result": "PASS",
+      "passed": 193,
+      "argv": [
+        "cargo",
+        "+1.96.1",
+        "test",
+        "--locked",
+        "--lib",
+        "desktop_acme"
+      ]
+    },
+    {
+      "failed": 0,
+      "result": "PASS",
+      "passed": 1126,
+      "platform": "windows",
+      "argv": [
+        "powershell",
+        "-File",
+        "docs/team/codex-round9/ci_env_test.ps1",
+        "-Out",
+        "D:\\CrewDesk\\docs\\team\\codex-round10\\evidence\\full-suite.log"
+      ],
+      "cwd": "D:\\CrewDesk",
+      "exit_code": 0,
+      "ignored": 5,
+      "name": "full-isolated"
+    },
+    {
+      "result": "PASS",
+      "exit_code": 0,
+      "argv": [],
+      "passed": 16,
+      "cwd": "D:\\CrewDesk",
+      "platform": "windows",
+      "name": "independent-focused",
+      "evidence": "docs/team/codex-round10/review-routing.md",
+      "execution": "16 tests executed as separate filters using target/round10-review-tests.exe; exact filters in review-routing.md; no independent Cargo rebuild"
+    },
+    {
+      "name": "native-gui-required-four-cases",
+      "platform": "windows",
+      "exit_code": null,
+      "cwd": "D:\\CrewDesk",
+      "result": "PASS",
+      "evidence": [
+        "shots/live-claude-attached.png",
+        "shots/live-codex-attached.png",
+        "shots/live-agy-attached.png",
+        "shots/live-shell-path.png"
+      ],
+      "argv": []
+    },
+    {
+      "name": "hosted-ci",
+      "platform": "remote",
+      "exit_code": null,
+      "cwd": "D:\\CrewDesk",
+      "result": "NOT_RUN",
+      "argv": []
+    },
+    {
+      "cwd": "D:\\CrewDesk",
+      "evidence": "docs/team/codex-round10/evidence/refresh-fmt.log",
+      "result": "FAIL",
+      "argv": [
+        "cargo",
+        "+1.96.1",
+        "fmt",
+        "--all",
+        "--check"
+      ],
+      "exit_code": 1,
+      "name": "refresh-workspace-fmt",
+      "platform": "windows"
+    },
+    {
+      "cwd": "D:\\CrewDesk",
+      "evidence": "docs/team/codex-round10/evidence/refresh-clippy.log",
+      "result": "FAIL",
+      "argv": [
+        "cargo",
+        "+1.96.1",
+        "clippy",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 101,
+      "name": "refresh-workspace-clippy",
+      "platform": "windows"
+    },
+    {
+      "name": "last-workspace-fmt",
+      "platform": "windows",
+      "argv": [
+        "cargo",
+        "+1.96.1",
+        "fmt",
+        "--all",
+        "--check"
+      ],
+      "cwd": "D:/CrewDesk",
+      "exit_code": 1,
+      "result": "FAIL",
+      "evidence": "docs/team/codex-round10/evidence/settled-fmt.log"
+    },
+    {
+      "name": "last-workspace-clippy",
+      "platform": "windows",
+      "argv": [
+        "cargo",
+        "+1.96.1",
+        "clippy",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "cwd": "D:/CrewDesk",
+      "exit_code": 101,
+      "result": "FAIL",
+      "evidence": "docs/team/codex-round10/evidence/settled-clippy.log"
+    }
+  ],
+  "unresolved": [
+    "Gemini/Grok/Kilo native capability BLOCKED; Aider/Cursor/Kimi NOT_RUN; all keep Path fallback",
+    "Hosted CI and remote model content understanding NOT_RUN",
+    "Unowned src/desktop_sessions.rs hash drift preserved for Claude; current state included in full suite, excluded from eight-file source review",
+    "Initial immediate post-click key preceded focus update; only settled-target run counted for Codex",
+    "Current workspace gate BLOCKED: concurrent unowned desktop_sessions.rs changes; subsequent fmt exit1/clippy101; prior full PASS not current all-gates certification"
+  ],
+  "next_action": "Claude/companion owner freezes and repairs src/desktop_sessions.rs, then reruns fmt/clippy/full wrapper for a stable workspace; accepts/integrates the eight reviewed Round10 files. No Git or release mutation performed by root.",
+  "external_side_effects": {
+    "authorized": false,
+    "performed": null,
+    "direct_external_writes_performed": false,
+    "scope": "No explicit remote prompts, messages, uploads, publication or paid inference. CLI startup auth/update/MCP network initialization was observed; complete external side effects are UNKNOWN, not asserted absent."
+  },
+  "head_sha_scope": "Starting reference read before implementation; current Git state intentionally unqueried; reviewed candidate identified by source hashes",
+  "workspace_gate_status": "BLOCKED: outside-owned source changed during checks; latest observed fmt1/clippy101, complete current state not certified",
+  "historical_full_suite_attempts": [
+    {
+      "log": "full-suite.log",
+      "passed": 1126,
+      "failed": 0,
+      "ignored": 5,
+      "cargo_exit": 0,
+      "suite_summaries": 25
+    },
+    {
+      "log": "refresh-full-suite.log",
+      "passed": 1131,
+      "failed": 0,
+      "ignored": 5,
+      "cargo_exit": 0,
+      "suite_summaries": 25
+    },
+    {
+      "log": "settled-full-suite.log",
+      "passed": 1131,
+      "failed": 0,
+      "ignored": 5,
+      "cargo_exit": 0,
+      "suite_summaries": 25
+    }
+  ]
+}

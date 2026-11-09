@@ -16,6 +16,7 @@ mod input;
 mod model;
 mod paint;
 mod palette;
+mod paste;
 mod prefs;
 mod selection;
 mod shortcuts;

@@ -1,13 +1,12 @@
-//! Left glass rail: the session tree (workspace ▸ tab ▸ pane), layouts and the recent
-//! sessions grouped by project. Split out of `chrome.rs`; it shares that module's spacing
-//! constants and clip helpers.
+//! Workspace list, selected workspace tree, state-grouped agents and recent sessions.
+//! Layout/settings/machine entries stay pinned below the independently scrolled lists.
 use super::canvas::{ButtonKind, Canvas, SMALL_SIZE, TINY_SIZE, UI_SIZE, UiAction};
 use super::chrome::{
     AGENT_H, CHIP_GAP, CHIP_H, CONTROL_H, HEADER_H, HEADER_SIZE, RECENT_H, REFRESH_H, REFRESH_W,
     ROW_GAP, SECTION_GAP, SIDEBAR_PAD, WORKSPACE_H, fits, visible,
 };
 use super::model::{
-    ChromeModel, NodeKey, PaneNode, RecentGroup, RecentModel, TabNode, WorkspaceNode,
+    AgentModel, ChromeModel, NodeKey, PaneNode, RecentGroup, RecentModel, TabNode, WorkspaceNode,
 };
 use super::paint::{self, Face, TextSpec};
 use super::theme::state_color;
@@ -31,10 +30,9 @@ const CLOSE_H: f32 = 20.0;
 const CLOSE_GAP: f32 = 4.0;
 /// Recent group header height (row pitch `GROUP_H + ROW_GAP`).
 const GROUP_H: f32 = 28.0;
-/// Space kept free below the tree: the layout block and one recent row with the refresh
-/// header, so the lower sections always have room even when the tree is long.
-const BELOW_TREE_H: f32 =
-    (HEADER_H + ROW_GAP + CONTROL_H + SECTION_GAP) + (REFRESH_H + ROW_GAP + RECENT_H);
+const AGENT_ROW_H: f32 = 46.0;
+/// Compact layouts followed by Settings and Add machine, all pinned to the bottom.
+const FOOTER_H: f32 = 3.0 * CONTROL_H + 2.0 * ROW_GAP + SECTION_GAP;
 
 /// Scrollable areas the sidebar painted and the full height of their content, so the
 /// shell routes the wheel by pointer position and clamps each offset exactly.
@@ -44,6 +42,8 @@ pub struct SidebarMetrics {
     pub tree_content: f32,
     pub recent: [f32; 4],
     pub recent_content: f32,
+    pub agents: [f32; 4],
+    pub agent_content: f32,
 }
 
 impl SidebarMetrics {
@@ -55,6 +55,10 @@ impl SidebarMetrics {
     /// Largest scroll offset that still fills the recent list.
     pub fn recent_max(&self) -> f32 {
         (self.recent_content - self.recent[3]).max(0.0)
+    }
+
+    pub fn agent_max(&self) -> f32 {
+        (self.agent_content - self.agents[3]).max(0.0)
     }
 }
 
@@ -76,18 +80,94 @@ pub fn sidebar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) -> 
         w: (rect[2] - 2.0 * SIDEBAR_PAD).max(0.0),
         clip: rect,
     };
-    let bottom = rect[1] + rect[3] - SIDEBAR_PAD;
-    let tree_bottom = (bottom - BELOW_TREE_H).max(rect[1] + SIDEBAR_PAD);
     let top = rect[1] + SIDEBAR_PAD;
-    let (y, tree, tree_content) = tree_section(canvas, col, top, tree_bottom, model);
-    let y = layout_section(canvas, col, y, model);
-    let (recent, recent_content) = recent_section(canvas, col, y, bottom, model);
+    let bottom = (rect[1] + rect[3] - SIDEBAR_PAD).max(top);
+    let footer_top = (bottom - FOOTER_H).max(top);
+    let content_bottom = (footer_top - SECTION_GAP).max(top);
+    let content_col = Column {
+        clip: [col.x, top, col.w, content_bottom - top],
+        ..col
+    };
+    paint::push_clip(canvas.scene, content_col.clip);
+    let tree_bottom = top + ((content_bottom - top) * 0.34).min(200.0);
+    let (y, tree, tree_content) = tree_section(canvas, content_col, top, tree_bottom, model);
+    let recent_reserve = if model.recent_collapsed {
+        REFRESH_H
+    } else {
+        ((content_bottom - top) * 0.25).clamp(
+            REFRESH_H,
+            REFRESH_H + ROW_GAP + GROUP_H + ROW_GAP + RECENT_H,
+        )
+    };
+    let agent_bottom = (content_bottom - recent_reserve - SECTION_GAP).max(y);
+    let (y, agents, agent_content) = agent_section(canvas, content_col, y, agent_bottom, model);
+    let (recent, recent_content) = recent_section(canvas, content_col, y, content_bottom, model);
+    paint::pop_clip(canvas.scene);
+    let y = layout_section(canvas, col, footer_top, model);
+    for (index, (text, action)) in [
+        (canvas.t("Settings", "設定"), UiAction::OpenSettings),
+        (
+            canvas.t("+ Add machine", "+ 新增機器"),
+            UiAction::OpenMachines,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = [
+            col.x,
+            y + index as f32 * (CONTROL_H + ROW_GAP),
+            col.w,
+            CONTROL_H,
+        ];
+        if fits(r, col.clip) {
+            canvas.button(r, text, ButtonKind::Ghost, action);
+        }
+    }
+    if let Some(point) = canvas.pointer.pos
+        && super::canvas::contains(agents, point)
+        && canvas.hits.iter().rev().any(|hit| {
+            super::canvas::contains(hit.rect, point)
+                && matches!(hit.action, UiAction::FocusAgent { .. })
+        })
+        && content_bottom - top >= 44.0
+    {
+        let y = (point.1 + 18.0).min(content_bottom - 44.0).max(top);
+        canvas.panel([col.x, y, col.w, 44.0], c.surface_overlay, c.border, radius);
+        for (index, text) in [
+            canvas.t(
+                "Time since this GUI observed the state",
+                "此視窗觀測到目前狀態後的經過時間",
+            ),
+            canvas.t(
+                "Local observation, not task runtime",
+                "僅本次視窗觀測，並非工作執行時間",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            canvas.label(
+                [
+                    col.x + 6.0,
+                    y + 4.0 + index as f32 * 18.0,
+                    (col.w - 12.0).max(0.0),
+                    18.0,
+                ],
+                text,
+                TextSpec::ui(TINY_SIZE + 1.0),
+                c.foreground,
+            );
+        }
+    }
     paint::pop_clip(canvas.scene);
     SidebarMetrics {
         tree,
         tree_content,
         recent,
         recent_content,
+        agents,
+        agent_content,
     }
 }
 
@@ -125,7 +205,7 @@ fn tree_section(
     model: &ChromeModel,
 ) -> (f32, [f32; 4], f32) {
     let tree = &model.tree;
-    let title = canvas.t("SESSIONS", "工作階段");
+    let title = canvas.t("WORKSPACES", "工作區");
     let top = section_header(canvas, col, y, title);
     let area = [col.x, top, col.w, (bottom - top).max(0.0)];
     let mut y = top - model.tree_scroll.max(0.0);
@@ -144,52 +224,84 @@ fn tree_section(
         y += HEADER_H + ROW_GAP;
     }
     for ws in tree {
-        y = workspace_node(canvas, tree_col, y, ws);
+        let r = [col.x, y, col.w, WORKSPACE_H];
+        if let Some(vis) = visible(r, area) {
+            workspace_row(canvas, vis, r, ws);
+        }
+        y += WORKSPACE_H + ROW_GAP;
+    }
+    if let Some(ws) = tree.iter().find(|ws| ws.active && ws.expanded) {
+        for tab in &ws.tabs {
+            y = tab_node(canvas, tree_col, y, tab);
+        }
     }
     paint::pop_clip(canvas.scene);
     let content = y - start;
     (end_section(top + content).min(bottom), area, content)
 }
 
-/// One workspace row, then its tabs when it is expanded.
-fn workspace_node(canvas: &mut Canvas<'_>, col: Column, y: f32, ws: &WorkspaceNode) -> f32 {
-    let r = [col.x, y, col.w, WORKSPACE_H];
-    if let Some(vis) = visible(r, col.clip) {
-        workspace_row(canvas, vis, r, ws);
-    }
-    let mut y = y + WORKSPACE_H + ROW_GAP;
-    if ws.expanded {
-        for tab in &ws.tabs {
-            y = tab_node(canvas, col, y, tab);
-        }
-    }
-    y
-}
-
 fn workspace_row(canvas: &mut Canvas<'_>, vis: [f32; 4], r: [f32; 4], ws: &WorkspaceNode) {
     let c = canvas.theme.colors;
     let radius = canvas.theme.radii.md;
-    let (fill, edge) = if ws.active {
-        (c.secondary, c.ring.with_alpha(0.6))
-    } else {
-        (c.muted, c.border)
-    };
-    canvas.panel(r, fill, edge, radius);
-    canvas.hit(
-        vis,
-        UiAction::ToggleNode(NodeKey::Workspace(ws.workspace_id)),
-    );
+    if ws.active || canvas.hovered(vis) {
+        canvas.fill(
+            r,
+            if ws.active {
+                c.secondary
+            } else {
+                c.ghost_hover
+            },
+            radius,
+        );
+    }
+    canvas.hit(vis, UiAction::SelectWorkspace(ws.workspace_id));
     let slot = [r[0] + CHEVRON_PAD, r[1], CHEVRON_W, r[3]];
-    chevron(canvas, slot, ws.expanded, c.muted_foreground);
-    let count = ws.tabs.len().to_string();
+    canvas.label_centered(
+        slot,
+        "▣",
+        TextSpec {
+            face: Face::Symbol,
+            ..TextSpec::ui(UI_SIZE)
+        },
+        c.muted_foreground,
+    );
+    if ws.active {
+        let toggle = [r[0] + r[2] - CHEVRON_W - CHEVRON_PAD, r[1], CHEVRON_W, r[3]];
+        chevron(canvas, toggle, ws.expanded, c.muted_foreground);
+        if let Some(chev_vis) = visible(toggle, vis) {
+            canvas.hit(
+                chev_vis,
+                UiAction::ToggleNode(NodeKey::Workspace(ws.workspace_id)),
+            );
+        }
+    }
+    let attention = ws
+        .tabs
+        .iter()
+        .map(|tab| {
+            if tab.panes.is_empty() {
+                usize::from(tab.state == Some(PaneState::Blocked))
+            } else {
+                tab.panes
+                    .iter()
+                    .filter(|pane| pane.state == PaneState::Blocked)
+                    .count()
+            }
+        })
+        .sum::<usize>();
+    let count = if attention > 0 {
+        format!("! {attention}")
+    } else {
+        String::new()
+    };
     let count_spec = TextSpec::ui(SMALL_SIZE);
     let count_w = canvas.painter.measure(&count, count_spec).width;
-    let count_x = r[0] + r[2] - 10.0 - count_w;
+    let count_x = r[0] + r[2] - CHEVRON_W - 10.0 - count_w;
     canvas.label(
         [count_x, r[1], count_w, r[3]],
         &count,
         count_spec,
-        c.muted_foreground,
+        c.warning,
     );
     let name_x = slot[0] + CHEVRON_W + CHEVRON_PAD;
     let name_w = (count_x - CHIP_GAP / 2.0 - name_x).max(0.0);
@@ -311,8 +423,6 @@ fn pane_row(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], pane: &PaneNod
 }
 
 fn layout_section(canvas: &mut Canvas<'_>, col: Column, y: f32, model: &ChromeModel) -> f32 {
-    let title = canvas.t("LAYOUT", "版面");
-    let y = section_header(canvas, col, y, title);
     let modes = [
         ("▥", "even-horizontal"),
         ("▤", "even-vertical"),
@@ -343,7 +453,161 @@ fn layout_section(canvas: &mut Canvas<'_>, col: Column, y: f32, model: &ChromeMo
         };
         canvas.button(r, SNAP_GLYPH, kind, UiAction::ToggleSnap);
     }
-    end_section(y + CONTROL_H + ROW_GAP)
+    y + CONTROL_H + SECTION_GAP
+}
+
+/// Done / Working (including Blocked) / Idle (including Unknown), with an independent
+/// clip so a long agent list cannot displace Recent or the bottom controls.
+fn agent_section(
+    canvas: &mut Canvas<'_>,
+    col: Column,
+    y: f32,
+    bottom: f32,
+    model: &ChromeModel,
+) -> (f32, [f32; 4], f32) {
+    if bottom - y < HEADER_H + ROW_GAP {
+        return (bottom, [col.x, bottom, col.w, 0.0], 0.0);
+    }
+    let title = canvas.t(
+        "AGENTS · visible · observed here",
+        "代理 · 目前窗格 · 本次觀測",
+    );
+    let top = section_header(canvas, col, y, title);
+    let area = [col.x, top, col.w, (bottom - top).max(0.0)];
+    let mut y = top - model.agent_scroll.max(0.0);
+    let start = y;
+    paint::push_clip(canvas.scene, area);
+    for state in [PaneState::Done, PaneState::Working, PaneState::Idle] {
+        let agents: Vec<&AgentModel> = model
+            .agents
+            .iter()
+            .filter(|a| match state {
+                PaneState::Working => matches!(a.state, PaneState::Working | PaneState::Blocked),
+                PaneState::Idle => matches!(a.state, PaneState::Idle | PaneState::Unknown),
+                _ => a.state == state,
+            })
+            .collect();
+        let group = match state {
+            PaneState::Done => canvas.t("Done", "完成"),
+            PaneState::Working => canvas.t("Working", "進行中"),
+            _ => canvas.t("Idle", "閒置"),
+        };
+        let header = [col.x, y, col.w, HEADER_H];
+        if visible(header, area).is_some() {
+            canvas.label(
+                header,
+                &format!("{group}  {}", agents.len()),
+                TextSpec::ui(HEADER_SIZE).bold(),
+                canvas.theme.colors.muted_foreground,
+            );
+        }
+        y += HEADER_H + ROW_GAP;
+        for agent in agents {
+            agent_row(canvas, area, [col.x, y, col.w, AGENT_ROW_H], agent);
+            y += AGENT_ROW_H + ROW_GAP;
+        }
+    }
+    paint::pop_clip(canvas.scene);
+    let content = y - start;
+    (end_section(top + content).min(bottom), area, content)
+}
+
+fn agent_row(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], agent: &AgentModel) {
+    let Some(vis) = visible(r, clip) else {
+        return;
+    };
+    let c = canvas.theme.colors;
+    if canvas.hovered(vis) {
+        canvas.fill(r, c.ghost_hover, canvas.theme.radii.sm);
+    }
+    canvas.hit(
+        vis,
+        UiAction::FocusAgent {
+            tab_id: agent.tab_id,
+            pane_id: agent.pane_id,
+        },
+    );
+    let glyph = agent
+        .agent
+        .as_deref()
+        .and_then(|name| name.chars().next())
+        .map_or_else(|| "◆".into(), |letter| letter.to_uppercase().to_string());
+    canvas.label_centered(
+        [r[0], r[1] + 3.0, 20.0, 20.0],
+        &glyph,
+        TextSpec {
+            face: Face::Symbol,
+            ..TextSpec::ui(UI_SIZE)
+        },
+        c.foreground,
+    );
+    let name = agent
+        .agent
+        .as_deref()
+        .unwrap_or(canvas.t("Terminal", "終端機"));
+    let title = if agent.project.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name} · {}", agent.project)
+    };
+    let state = match agent.state {
+        PaneState::Done => canvas.t("✓ Done", "✓ 完成"),
+        PaneState::Working => canvas.t("● Working", "● 進行中"),
+        PaneState::Blocked => canvas.t("! Blocked", "! 需要你"),
+        PaneState::Idle => canvas.t("○ Idle", "○ 閒置"),
+        PaneState::Unknown => canvas.t("? Unknown", "? 未知"),
+    };
+    let state_w = canvas
+        .painter
+        .measure(state, TextSpec::ui(TINY_SIZE + 1.0))
+        .width;
+    let right = r[0] + r[2] - 4.0;
+    canvas.label(
+        [right - state_w, r[1] + 3.0, state_w, 18.0],
+        state,
+        TextSpec::ui(TINY_SIZE + 1.0),
+        state_color(canvas.theme, agent.state),
+    );
+    canvas.label(
+        [
+            r[0] + 24.0,
+            r[1] + 3.0,
+            (r[2] - 32.0 - state_w).max(0.0),
+            18.0,
+        ],
+        &title,
+        TextSpec::ui(SMALL_SIZE),
+        c.foreground,
+    );
+    let secs = agent.observed_secs;
+    let elapsed = if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    };
+    let time_w = canvas
+        .painter
+        .measure(&elapsed, TextSpec::ui(TINY_SIZE + 1.0))
+        .width;
+    canvas.label(
+        [right - time_w, r[1] + 24.0, time_w, 16.0],
+        &elapsed,
+        TextSpec::ui(TINY_SIZE + 1.0),
+        c.muted_foreground,
+    );
+    canvas.label(
+        [
+            r[0] + 24.0,
+            r[1] + 24.0,
+            (r[2] - 32.0 - time_w).max(0.0),
+            16.0,
+        ],
+        &agent.title,
+        TextSpec::ui(SMALL_SIZE),
+        c.muted_foreground,
+    );
 }
 
 /// Recent sessions: a header with the refresh button, then grouped rows inside a clip.
@@ -354,13 +618,31 @@ fn recent_section(
     bottom: f32,
     model: &ChromeModel,
 ) -> ([f32; 4], f32) {
-    let title = canvas.t("RECENT SESSIONS", "最近工作階段");
+    let title = canvas.t("RECENT", "最近工作階段");
     let color = canvas.theme.colors.muted_foreground;
     let label_rect = [col.x, y, (col.w - REFRESH_W).max(0.0), REFRESH_H];
-    canvas.label(label_rect, title, TextSpec::ui(HEADER_SIZE).bold(), color);
+    let slot = [col.x + CHEVRON_PAD, y, CHEVRON_W, REFRESH_H];
+    chevron(canvas, slot, !model.recent_collapsed, color);
+    canvas.label(
+        [
+            label_rect[0] + 24.0,
+            label_rect[1],
+            (label_rect[2] - 24.0).max(0.0),
+            label_rect[3],
+        ],
+        title,
+        TextSpec::ui(HEADER_SIZE).bold(),
+        color,
+    );
+    if fits(label_rect, col.clip) {
+        canvas.hit(label_rect, UiAction::ToggleRecent);
+    }
     let refresh = [col.x + col.w - REFRESH_W, y, REFRESH_W, REFRESH_H];
     if fits(refresh, col.clip) {
         canvas.button(refresh, "↻", ButtonKind::Icon, UiAction::RefreshSessions);
+    }
+    if model.recent_collapsed {
+        return ([col.x, y + REFRESH_H, col.w, 0.0], 0.0);
     }
     let list_y = y + REFRESH_H + ROW_GAP;
     let list = [col.x, list_y, col.w, (bottom - list_y).max(0.0)];

@@ -1,0 +1,26 @@
+[
+  {
+    "name": "fmt",
+    "command": "cargo +1.96.1 fmt --all --check",
+    "cwd": "D:\\CrewDesk",
+    "exit_code": 0,
+    "result": "PASS",
+    "log": "docs/team/codex-round9/evidence/t3-phase1-fmt.log"
+  },
+  {
+    "name": "clippy",
+    "command": "cargo +1.96.1 clippy --locked --workspace --all-targets -- -D warnings",
+    "cwd": "D:\\CrewDesk",
+    "exit_code": 0,
+    "result": "PASS",
+    "log": "docs/team/codex-round9/evidence/t3-phase1-clippy.log"
+  },
+  {
+    "name": "focused",
+    "command": "cargo +1.96.1 test --locked --lib desktop_acme",
+    "cwd": "D:\\CrewDesk",
+    "exit_code": 0,
+    "result": "PASS",
+    "log": "docs/team/codex-round9/evidence/t3-phase1-focused.log"
+  }
+]

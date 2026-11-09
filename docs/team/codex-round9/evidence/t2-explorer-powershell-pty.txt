@@ -1,0 +1,10 @@
+PS C:\Users\eda> "//?/D:/CrewDesk/target/ro
+und9-gui/clipboard/clipboard-17941791011790
+61600-63176.png" ^C
+PS C:\Users\eda> ^C
+PS C:\Users\eda> "D:/CrewDesk/target/round9
+-gui/clipboard/clipboard-179418003681790030
+0-25644.png" ^C
+PS C:\Users\eda> "D:/CrewDesk/target/round9
+-explorer/one image.png" "D:/CrewDesk/targe
+t/round9-explorer/two image.png"

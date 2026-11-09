@@ -1,0 +1,72 @@
+[
+  {
+    "path": "AGENTS.md",
+    "unchanged": true,
+    "sha256": "8c58faef5238878c35c3fb6ced486d8ee1eee1c98ca3d3db580711bb87c08749"
+  },
+  {
+    "path": "src/copy.rs",
+    "unchanged": true,
+    "sha256": "0d8453ce3343b5798d3f2f67979a565b328cb9898bc950a6bfdb4cb61528a5c7"
+  },
+  {
+    "path": "src/desktop_acme/grid.rs",
+    "unchanged": true,
+    "sha256": "71c3d51d08ab80999941e24339e4da4897690efa97e30c8ede8025fd1ae90292"
+  },
+  {
+    "path": "src/desktop_acme/input.rs",
+    "unchanged": true,
+    "sha256": "a7020374885774f72da0c93babdc8cba176fdf680f23b90684c7a853dc7c0e8b"
+  },
+  {
+    "path": "src/desktop_acme/paint.rs",
+    "unchanged": true,
+    "sha256": "bc4a87a935ccbc1a0aa87b3076d3b0e5cc7cf933641478e78f38e4b09bc13a62"
+  },
+  {
+    "path": "src/desktop_acme/prefs.rs",
+    "unchanged": true,
+    "sha256": "d0c978b987926bf4ed3157f257c36d5fbb2af6302249e00fadb39cdb561db09b"
+  },
+  {
+    "path": "src/desktop_acme/view.rs",
+    "unchanged": true,
+    "sha256": "27ee145d0e913406b4bd2653c0fcfd55e0b1b52fac8dd55150343464f7f03bfd"
+  },
+  {
+    "path": "src/desktop_backend.rs",
+    "unchanged": true,
+    "sha256": "489b645a3013cceac827dd32b272530e854d4acef766c7c592ac972b1ee4bb94"
+  },
+  {
+    "path": "src/desktop_model.rs",
+    "unchanged": true,
+    "sha256": "da046684da6f53c1a38c5e39557f2f6f001eccfaf1c009d3042dc299e4093242"
+  },
+  {
+    "path": "src/desktop_protocol.rs",
+    "unchanged": true,
+    "sha256": "4f18d3881635e9cd907896a9a297a30b69c4f140c40c141d76076df89bb89e3a"
+  },
+  {
+    "path": "src/server.rs",
+    "unchanged": true,
+    "sha256": "cfa6a5d7f294d7eb461cd329afb9c4895283a7749e54ab18a58f8a91f7f47fe1"
+  },
+  {
+    "path": "src/server/desktop.rs",
+    "unchanged": true,
+    "sha256": "c0b591030e76dcb9d7db4a576a9f5110c6a8479d9b246297ccb5dc1e84d359fe"
+  },
+  {
+    "path": "src/server/model.rs",
+    "unchanged": true,
+    "sha256": "460b517185927f1999a1cf2930b83faf3286f8d676e01acec4bcf79d9884f3e6"
+  },
+  {
+    "path": "src/server/tests.rs",
+    "unchanged": true,
+    "sha256": "e2f37e79f276aacf515250ec6753dbecad612c534dafd5e9ba2f8e1e3d0a3b5d"
+  }
+]

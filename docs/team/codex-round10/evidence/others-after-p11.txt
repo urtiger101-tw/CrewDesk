@@ -1,0 +1,15 @@
+                  ██  ██ ██████ ██████   ██▀▀     ████   ████ ██████
+                  ▀▀  ▀▀ ▀▀▀▀▀▀  ▀▀▀▀▀   ▀▀       ▀▀▀▀   ▀▀▀▀ ▀▀▀▀▀▀
+
+      ┃         Update Available                                     esc
+      ┃  Ask a
+      ┃         A new release v7.8.27 is available. Would you like to
+      ┃  Code   update now?
+      ╹▀▀▀▀▀▀▀                                                            ▀▀▀▀▀▀▀
+                                                                          ommands
+                                                          Skip  Confirm
+
+
+
+  D:\CrewDesk:feat/round9-ui-paste  IDX Disabled                               7.3.41
+         ● Tip Press Ctrl+V to paste images from your clipboard into the prompt

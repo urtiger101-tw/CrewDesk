@@ -10,12 +10,18 @@ pub struct TabModel {
     pub active: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AgentModel {
     pub pane_id: u64,
     pub tab_id: u64,
     pub title: String,
     pub state: PaneState,
+    /// Existing optional pane metadata; not inferred from the title.
+    pub agent: Option<String>,
+    /// Workspace name, not a filesystem path (the frame has no cwd).
+    pub project: String,
+    /// Seconds since this GUI first observed the current state, not task runtime.
+    pub observed_secs: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -28,8 +34,8 @@ pub struct RecentModel {
     pub pending: bool,
 }
 
-/// Stable key of a collapsible sidebar tree node. Nodes are expanded unless their key
-/// is in the shell's collapsed set, so new workspaces and groups start open.
+/// Stable key of a collapsible sidebar tree node. Workspace expansion is local and
+/// opt-in; tab and recent-group keys retain the existing collapsed-set semantics.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum NodeKey {
     Workspace(u64),
@@ -85,6 +91,8 @@ pub enum Dialog {
     None,
     Quit,
     About,
+    Settings,
+    Machines,
     Rename(RenameField),
     /// Confirm closing one pane (its process is killed).
     ClosePane {
@@ -124,6 +132,9 @@ pub struct ChromeModel {
     pub agents: Vec<AgentModel>,
     /// Vertical scroll offset of the recent list, in pixels (>= 0).
     pub recent_scroll: f32,
+    pub recent_collapsed: bool,
+    /// Independent scroll offset for the agent groups.
+    pub agent_scroll: f32,
     /// Vertical scroll offset of the session tree, in pixels (>= 0).
     pub tree_scroll: f32,
     /// Panes and tabs whose agent is blocked on the user (drives the "needs you" chip).

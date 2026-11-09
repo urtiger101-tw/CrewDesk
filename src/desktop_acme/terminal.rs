@@ -17,8 +17,6 @@ const HEADER_H: f32 = 26.0;
 const STRIP_GAP: f32 = 6.0;
 /// Left pad of the title (`padding-left: 10px`).
 const TITLE_PAD: f32 = 10.0;
-/// Status chip height (`status-chip.slint`: `height: 20px`).
-const CHIP_H: f32 = 20.0;
 /// Pane number badge height and horizontal padding.
 const BADGE_H: f32 = 18.0;
 const BADGE_PAD_X: f32 = 6.0;
@@ -148,7 +146,7 @@ fn draw_glow(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
     } else {
         colors.ring
     };
-    let edge = canvas.color(edge.with_alpha(0.5));
+    let edge = canvas.color(edge.with_alpha(0.16));
     let radius = frame_radius(canvas, view) + if view.snapped { 0.0 } else { GLOW_OUTSET };
     let [x, y, w, h] = frame;
     let outset = [
@@ -158,18 +156,24 @@ fn draw_glow(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
         h + 2.0 * GLOW_OUTSET,
     ];
     let clear = Color::rgba(0.0, 0.0, 0.0, 0.0);
-    paint::framed(canvas.scene, outset, clear, radius, (1.0, edge));
+    paint::framed(canvas.scene, outset, clear, radius, (0.5, edge));
 }
 
 /// Glass frame: `surface` fill, `ring` edge when focused, `border` otherwise.
 fn draw_frame(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
     let colors = canvas.theme.colors;
     let edge = if view.focused {
-        colors.ring
+        colors.ring.with_alpha(0.45)
     } else {
         colors.border
     };
-    canvas.panel(frame, colors.surface, edge, frame_radius(canvas, view));
+    paint::framed(
+        canvas.scene,
+        frame,
+        canvas.color(colors.surface),
+        frame_radius(canvas, view),
+        (if view.focused { 0.75 } else { 1.0 }, canvas.color(edge)),
+    );
 }
 
 /// Snapped frames touch their neighbours, so they are square: rounded corners would leave
@@ -182,32 +186,71 @@ fn frame_radius(canvas: &Canvas<'_>, view: &PaneView) -> f32 {
     }
 }
 
-/// Header strip, title, autofocus marker, state chip and close button. The close button sits
-/// at the right end; the chip, marker and title are laid out to its left, so the elided
-/// title never runs under the button.
+/// Compact header: pane ID, title, autofocus marker, state glyph and close button.
+/// Hovering the state shows its label within the header, without changing grid geometry.
 fn draw_header(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
     let colors = canvas.theme.colors;
     let radius = frame_radius(canvas, view);
     let [x, y, w, _] = frame;
-    let alpha = if view.focused { 1.0 } else { 0.75 };
     canvas.fill(
         [x, y, w, HEADER_H],
-        colors.secondary.with_alpha(alpha),
+        if view.focused {
+            colors.surface_elevated
+        } else {
+            colors.surface
+        },
         radius,
     );
 
-    let state_text = view::state_name(view.state);
-    let chip_w = canvas.chip_width(state_text);
-    let chip_x = close_rect(frame)[0] - STRIP_GAP - chip_w;
+    let state_x = close_rect(frame)[0] - STRIP_GAP - 18.0;
+    let state_rect = [state_x, y + 3.0, 18.0, 20.0];
     let state_color = theme::state_color(canvas.theme, view.state);
-    let chip_rect = [chip_x, y + (HEADER_H - CHIP_H) / 2.0, chip_w, CHIP_H];
-    canvas.chip(chip_rect, state_color, state_text);
-
-    let mut right = chip_x - STRIP_GAP;
+    let mut right = state_x - STRIP_GAP;
+    let title_x = draw_pane_badge(canvas, x + TITLE_PAD, y, view);
+    if right >= title_x + 18.0 {
+        // A distinct focus-only region lets Host repaint when the pointer enters
+        // or leaves this glyph inside the otherwise shared pane-header hit.
+        canvas.hit(state_rect, UiAction::FocusPane(view.pane_id));
+        canvas.label_centered(
+            state_rect,
+            theme::state_glyph(view.state),
+            TextSpec {
+                face: Face::Symbol,
+                ..TextSpec::ui(SMALL_SIZE)
+            },
+            state_color,
+        );
+        if canvas.hovered(state_rect) {
+            let text = if canvas.zh {
+                match view.state {
+                    PaneState::Working => "工作中",
+                    PaneState::Blocked => "等待你",
+                    PaneState::Done => "已完成",
+                    PaneState::Idle => "閒置",
+                    PaneState::Unknown => "未知",
+                }
+            } else {
+                view::state_name(view.state)
+            };
+            let width = canvas
+                .painter
+                .measure(text, TextSpec::ui(TINY_SIZE + 1.0))
+                .width
+                + 12.0;
+            let tip = [
+                (state_x - width - STRIP_GAP).max(title_x),
+                y + 3.0,
+                width.min((state_x - title_x).max(0.0)),
+                20.0,
+            ];
+            canvas.panel(tip, colors.surface_overlay, colors.border, radius);
+            canvas.label_centered(tip, text, TextSpec::ui(TINY_SIZE + 1.0), colors.foreground);
+            right = tip[0] - STRIP_GAP;
+        }
+    }
     if view.autofocus {
         right = draw_autofocus_marker(canvas, y, right);
     }
-    let title_x = draw_pane_badge(canvas, x + TITLE_PAD, y, view);
     let title_rect = [title_x, y, (right - title_x).max(0.0), HEADER_H];
     canvas.label(
         title_rect,
@@ -511,6 +554,47 @@ mod tests {
     }
 
     #[test]
+    fn state_hover_keeps_header_and_grid_input_targets_unchanged() {
+        let view = focused_view();
+        let frame = frame_of(&view);
+        let state = [
+            close_rect(frame)[0] - STRIP_GAP - 18.0,
+            frame[1] + 3.0,
+            18.0,
+            20.0,
+        ];
+        let (plain, plain_hits) = painted(&view, ORIGIN, None);
+        let (hover, hover_hits) = painted_with(
+            &view,
+            ORIGIN,
+            None,
+            Pointer {
+                pos: Some(centre(state)),
+                pressed: false,
+            },
+        );
+        assert!(
+            quad_count(&hover) > quad_count(&plain),
+            "state label is visible on hover"
+        );
+        assert_eq!(
+            hover_hits, plain_hits,
+            "a status label cannot intercept terminal input"
+        );
+        assert_eq!(
+            hit_at(&hover_hits, centre(state)).unwrap().action,
+            UiAction::FocusPane(view.pane_id)
+        );
+        assert_eq!(
+            hit_at(&hover_hits, centre(body_rect(frame, &view, CELL)))
+                .unwrap()
+                .action,
+            UiAction::PaneBody(view.pane_id)
+        );
+        assert!(hover.validate().is_ok());
+    }
+
+    #[test]
     fn body_rect_insets_match_the_pane_padding() {
         let view = focused_view();
         let frame = [10.0, 20.0, view.frame[2], view.frame[3]];
@@ -588,7 +672,11 @@ mod tests {
     fn pane_registers_focus_then_grid_hits_and_validates() {
         let view = focused_view();
         let (scene, hits) = painted(&view, ORIGIN, None);
-        assert_eq!(hits.len(), 3, "{hits:?}");
+        assert_eq!(
+            hits.len(),
+            4,
+            "frame, close, grid and state-hover focus: {hits:?}"
+        );
         let frame = frame_of(&view);
         assert_eq!(hits[0].action, UiAction::FocusPane(view.pane_id));
         assert_eq!(hits[0].rect, frame);
@@ -596,6 +684,8 @@ mod tests {
         assert_eq!(hits[1].rect, close_rect(frame));
         assert_eq!(hits[2].action, UiAction::PaneBody(view.pane_id));
         assert_eq!(hits[2].rect, body_rect(frame, &view, CELL));
+        assert_eq!(hits[3].action, UiAction::FocusPane(view.pane_id));
+        assert!(!overlaps(hits[3].rect, hits[2].rect));
         assert!(scene.validate().is_ok(), "{:?}", scene.validate());
     }
 

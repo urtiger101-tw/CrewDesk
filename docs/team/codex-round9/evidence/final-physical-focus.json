@@ -1,0 +1,61 @@
+{
+  "wanted_pid": 63248,
+  "before": {
+    "accessible": true,
+    "app_name": "crewdesk-round9.exe",
+    "bounds": {
+      "height": 808.0,
+      "width": 1296.0,
+      "x": 20.0,
+      "y": 20.0
+    },
+    "id": "w-696127480",
+    "is_focused": true,
+    "minimized": false,
+    "pid": 63248,
+    "process_instance": "windows-proc-v1:13438656690:9978802",
+    "title": "CrewDesk",
+    "visible": true
+  },
+  "button": {
+    "available_actions": [
+      "Click",
+      "SetFocus"
+    ],
+    "bounds": {
+      "height": 50.0,
+      "width": 62.0,
+      "x": 546.0,
+      "y": 1030.0
+    },
+    "name": "crewdesk-round9 - 1 個執行中視窗",
+    "native_id": {
+      "kind": "automation_id",
+      "value": "D:\\CrewDesk-verify-target\\debug\\crewdesk-round9.exe"
+    },
+    "ref_id": "@s3sed5slzebfc8:e24",
+    "role": "button",
+    "role_description": "按鈕",
+    "states": [
+      "pressed",
+      "haspopup"
+    ]
+  },
+  "after": {
+    "accessible": true,
+    "app_name": "crewdesk-round9.exe",
+    "bounds": {
+      "height": 808.0,
+      "width": 1296.0,
+      "x": 20.0,
+      "y": 20.0
+    },
+    "id": "w-696127480",
+    "is_focused": true,
+    "minimized": false,
+    "pid": 63248,
+    "process_instance": "windows-proc-v1:13438656690:9978802",
+    "title": "CrewDesk",
+    "visible": true
+  }
+}

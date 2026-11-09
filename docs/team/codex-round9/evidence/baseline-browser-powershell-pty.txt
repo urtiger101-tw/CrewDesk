@@ -1,0 +1,2 @@
+PS C:\Users\eda> "//?/D:/CrewDesk/target/round9-gui/clipboard/clipboard-1794
+179101179061600-63176.png"

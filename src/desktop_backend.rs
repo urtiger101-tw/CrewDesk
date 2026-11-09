@@ -242,6 +242,50 @@ fn api_call(
     }
 }
 
+/// Resolve the canonical occupant for one non-text paste. Call only on a worker thread.
+pub(crate) fn clipboard_agent(target: &grid::GridTarget) -> Result<Option<String>, String> {
+    let reply = crate::client::request(crate::api::Request::FederationSnapshot)
+        .map_err(|_| "Agent paste lookup unavailable".to_owned())?;
+    let crate::api::Reply::Json(value) = reply else {
+        return Err("Invalid agent paste lookup reply".into());
+    };
+    clipboard_agent_snapshot(target, value)
+}
+
+fn clipboard_agent_snapshot(
+    target: &grid::GridTarget,
+    value: serde_json::Value,
+) -> Result<Option<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct AgentKind {
+        agent: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct PaneAgent {
+        pane_id: String,
+        agent: Option<AgentKind>,
+        detected_agent: Option<AgentKind>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Snapshot {
+        epoch: String,
+        agents: Vec<PaneAgent>,
+    }
+
+    let snapshot: Snapshot =
+        serde_json::from_value(value).map_err(|_| "Invalid agent paste lookup reply".to_owned())?;
+    if snapshot.epoch != target.daemon_epoch {
+        return Err("Agent paste lookup daemon changed".into());
+    }
+    let pane_id = format!("p{}", target.pane_id);
+    Ok(snapshot
+        .agents
+        .into_iter()
+        .find(|pane| pane.pane_id == pane_id)
+        .and_then(|pane| pane.agent.or(pane.detected_agent))
+        .map(|kind| kind.agent))
+}
+
 fn startup(shared: &Arc<Mutex<Shared>>) -> Result<(), ()> {
     let reply = api_call(shared, crate::api::Request::SessionList)?;
     let crate::api::Reply::Json(value) = reply else {
@@ -1068,6 +1112,86 @@ impl Drop for Backend {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn clipboard_target() -> grid::GridTarget {
+        grid::GridTarget {
+            daemon_epoch: "paste-epoch".into(),
+            pane_id: 9,
+            grid_epoch: 1,
+        }
+    }
+
+    #[test]
+    fn clipboard_agent_uses_canonical_claude_kind_despite_alice_display_name() {
+        let value = serde_json::json!({
+            "epoch": "paste-epoch",
+            "agents": [{
+                "pane_id": "p9",
+                "agent": {"agent": "claude", "name": "Alice"},
+                "display": {"agent": "Alice"},
+                "label": "Alice",
+            }],
+        });
+        assert_eq!(
+            clipboard_agent_snapshot(&clipboard_target(), value).unwrap(),
+            Some("claude".into())
+        );
+    }
+
+    #[test]
+    fn clipboard_agent_does_not_treat_shell_codex_label_as_a_kind() {
+        for agents in [
+            serde_json::json!([]),
+            serde_json::json!([{
+                "pane_id": "p9",
+                "agent": null,
+                "detected_agent": null,
+                "display": {"agent": "codex"},
+                "label": "codex",
+            }]),
+        ] {
+            let value = serde_json::json!({"epoch": "paste-epoch", "agents": agents});
+            assert_eq!(
+                clipboard_agent_snapshot(&clipboard_target(), value).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_agent_prefers_explicit_kind_then_detected_kind_for_the_target() {
+        for (reported, expected) in [
+            (serde_json::json!({"agent": "claude"}), "claude"),
+            (serde_json::Value::Null, "codex"),
+        ] {
+            let value = serde_json::json!({
+                "epoch": "paste-epoch",
+                "agents": [
+                    {"pane_id": "p8", "agent": {"agent": "opencode"}},
+                    {
+                        "pane_id": "p9",
+                        "agent": reported,
+                        "detected_agent": {"agent": "codex"},
+                    },
+                ],
+            });
+            assert_eq!(
+                clipboard_agent_snapshot(&clipboard_target(), value).unwrap(),
+                Some(expected.into())
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_agent_rejects_wrong_epoch_or_invalid_snapshot() {
+        for value in [
+            serde_json::json!({"epoch": "another-daemon", "agents": []}),
+            serde_json::json!({"epoch": "paste-epoch", "agents": "wrong shape"}),
+            serde_json::json!({"agents": []}),
+        ] {
+            assert!(clipboard_agent_snapshot(&clipboard_target(), value).is_err());
+        }
+    }
 
     fn handle(counter: Arc<AtomicUsize>) -> (SessionsHandle, mpsc::Receiver<Message>) {
         let (sender, receiver) = mpsc::sync_channel(QUEUE);
