@@ -41,17 +41,28 @@ pub(crate) fn image_available() -> bool {
     false
 }
 
-/// Files take precedence over an image when the clipboard offers both.
-pub(crate) fn paste_available() -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClipboardKind {
+    Text,
+    Image,
+    Files,
+}
+
+/// Query formats without opening the clipboard. Match the reader's file precedence.
+pub(crate) fn paste_kind() -> ClipboardKind {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::{DataExchange::IsClipboardFormatAvailable, Ole::CF_HDROP};
         // SAFETY: the format query accepts a scalar ID and transfers no ownership.
         if unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP)) } != 0 {
-            return true;
+            return ClipboardKind::Files;
         }
     }
-    image_available()
+    if image_available() {
+        ClipboardKind::Image
+    } else {
+        ClipboardKind::Text
+    }
 }
 
 pub(crate) fn read_paths() -> Result<Option<Vec<PathBuf>>> {

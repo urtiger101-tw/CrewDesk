@@ -32,7 +32,14 @@ use std::time::{Duration, Instant};
 const CARET_PERIOD: Duration = Duration::from_millis(530);
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
-type ClipboardPathsResult = (GridTarget, Result<Option<Vec<PathBuf>>, String>);
+enum ClipboardResult {
+    Agent(
+        GridTarget,
+        crate::clipboard::ClipboardKind,
+        Result<Option<String>, String>,
+    ),
+    Paths(GridTarget, String, Result<Option<Vec<PathBuf>>, String>),
+}
 
 /// State shared with other threads: the waker and pending activation.
 #[derive(Clone, Default)]
@@ -105,7 +112,8 @@ pub struct Host {
     zh_chosen: bool,
     requests: Vec<WindowRequest>,
     clipboard: Option<Clipboard>,
-    clipboard_paths: (Sender<ClipboardPathsResult>, Receiver<ClipboardPathsResult>),
+    clipboard_paths: (Sender<ClipboardResult>, Receiver<ClipboardResult>),
+    clipboard_reader: fn() -> Result<Option<Vec<PathBuf>>, String>,
 }
 
 impl Host {
@@ -144,6 +152,7 @@ impl Host {
             requests: Vec::new(),
             clipboard: Clipboard::new().ok(),
             clipboard_paths: channel(),
+            clipboard_reader: || crate::clipboard::read_paths().map_err(|e| format!("{e:#}")),
         }
     }
 
@@ -153,6 +162,7 @@ impl Host {
             let saved = Prefs::load(path);
             self.sidebar_open = saved.sidebar_open;
             self.app.snap = saved.snap;
+            self.app.paste_overrides = saved.paste_overrides;
             if let Some(zh) = saved.zh {
                 self.zh_chosen = true;
                 self.app.zh = zh;
@@ -178,6 +188,7 @@ impl Host {
             snap: self.app.snap,
             zh: self.zh_chosen.then_some(self.app.zh),
             font_size: self.painter.mono_size,
+            paste_overrides: self.app.paste_overrides.clone(),
             collapsed_groups: self
                 .collapsed
                 .iter()
@@ -1010,19 +1021,34 @@ impl Host {
                 }
                 self.app.paste_finished(pasted);
             }
-            Some(PasteRequest::Paths(target)) => self.read_clipboard_paths(target),
+            Some(PasteRequest::Agent(target, kind)) => {
+                let tx = self.clipboard_paths.0.clone();
+                let remote = self.remote.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("crewdesk-clipboard-agent".into())
+                    .spawn(move || {
+                        let result = crate::desktop_backend::clipboard_agent(&target);
+                        let _ = tx.send(ClipboardResult::Agent(target, kind, result));
+                        remote.wake();
+                    });
+                if let Err(error) = spawned {
+                    self.app.local_notice = Some(format!("clipboard: {error}"));
+                }
+            }
+            Some(PasteRequest::Paths(target, notice)) => self.read_clipboard_paths(target, notice),
             None => {}
         }
     }
 
-    fn read_clipboard_paths(&mut self, target: GridTarget) {
+    fn read_clipboard_paths(&mut self, target: GridTarget, notice: String) {
         let tx = self.clipboard_paths.0.clone();
         let remote = self.remote.clone();
+        let read = self.clipboard_reader;
         let spawned = std::thread::Builder::new()
             .name("crewdesk-clipboard-paths".into())
             .spawn(move || {
-                let result = crate::clipboard::read_paths().map_err(|e| format!("{e:#}"));
-                let _ = tx.send((target, result));
+                let result = read();
+                let _ = tx.send(ClipboardResult::Paths(target, notice, result));
                 remote.wake();
             });
         if let Err(error) = spawned {
@@ -1124,9 +1150,20 @@ impl Application for Host {
         if self.remote.activate.swap(false, Ordering::SeqCst) {
             self.requests.push(WindowRequest::Focus);
         }
-        while let Ok((target, result)) = self.clipboard_paths.1.try_recv() {
-            self.app.paths_ready(target, result);
+        while let Ok(result) = self.clipboard_paths.1.try_recv() {
+            match result {
+                ClipboardResult::Agent(target, kind, result) => {
+                    self.app.paste_agent_ready(target, kind, result);
+                }
+                ClipboardResult::Paths(target, notice, result) => {
+                    if self.app.paths_ready(target, result) {
+                        self.app.local_notice = Some(notice);
+                    }
+                }
+            }
             changed = true;
+            // Dispatch this resolved request before another result can replace its slot.
+            self.serve_clipboard();
         }
         changed |= self.app.poll();
         self.sync_rename();
@@ -1350,6 +1387,73 @@ mod tests {
         assert!(host.chrome_model(false).tree[0].expanded);
         host.run_action(UiAction::ToggleNode(NodeKey::Workspace(1)));
         assert!(!host.chrome_model(false).tree[0].expanded);
+    }
+
+    #[test]
+    fn resolved_agent_pastes_are_not_lost_in_one_wake() {
+        for second_agent in [Some("codex"), None] {
+            let (mut host, sent) = host();
+            host.clipboard_reader = || Ok(Some(vec![PathBuf::from("C:/queued image.png")]));
+            let frame = host.app.state.frame.as_ref().unwrap();
+            let target = |index: usize| GridTarget {
+                daemon_epoch: frame.daemon_epoch.clone(),
+                pane_id: frame.panes[index].pane_id,
+                grid_epoch: frame.panes[index].grid_epoch,
+            };
+            let first = target(0);
+            let second = target(1);
+            host.clipboard_paths
+                .0
+                .send(ClipboardResult::Agent(
+                    first.clone(),
+                    crate::clipboard::ClipboardKind::Image,
+                    Ok(None),
+                ))
+                .unwrap();
+            host.clipboard_paths
+                .0
+                .send(ClipboardResult::Agent(
+                    second.clone(),
+                    crate::clipboard::ClipboardKind::Image,
+                    Ok(second_agent.map(str::to_owned)),
+                ))
+                .unwrap();
+            host.wake();
+            // A fast reader may already have been consumed by that same wake.
+            while sent.lock().unwrap().len() < 2 {
+                let result = host
+                    .clipboard_paths
+                    .1
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("every resolved path paste must reach its target");
+                host.clipboard_paths.0.send(result).unwrap();
+                host.wake();
+            }
+            let actions = sent.lock().unwrap();
+            assert_eq!(
+                actions.len(),
+                2,
+                "both user paste gestures must reach their original targets"
+            );
+            assert!(
+                actions
+                    .iter()
+                    .any(|a| matches!(a, GuiAction::Paste { target, .. } if target == &first))
+            );
+            if second_agent.is_some() {
+                assert!(
+                    actions
+                        .iter()
+                        .any(|a| matches!(a, GuiAction::Key { target, .. } if target == &second))
+                );
+            } else {
+                assert!(
+                    actions
+                        .iter()
+                        .any(|a| matches!(a, GuiAction::Paste { target, .. } if target == &second))
+                );
+            }
+        }
     }
 
     #[test]

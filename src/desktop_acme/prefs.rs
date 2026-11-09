@@ -1,8 +1,11 @@
 //! Desktop preferences that survive a restart: sidebar, language, terminal font size and
 //! collapsed recent groups. Owner: wave-3 worker (see docs/team/acme-shell/TASK-ux-wave3.md).
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use super::paste::PasteOverride;
 
 pub const FONT_DEFAULT: f32 = 14.0;
 pub const FONT_MIN: f32 = 9.0;
@@ -22,6 +25,8 @@ pub struct Prefs {
     pub font_size: f32,
     /// `NodeKey::RecentGroup` keys the user collapsed.
     pub collapsed_groups: Vec<String>,
+    /// Config-only per-agent image/file paste overrides; missing entries use the profile.
+    pub paste_overrides: BTreeMap<String, PasteOverride>,
 }
 
 impl Default for Prefs {
@@ -32,6 +37,7 @@ impl Default for Prefs {
             zh: None,
             font_size: FONT_DEFAULT,
             collapsed_groups: Vec::new(),
+            paste_overrides: BTreeMap::new(),
         }
     }
 }
@@ -162,6 +168,10 @@ mod tests {
             zh: Some(true),
             font_size: 17.0,
             collapsed_groups: vec!["recent:alpha".into(), "recent:beta".into()],
+            paste_overrides: BTreeMap::from([
+                ("claude".into(), PasteOverride::Path),
+                ("codex".into(), PasteOverride::Raw),
+            ]),
         };
         saved.save(&path).expect("save creates parent dirs");
         assert_eq!(Prefs::load(&path), saved);
@@ -172,6 +182,34 @@ mod tests {
     fn missing_file_yields_defaults() {
         let dir = TempDir::new();
         assert_eq!(Prefs::load(&dir.file("absent.json")), Prefs::default());
+    }
+
+    #[test]
+    fn config_paste_overrides_survive_unrelated_preference_saves() {
+        let dir = TempDir::new();
+        let path = dir.file("desktop-prefs.json");
+        write(
+            &path,
+            r#"{"paste_overrides":{"claude":"path","codex":"raw"}}"#,
+        );
+        let loaded = Prefs::load(&path);
+        assert_eq!(
+            loaded.paste_overrides,
+            BTreeMap::from([
+                ("claude".into(), PasteOverride::Path),
+                ("codex".into(), PasteOverride::Raw),
+            ])
+        );
+        let changed = Prefs {
+            sidebar_open: false,
+            snap: false,
+            zh: Some(true),
+            font_size: 20.0,
+            collapsed_groups: vec!["recent:one".into()],
+            ..loaded
+        };
+        changed.save(&path).expect("save unrelated preferences");
+        assert_eq!(Prefs::load(&path), changed);
     }
 
     #[test]
