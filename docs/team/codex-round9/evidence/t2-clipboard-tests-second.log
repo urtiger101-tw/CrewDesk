@@ -1,0 +1,23 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.65s
+     Running unittests src\lib.rs (target\debug\deps\crew-9fc97fc008b0780f.exe)
+
+running 6 tests
+test clipboard::tests::desktop_clipboard_image_smoke ... ignored, reads the desktop clipboard; run manually with an image copied
+test clipboard::tests::dibv5_bitmap_rejects_invalid_headers_and_palette_bounds ... ok
+test clipboard::tests::shortcut_preserves_normal_paste_events_and_other_keys ... ok
+test clipboard::tests::dropfiles_rejects_truncated_header_offsets_and_missing_terminator ... ok
+test clipboard::tests::dropfiles_decodes_unicode_multiple_paths_and_ansi ... ok
+
+thread 'clipboard::tests::dibv5_decodes_to_png_with_correct_pixels_and_orientation' (32504) panicked at src\clipboard.rs:456:62:
+called `Result::unwrap()` on an `Err` value: missing packaged CrewDesk CLI \\?\D:\CrewDesk\target\debug\deps\crewdesk-cli.exe: 系統找不到指定的檔案。 (os error 2)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test clipboard::tests::dibv5_decodes_to_png_with_correct_pixels_and_orientation ... FAILED
+
+failures:
+
+failures:
+    clipboard::tests::dibv5_decodes_to_png_with_correct_pixels_and_orientation
+
+test result: FAILED. 4 passed; 1 failed; 1 ignored; 0 measured; 1003 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p crew --lib`

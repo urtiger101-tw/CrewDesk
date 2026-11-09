@@ -1,0 +1,9 @@
+{
+  "handoff_schema_constraints": "PASS (local constraint checker; jsonschema package unavailable)",
+  "artifact_sha256_matches": true,
+  "source_hashes_match": 13,
+  "four_screenshot_dimensions": "PASS",
+  "required_report_fields": "PASS",
+  "full_suite": "1109 passed / 0 failed / 5 ignored; cargo exit0",
+  "final_acceptance": "BLOCKED"
+}

@@ -1,0 +1,42 @@
+   Compiling crew v0.6.0 (D:\CrewDesk)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 18.48s
+     Running unittests src\lib.rs (target\debug\deps\crew-9fc97fc008b0780f.exe)
+
+running 28 tests
+test desktop_acme::app::tests::next_viewport_handles_area_change_and_monotonicity ... ok
+test desktop_acme::app::tests::snap_and_plain_refit_converge_for_seven_pane_tree ... ok
+test desktop_acme::app::tests::a_lost_app_release_does_not_hijack_the_next_local_drag ... ok
+test desktop_acme::app::tests::an_image_on_the_clipboard_is_read_off_thread ... ok
+test desktop_acme::app::tests::named_keys_reach_the_active_pane ... ok
+test desktop_acme::app::tests::a_local_drag_stays_local_when_the_app_turns_on_mouse_mode ... ok
+test desktop_acme::app::tests::a_local_drag_finishes_locally_after_shift_is_released ... ok
+test desktop_acme::app::tests::pasted_text_is_sent_as_a_bracketed_paste ... ok
+test desktop_acme::app::tests::drag_selects_and_ctrl_c_copies_then_interrupts ... ok
+test desktop_acme::app::tests::keys_text_and_paste_target_the_active_pane ... ok
+test desktop_acme::app::tests::saved_image_path_has_a_portable_windows_prefix ... ok
+test desktop_acme::app::tests::a_click_without_drag_selects_nothing ... ok
+test desktop_acme::app::tests::press_only_apps_get_no_motion_and_shift_drag_still_selects_locally ... ok
+test desktop_acme::app::tests::committed_control_characters_are_keys ... ok
+test desktop_acme::app::tests::copied_files_are_quoted_and_pasted_into_the_requested_pane ... ok
+test desktop_acme::app::tests::pointer_is_dropped_without_mouse_protocol ... ok
+test desktop_acme::app::tests::saved_image_pastes_a_quoted_path_and_right_click_pastes ... ok
+test desktop_acme::app::tests::hover_after_a_drag_reports_a_return_to_the_old_cell ... ok
+test desktop_acme::app::tests::an_app_copy_reaches_the_clipboard_only_when_focused_and_on_screen ... ok
+test desktop_acme::app::tests::hover_reaches_only_any_motion_apps_once_per_cell ... ok
+test desktop_acme::app::tests::double_and_triple_click_select_word_and_line ... ok
+test desktop_acme::app::tests::resize_is_sent_once_per_size_and_history_is_clamped ... ok
+test desktop_acme::app::tests::a_release_on_an_unreported_cell_is_preceded_by_a_motion_report ... ok
+test desktop_acme::app::tests::a_drag_in_a_motion_app_reports_each_new_cell_then_release ... ok
+test desktop_acme::app::tests::switching_to_a_tab_with_fewer_panes_grows_the_viewport ... ok
+test desktop_acme::app::tests::the_press_owns_the_gesture_through_shift_and_mode_changes ... ok
+test desktop_acme::app::tests::unreadable_clipboard_is_visible_and_does_not_arm_typed_text ... ok
+test desktop_acme::app::tests::closing_a_pane_in_the_same_area_grows_the_viewport_again ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 981 filtered out; finished in 0.03s
+
+     Running unittests src\lib.rs (target\debug\deps\crewdesk_sessions-411c397fca43e2dd.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.00s
+

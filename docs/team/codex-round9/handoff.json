@@ -1,0 +1,131 @@
+{
+  "task_id": "codex-round9/T1-T3",
+  "head_sha": "286d4fc1f6b40698e89039bbc5dbc9859fcf2ea9",
+  "actor_instance": "/root",
+  "receiver_instance": "Claude supervisor / owner acceptance",
+  "kind": "handoff",
+  "result": "BLOCKED",
+  "simulation": false,
+  "observed_at": "2026-11-09T00:37:09.2259183Z",
+  "acceptance_ids": [
+    "AC1-geometry",
+    "AC2-native-clipboard",
+    "AC3-ui-four-phases",
+    "AC4-local-gates",
+    "AC5-isolated-control"
+  ],
+  "artifact": {
+    "path": "docs/team/codex-round9/final-report.md",
+    "sha256": "dd7cf217bf466205ac29e8ebd01bc8cc467d4522459f754b8a0c3700c2b674d9"
+  },
+  "source_manifest": "docs/team/codex-round9/evidence/final-source-manifest.json",
+  "implementation_status": "complete; source reviews APPROVE; acceptance incomplete as recorded",
+  "checks": [
+    {
+      "result": "PASS",
+      "platform": "windows",
+      "cwd": "D:\\CrewDesk",
+      "argv": [
+        "cargo",
+        "+1.96.1",
+        "fmt",
+        "--all",
+        "--check"
+      ],
+      "name": "fmt",
+      "exit_code": 0,
+      "evidence": "docs/team/codex-round9/evidence/t3-phase4-fmt.log"
+    },
+    {
+      "result": "PASS",
+      "platform": "windows",
+      "cwd": "D:\\CrewDesk",
+      "argv": [
+        "cargo",
+        "+1.96.1",
+        "clippy",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "name": "clippy",
+      "exit_code": 0,
+      "evidence": "docs/team/codex-round9/evidence/t3-phase4-clippy.log"
+    },
+    {
+      "exit_code": 0,
+      "name": "final-focused-desktop",
+      "passed": 182,
+      "cwd": "D:\\CrewDesk",
+      "evidence": "docs/team/codex-round9/evidence/t3-phase4-focused.log",
+      "platform": "windows",
+      "result": "PASS",
+      "argv": [
+        "cargo",
+        "+1.96.1",
+        "test",
+        "--locked",
+        "--lib",
+        "desktop_acme"
+      ]
+    },
+    {
+      "cwd": "D:\\CrewDesk",
+      "ignored": 5,
+      "name": "full-isolated",
+      "result": "PASS",
+      "exit_code": 0,
+      "failed": 0,
+      "passed": 1109,
+      "platform": "windows",
+      "evidence": "docs/team/codex-round9/evidence/full-suite-summary.json",
+      "argv": [
+        "powershell",
+        "-File",
+        "docs/team/codex-round9/ci_env_test.ps1",
+        "-Out",
+        "D:\\CrewDesk\\docs\\team\\codex-round9\\evidence\\full-suite.log"
+      ]
+    },
+    {
+      "result": "BLOCKED",
+      "platform": "windows",
+      "cwd": "D:\\CrewDesk",
+      "argv": [],
+      "name": "snipping-tool-real-source-two-panes",
+      "exit_code": null,
+      "evidence": "docs/team/codex-round9/shots/t2-snipping-tool-error.png"
+    },
+    {
+      "result": "NOT_RUN",
+      "platform": "windows",
+      "cwd": "D:\\CrewDesk",
+      "argv": [],
+      "name": "owner-screenshot-acceptance",
+      "exit_code": null
+    },
+    {
+      "result": "NOT_RUN",
+      "platform": "remote",
+      "cwd": "D:\\CrewDesk",
+      "argv": [],
+      "name": "hosted-ci",
+      "exit_code": null
+    }
+  ],
+  "unresolved": [
+    "Real Snipping Tool source x PowerShell/Claude blocked by OS failure",
+    "Owner visual acceptance NOT_RUN",
+    "Raw Ctrl+V 0x16 OWNER DECISION; unimplemented",
+    "Remote CI and additional forced execution of remaining ignored tests NOT_RUN"
+  ],
+  "next_action": "Claude/owner accepts screenshots and integrates; restore OS Snipping Tool separately before missing source acceptance; no commit/push/release restart authorized by this handoff",
+  "external_side_effects": {
+    "authorized": false,
+    "scope": "No external messages, uploads, publication, paid inference or service writes; authorized isolated local GUI/daemon tests were cleaned",
+    "performed": false
+  }
+}

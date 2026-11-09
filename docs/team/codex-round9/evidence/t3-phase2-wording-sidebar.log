@@ -1,0 +1,32 @@
+   Compiling crew v0.6.0 (D:\CrewDesk)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 14.23s
+     Running unittests src\lib.rs (target\debug\deps\crew-9fc97fc008b0780f.exe)
+
+running 18 tests
+test desktop_acme::sidebar::tests::empty_tree_registers_no_tree_hits ... ok
+test desktop_acme::sidebar::tests::collapsing_recent_keeps_its_toggle_and_refresh_but_hides_groups ... ok
+test desktop_acme::sidebar::tests::collapsed_workspace_hides_its_tabs_and_panes ... ok
+test desktop_acme::sidebar::tests::workspace_row_registers_its_toggle_and_lower_sections ... ok
+test desktop_acme::sidebar::tests::collapsed_tab_hides_its_panes_but_keeps_its_row ... ok
+test desktop_acme::sidebar::tests::scrolled_out_recent_rows_register_nothing ... ok
+test desktop_acme::sidebar::tests::tab_without_panes_has_no_chevron ... ok
+test desktop_acme::sidebar::tests::workspaces_are_flat_and_only_the_selected_tree_is_drawn ... ok
+test desktop_acme::sidebar::tests::long_tree_is_clipped_above_the_lower_sections ... ok
+test desktop_acme::sidebar::tests::tab_row_switches_while_its_chevron_toggles ... ok
+test desktop_acme::sidebar::tests::pane_row_focuses_and_close_button_sits_on_top ... ok
+test desktop_acme::sidebar::tests::recent_rows_below_the_list_register_nothing ... ok
+test desktop_acme::sidebar::tests::pending_recent_item_is_not_clickable ... ok
+test desktop_acme::sidebar::tests::state_groups_keep_blocked_and_unknown_agents_selectable_in_order ... ok
+test desktop_acme::sidebar::tests::scrolling_the_tree_reaches_its_last_rows_and_reports_metrics ... ok
+test desktop_acme::sidebar::tests::recent_group_toggle_hides_items_when_collapsed ... ok
+test desktop_acme::sidebar::tests::scrolling_agents_reaches_the_last_row_without_moving_bottom_entries ... ok
+test desktop_acme::sidebar::tests::bottom_entries_fit_smallest_window_and_do_not_overlap_list_hits ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 1006 filtered out; finished in 0.99s
+
+     Running unittests src\lib.rs (target\debug\deps\crewdesk_sessions-411c397fca43e2dd.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.00s
+

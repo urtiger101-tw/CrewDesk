@@ -1,0 +1,24 @@
+   Compiling crew v0.6.0 (D:\CrewDesk)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 20.07s
+     Running unittests src\lib.rs (target\debug\deps\crew-9fc97fc008b0780f.exe)
+
+running 1 test
+
+thread 'clipboard::tests::windows_decoder_saves_to_canonical_brand_clipboard_path' (61052) panicked at src\clipboard.rs:500:58:
+called `Result::unwrap()` on an `Err` value: Windows clipboard image save failed: 以 "2" 引數呼叫 "Save" 時發生例外狀況: "不支援指定的路徑格式。"
+位於 線路:18 字元:1
++ $image.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (:) [], ParentContainsErrorRecordException
+    + FullyQualifiedErrorId : NotSupportedException
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test clipboard::tests::windows_decoder_saves_to_canonical_brand_clipboard_path ... FAILED
+
+failures:
+
+failures:
+    clipboard::tests::windows_decoder_saves_to_canonical_brand_clipboard_path
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1010 filtered out; finished in 0.34s
+
+error: test failed, to rerun pass `-p crew --lib`

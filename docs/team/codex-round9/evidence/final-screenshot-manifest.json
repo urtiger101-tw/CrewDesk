@@ -1,0 +1,26 @@
+[
+  {
+    "path": "docs/team/codex-round9/shots/before-1280x800.png",
+    "width": 1280,
+    "height": 800,
+    "sha256": "1eaf6d4147979fae12e6836d54b8cefda28e75eb75d695daf96dc92ea017eeb5"
+  },
+  {
+    "path": "docs/team/codex-round9/shots/before-1920x1080.png",
+    "width": 1920,
+    "height": 1080,
+    "sha256": "c8c9a88fc529bf58ff64c6b764363b9bcae59b2ea6681ff97bb43b207eed3581"
+  },
+  {
+    "path": "docs/team/codex-round9/shots/after-1280x800.png",
+    "width": 1280,
+    "height": 800,
+    "sha256": "9a7698c3c7f94f1f648d60a8ae0f26d985fd5f20af56e40a2954a538e8950729"
+  },
+  {
+    "path": "docs/team/codex-round9/shots/after-1920x1080.png",
+    "width": 1920,
+    "height": 1080,
+    "sha256": "d4da3d079f876c3ec7e5ad3cf7b8b1b0b5a1577c2b944270b70e68f5f5244c5c"
+  }
+]

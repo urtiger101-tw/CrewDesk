@@ -1,0 +1,80 @@
+[
+  {
+    "path": "src/clipboard.rs",
+    "baseline_sha256": "a1a7821ff844bfce2fb1a9daf21f44ef79e2b2712bd49ff84899c51bb3d5bed0",
+    "sha256": "3a069ea5d27b2180740eabbe01208058178c1b1a32d0d362fe0a99b39fbc6181",
+    "changed_in_round9": true
+  },
+  {
+    "path": "src/desktop_acme/app.rs",
+    "baseline_sha256": "590bc1b41a2e2ad8b8d6018be6e59608c7af7dd8dff8acd476ffbcc45172ba68",
+    "sha256": "59b81b6113c7bfaad6525811de97cfc282d534f6a0ab6a871fa1ee99d59c3497",
+    "changed_in_round9": true
+  },
+  {
+    "path": "src/desktop_acme/canvas.rs",
+    "baseline_sha256": "ca3a7eb9bfcad1946fd7bc17a64276ed65f4a5eac3c7da771c4c0de23c9de4b0",
+    "sha256": "979ae0cb3be29ad26477daa6779c36c251335c3c869dce086897544519015010",
+    "changed_in_round9": true
+  },
+  {
+    "path": "src/desktop_acme/chrome_tests.rs",
+    "baseline_sha256": "974f6152e1b73c3f3755482b2d73de5031cea923bf7db20bfe66478f2f256382",
+    "sha256": "ecbecd2e6578f9034d731953a0869b162d780398d9ec2bd1376d177cd297463b",
+    "changed_in_round9": true
+  },
+  {
+    "path": "src/desktop_acme/chrome.rs",
+    "baseline_sha256": "f46c3ccc6e1a45809cd7f6715fd5e1526b283b51eae28b2e4371e9503322fd6f",
+    "sha256": "a8955c18c4d4637bc06f9145bc062de5bb02a5f8e80484b9bdb516e055997f44",
+    "changed_in_round9": true
+  },
+  {
+    "path": "src/desktop_acme/geometry.rs",
+    "baseline_sha256": "32e3ad433988375b1d15a52c32bc3862681ffc6327866424b02257409af57beb",
+    "sha256": "f656a88438828853b0a2919a52667e481e7c7fa8e358b874ee7ef1f1dd440710",
+    "changed_in_round9": true
+  },
+  {
+    "path": "src/desktop_acme/host.rs",
+    "baseline_sha256": "c990e384d5fe2357bf3a6f807656eb2f70e4a5e527f74bf30e7909399430faff",
+    "sha256": "7d1e44fc8e061ffb994a7ec25bea40d2e4c7657e95f69dd669396d8aace39372",
+    "changed_in_round9": true
+  },
+  {
+    "path": "src/desktop_acme/model.rs",
+    "baseline_sha256": "842b9d9c45d38b2a83c4b0e50e15342ba56d21fa033bc045a908d5730e1f7f05",
+    "sha256": "61ee801e24b16ee9938c54ec7c6de42a7bae2381e74c8162fed35c2602134a4e",
+    "changed_in_round9": true
+  },
+  {
+    "path": "src/desktop_acme/palette.rs",
+    "baseline_sha256": "4b6b62cce4d1a542aff514d9e4613cb08bb029618d2541f8609c10a7cb6c61b2",
+    "sha256": "e5cf59b391f86d0abd3a3c35a75638d296a8ffeed11938e2d9397b2d5f3bd245",
+    "changed_in_round9": true
+  },
+  {
+    "path": "src/desktop_acme/sidebar_tests.rs",
+    "baseline_sha256": "85ed94b0d3fe63f1285fda237f40117d14cc9ad1221a8c3685ea5c00475a99ac",
+    "sha256": "a391302f3ff89fceacad9e55aca31322598ff48767d3f8efe233ff3c549c06ee",
+    "changed_in_round9": true
+  },
+  {
+    "path": "src/desktop_acme/sidebar.rs",
+    "baseline_sha256": "a4fe7e0d02ef4d44634e21b3766ee67c42f7dfc3a31e5b1eec50f6f97c6b9963",
+    "sha256": "5a49f106e78cfd532a1924ff5421a964e7c8369aa31b2a2bd49aa238f206d84e",
+    "changed_in_round9": true
+  },
+  {
+    "path": "src/desktop_acme/terminal.rs",
+    "baseline_sha256": "8ee4da23fc8cb82167daaeff1f28fa953a84661215aa76d81a1d081184a2cbc9",
+    "sha256": "1c5dc476b4f4ea1fbee383a71e7761e21967e0152286e9fd993817c9072cf6d3",
+    "changed_in_round9": true
+  },
+  {
+    "path": "src/desktop_acme/theme.rs",
+    "baseline_sha256": "d8f4dcf1387fe4c2029b26ca80cba77a1949cdcfa5930673d14e4ecb6dc300fb",
+    "sha256": "b4b47d34661c69a7e42391ff02ad52ad77b78a332fe51a893dfc2d2c56467089",
+    "changed_in_round9": true
+  }
+]

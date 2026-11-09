@@ -1,0 +1,23 @@
+   Compiling crew v0.6.0 (D:\CrewDesk)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 16.71s
+     Running unittests src\lib.rs (target\debug\deps\crew-9fc97fc008b0780f.exe)
+
+running 1 test
+test desktop_acme::app::tests::saved_image_path_has_a_portable_windows_prefix ... FAILED
+
+failures:
+
+---- desktop_acme::app::tests::saved_image_path_has_a_portable_windows_prefix stdout ----
+
+thread 'desktop_acme::app::tests::saved_image_path_has_a_portable_windows_prefix' (33312) panicked at src\desktop_acme\app.rs:1123:9:
+assertion failed: matches!(&sent.lock().unwrap()[0], GuiAction::Paste { text, .. } if text ==
+    "\"C:/shots/a shot.png\" ")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    desktop_acme::app::tests::saved_image_path_has_a_portable_windows_prefix
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1002 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p crew --lib`

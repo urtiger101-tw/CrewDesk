@@ -1,0 +1,59 @@
+{
+  "wanted_pid": 59044,
+  "before": {
+    "accessible": true,
+    "app_name": "crewdesk.exe",
+    "bounds": {
+      "height": 1048.0,
+      "width": 1938.0,
+      "x": -9.0,
+      "y": -9.0
+    },
+    "id": "w-18483480",
+    "is_focused": true,
+    "minimized": false,
+    "pid": 45244,
+    "process_instance": "windows-proc-v1:13438652005:1567968",
+    "title": "CrewDesk",
+    "visible": true
+  },
+  "action": {
+    "version": "2.6",
+    "ok": false,
+    "command": "click",
+    "error": {
+      "code": "ACTION_FAILED",
+      "message": "Target is not actionable: visible (live offscreen state is true)",
+      "suggestion": "Wait for the target to become actionable, refresh the snapshot, or use an explicit physical/focus command if intended.",
+      "details": {
+        "actionable": false,
+        "checks": [
+          {
+            "check": "visible",
+            "reason": "live offscreen state is true",
+            "status": "fail"
+          },
+          {
+            "check": "enabled",
+            "status": "pass"
+          },
+          {
+            "check": "supported_action",
+            "status": "pass"
+          },
+          {
+            "check": "policy",
+            "status": "pass"
+          }
+        ],
+        "observed_bounds_hash": 4211877101099368753,
+        "preparatory_scroll": "may_have_changed_view"
+      },
+      "disposition": {
+        "delivery": "not_delivered",
+        "retry": "safe"
+      }
+    }
+  },
+  "after": null
+}
