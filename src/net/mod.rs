@@ -12,4 +12,5 @@ pub mod paths;
 pub(crate) mod permissions;
 pub mod proto;
 pub mod server;
+pub mod setup;
 pub mod tls;

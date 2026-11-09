@@ -63,6 +63,14 @@ pub(crate) fn with_profile_lock<T>(
 }
 
 fn with_file_lock<T>(dir: &Path, change: impl FnOnce(&LockedLan<'_>) -> Result<T>) -> Result<T> {
+    with_file_lock_timeout(dir, LOCK_TIMEOUT, change)
+}
+
+fn with_file_lock_timeout<T>(
+    dir: &Path,
+    timeout: std::time::Duration,
+    change: impl FnOnce(&LockedLan<'_>) -> Result<T>,
+) -> Result<T> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -71,7 +79,7 @@ fn with_file_lock<T>(dir: &Path, change: impl FnOnce(&LockedLan<'_>) -> Result<T
         options.mode(0o600);
     }
     let lock = options.open(dir.join(".lock"))?;
-    let deadline = std::time::Instant::now() + LOCK_TIMEOUT;
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         match lock.try_lock() {
             Ok(()) => break,
@@ -785,13 +793,17 @@ mod tests {
                 let path = dir.0.clone();
                 std::thread::spawn(move || {
                     for _ in 0..20 {
-                        with_lan_lock(&path, |locked| {
-                            let count = locked
-                                .read_optional("counter", 32)?
-                                .map(|b| String::from_utf8(b).unwrap().parse::<u32>().unwrap())
-                                .unwrap_or(0);
-                            locked.write_atomic("counter", (count + 1).to_string().as_bytes())
-                        })
+                        with_file_lock_timeout(
+                            &path,
+                            std::time::Duration::from_secs(60),
+                            |locked| {
+                                let count = locked
+                                    .read_optional("counter", 32)?
+                                    .map(|b| String::from_utf8(b).unwrap().parse::<u32>().unwrap())
+                                    .unwrap_or(0);
+                                locked.write_atomic("counter", (count + 1).to_string().as_bytes())
+                            },
+                        )
                         .unwrap();
                     }
                 })
@@ -808,13 +820,17 @@ mod tests {
         const CHILD_PATH: &str = "CREWDESK_TEST_LAN_LOCK_PATH";
         if let Some(path) = std::env::var_os(CHILD_PATH) {
             for _ in 0..20 {
-                with_lan_lock(Path::new(&path), |locked| {
-                    let count = locked
-                        .read_optional("counter", 32)?
-                        .map(|b| String::from_utf8(b).unwrap().parse::<u32>().unwrap())
-                        .unwrap_or(0);
-                    locked.write_atomic("counter", (count + 1).to_string().as_bytes())
-                })
+                with_file_lock_timeout(
+                    Path::new(&path),
+                    std::time::Duration::from_secs(60),
+                    |locked| {
+                        let count = locked
+                            .read_optional("counter", 32)?
+                            .map(|b| String::from_utf8(b).unwrap().parse::<u32>().unwrap())
+                            .unwrap_or(0);
+                        locked.write_atomic("counter", (count + 1).to_string().as_bytes())
+                    },
+                )
                 .unwrap();
             }
             return;

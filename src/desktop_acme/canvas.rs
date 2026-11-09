@@ -17,6 +17,8 @@ pub enum UiAction {
     OpenAbout,
     OpenSettings,
     OpenMachines,
+    OpenLan,
+    Lan(super::lan::Action),
     OpenQuit,
     /// Close whichever dialog is open.
     CloseDialog,

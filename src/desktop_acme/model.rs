@@ -198,7 +198,8 @@ pub enum Dialog {
     Quit,
     About,
     Settings,
-    Machines,
+    Machines(super::lan::MachinesDialog),
+    Lan(super::lan::HubDialog),
     Rename(RenameField),
     /// Confirm closing one pane (its process is killed).
     ClosePane {
@@ -226,6 +227,29 @@ pub struct RenameField {
     pub preedit: String,
     /// Validation or daemon error, shown under the field.
     pub error: String,
+}
+
+/// Reuse the existing char-indexed field editor and IME path.
+pub(super) fn editable_field(dialog: &mut Dialog) -> Option<&mut RenameField> {
+    match dialog {
+        Dialog::Rename(field) => Some(field),
+        Dialog::Machines(state) if !state.busy => Some(&mut state.field),
+        _ => None,
+    }
+}
+
+impl RenameField {
+    /// Bound both scanning and insertion: even a clipboard full of newlines is cheap.
+    pub(super) fn machine_paste(&self, text: &str) -> String {
+        let remaining = 600usize.saturating_sub(self.text.chars().take(600).count());
+        text.chars()
+            .take(600)
+            .filter(|c| !c.is_control() && !matches!(*c, '\u{2028}' | '\u{2029}'))
+            .take(remaining)
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

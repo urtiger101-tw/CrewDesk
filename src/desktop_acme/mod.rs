@@ -16,6 +16,7 @@ mod geometry;
 mod grid;
 mod host;
 mod input;
+mod lan;
 mod menu;
 mod model;
 mod paint;
