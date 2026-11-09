@@ -11,12 +11,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const HELP: &str = "Crew explicit integration hooks
-  crewdesk-cli integration list [--json]
-  crewdesk-cli integration doctor [AGENT] [--json]
-  crewdesk-cli integration explain TARGET|--current [--json]
-  crewdesk-cli integration report AGENT EVENT --source ID [--pane pN|--current]
+  crewdesk-hub integration list [--json]
+  crewdesk-hub integration doctor [AGENT] [--json]
+  crewdesk-hub integration explain TARGET|--current [--json]
+  crewdesk-hub integration report AGENT EVENT --source ID [--pane pN|--current]
                           [--seq N] [--message TEXT] [-- RESUME_ARG...]
-  crewdesk-cli integration codex-progress --session-file PATH --pane pN --source ID
+  crewdesk-hub integration codex-progress --session-file PATH --pane pN --source ID
                                   [--title TEXT] [--once]
 
 Events: start/working -> working, blocked -> blocked, idle/done -> idle,
@@ -155,7 +155,7 @@ pub fn run(args: &[String]) -> Result<i32> {
     let action = match parse(args, current) {
         Ok(action) => action,
         Err(message) => {
-            eprintln!("crewdesk-cli integration: {message}");
+            eprintln!("crewdesk-hub integration: {message}");
             return Ok(2);
         }
     };
@@ -261,7 +261,7 @@ fn parse(args: &[String], current: Option<usize>) -> std::result::Result<Action,
                 .filter(|v| *v != "--json")
                 .collect();
             if rest.iter().filter(|v| *v == "--json").count() > 1 || words.len() > 1 {
-                return Err("usage: crewdesk-cli integration doctor [AGENT] [--json]".into());
+                return Err("usage: crewdesk-hub integration doctor [AGENT] [--json]".into());
             }
             let agent = words.first().copied();
             if agent.is_some_and(|id| !REGISTRY.iter().any(|d| d.id == id)) {
@@ -277,7 +277,7 @@ fn parse(args: &[String], current: Option<usize>) -> std::result::Result<Action,
                 .collect();
             if rest.iter().filter(|v| *v == "--json").count() > 1 || words.len() != 1 {
                 return Err(
-                    "usage: crewdesk-cli integration explain TARGET|--current [--json]".into(),
+                    "usage: crewdesk-hub integration explain TARGET|--current [--json]".into(),
                 );
             }
             let target = if words[0] == "--current" {
@@ -311,7 +311,7 @@ fn identifier(value: &str) -> bool {
 fn parse_report(args: &[String], current: Option<usize>) -> std::result::Result<Request, String> {
     let [agent, event, rest @ ..] = args else {
         return Err(
-            "usage: crewdesk-cli integration report AGENT EVENT --source ID [--pane pN|--current]"
+            "usage: crewdesk-hub integration report AGENT EVENT --source ID [--pane pN|--current]"
                 .into(),
         );
     };

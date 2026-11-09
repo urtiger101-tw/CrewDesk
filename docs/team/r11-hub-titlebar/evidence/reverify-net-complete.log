@@ -1,0 +1,60 @@
+   Compiling crew v0.7.0 (D:\CrewDesk)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 17.22s
+     Running unittests src\lib.rs (target\debug\deps\crew-b49f7be3bb6efe91.exe)
+
+running 46 tests
+test net::limits::tests::authenticated_limit_preserves_unauth_count_on_busy_and_can_reload ... ok
+test net::limits::tests::cidr_zero_full_and_invalid_prefixes ... ok
+test net::devices::tests::generated_tokens_and_ids_are_distinct ... ok
+test net::limits::tests::seventeenth_unauthenticated_connection_is_busy ... ok
+test net::limits::tests::default_sources_cover_private_ipv4_ipv6_and_reject_public_addresses ... ok
+test net::limits::tests::reverify_unknown_threshold_cannot_shorten_an_existing_credential_block ... ok
+test net::limits::tests::five_failures_block_for_five_minutes_but_old_failures_expire ... ok
+test net::limits::tests::reverify_unknown_ids_have_a_separate_thirty_per_minute_limit ... ok
+test net::client::security_tests::security_client_refuses_tls12_only_hubs ... ok
+test net::paths::tests::lan_dir_is_a_lan_folder_under_the_crewdesk_home ... ok
+test net::devices::tests::malformed_device_registry_is_preserved_and_pairing_is_not_consumed ... ok
+test net::proto::tests::auth_uses_a_snake_case_type_tag ... ok
+test net::proto::tests::capabilities_are_unique_and_protocol_is_version_one ... ok
+test net::pairing::tests::invalid_pairing_file_is_not_reset_by_create_or_expiry ... ok
+test net::proto::tests::client_hello_rejects_unknown_fields ... ok
+test net::proto::tests::debug_redacts_token_and_pairing_proof ... ok
+test net::proto::tests::fingerprint_is_sha256_prefixed_lowercase_hex ... ok
+test net::proto::tests::read_limited_rejects_a_frame_over_the_limit_before_reading_its_body ... ok
+test net::proto::tests::read_limited_rejects_malformed_json ... ok
+test net::proto::tests::reject_codes_serialize_as_snake_case ... ok
+test net::proto::tests::read_limited_round_trips_a_frame_within_the_limit ... ok
+test net::pairing::tests::expired_missing_and_wrong_proof_have_same_rejection ... ok
+test net::pairing::tests::expire_removes_only_expired_pairing ... ok
+test net::pairing::tests::creates_six_digits_and_fixed_ttl_attempt_budget ... ok
+test net::tls::tests::incomplete_or_invalid_identity_is_preserved ... ok
+test net::devices::tests::reverify_stale_pairing_commit_does_not_spend_a_replacement_codes_attempts ... ok
+test net::devices::tests::reverify_token_preflight_does_not_touch_metadata_and_commit_rechecks_revocation ... ok
+test net::devices::tests::unknown_bad_and_revoked_tokens_have_same_rejection ... ok
+test net::devices::tests::reverify_pairing_preflight_is_read_only_and_competing_commit_wins_once ... ok
+test net::devices::tests::pairing_issues_hash_only_registry_and_token_auth_touches_metadata ... ok
+test net::pairing::tests::proof_is_bound_to_session_and_device_name_and_can_pair_on_fourth_try ... ok
+test net::pairing::tests::each_failed_attempt_decrements_and_correct_fifth_attempt_is_rejected ... ok
+test net::devices::tests::security_duplicate_device_names_require_an_id_without_changing_registry ... ok
+test net::devices::tests::security_token_authentication_rate_limits_last_seen_writes ... ok
+test net::tls::tests::identity_is_stable_with_expected_fingerprint_and_alpn ... ok
+test net::tls::tests::distinct_homes_receive_distinct_identity ... ok
+test net::devices::tests::failed_device_commit_keeps_pairing_and_returns_no_credential ... ok
+test net::duplex::tests::own_shutdown_cancels_an_already_blocked_reader ... ok
+test net::pairing::tests::rejection_sampling_keeps_leading_zero_and_excludes_biased_tail ... ok
+test net::devices::tests::security_lan_storage_has_protected_owner_only_acl ... ok
+test net::devices::tests::lock_serializes_processes ... ok
+test net::duplex::tests::simultaneous_saturated_transfer_and_shutdown ... ok
+test net::devices::tests::lock_serializes_independent_read_modify_write_handles ... ok
+test net::devices::tests::security_contended_lock_times_out_instead_of_stalling_forever ... ok
+test net::permissions::tests::reverify_printed_acl_repair_is_explicit_scoped_and_preserves_parent_and_owner ... ok
+test net::duplex::tests::idle_reader_blocks_without_polling_and_shutdown_wakes_it ... ok
+
+test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 1148 filtered out; finished in 1.17s
+
+     Running unittests src\lib.rs (target\debug\deps\crewdesk_sessions-8f09ee676eda3f9c.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.00s
+

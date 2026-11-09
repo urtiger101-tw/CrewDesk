@@ -1,12 +1,14 @@
 # SSH federation
 
+`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+
 > CrewDesk validation status: the upstream smoke/installer examples in this document are historical and **NOT_RUN for this fork**. They still have legacy binary/environment assumptions; do not execute or simply retarget them. Follow the reviewed [Windows guardian](team/crewdesk/w1/guardian.md) and private namespace prerequisites. Full smoke/installer/SSH validation migration is tracked for W4.
 
 
-> CrewDesk fork: use `crewdesk-cli`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-cli.md).
+> CrewDesk fork: use `crewdesk-hub`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-hub.md).
 
 Crew can save SSH machines, route its API commands to an existing remote daemon,
-and show local and remote workspaces and agents together. `crewdesk-cli federation` opens
+and show local and remote workspaces and agents together. `crewdesk-hub federation` opens
 a terminal selector; Enter attaches to the selected machine with native OpenSSH.
 Each server continues to own its workspaces, panes, processes, and agent state.
 
@@ -19,7 +21,7 @@ Each server continues to own its workspaces, panes, processes, and agent state.
   macOS Crew installation. A Windows client can use its installed OpenSSH client;
   a native Windows SSH server is not supported by this remote shell protocol.
 - Start the remote daemon yourself before adding a machine. For example, log in
-  normally and run `crewdesk-cli workspace create work`. Neither discovery nor a routed
+  normally and run `crewdesk-hub workspace create work`. Neither discovery nor a routed
   create command installs Crew, starts a daemon, or restarts one.
 - Configure authentication, ports, jump hosts and host keys with OpenSSH. Verify
   the host normally before adding it. Read-only probes use batch authentication,
@@ -33,32 +35,32 @@ SSH config file instead of placing SSH flags in the destination.
 For example, with an existing SSH alias `buildbox`:
 
 ```sh
-crewdesk-cli machine add buildbox --label Build --binary /opt/crewdesk/bin/crewdesk-cli
-crewdesk-cli machine list
-crewdesk-cli machine status Build --timeout-ms 5000
-crewdesk-cli --machine Build workspace list
-crewdesk-cli --machine Build agent list
-crewdesk-cli federation
+crewdesk-hub machine add buildbox --label Build --binary /opt/crewdesk/bin/crewdesk-hub
+crewdesk-hub machine list
+crewdesk-hub machine status Build --timeout-ms 5000
+crewdesk-hub --machine Build workspace list
+crewdesk-hub --machine Build agent list
+crewdesk-hub federation
 ```
 
 An absolute binary path is useful when a noninteractive SSH login has a different
-`PATH`. `--binary crewdesk-cli` is the CrewDesk default. Relative paths containing `/`, `~` paths,
+`PATH`. `--binary crewdesk-cli` remains the CrewDesk SSH default so remote 0.6.x installations keep working. After upgrading the remote host to 0.7, select the new name explicitly with `crewdesk-hub machine add buildbox --label Build --binary crewdesk-hub`. Relative paths containing `/`, `~` paths,
 and Windows paths are rejected. Spaces and apostrophes in absolute POSIX paths
 are supported.
 
 ## Saved machines
 
 ```text
-crewdesk-cli machine add HOST [--label TEXT] [--binary PATH|crewdesk-cli]
+crewdesk-hub machine add HOST [--label TEXT] [--binary PATH|crewdesk-cli]
                       [--socket NAME] [--ssh-config PATH] [--no-probe]
-crewdesk-cli machine list [--json]
-crewdesk-cli machine rename ID|LABEL --label TEXT
-crewdesk-cli machine disable ID|LABEL
-crewdesk-cli machine enable ID|LABEL
-crewdesk-cli machine remove ID|LABEL
-crewdesk-cli machine status [ID|LABEL] [--timeout-ms N] [--json]
-crewdesk-cli machine probe [ID|LABEL] [--timeout-ms N] [--json]
-crewdesk-cli machine reconnect ID|LABEL [--timeout-ms N]
+crewdesk-hub machine list [--json]
+crewdesk-hub machine rename ID|LABEL --label TEXT
+crewdesk-hub machine disable ID|LABEL
+crewdesk-hub machine enable ID|LABEL
+crewdesk-hub machine remove ID|LABEL
+crewdesk-hub machine status [ID|LABEL] [--timeout-ms N] [--json]
+crewdesk-hub machine probe [ID|LABEL] [--timeout-ms N] [--json]
+crewdesk-hub machine reconnect ID|LABEL [--timeout-ms N]
 ```
 
 Add normally verifies a remote snapshot containing workspaces and agents before
@@ -94,13 +96,13 @@ Place `--machine` before the ordinary API command. Machine-local IDs keep their
 ordinary form:
 
 ```sh
-crewdesk-cli --machine Build workspace list
-crewdesk-cli --machine Build workspace rename w1 review
-crewdesk-cli --machine Build tab list --workspace w1
-crewdesk-cli --machine Build pane read p1
-crewdesk-cli --machine Build pane run p1 'cargo test --locked'
-crewdesk-cli --machine Build agent list
-crewdesk-cli --machine Build --timeout-ms 30000 api snapshot
+crewdesk-hub --machine Build workspace list
+crewdesk-hub --machine Build workspace rename w1 review
+crewdesk-hub --machine Build tab list --workspace w1
+crewdesk-hub --machine Build pane read p1
+crewdesk-hub --machine Build pane run p1 'cargo test --locked'
+crewdesk-hub --machine Build agent list
+crewdesk-hub --machine Build --timeout-ms 30000 api snapshot
 ```
 
 Workspace, tab, pane, agent, worktree, events and `api snapshot` commands use the
@@ -131,12 +133,12 @@ group, including a ProxyCommand descendant that retains a pipe after SSH exits.
 ## Combined terminal selector
 
 ```sh
-crewdesk-cli federation
-crewdesk-cli federation watch --timeout-ms 5000
-crewdesk-cli machine attach Build --workspace review
+crewdesk-hub federation
+crewdesk-hub federation watch --timeout-ms 5000
+crewdesk-hub machine attach Build --workspace review
 ```
 
-With a terminal, `crewdesk-cli federation` opens the selector. It displays a Local group
+With a terminal, `crewdesk-hub federation` opens the selector. It displays a Local group
 and each saved machine, connection state, workspace names, and each workspace's
 reported agents and status. Healthy machines appear as their independent probes
 finish; one unavailable host does not hide another host's workspaces.
@@ -183,12 +185,12 @@ filesystem, persistent SSH tunnel, or cross-host workspace transaction.
 ## Combined JSON views and partial failures
 
 ```sh
-crewdesk-cli federation list --json
-crewdesk-cli federation workspaces --timeout-ms 5000 --json
-crewdesk-cli federation agents --json
+crewdesk-hub federation list --json
+crewdesk-hub federation workspaces --timeout-ms 5000 --json
+crewdesk-hub federation agents --json
 ```
 
-Without an interactive terminal, plain `crewdesk-cli federation` defaults to `list`.
+Without an interactive terminal, plain `crewdesk-hub federation` defaults to `list`.
 Machine commands and explicit federation list commands currently always emit
 JSON; `--json` makes script intent explicit. `federation watch` requires a TTY.
 
@@ -218,7 +220,7 @@ Reads run concurrently and do not create local or remote daemons.
 
 ```sh
 cargo test --locked remote::
-python3 scripts/ssh_federation_smoke.py /absolute/path/to/crewdesk-cli --logs /tmp/crew-ssh-evidence
+python3 scripts/ssh_federation_smoke.py /absolute/path/to/crewdesk-hub --logs /tmp/crew-ssh-evidence
 ```
 
 The smoke test requires Linux, Python 3, OpenSSH `ssh`/`sshd`/`ssh-keygen`, PTYs,
@@ -251,7 +253,7 @@ Operation not permitted`. In that environment, an authorized root caller can
 explicitly choose an **existing unprivileged user**:
 
 ```sh
-python3 scripts/ssh_federation_smoke.py /absolute/path/to/crewdesk-cli --fixture-user oai --logs /tmp/crew-ssh-evidence
+python3 scripts/ssh_federation_smoke.py /absolute/path/to/crewdesk-hub --fixture-user oai --logs /tmp/crew-ssh-evidence
 ```
 
 Use a suitable existing account on your machine; `oai` is only an example. This

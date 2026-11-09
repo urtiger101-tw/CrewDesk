@@ -125,6 +125,14 @@ pub fn connect(start: bool, lang: Lang) -> Result<Stream> {
     }
 }
 
+/// Connect to an explicit IPC relay without starting or falling back to Local.
+pub fn connect_to(base: Option<&str>, start: bool, lang: Lang) -> Result<Stream> {
+    match base {
+        None => connect(start, lang),
+        Some(base) => ipc::connect_named(base).map_err(|e| ipc::connection_error(base, &e).into()),
+    }
+}
+
 /// One-shot command (ls, kill...). Prints the server's reply.
 pub fn simple(cmd: Command) -> Result<()> {
     let s = connect(false, lang())?;

@@ -1,0 +1,18 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.37s
+     Running tests\lan_server.rs (target\debug\deps\lan_server-26a7ae089132e496.exe)
+
+running 1 test
+
+thread 'security_unsafe_existing_acl_refuses_enable_and_stops_listener' (37456) panicked at tests\lan_server.rs:705:5:
+ACL error omits its exact path
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test security_unsafe_existing_acl_refuses_enable_and_stops_listener ... FAILED
+
+failures:
+
+failures:
+    security_unsafe_existing_acl_refuses_enable_and_stops_listener
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.31s
+
+error: test failed, to rerun pass `-p crew --test lan_server`

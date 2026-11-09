@@ -17,20 +17,20 @@ use std::process::Command;
 use std::time::Duration;
 
 const HELP: &str = r#"Crew plugin marketplace and explicit actions
-  crewdesk-cli plugin marketplace list [--json]
-  crewdesk-cli plugin marketplace search [QUERY] [--online] [--json]
-  crewdesk-cli plugin marketplace show ID [--json]
-  crewdesk-cli plugin inspect SOURCE|PATH [--ref REV] [--json]
-  crewdesk-cli plugin install ID|owner/repo[/subdir] [--ref REV] [--yes] [--disabled]
-  crewdesk-cli plugin agentcmd install [--source PATH] [--offline] [--yes]
-  crewdesk-cli plugin link PATH [--yes] [--disabled]
-  crewdesk-cli plugin update [ID|owner/repo[/subdir]] [--yes]
-  crewdesk-cli plugin list [--json]
-  crewdesk-cli plugin enable|disable|unlink|uninstall ID
-  crewdesk-cli plugin config-dir|state-dir ID
-  crewdesk-cli plugin action list [--plugin ID] [--json]
-  crewdesk-cli plugin action invoke ACTION [--plugin ID] [--timeout-ms N]
-  crewdesk-cli plugin log list [--plugin ID] [--limit N] [--json]
+  crewdesk-hub plugin marketplace list [--json]
+  crewdesk-hub plugin marketplace search [QUERY] [--online] [--json]
+  crewdesk-hub plugin marketplace show ID [--json]
+  crewdesk-hub plugin inspect SOURCE|PATH [--ref REV] [--json]
+  crewdesk-hub plugin install ID|owner/repo[/subdir] [--ref REV] [--yes] [--disabled]
+  crewdesk-hub plugin agentcmd install [--source PATH] [--offline] [--yes]
+  crewdesk-hub plugin link PATH [--yes] [--disabled]
+  crewdesk-hub plugin update [ID|owner/repo[/subdir]] [--yes]
+  crewdesk-hub plugin list [--json]
+  crewdesk-hub plugin enable|disable|unlink|uninstall ID
+  crewdesk-hub plugin config-dir|state-dir ID
+  crewdesk-hub plugin action list [--plugin ID] [--json]
+  crewdesk-hub plugin action invoke ACTION [--plugin ID] [--timeout-ms N]
+  crewdesk-hub plugin log list [--plugin ID] [--limit N] [--json]
 
 The bundled marketplace works offline. --online additionally searches public GitHub
 repositories tagged crew-plugin, using curl with HTTPS verification. A search result
@@ -102,7 +102,7 @@ fn parse(args: &[String], allowed_values: &[&str], allowed_flags: &[&str]) -> Re
 fn count(args: &Args, min: usize, max: usize) -> Result<()> {
     ensure!(
         (min..=max).contains(&args.positional.len()),
-        "expected {min}..{max} positional arguments; use crewdesk-cli plugin --help"
+        "expected {min}..{max} positional arguments; use crewdesk-hub plugin --help"
     );
     Ok(())
 }
@@ -171,7 +171,7 @@ fn marketplace(args: &[String]) -> Result<()> {
         );
     }
     println!(
-        "{} result(s). Inspect before installing: crewdesk-cli plugin inspect SOURCE",
+        "{} result(s). Inspect before installing: crewdesk-hub plugin inspect SOURCE",
         entries.len()
     );
     Ok(())
@@ -579,7 +579,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             count(&a, 0, 0)?;
             json!({"logs":logs(&home,a.values.get("--plugin").map(String::as_str),number(&a,"--limit",20,100)? as usize)?})
         }
-        _ => bail!("unknown plugin command: {verb}; use crewdesk-cli plugin --help"),
+        _ => bail!("unknown plugin command: {verb}; use crewdesk-hub plugin --help"),
     };
     emit(value)?;
     Ok(0)

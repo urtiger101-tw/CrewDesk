@@ -2,7 +2,7 @@
 use crate::api::{Reply, Request};
 use serde_json::{Value, json};
 
-pub const HELP: &str = "crewdesk-cli doctor [--json]  Show client/daemon paths, socket, version and environment hazards";
+pub const HELP: &str = "crewdesk-hub doctor [--json]  Show client/daemon paths, socket, version and environment hazards";
 
 pub fn snapshot() -> Value {
     let hazards: Vec<_> = ["NO_COLOR", "TERM", "CLICOLOR", "FORCE_COLOR"]

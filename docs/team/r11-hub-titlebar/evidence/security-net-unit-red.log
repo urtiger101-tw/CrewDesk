@@ -1,0 +1,32 @@
+   Compiling crew v0.7.0 (D:\CrewDesk)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 16.08s
+     Running unittests src\lib.rs (target\debug\deps\crew-b49f7be3bb6efe91.exe)
+
+running 4 tests
+
+thread 'net::devices::tests::security_duplicate_device_names_require_an_id_without_changing_registry' (29944) panicked at src\net\devices.rs:361:49:
+called `Result::unwrap_err()` on an `Ok` value: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test net::devices::tests::security_duplicate_device_names_require_an_id_without_changing_registry ... FAILED
+test net::devices::tests::security_lan_storage_has_protected_owner_only_acl ... ok
+
+thread 'net::devices::tests::security_token_authentication_rate_limits_last_seen_writes' (8188) panicked at src\net\devices.rs:378:9:
+assertion `left == right` failed
+  left: [91, 10, 32, 32, 123, 10, 32, 32, 32, 32, 34, 100, 101, 118, 105, 99, 101, 95, 105, 100, 34, 58, 32, 34, 101, 102, 99, 56, 48, 50, 100, 48, 102, 52, 100, 97, 56, 52, 98, 51, 34, 44, 10, 32, 32, 32, 32, 34, 110, 97, 109, 101, 34, 58, 32, 34, 108, 97, 112, 116, 111, 112, 34, 44, 10, 32, 32, 32, 32, 34, 116, 111, 107, 101, 110, 95, 115, 104, 97, 50, 53, 54, 34, 58, 32, 34, 97, 102, 49, 50, 55, 51, 97, 55, 54, 49, 98, 56, 56, 51, 57, 56, 101, 98, 51, 102, 51, 102, 52, 102, 48, 57, 52, 55, 52, 102, 97, 102, 51, 52, 51, 57, 101, 53, 48, 97, 98, 53, 53, 102, 56, 48, 100, 57, 97, 50, 51, 98, 48, 101, 53, 50, 97, 53, 54, 57, 54, 98, 98, 53, 34, 44, 10, 32, 32, 32, 32, 34, 99, 114, 101, 97, 116, 101, 100, 34, 58, 32, 49, 48, 48, 48, 44, 10, 32, 32, 32, 32, 34, 108, 97, 115, 116, 95, 115, 101, 101, 110, 34, 58, 32, 49, 48, 53, 57, 44, 10, 32, 32, 32, 32, 34, 108, 97, 115, 116, 95, 105, 112, 34, 58, 32, 34, 49, 50, 55, 46, 48, 46, 48, 46, 50, 34, 44, 10, 32, 32, 32, 32, 34, 115, 99, 111, 112, 101, 34, 58, 32, 34, 102, 117, 108, 108, 34, 10, 32, 32, 125, 10, 93]
+ right: [91, 10, 32, 32, 123, 10, 32, 32, 32, 32, 34, 100, 101, 118, 105, 99, 101, 95, 105, 100, 34, 58, 32, 34, 101, 102, 99, 56, 48, 50, 100, 48, 102, 52, 100, 97, 56, 52, 98, 51, 34, 44, 10, 32, 32, 32, 32, 34, 110, 97, 109, 101, 34, 58, 32, 34, 108, 97, 112, 116, 111, 112, 34, 44, 10, 32, 32, 32, 32, 34, 116, 111, 107, 101, 110, 95, 115, 104, 97, 50, 53, 54, 34, 58, 32, 34, 97, 102, 49, 50, 55, 51, 97, 55, 54, 49, 98, 56, 56, 51, 57, 56, 101, 98, 51, 102, 51, 102, 52, 102, 48, 57, 52, 55, 52, 102, 97, 102, 51, 52, 51, 57, 101, 53, 48, 97, 98, 53, 53, 102, 56, 48, 100, 57, 97, 50, 51, 98, 48, 101, 53, 50, 97, 53, 54, 57, 54, 98, 98, 53, 34, 44, 10, 32, 32, 32, 32, 34, 99, 114, 101, 97, 116, 101, 100, 34, 58, 32, 49, 48, 48, 48, 44, 10, 32, 32, 32, 32, 34, 108, 97, 115, 116, 95, 115, 101, 101, 110, 34, 58, 32, 49, 48, 48, 48, 44, 10, 32, 32, 32, 32, 34, 108, 97, 115, 116, 95, 105, 112, 34, 58, 32, 34, 49, 50, 55, 46, 48, 46, 48, 46, 49, 34, 44, 10, 32, 32, 32, 32, 34, 115, 99, 111, 112, 101, 34, 58, 32, 34, 102, 117, 108, 108, 34, 10, 32, 32, 125, 10, 93]
+test net::devices::tests::security_token_authentication_rate_limits_last_seen_writes ... FAILED
+
+thread 'net::devices::tests::security_contended_lock_times_out_instead_of_stalling_forever' (36168) panicked at src\net\devices.rs:398:24:
+lock wait did not time out: Timeout
+test net::devices::tests::security_contended_lock_times_out_instead_of_stalling_forever ... FAILED
+
+failures:
+
+failures:
+    net::devices::tests::security_contended_lock_times_out_instead_of_stalling_forever
+    net::devices::tests::security_duplicate_device_names_require_an_id_without_changing_registry
+    net::devices::tests::security_token_authentication_rate_limits_last_seen_writes
+
+test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 1183 filtered out; finished in 2.02s
+
+error: test failed, to rerun pass `-p crew --lib`

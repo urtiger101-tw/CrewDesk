@@ -17,18 +17,18 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 pub const HELP: &str = r#"WORKSPACES AND TABS (stable wN / tN identifiers):
-  crewdesk-cli workspace list|get [ID|NAME]
-  crewdesk-cli workspace create [NAME] [--cwd PATH] [--env KEY=VALUE] [--command TEXT] [--focus]
-  crewdesk-cli workspace rename ID|NAME NEW_NAME
-  crewdesk-cli workspace move ID|NAME --index N
-  crewdesk-cli workspace focus|close ID|NAME
-  crewdesk-cli tab list|get [ID|NAME] [--workspace ID|NAME]
-  crewdesk-cli tab create [NAME] [--workspace ID|NAME] [--cwd PATH] [--env KEY=VALUE]
-                  [--command TEXT] [--focus|--no-focus]
-  crewdesk-cli tab rename ID|NAME NEW_NAME [--workspace ID|NAME]
-  crewdesk-cli tab move ID|NAME --index N [--workspace ID|NAME]
-  crewdesk-cli tab move ID|NAME --to-workspace ID|NAME [--index N] [--workspace ID|NAME]
-  crewdesk-cli tab focus|close ID|NAME [--workspace ID|NAME]
+  crewdesk-hub workspace list|get [ID|NAME]
+  crewdesk-hub workspace create [NAME] [--cwd PATH] [--env KEY=VALUE] [--command TEXT|--profile NAME] [--focus]
+  crewdesk-hub workspace rename ID|NAME NEW_NAME
+  crewdesk-hub workspace move ID|NAME --index N
+  crewdesk-hub workspace focus|close ID|NAME
+  crewdesk-hub tab list|get [ID|NAME] [--workspace ID|NAME]
+  crewdesk-hub tab create [NAME] [--workspace ID|NAME] [--cwd PATH] [--env KEY=VALUE]
+                  [--command TEXT|--profile NAME] [--focus|--no-focus]
+  crewdesk-hub tab rename ID|NAME NEW_NAME [--workspace ID|NAME]
+  crewdesk-hub tab move ID|NAME --index N [--workspace ID|NAME]
+  crewdesk-hub tab move ID|NAME --to-workspace ID|NAME [--index N] [--workspace ID|NAME]
+  crewdesk-hub tab focus|close ID|NAME [--workspace ID|NAME]
 Creation defaults to --no-focus. A workspace defaults to the caller's current directory;
 a tab inherits its workspace's directory and environment. --env can be repeated.
 IDs survive rename, unrelated deletion and restart. Processes do not survive a restart.
@@ -51,6 +51,8 @@ pub enum Request {
         cwd: Option<String>,
         env: BTreeMap<String, String>,
         command: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
         focus: bool,
     },
     WorkspaceRename {
@@ -82,6 +84,8 @@ pub enum Request {
         cwd: Option<String>,
         env: BTreeMap<String, String>,
         command: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
         focus: bool,
         current: Option<usize>,
     },
@@ -485,6 +489,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
             cwd,
             env,
             command,
+            profile,
             focus,
         } => {
             if let Some(name) = &name {
@@ -492,7 +497,9 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
             }
             validate_env(&env)?;
             check_command(command.as_deref())?;
-            let cwd = checked_cwd(cwd)?;
+            let mut cwd = checked_cwd(cwd)?;
+            let mut command = command;
+            let mut profile_env = None;
             let _plugin_paths = crate::server::plugin_paths::prepare();
             let (reply, pid, native_startup) = {
                 let mut st = lock(shared);
@@ -508,10 +515,29 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
                     .ok()
                     .map(|si| (st.sessions[si].cols, st.sessions[si].rows))
                     .unwrap_or((120, 30));
+                if let Some(name) = profile.as_deref() {
+                    let resolved =
+                        crate::profile::resolve(&st, name, env.clone(), command.as_deref(), cwd)?;
+                    command = Some(resolved.command);
+                    cwd = checked_cwd(resolved.cwd)?;
+                    profile_env = Some(resolved.env);
+                }
                 let shell = startup_shell(&st, command.as_deref())?;
                 let native_startup = shell.is_some();
                 let name = st
-                    .new_workspace(shared, name, size, cwd, Launch { env, shell }, focus)
+                    .new_workspace(
+                        shared,
+                        name,
+                        size,
+                        cwd,
+                        Launch {
+                            env,
+                            shell,
+                            profile,
+                            profile_env,
+                        },
+                        focus,
+                    )
                     .map_err(|e| ApiError::new("spawn_failed", e.to_string()))?;
                 let si = st
                     .sidx(&name)
@@ -537,6 +563,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
             cwd,
             env,
             command,
+            profile,
             focus,
             current,
         } => {
@@ -545,11 +572,20 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
             }
             validate_env(&env)?;
             check_command(command.as_deref())?;
-            let cwd = checked_cwd(cwd)?;
+            let mut cwd = checked_cwd(cwd)?;
+            let mut command = command;
+            let mut profile_env = None;
             let _plugin_paths = crate::server::plugin_paths::prepare();
             let (reply, pid, native_startup) = {
                 let mut st = lock(shared);
                 let si = selected_workspace(&st, workspace.as_deref(), current)?;
+                if let Some(name) = profile.as_deref() {
+                    let resolved =
+                        crate::profile::resolve(&st, name, env.clone(), command.as_deref(), cwd)?;
+                    command = Some(resolved.command);
+                    cwd = checked_cwd(resolved.cwd)?;
+                    profile_env = Some(resolved.env);
+                }
                 if name
                     .as_ref()
                     .is_some_and(|name| st.sessions[si].windows.iter().any(|w| &w.name == name))
@@ -573,7 +609,19 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
                 let shell = startup_shell(&st, command.as_deref())?;
                 let native_startup = shell.is_some();
                 let tid = st
-                    .new_tab(shared, si, name, cwd, Launch { env, shell }, focus)
+                    .new_tab(
+                        shared,
+                        si,
+                        name,
+                        cwd,
+                        Launch {
+                            env,
+                            shell,
+                            profile,
+                            profile_env,
+                        },
+                        focus,
+                    )
                     .map_err(|e| ApiError::new("spawn_failed", e.to_string()))?;
                 let wi = st.sessions[si]
                     .windows

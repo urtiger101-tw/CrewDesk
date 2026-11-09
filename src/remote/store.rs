@@ -1,4 +1,4 @@
-//! User-owned connection metadata. Credentials remain in OpenSSH.
+//! Non-secret connection metadata. LAN credentials live separately in lan/client.json.
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -8,6 +8,53 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CATALOG: u64 = 1024 * 1024;
 pub const MAX_MACHINES: usize = 32;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineKind {
+    #[default]
+    Ssh,
+    Lan,
+}
+
+impl MachineKind {
+    fn is_ssh(&self) -> bool {
+        *self == Self::Ssh
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LanEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub hub_id: String,
+}
+
+pub fn validate_host(host: &str) -> Result<()> {
+    if host.is_empty() || host.len() > 255 {
+        bail!("LAN host must be a hostname or IP address of at most 255 bytes");
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if !host.split('.').all(|part| {
+        !part.is_empty()
+            && part.len() <= 63
+            && part
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && part
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        bail!("LAN host must be a valid hostname or IP address");
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +66,10 @@ pub struct Machine {
     pub socket: Option<String>,
     pub ssh_config: Option<PathBuf>,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "MachineKind::is_ssh")]
+    pub kind: MachineKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan: Option<LanEndpoint>,
 }
 
 impl Machine {
@@ -27,6 +78,33 @@ impl Machine {
             bail!("invalid machine id: {}", self.id);
         }
         validate_label(&self.label)?;
+        if self.kind == MachineKind::Lan {
+            let endpoint = self.lan.as_ref().context("LAN endpoint is required")?;
+            validate_host(&endpoint.host)?;
+            if endpoint.port == 0
+                || crate::net::devices::decode_hex::<16>(&endpoint.hub_id).is_none()
+            {
+                bail!("LAN endpoint requires port 1..65535 and a 32 lowercase hex hub id");
+            }
+            let expected = if endpoint.host.contains(':') {
+                format!("[{}]:{}", endpoint.host, endpoint.port)
+            } else {
+                format!("{}:{}", endpoint.host, endpoint.port)
+            };
+            if self.destination != expected
+                || !self.binary.is_empty()
+                || self.socket.is_some()
+                || self.ssh_config.is_some()
+            {
+                bail!(
+                    "LAN machine cannot contain SSH settings and destination must match its endpoint"
+                );
+            }
+            return Ok(());
+        }
+        if self.lan.is_some() {
+            bail!("SSH machine cannot contain a LAN endpoint");
+        }
         // OpenSSH receives this as exactly one destination argument after `--`.
         // Keep shell syntax, whitespace, URI options and leading flags out.
         if self.destination.is_empty()
@@ -99,7 +177,8 @@ impl Default for Catalog {
 
 impl Catalog {
     pub fn validate(&self) -> Result<()> {
-        if self.version != 1 || self.machines.len() > MAX_MACHINES || self.next_id == 0 {
+        if !matches!(self.version, 1 | 2) || self.machines.len() > MAX_MACHINES || self.next_id == 0
+        {
             bail!("unsupported or invalid machines catalog");
         }
         let mut ids = std::collections::BTreeSet::new();
@@ -144,6 +223,11 @@ impl Catalog {
         machine.validate()?;
         self.next_id = next;
         self.machines.push(machine.clone());
+        self.version = if self.machines.iter().any(|m| m.kind == MachineKind::Lan) {
+            2
+        } else {
+            1
+        };
         Ok(machine)
     }
 }
@@ -188,6 +272,11 @@ pub fn edit<T>(path: &Path, change: impl FnOnce(&mut Catalog) -> Result<T>) -> R
     lock.lock()?;
     let mut catalog = load(path)?;
     let value = change(&mut catalog)?;
+    catalog.version = if catalog.machines.iter().any(|m| m.kind == MachineKind::Lan) {
+        2
+    } else {
+        1
+    };
     catalog.validate()?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let temporary = parent.join(format!(".crew-machines-{}-{stamp}.tmp", std::process::id()));
@@ -228,7 +317,69 @@ mod tests {
             socket: None,
             ssh_config: None,
             enabled: true,
+            kind: MachineKind::Ssh,
+            lan: None,
         }
+    }
+
+    #[test]
+    fn legacy_catalog_defaults_to_ssh_without_lan_endpoint() {
+        let catalog: Catalog = serde_json::from_str(
+            r#"{
+                "version": 1,
+                "next_id": 2,
+                "machines": [{
+                    "id": "m1",
+                    "label": "Build machine",
+                    "destination": "user@workbox",
+                    "binary": "/opt/Crew space/crew",
+                    "socket": null,
+                    "ssh_config": null,
+                    "enabled": true
+                }]
+            }"#,
+        )
+        .unwrap();
+        catalog.validate().unwrap();
+        assert_eq!(catalog.machines, vec![machine()]);
+        let saved = serde_json::to_value(&catalog).unwrap();
+        assert_eq!(saved["version"], 1);
+        assert!(saved["machines"][0].get("kind").is_none());
+        assert!(saved["machines"][0].get("lan").is_none());
+    }
+
+    #[test]
+    fn lan_machine_serde_round_trip_preserves_endpoint() {
+        let mut machine = machine();
+        machine.kind = MachineKind::Lan;
+        machine.destination = "127.0.0.1:7443".into();
+        machine.binary.clear();
+        machine.lan = Some(LanEndpoint {
+            host: "127.0.0.1".into(),
+            port: 7443,
+            hub_id: "0123456789abcdef0123456789abcdef".into(),
+        });
+        let saved = serde_json::to_value(&machine).unwrap();
+        assert_eq!(saved["kind"], "lan");
+        assert_eq!(saved["lan"]["host"], "127.0.0.1");
+        assert_eq!(saved["lan"]["port"], 7443);
+        assert_eq!(serde_json::from_value::<Machine>(saved).unwrap(), machine);
+    }
+
+    #[test]
+    fn machine_contract_rejects_unknown_kind_and_endpoint_fields() {
+        let mut saved = serde_json::to_value(machine()).unwrap();
+        saved["kind"] = serde_json::json!("http");
+        assert!(serde_json::from_value::<Machine>(saved).is_err());
+        assert!(
+            serde_json::from_value::<LanEndpoint>(serde_json::json!({
+                "host": "localhost",
+                "port": 7443,
+                "hub_id": "0123456789abcdef0123456789abcdef",
+                "token": "credentials-are-not-machine-metadata"
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -245,6 +396,48 @@ mod tests {
         catalog.machines[0].enabled = false;
         assert!(catalog.select("m2", true).is_err());
         assert!(catalog.select("m2", false).is_ok());
+    }
+
+    #[test]
+    fn lan_validation_and_catalog_version_preserve_ssh_downgrade_format() {
+        let mut lan = machine();
+        lan.kind = MachineKind::Lan;
+        lan.destination = "localhost:7443".into();
+        lan.binary.clear();
+        lan.lan = Some(LanEndpoint {
+            host: "localhost".into(),
+            port: 7443,
+            hub_id: "ab".repeat(16),
+        });
+        lan.validate().unwrap();
+        let mut catalog = Catalog::default();
+        catalog.add(lan.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&catalog).unwrap()["version"], 2);
+        for host in [
+            "",
+            "-host",
+            "host-",
+            "a..b",
+            "user@host",
+            "$(id)",
+            "bad host",
+        ] {
+            let mut bad = lan.clone();
+            bad.lan.as_mut().unwrap().host = host.into();
+            assert!(bad.validate().is_err(), "{host}");
+        }
+        let mut bad = lan.clone();
+        bad.lan.as_mut().unwrap().port = 0;
+        assert!(bad.validate().is_err());
+        bad = lan.clone();
+        bad.lan.as_mut().unwrap().hub_id = "not-a-hub".into();
+        assert!(bad.validate().is_err());
+        bad = lan;
+        bad.socket = Some("crewdesk-invalid-lan.sock".into());
+        assert!(bad.validate().is_err());
+        for host in ["::1", "127.0.0.1", "workbox", "workbox.example"] {
+            validate_host(host).unwrap();
+        }
     }
 
     #[test]

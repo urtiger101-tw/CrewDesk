@@ -1,6 +1,8 @@
 # CrewDesk
 
-可選的 [Luna Decision 決策層](docs/team/automation/luna-decision.md) 提供模型與 effort 路由、skill 選擇、檢索、記憶建議與上下文壓縮。`crewdesk-cli decision` 預設使用本機規則，無 Node、Luna 或 API key 也能運作；排程器可透過 `router.luna` 明確啟用。
+`crewdesk-cli` 為 0.7 相容別名，預計於 0.8 移除。
+
+可選的 [Luna Decision 決策層](docs/team/automation/luna-decision.md) 提供模型與 effort 路由、skill 選擇、檢索、記憶建議與上下文壓縮。`crewdesk-hub decision` 預設使用本機規則，無 Node、Luna 或 API key 也能運作；排程器可透過 `router.luna` 明確啟用。
 
 [GPT-6 Luna high 中控與工作提案](docs/team/automation/luna-high-control.md) 說明固定 Responses 控制模型、六種決策，以及 `orchestrator propose` 從自然語言建立待檢查 Plan 的流程；附有[離線 Windows fixture](docs/team/automation/luna-high-proposal.windows.json)。提案不會執行 worker。
 
@@ -8,7 +10,9 @@ CrewDesk 是專為 AI 協作代理團隊打造的 Windows 優先原生桌面工�
 
 [English Documentation](README.en.md)
 
-啟動 `crewdesk.exe` 會開啟桌面；帶上命令時（例如 `crewdesk.exe doctor --json` 或 `crewdesk.exe pane list`），會使用與 `crewdesk-cli.exe` 相同的命令列入口與 daemon。`crewdesk.exe` 是 GUI 子系統程式：在 cmd 或 PowerShell 主控台直接執行時，殼層不會等待它結束，也不提供可靠的結束碼；腳本與 agent 請改用 `crewdesk-cli.exe`，或經管線／重導捕獲輸出（例如 PowerShell `| Out-String`）。正式 CLI 檔名是 `crewdesk-cli.exe`。請將同次建置的 `crewdesk.exe`、`crewdesk-cli.exe` 與相容拒絕守衛 `crew.exe` 放在同一目錄。
+啟動 `crewdesk.exe` 會開啟桌面；帶上命令時（例如 `crewdesk.exe doctor --json` 或 `crewdesk.exe pane list`），會使用與 `crewdesk-hub.exe` 相同的命令列入口與 daemon。`crewdesk.exe` 是 GUI 子系統程式：在 cmd 或 PowerShell 主控台直接執行時，殼層不會等待它結束，也不提供可靠的結束碼；腳本與 agent 請改用 `crewdesk-hub.exe`，或經管線／重導捕獲輸出（例如 PowerShell `| Out-String`）。正式 CLI 檔名是 `crewdesk-hub.exe`。請將同次建置的 `crewdesk.exe`、`crewdesk-hub.exe`、相容別名 `crewdesk-cli.exe` 與拒絕守衛 `crew.exe` 放在同一目錄。
+
+Hub 命令、TLS 配對與防火牆手動設定請參閱 [Hub CLI 說明](docs/crewdesk-hub.md)。
 
 兩個入口均使用 `CREWDESK_SOCKET`。若窗格結果不一致，分別執行 `doctor --json` 核對 `client_executable`、`client_socket`、daemon 的 `executable`／`pid`／`socket`，即可辨識不同套件或端點。舊 Crew 使用自己的端點；CrewDesk 不會自動接管它。
 
@@ -36,7 +40,7 @@ CrewDesk 與既有的 Crew 系統實行嚴格的實體隔離，確保開發與�
 - **通訊端點**：預設使用 `crewdesk-*` 具名管道（Windows）或 Unix Domain Socket（Linux）。
 - **資料儲存根目錄**：設定檔、狀態與偏好設定位於 Windows 漫遊目錄 `APPDATA/crewdesk`（Linux 位於 `~/.config/crewdesk`；可使用 `CREWDESK_HOME`、`CREWDESK_CONFIG` 與 `CREWDESK_STATE` 明確覆寫）。
 - **環境變數**：僅讀取 `CREWDESK_*` 前綴之設定，強制拒絕並清除繼承之舊版 `CREW_*` 環境變數。
-- **相容拒絕守衛（Refusal Guard）**：套件隨附之 `crew.exe` 是專門的拒絕相容守衛二進位檔，若使用者誤輸入 `crew` 命令，將直接拒絕並提示改用 `crewdesk-cli`，防止意外連接至舊系統。
+- **相容拒絕守衛（Refusal Guard）**：套件隨附之 `crew.exe` 是專門的拒絕相容守衛二進位檔，若使用者誤輸入 `crew` 命令，將直接拒絕並提示改用 `crewdesk-hub`，防止意外連接至舊系統。
 
 ### 3. 跨平台可攜支援
 - **Windows**：首要支援平台，具備原生 ConPTY、DirectX 12 硬體加速渲染與系統字型整合。
@@ -138,29 +142,29 @@ cargo run --bin crewdesk
 ### 2. 啟動命令列客戶端（CLI）
 ```powershell
 # 啟動命令列互動式介面或連線至現有 daemon
-cargo run --bin crewdesk-cli
+cargo run --bin crewdesk-hub
 
 # 或使用安裝後的二進位執行檔
-crewdesk-cli attach
+crewdesk-hub attach
 ```
 
 ### 3. 常見命令列操作
 ```powershell
 # 檢視目前執行中之工作區與窗格狀態
-crewdesk-cli list-windows
+crewdesk-hub list-windows
 
 # 建立新窗格或水平分割
-crewdesk-cli split-window -h
+crewdesk-hub split-window -h
 
 # 調整側邊欄預設靠左或靠右 (支援 left | right)
-crewdesk-cli set sidebar-side left
+crewdesk-hub set sidebar-side left
 ```
 
 ### 4. 舊版相容提示
 ```powershell
 # 若執行舊版指令名稱，相容守衛將提示並退出：
 crew
-# 以結束碼 2 退出，提示改用 crewdesk-cli。
+# 以結束碼 2 退出，提示改用 crewdesk-hub。
 ```
 
 ---

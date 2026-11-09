@@ -1,6 +1,8 @@
 # Metadata tokens
 
-> CrewDesk fork: use `crewdesk-cli`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-cli.md).
+`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+
+> CrewDesk fork: use `crewdesk-hub`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-hub.md).
 
 Crew 0.5.0 新增來源範圍的標題、agent 顯示名稱、狀態標籤與 `$token` 模板，詳見
 [metadata-display.md](metadata-display.md)。以下 token 的逐鍵期限與排序契約保持相容。
@@ -10,11 +12,11 @@ Crew 0.4.0 可以在 pane 或 workspace 保存短文字標記，例如任務摘�
 狀態、occupant instance，或讓 `agent wait`／`agent prompt --wait` 提前完成。
 
 ```sh
-crewdesk-cli workspace report-metadata w1 --source build:ci --token build=running --seq 1 --ttl-ms 60000
-crewdesk-cli pane report-metadata p1 --source hook:task --token "task=修正登入流程" --token progress=3/5 --seq 10
-crewdesk-cli pane report-metadata p1 --source hook:task --clear-token progress --seq 11
-crewdesk-cli workspace get w1
-crewdesk-cli pane get p1
+crewdesk-hub workspace report-metadata w1 --source build:ci --token build=running --seq 1 --ttl-ms 60000
+crewdesk-hub pane report-metadata p1 --source hook:task --token "task=修正登入流程" --token progress=3/5 --seq 10
+crewdesk-hub pane report-metadata p1 --source hook:task --clear-token progress --seq 11
+crewdesk-hub workspace get w1
+crewdesk-hub pane get p1
 ```
 
 `--token KEY=VALUE` 與 `--clear-token KEY` 可重複使用。每個請求只能提到同一鍵

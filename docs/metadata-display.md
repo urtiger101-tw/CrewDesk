@@ -1,6 +1,8 @@
 # Metadata display and templates
 
-> CrewDesk fork: use `crewdesk-cli`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-cli.md).
+`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+
+> CrewDesk fork: use `crewdesk-hub`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-hub.md).
 
 Crew accepts ephemeral presentation metadata for panes and workspaces. The same
 computed display appears in API snapshots and the TUI. Presentation changes labels
@@ -10,12 +12,12 @@ state, or complete `agent wait`.
 ## Report a presentation
 
 ```sh
-crewdesk-cli pane report-metadata p1 --source ui:build --seq 1 \
+crewdesk-hub pane report-metadata p1 --source ui:build --seq 1 \
   --title 'Review login' --display-agent 'Reviewer' \
   --state-label working='Reviewing' --state-label blocked='Needs your input' \
   --token task='login' --ttl-ms 30000
 
-crewdesk-cli workspace report-metadata w1 --source ui:project --seq 1 \
+crewdesk-hub workspace report-metadata w1 --source ui:project --seq 1 \
   --title 'Crew release' --token branch='release'
 ```
 
@@ -89,9 +91,9 @@ sidebar_workspace_template = "$title [$branch]"
 They are also configurable in a running server:
 
 ```sh
-crewdesk-cli set pane-template '$title · $task'
-crewdesk-cli set sidebar-pane-template '$agent $task'
-crewdesk-cli set sidebar-workspace-template '$title [$branch]'
+crewdesk-hub set pane-template '$title · $task'
+crewdesk-hub set sidebar-pane-template '$agent $task'
+crewdesk-hub set sidebar-workspace-template '$title [$branch]'
 ```
 
 `$name` and `${name}` perform one literal substitution. `$$` produces a dollar
@@ -159,7 +161,7 @@ ellipsis apply once to the complete label; this is not grapheme-aware shaping.
 When the setting is absent, empty, or renders entirely empty, the existing
 `sidebar_pane_template` and normal-name fallback still apply. Changing metadata
 updates configured segments immediately. The segment layout itself is loaded
-from the configuration file; it has no new `crewdesk-cli set` option. Invalid colors,
+from the configuration file; it has no new `crewdesk-hub set` option. Invalid colors,
 unknown style keys and control/bidi characters in templates fail configuration
 validation. As with other configuration errors, normal startup reports the error
 and uses the default configuration.

@@ -1,6 +1,8 @@
 # Crew CAR API (P1-P2)
 
-Every command is also a JSON-lines method on `crewdesk-cli api serve`
+`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+
+Every command is also a JSON-lines method on `crewdesk-hub api serve`
 (`{"id":1,"method":"task.create","params":{"args":["--title","..."]}}`).
 Replies are JSON; errors are `{"error":{"code","message"}}`.
 
@@ -42,10 +44,10 @@ Error codes: `forbidden`, `agent_not_registered`, `stale_instance`, `task_not_fo
 ## Typical agent loop
 
 ```sh
-crewdesk-cli collab register --provider codex --cap rust --cap testing
-crewdesk-cli msg list --to builder --unread          # offers arrive from `crewdesk`
-crewdesk-cli task accept T-7                         # proves receipt, returns lease_token
-crewdesk-cli task progress T-7 --lease $TOKEN --note "tests written"
-crewdesk-cli task complete T-7 --lease $TOKEN --review
-crewdesk-cli task create --title "Review T-7" --to reviewer --key review-T-7
+crewdesk-hub collab register --provider codex --cap rust --cap testing
+crewdesk-hub msg list --to builder --unread          # offers arrive from `crewdesk`
+crewdesk-hub task accept T-7                         # proves receipt, returns lease_token
+crewdesk-hub task progress T-7 --lease $TOKEN --note "tests written"
+crewdesk-hub task complete T-7 --lease $TOKEN --review
+crewdesk-hub task create --title "Review T-7" --to reviewer --key review-T-7
 ```

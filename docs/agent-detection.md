@@ -1,6 +1,8 @@
 # Automatic agent-kind detection
 
-> CrewDesk fork: use `crewdesk-cli`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-cli.md).
+`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+
+> CrewDesk fork: use `crewdesk-hub`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-hub.md).
 
 Crew can show an agent kind from a live pane process without requiring a hook.
 This is a process-name hint, not verification of a vendor binary or knowledge of
@@ -14,9 +16,9 @@ agent_detection = false
 ```
 
 ```sh
-crewdesk-cli set agent-detection off
-crewdesk-cli set agent-detection on
-crewdesk-cli integration explain p1
+crewdesk-hub set agent-detection off
+crewdesk-hub set agent-detection on
+crewdesk-hub integration explain p1
 ```
 
 Disabling removes detected hints on the next sample. Re-enabling observes the

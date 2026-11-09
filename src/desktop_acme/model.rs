@@ -1,5 +1,6 @@
 //! Plain data the chrome draws, built once per frame from the controller. Chrome painting
 //! depends only on this, so it is unit tested without a daemon or a window.
+use crate::desktop_model::{ConnectionState, HubInfo};
 use crate::desktop_protocol::PaneState;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -8,6 +9,111 @@ pub struct TabModel {
     pub title: String,
     pub state: Option<PaneState>,
     pub active: bool,
+    /// Remote hub this tab runs on; `None` = local (no badge).
+    pub host: Option<HostBadge>,
+}
+
+/// Remote machine marker on a tab: a 2px colour strip plus `· name` when wide enough.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostBadge {
+    pub name: String,
+    /// Index into the six accent tokens (fnv1a(name) % 6).
+    pub hue: u8,
+}
+
+/// The `▾` new-tab menu: "machine › agent profile" rows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewTabMenu {
+    pub entries: Vec<NewTabEntry>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewTabEntry {
+    /// "local:default", or "<machine_id>\u{1f}<profile>" once hubs are wired.
+    pub id: String,
+    pub machine: String,
+    pub machine_is_local: bool,
+    pub profile: String,
+    /// Display glyph hint (C/X/A/>).
+    pub agent: Option<String>,
+    /// false = drawn dimmed, click is a no-op.
+    pub enabled: bool,
+}
+
+impl NewTabMenu {
+    pub fn from_hubs(hubs: &[HubInfo]) -> Self {
+        let mut entries = Vec::new();
+        if !hubs.iter().any(|hub| hub.id == "local") {
+            entries.push(NewTabEntry {
+                id: "local:default".into(),
+                machine: "Local".into(),
+                machine_is_local: true,
+                profile: "Default shell".into(),
+                agent: Some(">".into()),
+                enabled: true,
+            });
+        }
+        for hub in hubs {
+            let local = hub.id == "local";
+            let enabled = hub.connection == ConnectionState::Connected;
+            entries.push(NewTabEntry {
+                id: if local {
+                    "local:default".into()
+                } else {
+                    format!("{}\u{1f}", hub.id)
+                },
+                machine: hub.label.clone(),
+                machine_is_local: local,
+                profile: "Default shell".into(),
+                agent: Some(">".into()),
+                enabled,
+            });
+            entries.extend(hub.profiles.iter().map(|profile| NewTabEntry {
+                id: format!("{}\u{1f}{profile}", hub.id),
+                machine: hub.label.clone(),
+                machine_is_local: local,
+                profile: profile.clone(),
+                agent: None,
+                enabled,
+            }));
+        }
+        Self { entries }
+    }
+
+    #[cfg(test)]
+    /// Local default shell (enabled) plus disabled agent rows until hub profiles exist.
+    pub fn placeholder() -> Self {
+        let row = |id: &str, profile: &str, agent: &str, enabled: bool| NewTabEntry {
+            id: id.into(),
+            machine: "Local".into(),
+            machine_is_local: true,
+            profile: profile.into(),
+            agent: Some(agent.into()),
+            enabled,
+        };
+        Self {
+            entries: vec![
+                row("local:default", "Default shell", ">", true),
+                row("local:claude", "claude", "C", false),
+                row("local:codex", "codex", "X", false),
+                row("local:agy", "agy", "A", false),
+            ],
+        }
+    }
+}
+
+/// Which popup menu is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuKind {
+    NewTab,
+    Overflow,
+}
+
+/// One open popup menu and its keyboard selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuState {
+    pub kind: MenuKind,
+    pub selected: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -99,6 +205,14 @@ pub enum Dialog {
         pane_id: u64,
         title: String,
     },
+    /// Confirm closing one tab and all its panes. `panes` is the pane count when the frame
+    /// shows it (the active tab); `is_last` warns that the daemon exits with the last tab.
+    CloseTab {
+        tab_id: u64,
+        title: String,
+        panes: Option<usize>,
+        is_last: bool,
+    },
 }
 
 /// The rename dialog's single-line field.
@@ -141,6 +255,18 @@ pub struct ChromeModel {
     pub attention: usize,
     /// Terminal font size in logical points (shown in the status bar when not default).
     pub font_size: f32,
+    /// r11 titlebar: window is maximized (max/restore glyph, no resize edges).
+    pub maximized: bool,
+    /// r11 titlebar: window has focus (dim tab and caption text otherwise).
+    pub window_focused: bool,
+    /// r11 titlebar: CrewDesk draws caption buttons and resize edges (Windows).
+    pub custom_caption: bool,
+    /// r11 titlebar: the daemon supports closing tabs (shows tab ×).
+    pub can_close_tab: bool,
+    /// r11 titlebar: open popup menu.
+    pub menu: Option<MenuState>,
+    /// r11 titlebar: rows of the `▾` menu.
+    pub new_tab_menu: NewTabMenu,
     /// No panes are visible in the active tab.
     pub no_panes: bool,
     /// Snap (magnetic) pane mode is on.

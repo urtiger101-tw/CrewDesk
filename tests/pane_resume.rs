@@ -146,7 +146,7 @@ fn doctor_reports_daemon_hazards_without_leaking_them_into_panes() {
     assert!(
         String::from_utf8(invalid.stderr)
             .unwrap()
-            .contains("crewdesk-cli doctor")
+            .contains("crewdesk-hub doctor")
     );
     let doctor = server.run(&["doctor", "--json"]);
     let diagnostics = &doctor["result"];
@@ -159,7 +159,7 @@ fn doctor_reports_daemon_hazards_without_leaking_them_into_panes() {
         diagnostics["client_executable"]
             .as_str()
             .unwrap()
-            .contains("crewdesk-cli")
+            .contains("crewdesk-hub")
     );
     let output = server.command().arg("doctor").output().unwrap();
     assert!(output.status.success());
@@ -269,7 +269,7 @@ fn desktop_executable_commands_share_cli_daemon_and_redirected_output() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("crewdesk-cli doctor"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("crewdesk-hub doctor"));
 }
 
 #[test]
@@ -278,7 +278,7 @@ fn live_sigma_named_process_is_detected_in_its_pane() {
     let sigma = server.root.join("sigma.exe");
     // Detection promises executable-name evidence, not vendor authentication.
     // Reuse our own offline binary: api serve waits on the pane's stdin.
-    std::fs::copy(env!("CARGO_BIN_EXE_crewdesk-cli"), &sigma).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_crewdesk-hub"), &sigma).unwrap();
     assert!(
         server
             .command()

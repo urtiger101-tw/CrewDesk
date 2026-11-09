@@ -6,6 +6,44 @@ fn args(items: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn profile_create_flags_are_forwarded_and_conflict_with_command() {
+    for group in ["workspace", "tab"] {
+        let request = parse(group, "create", &args(&["--profile", "work"]), None).unwrap();
+        match request {
+            ApiRequest::Workspace(Request::WorkspaceCreate {
+                profile,
+                command,
+                cwd,
+                ..
+            })
+            | ApiRequest::Workspace(Request::TabCreate {
+                profile,
+                command,
+                cwd,
+                ..
+            }) => {
+                assert_eq!(profile.as_deref(), Some("work"));
+                assert!(command.is_none());
+                assert!(
+                    cwd.is_none(),
+                    "a synthetic caller cwd must not override profile.cwd"
+                );
+            }
+            _ => panic!("wrong request"),
+        }
+        assert!(
+            parse(
+                group,
+                "create",
+                &args(&["--profile", "work", "--command", "echo x"]),
+                None
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn powershell_startup_preserves_argv_and_literal_command() {
     let command = "$value = '引號 \" $literal';\nWrite-Output $value";
     let shell = format!(
@@ -139,6 +177,7 @@ fn create_keeps_commands_environment_and_no_focus_default() {
         env,
         command,
         focus,
+        ..
     }) = r
     else {
         panic!("wrong request")

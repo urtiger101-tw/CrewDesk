@@ -10,7 +10,7 @@ impl Adapter for Codex {
     }
     fn envelope(&self, task: &Task) -> String {
         fit(format!(
-            "[crewdesk task {id}] {title} | accept: crewdesk-cli task accept {id} | then report with task progress/complete {id} --lease TOKEN | scopes: {scopes}",
+            "[crewdesk task {id}] {title} | accept: crewdesk-hub task accept {id} | then report with task progress/complete {id} --lease TOKEN | scopes: {scopes}",
             id = task.task_id,
             title = quoted_title(task),
             scopes = if task.spec.write_scopes.is_empty() {

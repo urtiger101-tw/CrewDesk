@@ -1,10 +1,14 @@
 # CrewDesk
 
-The optional [Luna Decision layer](docs/team/automation/luna-decision.md) provides model/effort routing, skill selection, retrieval, memory advice and context compression. `crewdesk-cli decision` defaults to local rules and works without Node, Luna or an API key. The orchestrator can opt in through `router.luna`.
+`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+
+The optional [Luna Decision layer](docs/team/automation/luna-decision.md) provides model/effort routing, skill selection, retrieval, memory advice and context compression. `crewdesk-hub decision` defaults to local rules and works without Node, Luna or an API key. The orchestrator can opt in through `router.luna`.
 
 CrewDesk is a Windows-first native desktop workspace designed for coding agent teams. Derived from the [Crew](https://github.com/urtiger101-tw/Crew) project, it preserves the complete Git development history and the [MIT License](LICENSE). CrewDesk evolves as a completely new native client, engineered for high performance, low latency, strong process isolation, and multi-agent coordination.
 
 [繁體中文說明文件](README.md)
+
+Use `crewdesk-hub.exe` for scripts, agents and command-line access; `crewdesk.exe` opens the desktop. Keep `crewdesk.exe`, `crewdesk-hub.exe`, the `crewdesk-cli.exe` compatibility alias and the `crew.exe` refusal guard from the same build together. See [Hub CLI, TLS pairing and manual firewall setup](docs/crewdesk-hub.md).
 
 ---
 
@@ -30,7 +34,7 @@ CrewDesk enforces strict isolation from legacy Crew instances to prevent collisi
 - **Communication Endpoints**: Uses dedicated `crewdesk-*` named pipes on Windows or Unix Domain Sockets on Linux.
 - **Storage Roots**: Configuration, state, and user preferences reside under the Windows roaming directory `APPDATA/crewdesk` (or `~/.config/crewdesk` on Linux; explicit `CREWDESK_HOME`, `CREWDESK_CONFIG` and `CREWDESK_STATE` overrides are supported).
 - **Environment Variables**: Reads only `CREWDESK_*` prefixed variables. Inherited control variables are cleared for children; an intentional unserved `CREW_SOCKET=crewdesk-guard-<user>.sock` prevents legacy default discovery.
-- **Refusal Guard (`crew.exe`)**: The packaged `crew.exe` binary is a refusal-only compatibility guard. Invocations of legacy `crew` commands are intercepted and refused with an actionable message directing users to `crewdesk-cli`.
+- **Refusal Guard (`crew.exe`)**: The packaged `crew.exe` binary is a refusal-only compatibility guard. Invocations of legacy `crew` commands are intercepted and refused with an actionable message directing users to `crewdesk-hub`.
 
 ### 3. Cross-Platform Portability
 - **Windows**: Primary target, leveraging native ConPTY, DirectX 12 hardware acceleration, and Windows system fonts.
@@ -131,29 +135,29 @@ cargo run --bin crewdesk
 ### 2. Launching Command Line Client (CLI)
 ```powershell
 # Run the interactive CLI client or attach to the active daemon
-cargo run --bin crewdesk-cli
+cargo run --bin crewdesk-hub
 
 # Or attach via installed binary
-crewdesk-cli attach
+crewdesk-hub attach
 ```
 
 ### 3. Common Management Commands
 ```powershell
 # List active windows and panes
-crewdesk-cli list-windows
+crewdesk-hub list-windows
 
 # Split the current pane horizontally
-crewdesk-cli split-window -h
+crewdesk-hub split-window -h
 
 # Configure sidebar placement (supports left | right)
-crewdesk-cli set sidebar-side left
+crewdesk-hub set sidebar-side left
 ```
 
 ### 4. Legacy Compatibility Interception
 ```powershell
 # Invoking legacy command names will refuse and direct users:
 crew
-# Exits with code 2 and directs callers to crewdesk-cli.
+# Exits with code 2 and directs callers to crewdesk-hub.
 ```
 
 ---

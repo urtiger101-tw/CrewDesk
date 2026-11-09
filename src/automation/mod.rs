@@ -7,16 +7,16 @@ pub mod router;
 pub mod workflow;
 
 pub const HELP: &str = "\
-crewdesk-cli orchestrator propose REQUEST.json --out PLAN.json [--config CONTROLLER.json]
-crewdesk-cli orchestrator plan FILE
-crewdesk-cli orchestrator run FILE --execute
-crewdesk-cli orchestrator status FILE
-crewdesk-cli decision status [--config FILE]
-crewdesk-cli decision route|skills|retrieve|recall|remember|compress --input FILE|- [--config FILE] [--mode local|auto|luna]
+crewdesk-hub orchestrator propose REQUEST.json --out PLAN.json [--config CONTROLLER.json]
+crewdesk-hub orchestrator plan FILE
+crewdesk-hub orchestrator run FILE --execute
+crewdesk-hub orchestrator status FILE
+crewdesk-hub decision status [--config FILE]
+crewdesk-hub decision route|skills|retrieve|recall|remember|compress --input FILE|- [--config FILE] [--mode local|auto|luna]
     [--controller-model ID] [--controller-effort LEVEL]
-crewdesk-cli workflow plan FILE
-crewdesk-cli workflow advance FILE [--execute] [--allow-ci]
-crewdesk-cli workflow run FILE [--execute] [--allow-ci] [--poll-ms N] [--timeout-ms N]
+crewdesk-hub workflow plan FILE
+crewdesk-hub workflow advance FILE [--execute] [--allow-ci]
+crewdesk-hub workflow run FILE [--execute] [--allow-ci] [--poll-ms N] [--timeout-ms N]
 
 Plans are explicit JSON files. Execution, GitHub writes and hosted CI are opt-in.
 propose writes one validated plan from a request and never executes it; review the file,

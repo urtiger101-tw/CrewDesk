@@ -17,6 +17,7 @@ fn lookup(id: usize) -> LeafSnap {
     if id == 2 {
         LeafSnap {
             auto_focus_disabled: false,
+            profile: None,
             cwd: Some("/work/api".into()),
             env: Default::default(),
             label: Some("api".into()),

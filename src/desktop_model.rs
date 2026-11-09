@@ -31,8 +31,21 @@ pub enum SessionIndexState {
     Partial,
     Unavailable,
 }
-#[derive(Clone, Debug, Default)]
+pub type HubId = String;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubInfo {
+    pub id: HubId,
+    pub label: String,
+    pub lan: bool,
+    pub connection: ConnectionState,
+    pub profiles: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct GuiState {
+    pub hubs: Vec<HubInfo>,
+    pub active_hub: HubId,
     pub frame: Option<Arc<GridFrame>>,
     pub controls: Option<Arc<grid::GridControls>>,
     pub connection: ConnectionState,
@@ -49,6 +62,27 @@ pub struct GuiState {
     /// Latest OSC 52 copy an app made in a pane. `seq` grows with each one, so the UI
     /// handles every copy once even when two carry the same text.
     pub app_clipboard: Option<Arc<AppClipboard>>,
+}
+
+impl Default for GuiState {
+    fn default() -> Self {
+        Self {
+            hubs: Vec::new(),
+            active_hub: "local".into(),
+            frame: None,
+            controls: None,
+            connection: ConnectionState::default(),
+            agents: Vec::new(),
+            recent: Vec::new(),
+            pending_resumes: HashSet::new(),
+            session_index: SessionIndexState::default(),
+            session_sources: Vec::new(),
+            autofocus: String::new(),
+            notice: None,
+            rename_outcome: None,
+            app_clipboard: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,9 +132,24 @@ pub enum GuiAction {
     },
     NewPane,
     NewTab,
+    SwitchHub {
+        hub: HubId,
+    },
+    NewPaneWith {
+        profile: Option<String>,
+    },
+    NewTabWith {
+        profile: Option<String>,
+    },
+    RefreshHubs,
     /// Close one pane; `confirmed` must be true (the shell asks first).
     ClosePane {
         pane_id: u64,
+        confirmed: bool,
+    },
+    /// Close one tab and every pane in it; `confirmed` must be true (the shell asks first).
+    CloseTab {
+        tab_id: u64,
         confirmed: bool,
     },
     /// Move `pane_id` into `other_pane_id`'s slot by swapping the two.

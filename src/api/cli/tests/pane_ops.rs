@@ -24,6 +24,27 @@ fn pane_auto_focus_validates_explicit_target_and_mode_and_roundtrips() {
 }
 
 #[test]
+fn split_profile_flag_is_forwarded_and_command_conflicts() {
+    let request = run(&["pane", "split", "--direction", "right", "--profile", "work"]).unwrap();
+    assert!(
+        matches!(request, Request::PaneSplit { profile: Some(name), command: None, .. } if name == "work")
+    );
+    assert!(
+        run(&[
+            "pane",
+            "split",
+            "--direction",
+            "right",
+            "--profile",
+            "work",
+            "--command",
+            "echo x"
+        ])
+        .is_err()
+    );
+}
+
+#[test]
 fn pane_layout_validates_names_and_window_session_targets() {
     for layout in crate::layout::Preset::ALL {
         let request = run_at(
@@ -98,6 +119,7 @@ fn split_defaults_and_all_options() {
             cwd: None,
             focus: false,
             command: None,
+            profile: None,
         })
     );
     assert_eq!(
@@ -109,6 +131,7 @@ fn split_defaults_and_all_options() {
             cwd: None,
             focus: false,
             command: None,
+            profile: None,
         })
     );
     assert_eq!(
@@ -131,6 +154,7 @@ fn split_defaults_and_all_options() {
             cwd: Some("/tmp/x y".into()),
             focus: true,
             command: Some("echo 'a b'".into()),
+            profile: None,
         })
     );
     assert_eq!(
@@ -150,6 +174,7 @@ fn split_defaults_and_all_options() {
             cwd: None,
             focus: false,
             command: None,
+            profile: None,
         })
     );
 }

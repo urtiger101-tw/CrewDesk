@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][string]$DependencyDirectory,
     [Parameter(Mandatory)][string]$NoticeDirectory,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [Parameter(Mandatory)][string]$IsccPath
+    [string]$IsccPath,
+    [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
@@ -58,7 +59,11 @@ $runtime = Get-SafePath $RuntimeDirectory $true
 $dependency = Get-SafePath $DependencyDirectory $true
 $noticeDir = Get-SafePath $NoticeDirectory $true
 $output = Get-SafePath $OutputDirectory $true
-$iscc = Get-SafePath $IsccPath $false
+$iscc = $null
+if (-not $DryRun) {
+    if ([string]::IsNullOrWhiteSpace($IsccPath)) { throw 'IsccPath is required unless -DryRun is set.' }
+    $iscc = Get-SafePath $IsccPath $false
+}
 $license = Get-SafePath (Join-Path $root 'LICENSE') $false
 $iss = Get-SafePath (Join-Path $root 'installer\crewdesk\crewdesk.iss') $false
 
@@ -91,7 +96,7 @@ foreach ($protectedRoot in $protectedRoots) {
 $releaseName = "CrewDesk-$Version-windows-x64"
 $releaseDir = Join-Path $output $releaseName
 if (Test-Path -LiteralPath $releaseDir) { throw "Output already exists: $releaseDir" }
-Assert-FlatFiles $binary @('crewdesk.exe', 'crewdesk-cli.exe', 'crew.exe')
+Assert-FlatFiles $binary @('crewdesk.exe', 'crewdesk-hub.exe', 'crewdesk-cli.exe', 'crew.exe')
 Assert-FlatFiles $runtime @('conpty.dll', 'OpenConsole.exe')
 
 $inventoryFile = Get-SafePath (Join-Path $noticeDir 'inventory.json') $false
@@ -145,11 +150,29 @@ CrewDesk — Windows x64
 Start crewdesk.exe. Closing the window detaches the GUI; CrewDesk daemon and panes
 continue until explicitly stopped through CrewDesk. The optional sign-in startup
 task is off by default in the installer. crew.exe is a refusal-only compatibility
-guard; use crewdesk-cli.exe for command-line access.
+guard; use crewdesk-hub.exe for command-line access. crewdesk-cli.exe is the 0.7
+compatibility alias and is scheduled for removal in 0.8. Keep all four exes together.
 
 繁體中文：執行 crewdesk.exe。關閉視窗只會中斷圖形介面連線，CrewDesk
 背景服務與窗格繼續執行，需透過 CrewDesk 明確停止。安裝程式的登入時
-啟動選項預設關閉。crew.exe 僅供阻止舊命令，命令列請使用 crewdesk-cli.exe。
+啟動選項預設關閉。crew.exe 僅供阻止舊命令，命令列請使用 crewdesk-hub.exe。
+crewdesk-cli 為 0.7 相容別名，預計於 0.8 移除。四支 exe 必須放在同一目錄。
+
+LAN access is off by default. The installer never changes Windows Firewall.
+Enable a TLS hub on an address and subnet you choose, for example:
+  crewdesk-hub lan enable --listen 192.168.1.20:7420 --allow-cidr 192.168.1.0/24
+Run crewdesk-hub lan pair, then compare the complete SHA-256 fingerprint on both
+machines before confirming the client pairing. A paired device has the hub user's
+full command privileges. Use crewdesk-hub lan revoke DEVICE_ID to revoke access.
+
+If Windows Firewall blocks your chosen port, an administrator may manually run
+the following command after replacing the executable path and port:
+  netsh advfirewall firewall add rule name="CrewDesk Hub" dir=in action=allow program="C:\path\crewdesk-hub.exe" profile=private protocol=TCP localport=7420
+This is an example for manual execution; setup does not execute it.
+
+區域網路預設關閉，安裝程式不會變更 Windows 防火牆。啟用 TLS hub 後，
+請先在兩台電腦比對完整 SHA-256 指紋，再確認配對。防火牆範例需由系統
+管理員自行修改路徑與連接埠後執行；配對裝置擁有 hub 使用者的完整命令權限。
 
 See LICENSE, notices/inventory.json and accompanying notices for third-party
 runtime and dependency licensing and source hashes.
@@ -160,6 +183,10 @@ $payloadFiles = @(Get-ChildItem -LiteralPath $payload -File -Recurse | Sort-Obje
 })
 [ordered]@{ schema = 1; product = 'CrewDesk'; version = $Version; architecture = 'x64'; files = $payloadFiles } |
     ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $payload 'manifest.json') -Encoding UTF8
+if ($DryRun) {
+    Write-Host "Dry run staged validated payload at $payload; archive and installer were not created."
+    return
+}
 $zip = Join-Path $releaseDir "$releaseName.zip"
 Compress-Archive -Path (Join-Path $payload '*') -DestinationPath $zip
 $setupName = "$releaseName-setup"

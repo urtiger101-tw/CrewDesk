@@ -1,4 +1,4 @@
-//! argv -> `Request` for the herdr-style CLI (`crewdesk-cli pane ...`, `crewdesk-cli agent ...`).
+//! argv -> `Request` for the herdr-style CLI (`crewdesk-hub pane ...`, `crewdesk-hub agent ...`).
 //! Pure: no I/O, no environment access (the caller passes `current`).
 //! Public API: `API_COMMANDS`, `HELP`, `parse`. Submodules: `scan` (option scanner and option
 //! specs), `args` (validators), `pane_cmds`, `agent_cmds`, `tests`.
@@ -28,6 +28,7 @@ pub const API_COMMANDS: &[&str] = &[
     "msg",
     "collab",
     "task",
+    "profile",
 ];
 
 /// Sentinel error returned for every help request (`pane --help`, `pane` alone, ...). The
@@ -61,6 +62,16 @@ pub fn parse(args: &[String], current: Option<usize>) -> Result<Request, String>
         "api" => api(sub, rest),
         "session" => session(sub, rest),
         "server" => server(sub, rest),
+        "profile" => {
+            if sub != "list" {
+                return Err(
+                    "profile add/remove are local-only; remote supports profile list".into(),
+                );
+            }
+            let a = scan(rest, &[flag("json")])?;
+            none(&a, "profile list [--json]")?;
+            Ok(Request::ProfileList)
+        }
         other => Err(format!(
             "unknown command group '{other}'; expected one of: {}",
             API_COMMANDS.join(", ")

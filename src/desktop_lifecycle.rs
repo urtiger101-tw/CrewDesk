@@ -24,12 +24,10 @@ pub fn initial_window_bounds() -> io::Result<([f32; 2], [f32; 2])> {
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     };
     use windows_sys::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetSystemMetricsForDpi,
-        MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+        SetThreadDpiAwarenessContext,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYCAPTION, SM_CYFRAME,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
     // Only this thread's context changes, and it is restored before returning.
     // SAFETY: the constant is a valid thread DPI context; the returned context is restored below.
@@ -66,41 +64,44 @@ pub fn initial_window_bounds() -> io::Result<([f32; 2], [f32; 2])> {
                 "cannot obtain monitor DPI ({result:#x})"
             )));
         }
-        let scale = dpi_x as f32 / 96.0;
-        // SAFETY: these system metric indices and the nonzero monitor DPI are valid.
-        let frame_x = unsafe {
-            GetSystemMetricsForDpi(SM_CXFRAME, dpi_x)
-                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi_x)
-        };
-        // SAFETY: these system metric indices and the nonzero monitor DPI are valid.
-        let frame_y = unsafe {
-            GetSystemMetricsForDpi(SM_CYFRAME, dpi_y)
-                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi_y)
-        };
-        // SAFETY: this system metric index and the nonzero monitor DPI are valid.
-        let title = unsafe { GetSystemMetricsForDpi(SM_CYCAPTION, dpi_y) };
-        let work_width = info.rcWork.right - info.rcWork.left;
-        let work_height = info.rcWork.bottom - info.rcWork.top;
-        if work_width <= 0 || work_height <= 0 {
-            return Err(io::Error::other("monitor has no usable work area"));
-        }
-        let size = [
-            1280.0_f32.min((work_width - 2 * frame_x).max(1) as f32 / scale),
-            768.0_f32.min((work_height - 2 * frame_y - title).max(1) as f32 / scale),
+        let work = [
+            info.rcWork.left,
+            info.rcWork.top,
+            info.rcWork.right,
+            info.rcWork.bottom,
         ];
-        let outer_width = size[0] * scale + (2 * frame_x) as f32;
-        let outer_height = size[1] * scale + (2 * frame_y + title) as f32;
-        let position = [
-            (info.rcWork.left as f32 + (work_width as f32 - outer_width).max(0.0) / 2.0) / scale,
-            (info.rcWork.top as f32 + (work_height as f32 - outer_height).max(0.0) / 2.0) / scale,
-        ];
-        Ok((position, size))
+        frameless_bounds(work, dpi_x)
+            .ok_or_else(|| io::Error::other("monitor has no usable work area"))
     })();
     // SAFETY: previous is the non-null context returned by the earlier call on this thread.
     unsafe {
         SetThreadDpiAwarenessContext(previous);
     }
     result
+}
+
+/// Default client size in logical pixels, before the work area limits it.
+const DEFAULT_CLIENT: [f32; 2] = [1280.0, 768.0];
+
+/// Client position and size, in logical pixels, of a frameless window centred in `work`
+/// (`[left, top, right, bottom]` in device pixels) at `dpi`. Frameless means the outer
+/// rectangle is the client rectangle, so no frame or caption is subtracted. `None` when the
+/// work area is empty.
+fn frameless_bounds(work: [i32; 4], dpi: u32) -> Option<([f32; 2], [f32; 2])> {
+    let (work_w, work_h) = (work[2] - work[0], work[3] - work[1]);
+    if dpi == 0 || work_w <= 0 || work_h <= 0 {
+        return None;
+    }
+    let scale = dpi as f32 / 96.0;
+    let size = [
+        DEFAULT_CLIENT[0].min(work_w as f32 / scale),
+        DEFAULT_CLIENT[1].min(work_h as f32 / scale),
+    ];
+    let position = [
+        (work[0] as f32 + (work_w as f32 - size[0] * scale).max(0.0) / 2.0) / scale,
+        (work[1] as f32 + (work_h as f32 - size[1] * scale).max(0.0) / 2.0) / scale,
+    ];
+    Some((position, size))
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -323,5 +324,42 @@ mod instance_key_tests {
         let b = instance_key(sid, Some(std::ffi::OsStr::new("crewdesk-b")));
         assert_ne!(a, plain);
         assert_ne!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod frameless_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn a_roomy_work_area_gets_the_default_size_centred_with_no_frame_deducted() {
+        // 1920x1080 at 100%: 1280x768 centred, and the outer size is the client size.
+        let (position, size) = frameless_bounds([0, 0, 1920, 1080], 96).unwrap();
+        assert_eq!(size, [1280.0, 768.0]);
+        assert_eq!(position, [320.0, 156.0]);
+    }
+
+    #[test]
+    fn a_work_area_smaller_than_the_default_is_used_in_full() {
+        // A 1280x720 work area (the 768 default less a taskbar): the client may fill it. A
+        // frame-deducting formula (8 px sides, 31 px caption) would give 1264x673 here.
+        let (position, size) = frameless_bounds([0, 0, 1280, 720], 96).unwrap();
+        assert_eq!(size, [1280.0, 720.0]);
+        assert_eq!(position, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_high_dpi_work_area_is_limited_in_logical_pixels() {
+        // 150% scale: 1920x1000 device px is 1280x666.67 logical.
+        let (_, size) = frameless_bounds([0, 0, 1920, 1000], 144).unwrap();
+        assert_eq!(size[0], 1280.0);
+        assert!((size[1] - 1000.0 / 1.5).abs() < 1e-3, "{size:?}");
+    }
+
+    #[test]
+    fn an_empty_or_unknown_work_area_is_rejected() {
+        assert_eq!(frameless_bounds([0, 0, 0, 0], 96), None);
+        assert_eq!(frameless_bounds([10, 10, 5, 50], 96), None);
+        assert_eq!(frameless_bounds([0, 0, 1280, 768], 0), None);
     }
 }

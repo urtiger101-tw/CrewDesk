@@ -10,7 +10,7 @@ use std::sync::{
 
 const MAX_LINE: usize = 1024 * 1024;
 const MAX_PENDING: usize = 16;
-pub const HELP: &str = "crewdesk-cli api serve   Newline JSON on stdin/stdout; replies carry the request id\ncrewdesk-cli api schema  Describe supported methods and the params.args array\ncrewdesk-cli events list|wait [--after N] [--epoch E] [--limit N] [--timeout MS]";
+pub const HELP: &str = "crewdesk-hub api serve   Newline JSON on stdin/stdout; replies carry the request id\ncrewdesk-hub api schema  Describe supported methods and the params.args array\ncrewdesk-hub events list|wait [--after N] [--epoch E] [--limit N] [--timeout MS]";
 
 const METHODS: &[&str] = &[
     "api.snapshot",
@@ -135,7 +135,7 @@ fn execute(request: Envelope) -> ApiResult {
     if !METHODS.contains(&request.method.as_str()) {
         return Err(ApiError::new(
             "method_not_found",
-            "method is not listed by crewdesk-cli api schema",
+            "method is not listed by crewdesk-hub api schema",
         ));
     }
     let method = if request.method == "session.snapshot" {

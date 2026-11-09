@@ -10,7 +10,7 @@ impl Adapter for Claude {
     }
     fn envelope(&self, task: &Task) -> String {
         fit(format!(
-            "CrewDesk offers task {id}: {title}. Run `crewdesk-cli task accept {id}` to take it (offer expires), report via `task progress`/`task complete` with the lease token. Capabilities: {caps}.",
+            "CrewDesk offers task {id}: {title}. Run `crewdesk-hub task accept {id}` to take it (offer expires), report via `task progress`/`task complete` with the lease token. Capabilities: {caps}.",
             id = task.task_id,
             title = quoted_title(task),
             caps = if task.spec.required_capabilities.is_empty() {

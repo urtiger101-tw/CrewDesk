@@ -8,52 +8,52 @@ use super::super::Entry;
 pub const ENTRIES: &[Entry] = &[
     (
         "cli.help",
-        r#"crewdesk-cli - a cross-platform terminal multiplexer
+        r#"crewdesk-hub - a cross-platform terminal multiplexer
 
 USAGE:
-  crewdesk-cli                       attach to the last session, or create one
-  crewdesk-cli new [-d] [-s NAME]    create a new session and attach (-d: in background)
-  crewdesk-cli attach [-t NAME]      attach to an existing session (alias: a)
-  crewdesk-cli ls                    list sessions
-  crewdesk-cli kill-session -t NAME  kill a session
-  crewdesk-cli kill-server           kill the server and all sessions
-  crewdesk-cli keys                  show default key bindings
-  crewdesk-cli capture-pane -p [-t S] print the active pane of a session
-  crewdesk-cli send-keys [-t S] KEYS  type text / keys (Enter, C-c, ...) into it
-  crewdesk-cli source-file [PATH]    reload config in the running server
-  crewdesk-cli split-window [-h] [--command COMMAND]  split the active pane (-h: left/right)
-  crewdesk-cli <command> [args]      run any server command, e.g. `crewdesk-cli set mouse off`
+  crewdesk-hub                       attach to the last session, or create one
+  crewdesk-hub new [-d] [-s NAME]    create a new session and attach (-d: in background)
+  crewdesk-hub attach [-t NAME]      attach to an existing session (alias: a)
+  crewdesk-hub ls                    list sessions
+  crewdesk-hub kill-session -t NAME  kill a session
+  crewdesk-hub kill-server           kill the server and all sessions
+  crewdesk-hub keys                  show default key bindings
+  crewdesk-hub capture-pane -p [-t S] print the active pane of a session
+  crewdesk-hub send-keys [-t S] KEYS  type text / keys (Enter, C-c, ...) into it
+  crewdesk-hub source-file [PATH]    reload config in the running server
+  crewdesk-hub split-window [-h] [--command COMMAND]  split the active pane (-h: left/right)
+  crewdesk-hub <command> [args]      run any server command, e.g. `crewdesk-hub set mouse off`
 
 Use --help for command help; -h also shows help except for split-window/splitw.
 
-AUTOMATION (herdr-style, JSON output; see `crewdesk-cli pane --help`):
-  crewdesk-cli pane list|get|split|read|send-text|send-keys|run|submit|wait-output|...
-  crewdesk-cli agent list|get|read|prompt|wait|rename|focus|send-keys
-  crewdesk-cli session list   crewdesk-cli api snapshot   crewdesk-cli server [stop]
+AUTOMATION (herdr-style, JSON output; see `crewdesk-hub pane --help`):
+  crewdesk-hub pane list|get|split|read|send-text|send-keys|run|submit|wait-output|...
+  crewdesk-hub agent list|get|read|prompt|wait|rename|focus|send-keys
+  crewdesk-hub session list   crewdesk-hub api snapshot   crewdesk-hub server [stop]
 
 Config: $CREWDESK_CONFIG or <roaming-data>/crewdesk/config.toml"#,
-        r#"crewdesk-cli - 跨平台終端多工器
+        r#"crewdesk-hub - 跨平台終端多工器
 
 用法 USAGE:
-  crewdesk-cli                       連線到最近的工作階段，若無則建立一個
-  crewdesk-cli new [-d] [-s NAME]    建立新工作階段並連線（-d：在背景建立）
-  crewdesk-cli attach [-t NAME]      連線到既有的工作階段（別名 alias：a）
-  crewdesk-cli ls                    列出工作階段
-  crewdesk-cli kill-session -t NAME  關閉一個工作階段
-  crewdesk-cli kill-server           關閉伺服器與所有工作階段
-  crewdesk-cli keys                  顯示預設按鍵
-  crewdesk-cli capture-pane -p [-t S] 印出工作階段的使用中窗格
-  crewdesk-cli send-keys [-t S] KEYS  將文字或按鍵（Enter、C-c 等）輸入到窗格
-  crewdesk-cli source-file [PATH]    在執行中的伺服器重新載入設定
-  crewdesk-cli split-window [-h] [--command COMMAND]  分割使用中窗格（-h：左右分割）
-  crewdesk-cli <command> [args]      執行任何伺服器指令，例如 `crewdesk-cli set mouse off`
+  crewdesk-hub                       連線到最近的工作階段，若無則建立一個
+  crewdesk-hub new [-d] [-s NAME]    建立新工作階段並連線（-d：在背景建立）
+  crewdesk-hub attach [-t NAME]      連線到既有的工作階段（別名 alias：a）
+  crewdesk-hub ls                    列出工作階段
+  crewdesk-hub kill-session -t NAME  關閉一個工作階段
+  crewdesk-hub kill-server           關閉伺服器與所有工作階段
+  crewdesk-hub keys                  顯示預設按鍵
+  crewdesk-hub capture-pane -p [-t S] 印出工作階段的使用中窗格
+  crewdesk-hub send-keys [-t S] KEYS  將文字或按鍵（Enter、C-c 等）輸入到窗格
+  crewdesk-hub source-file [PATH]    在執行中的伺服器重新載入設定
+  crewdesk-hub split-window [-h] [--command COMMAND]  分割使用中窗格（-h：左右分割）
+  crewdesk-hub <command> [args]      執行任何伺服器指令，例如 `crewdesk-hub set mouse off`
 
 使用 --help 查看指令說明；除 split-window/splitw 外，-h 也會顯示說明。
 
-自動化 AUTOMATION（herdr 風格，JSON 輸出；見 `crewdesk-cli pane --help`）：
-  crewdesk-cli pane list|get|split|read|send-text|send-keys|run|submit|wait-output|...
-  crewdesk-cli agent list|get|read|prompt|wait|rename|focus|send-keys
-  crewdesk-cli session list   crewdesk-cli api snapshot   crewdesk-cli server [stop]
+自動化 AUTOMATION（herdr 風格，JSON 輸出；見 `crewdesk-hub pane --help`）：
+  crewdesk-hub pane list|get|split|read|send-text|send-keys|run|submit|wait-output|...
+  crewdesk-hub agent list|get|read|prompt|wait|rename|focus|send-keys
+  crewdesk-hub session list   crewdesk-hub api snapshot   crewdesk-hub server [stop]
 
 設定檔 Config：$CREWDESK_CONFIG，或 <roaming-data>/crewdesk/config.toml"#,
     ),
@@ -117,7 +117,7 @@ Custom bindings: [bind] in config.toml, or `bind-key KEY COMMAND` at the : promp
     ),
     (
         "cli.api_help",
-        r#"crewdesk-cli pane|agent|api|session|server  (herdr-style JSON automation)
+        r#"crewdesk-hub pane|agent|api|session|server  (herdr-style JSON automation)
 
 Pane ids: p<N> (tmux-style %<N> also accepted). Pane TARGET is one of:
   <id>  |  --pane ID  |  --current   (--current = $CREWDESK_PANE_ID inside a pane)
@@ -163,7 +163,7 @@ agent rename <target> <name>  |  agent rename <target> --clear
 <target> = pane id or agent name [a-z][a-z0-9_-]{0,31} (a name may not look like a pane id, e.g. p1).
 --until S: idle|working|blocked|done|unknown; repeatable (default: idle, done, blocked).
 --timeout MS: milliseconds; omitted = wait without limit."#,
-        r#"crewdesk-cli pane|agent|api|session|server  （herdr 風格 JSON 自動化）
+        r#"crewdesk-hub pane|agent|api|session|server  （herdr 風格 JSON 自動化）
 
 窗格 ID：p<N>（也接受 tmux 風格的 %<N>）。窗格目標 TARGET 為下列其一：
   <id>  |  --pane ID  |  --current   （--current 指窗格內的 $CREWDESK_PANE_ID）

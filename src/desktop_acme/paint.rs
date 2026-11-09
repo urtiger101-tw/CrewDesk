@@ -19,6 +19,8 @@ pub enum Face {
     Ui,
     Mono,
     Symbol,
+    /// Windows caption glyphs (Segoe Fluent Icons or Segoe MDL2 Assets); see [`Fonts::icon`].
+    Icon,
 }
 
 /// A text style request in logical pixels.
@@ -59,6 +61,9 @@ pub struct Fonts {
     pub ui: String,
     pub mono: String,
     pub symbol: String,
+    /// Caption-glyph family; `None` when no Windows icon font is installed, so callers draw
+    /// fallback shapes instead.
+    pub icon: Option<String>,
 }
 
 impl Fonts {
@@ -82,6 +87,7 @@ impl Fonts {
             ui: ui.into(),
             mono: mono.into(),
             symbol: symbol.into(),
+            icon: detect_icon_font(),
         }
     }
 
@@ -90,7 +96,29 @@ impl Fonts {
             Face::Ui => &self.ui,
             Face::Mono => &self.mono,
             Face::Symbol => &self.symbol,
+            Face::Icon => self.icon.as_deref().unwrap_or(&self.symbol),
         }
+    }
+}
+
+/// Windows caption-glyph family by file presence: Segoe Fluent Icons (Win11) first, then
+/// Segoe MDL2 Assets (Win10). Other platforms have none.
+fn detect_icon_font() -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let dir = std::env::var_os("WINDIR")
+        .map_or_else(
+            || std::path::PathBuf::from("C:/Windows"),
+            std::path::PathBuf::from,
+        )
+        .join("Fonts");
+    if dir.join("SegoeIcons.ttf").is_file() {
+        Some("Segoe Fluent Icons".into())
+    } else if dir.join("segmdl2.ttf").is_file() {
+        Some("Segoe MDL2 Assets".into())
+    } else {
+        None
     }
 }
 
@@ -159,6 +187,11 @@ impl Painter {
     pub fn set_families(&mut self, families: Fonts) {
         self.families = families;
         self.shapes.clear();
+    }
+
+    /// True when `Face::Icon` glyphs can be drawn (a Windows icon font was found).
+    pub fn has_icon_font(&self) -> bool {
+        self.families.icon.is_some()
     }
 
     /// Start a frame at `scale`. Stale atlas pages may be recycled between frames.

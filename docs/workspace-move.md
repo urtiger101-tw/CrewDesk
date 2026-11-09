@@ -1,6 +1,8 @@
 # Workspace ordering and live tab transfer
 
-> CrewDesk fork: use `crewdesk-cli`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-cli.md).
+`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+
+> CrewDesk fork: use `crewdesk-hub`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-hub.md).
 
 Crew can reorder workspaces and tabs, and transfer a live tab to another workspace.
 Reordering within one list preserves the selected workspace, tab and pane. Both
@@ -8,12 +10,12 @@ operations preserve stable tab/pane IDs, running processes, shell state, agent
 occupants, pane metadata, and the moved tab's active pane and zoom state.
 
 ```sh
-crewdesk-cli workspace move w3 --index 0
-crewdesk-cli workspace move 'project.alpha:中文' --index 3
-crewdesk-cli tab move t7 --index 0
-crewdesk-cli tab move 'review.second:中文' --index 3 --workspace w2
-crewdesk-cli tab move t7 --to-workspace w3
-crewdesk-cli tab move 'review.second:中文' --workspace w2 --to-workspace w3 --index 0
+crewdesk-hub workspace move w3 --index 0
+crewdesk-hub workspace move 'project.alpha:中文' --index 3
+crewdesk-hub tab move t7 --index 0
+crewdesk-hub tab move 'review.second:中文' --index 3 --workspace w2
+crewdesk-hub tab move t7 --to-workspace w3
+crewdesk-hub tab move 'review.second:中文' --workspace w2 --to-workspace w3 --index 0
 ```
 
 Targets use the existing exact-name and stable-ID rules. `--workspace` scopes a
@@ -35,7 +37,7 @@ cancel a pending agent wait. All panes in a split layout move together.
 The destination keeps its previously selected tab. The source also keeps its
 selected tab if that tab remains. If the moved tab was selected, the source
 selects the following tab, or the preceding tab when the moved one was last.
-Use `crewdesk-cli tab focus tN` afterward if you want to follow the moved tab.
+Use `crewdesk-hub tab focus tN` afterward if you want to follow the moved tab.
 
 Moving the source's **last tab closes the now-empty source workspace**. This
 does not close the moved tab or kill any of its panes. Clients attached to that

@@ -136,6 +136,8 @@ pub struct Config {
     pub scroll_keys: bool,
     /// Custom toolbar buttons in F-key order (at most 12); empty = the default buttons
     pub toolbar_buttons: Vec<ToolbarButton>,
+    #[serde(default)]
+    pub profiles: Vec<crate::profile::AgentProfile>,
 }
 
 impl Default for Config {
@@ -178,6 +180,7 @@ impl Default for Config {
             toolbar_fkeys: false,
             scroll_keys: true,
             toolbar_buttons: Vec::new(),
+            profiles: Vec::new(),
         }
     }
 }
@@ -272,7 +275,8 @@ impl Config {
 
     pub fn load_from(p: &std::path::Path) -> Result<Config, String> {
         let s = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let config: Config = toml::from_str(&s).map_err(|e| format!("config error: {e}"))?;
+        let config: Config = toml::from_str(&s)
+            .map_err(|_| "config error: invalid TOML or configuration value".to_string())?;
         for template in [
             &config.pane_template,
             &config.sidebar_pane_template,
@@ -282,6 +286,7 @@ impl Config {
         }
         crate::metadata::display::validate_segments(&config.sidebar_pane_segments)?;
         validate_toolbar(&config.toolbar_buttons)?;
+        crate::profile::validate_all(&config.profiles).map_err(|e| e.message)?;
         Ok(config)
     }
 

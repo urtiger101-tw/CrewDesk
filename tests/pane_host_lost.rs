@@ -142,7 +142,7 @@ impl IsolatedServer {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_crewdesk-cli"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_crewdesk-hub"));
         command
             .env_clear()
             .current_dir(&self.root)
@@ -244,13 +244,13 @@ fn start_test_pane(server: &mut IsolatedServer) -> TestTree {
         .iter()
         .find(|p| p.pid == shell_process.parent)
         .unwrap();
-    assert!(helper.name.eq_ignore_ascii_case("crewdesk-cli.exe"));
+    assert!(helper.name.eq_ignore_ascii_case("crewdesk-hub.exe"));
     let daemon = helper.parent;
     assert_eq!(daemon, server.daemon.as_ref().unwrap().id());
     assert!(
         table
             .iter()
-            .any(|p| p.pid == daemon && p.name.eq_ignore_ascii_case("crewdesk-cli.exe"))
+            .any(|p| p.pid == daemon && p.name.eq_ignore_ascii_case("crewdesk-hub.exe"))
     );
     let hosts: Vec<_> = table
         .iter()

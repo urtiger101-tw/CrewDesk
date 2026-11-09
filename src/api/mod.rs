@@ -98,6 +98,7 @@ pub struct WaitSpec {
 /// `None` pane targets mean "the focused pane of the most recently used session".
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Request {
+    ProfileList,
     Workspace(crate::workspace::Request),
     Worktree(crate::worktree::Request),
     Events(crate::events::Request),
@@ -130,6 +131,8 @@ pub enum Request {
         focus: bool,
         #[serde(default)]
         command: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
     },
     PaneFocus {
         pane: usize,
@@ -415,6 +418,7 @@ pub fn pane_json(st: &State, pid: usize) -> Option<Value> {
 /// Server entry point for every API request. Long waits must not hold the lock.
 pub fn handle(shared: &Shared, req: Request) -> ApiResult {
     match req {
+        Request::ProfileList => crate::profile::summaries(&lock(shared)).map(Reply::Json),
         Request::Workspace(req) => crate::workspace::handle(shared, req),
         Request::Worktree(req) => crate::worktree::handle(shared, req),
         Request::Events(req) => crate::events::handle(shared, req),
