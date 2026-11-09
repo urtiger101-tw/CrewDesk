@@ -38,6 +38,9 @@ RestartApplications=no
 ChangesEnvironment=no
 AlwaysRestart=no
 
+[Messages]
+FinishedLabel=CrewDesk is installed. LAN access is off by default. Open README.txt in the installation folder for TLS pairing and manual Windows Firewall commands. Setup does not change firewall rules.
+
 [Tasks]
 Name: "autostart"; Description: "Start CrewDesk when I sign in"; Flags: unchecked
 

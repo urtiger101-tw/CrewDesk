@@ -1,5 +1,7 @@
 # Crew Collaborative Agent Runtime (Crew CAR) for CrewDesk
 
+`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+
 Status: P0 frozen, P1–P2 implemented in `src/collab/`. P3–P5 deferred.
 Source: the "Crew 優化與焦點功能" design conversation (2026-11), adapted to the
 CrewDesk isolation rules in [crewdesk-spec.md](crewdesk-spec.md).
@@ -59,7 +61,7 @@ Hard rules:
 | Task Router | `collab/router.rs` | hard filters, then explainable local score; advisor hook |
 | Scheduler (P2) | `collab/scheduler.rs` | lease expiry, assignment, DAG readiness, recovery |
 | Task Store (P2) | `collab/store.rs` | durable JSON, atomic replace, restart recovery |
-| API | `collab/mod.rs`, `collab/cli.rs` | `crewdesk-cli task ...`, `crewdesk-cli collab ...` |
+| API | `collab/mod.rs`, `collab/cli.rs` | `crewdesk-hub task ...`, `crewdesk-hub collab ...` |
 
 The Message Bus is the existing Inbox (`src/inbox`). Crew CAR adds no second
 message store: task offers are Inbox `handoff` messages from sender `crewdesk`
@@ -129,7 +131,7 @@ A task is only considered received when the agent itself calls
 
 | Adapter | `provider` | Envelope |
 |---|---|---|
-| Codex | `codex` | handoff summary with explicit `crewdesk-cli task accept/complete` lines suited to Codex exec loops |
+| Codex | `codex` | handoff summary with explicit `crewdesk-hub task accept/complete` lines suited to Codex exec loops |
 | Claude | `claude` | same facts, phrased for Claude Code hooks/slash flows |
 | Generic | `generic` | minimal machine-readable `crew-task v1` line |
 

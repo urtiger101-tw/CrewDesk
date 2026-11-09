@@ -1,6 +1,8 @@
 # Windows 安裝、升級與卸載
 
-> Historical original Crew procedure. It is not a CrewDesk installer or validation recipe. Do not run these steps for CrewDesk; use [the W1 prerequisites](crewdesk-cli.md#w1-validation-prerequisites). No original Crew stop, migration or installation change is required.
+`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+
+> Historical original Crew procedure. It is not a CrewDesk installer or validation recipe. Do not run these steps for CrewDesk; use [the W1 prerequisites](crewdesk-hub.md#w1-validation-prerequisites). No original Crew stop, migration or installation change is required.
 
 Crew 0.4.0 的 Windows 發行包含兩種檔案：
 

@@ -1,14 +1,16 @@
 # Durable peer messages
 
-> CrewDesk fork: use `crewdesk-cli`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-cli.md).
+`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+
+> CrewDesk fork: use `crewdesk-hub`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-hub.md).
 
 Crew stores messages between explicitly named, reported agents. Set a name after
 reporting the agent on its pane:
 
 ```sh
-crewdesk-cli agent rename p1 crew-claude
-crewdesk-cli agent rename p4 crew-codex
-crewdesk-cli peer list
+crewdesk-hub agent rename p1 crew-claude
+crewdesk-hub agent rename p4 crew-codex
+crewdesk-hub peer list
 ```
 
 Use the actual pane IDs returned by Crew. A detected process or a terminal title
@@ -18,11 +20,11 @@ name, pane ID, report instance, source, agent kind and reported state.
 Send from inside the named agent's pane, where `CREWDESK_PANE_ID` identifies the caller:
 
 ```sh
-crewdesk-cli msg send --from crew-codex --to crew-claude --key review-1 --kind review --summary "Please review the attached handoff" --repo-root /path/to/checkout --file docs/handoff.md
-crewdesk-cli msg list --to crew-claude --open --limit 20
-crewdesk-cli msg read MESSAGE_ID
-crewdesk-cli msg ack MESSAGE_ID --by crew-claude --stage read
-crewdesk-cli msg ack MESSAGE_ID --by crew-claude --stage done --result ok --note "Review recorded"
+crewdesk-hub msg send --from crew-codex --to crew-claude --key review-1 --kind review --summary "Please review the attached handoff" --repo-root /path/to/checkout --file docs/handoff.md
+crewdesk-hub msg list --to crew-claude --open --limit 20
+crewdesk-hub msg read MESSAGE_ID
+crewdesk-hub msg ack MESSAGE_ID --by crew-claude --stage read
+crewdesk-hub msg ack MESSAGE_ID --by crew-claude --stage done --result ok --note "Review recorded"
 ```
 
 `--from` must match that pane's current named report. An offline recipient can

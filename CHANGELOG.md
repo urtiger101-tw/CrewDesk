@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+## 0.7.0
+
+- Desktop (Windows): Windows Terminal style title bar. The native caption is gone;
+  tabs sit in the top bar with a close button, `+` and a `▾` new-tab menu listing
+  "machine › profile" rows, a `⋯` menu holds the secondary actions, and CrewDesk
+  draws minimize, maximize and close. Drag, double click, edge resize and the
+  system menu are handled by the app. Other platforms keep the native caption.
+- Desktop: close a tab from the tab `×` or a middle click, after a confirmation.
+  Closing the last tab warns that the background service stops and saved sessions
+  are cleared. New shortcut Ctrl+Shift+Space opens the new-tab menu.
+- The main binary is now `crewdesk-hub`. `crewdesk-cli` still works as an alias for
+  this release and will be removed later. The SSH machine default stays
+  `crewdesk-cli` so older remote hosts keep working.
+- LAN hubs (off by default). `crewdesk-hub lan enable --listen ADDR` serves this
+  machine over TLS with a pinned self-signed certificate. Devices pair with a
+  one-time 6-digit code and receive a token the hub stores only as a hash; `lan
+  devices` lists them and `lan revoke` disconnects one. A paired device has the
+  same power as the local user, including running commands.
+- `crewdesk-hub machine add lan://HOST:PORT` adds a LAN hub, and the desktop can
+  hold several hubs in one window with one active at a time.
+- Agent profiles: named command, arguments, environment and working directory
+  (`crewdesk-hub profile add|list|remove`, or `[[profiles]]` in `config.toml`),
+  selected with `--profile` or from the new-tab menu, so one machine can run the
+  same CLI under different accounts. Environment values stay on the hub machine and
+  are not written to session snapshots.
+- Known limits: agy multi-account isolation is unverified. LAN catalogs are not
+  readable by older versions once a LAN machine is added.
+
 - Desktop: copy, paste and mouse selection in terminal panes. Drag selects text
   (double click a word, triple click a line; soft-wrapped URLs stay whole), Shift
   forces selection inside mouse-aware TUIs, Ctrl+C copies when text is selected and

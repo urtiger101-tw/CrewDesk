@@ -1,5 +1,7 @@
 # Crew CAR frozen schemas (P0, schema_version 1)
 
+`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+
 Rust source of truth: `src/collab/schema/`. Add fields only with serde defaults;
 renaming or removing a field needs a new `schema_version`.
 
@@ -62,7 +64,7 @@ summary built by the provider adapter (<=512 bytes). Agents cannot send as `crew
 
 ## Event
 
-Recorded in the daemon event journal (`crewdesk-cli events list|wait`):
+Recorded in the daemon event journal (`crewdesk-hub events list|wait`):
 
 | kind | data |
 |---|---|
