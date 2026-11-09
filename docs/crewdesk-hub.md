@@ -20,6 +20,15 @@ Children receive the verified sibling CLI/guard package directory first in PATH.
 
 LAN access is off by default. Without `lan enable`, the hub opens no LAN listener and its watcher checks for configuration once a second without creating LAN state files. Local panes and existing local socket commands keep their normal workflow. The installer does not enable LAN or add a firewall rule.
 
+### Set up from the desktop (simplest)
+
+1. On the hub computer, open Settings → **LAN access**, press **Enable**, then **Create connection code** and **Copy**. If other computers cannot connect, press **Open firewall** and approve the Windows prompt.
+2. On the other computer, open **Add machine**, paste the code and press **Connect**.
+
+Enable uses this computer's primary private IPv4 address, port 7420, and allows only that address's /24 network. If your network is larger than a /24, or you need a different address, use the commands below. The connection code expires after five minutes, contains the pairing code and grants full access, so send it only to a computer you trust.
+
+### Set up from the command line
+
 Choose the hub's address, port and permitted client subnet. These are example addresses; replace them for your network:
 
 ```powershell
