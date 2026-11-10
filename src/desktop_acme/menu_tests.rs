@@ -2,7 +2,51 @@
 //! anchor rectangle of `menu_rect`.
 use super::*;
 use crate::desktop_acme::menu::{MENU_GAP, MENU_PAD, MENU_W, MenuRow, menu_rect, menu_rows};
-use crate::desktop_acme::model::NewTabEntry;
+use crate::desktop_acme::model::{ContextTarget, NewTabEntry};
+
+#[test]
+fn pane_context_menu_stays_in_window_and_only_copies_its_own_selection() {
+    for zh in [false, true] {
+        for copy_pane in [None, Some(1), Some(2)] {
+            let kind = MenuKind::Context {
+                target: ContextTarget::Pane(1),
+                at: (715.0, 435.0),
+            };
+            let model = ChromeModel {
+                zh,
+                copy_pane,
+                agents: vec![AgentModel {
+                    pane_id: 1,
+                    ..Default::default()
+                }],
+                menu: Some(MenuState { kind, selected: 1 }),
+                ..Default::default()
+            };
+            let items = menu_items(kind, &model);
+            assert_eq!(items[0].enabled, copy_pane == Some(1));
+            assert_eq!(
+                items.iter().map(|i| i.action.clone()).collect::<Vec<_>>(),
+                vec![
+                    UiAction::CopyPane(1),
+                    UiAction::PastePane(1),
+                    UiAction::NewPaneAt(1),
+                    UiAction::ClosePane(1)
+                ]
+            );
+            let (scene, hits) = run(zh, |c| {
+                let r = menu_rect(c, [0.0, 0.0, 720.0, 440.0], &model).unwrap();
+                assert!(r[0] >= 0.0 && r[1] >= TITLEBAR_H);
+                assert!(r[0] + r[2] <= 720.0 && r[1] + r[3] <= 440.0);
+                menu(c, [0.0, 0.0, 720.0, 440.0], &model);
+            });
+            assert_eq!(
+                actions(&hits).contains(&UiAction::SelectMenuItem(0)),
+                copy_pane == Some(1)
+            );
+            assert!(scene.validate().is_ok());
+        }
+    }
+}
 
 #[test]
 fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {

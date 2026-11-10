@@ -9,7 +9,7 @@ use super::model::{
     AgentModel, ChromeModel, NodeKey, PaneNode, RecentGroup, RecentModel, TabNode, WorkspaceNode,
 };
 use super::paint::{self, Face, TextSpec};
-use super::theme::state_color;
+use super::theme::{agent_color, state_color};
 use super::tree;
 use super::view::state_name;
 use crate::desktop_protocol::PaneState;
@@ -565,6 +565,12 @@ fn agent_row(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], agent: &Agent
         .as_deref()
         .and_then(|name| name.chars().next())
         .map_or_else(|| "◆".into(), |letter| letter.to_uppercase().to_string());
+    let identity = agent_color(canvas.theme, agent.agent.as_deref());
+    canvas.fill(
+        [r[0], r[1] + 3.0, 20.0, 20.0],
+        identity.with_alpha(0.12),
+        canvas.theme.radii.sm,
+    );
     canvas.label_centered(
         [r[0], r[1] + 3.0, 20.0, 20.0],
         &glyph,
@@ -572,7 +578,7 @@ fn agent_row(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], agent: &Agent
             face: Face::Symbol,
             ..TextSpec::ui(UI_SIZE)
         },
-        c.foreground,
+        identity,
     );
     let name = agent
         .agent
@@ -610,7 +616,7 @@ fn agent_row(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], agent: &Agent
         ],
         &title,
         TextSpec::ui(SMALL_SIZE),
-        c.foreground,
+        identity,
     );
     let secs = agent.observed_secs;
     let elapsed = if secs < 60 {
@@ -719,6 +725,23 @@ fn recent_group(
     group_header(canvas, clip, [col.x, y, col.w, GROUP_H], group);
     let mut y = y + GROUP_H + ROW_GAP;
     if group.expanded {
+        if group.items.is_empty() {
+            let text = if matches!(group.key.as_str(), "agy" | "sigma") {
+                canvas.t("History source not connected", "歷史來源尚未接入")
+            } else {
+                canvas.t("No sessions", "尚無工作階段")
+            };
+            let r = [col.x + INDENT, y, (col.w - INDENT).max(0.0), HEADER_H];
+            if visible(r, clip).is_some() {
+                canvas.label(
+                    r,
+                    text,
+                    TextSpec::ui(TINY_SIZE),
+                    canvas.theme.colors.muted_foreground,
+                );
+            }
+            y += HEADER_H + ROW_GAP;
+        }
         for item in &group.items {
             let r = [col.x + INDENT, y, (col.w - INDENT).max(0.0), RECENT_H];
             recent_row(canvas, clip, r, item);
@@ -742,7 +765,11 @@ fn group_header(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], group: &Re
     );
     let slot = [r[0] + CHEVRON_PAD, r[1], CHEVRON_W, r[3]];
     chevron(canvas, slot, group.expanded, c.muted_foreground);
-    let count = group.items.len().to_string();
+    let count = if group.items.is_empty() && matches!(group.key.as_str(), "agy" | "sigma") {
+        "—".into()
+    } else {
+        group.items.len().to_string()
+    };
     let count_spec = TextSpec::ui(TINY_SIZE);
     let count_w = canvas.painter.measure(&count, count_spec).width;
     let count_x = r[0] + r[2] - 8.0 - count_w;
@@ -789,7 +816,11 @@ fn recent_row(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], item: &Recen
         detail_color,
     );
     if !item.pending {
-        canvas.hit(vis, UiAction::Resume(item.id.clone()));
+        let action = match item.tab_id {
+            Some(tab_id) => UiAction::SwitchTab(tab_id),
+            None => UiAction::Resume(item.id.clone()),
+        };
+        canvas.hit(vis, action);
     }
 }
 

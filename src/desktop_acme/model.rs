@@ -103,14 +103,25 @@ impl NewTabMenu {
 }
 
 /// Which popup menu is open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MenuKind {
     NewTab,
     Overflow,
+    Context {
+        target: ContextTarget,
+        at: (f32, f32),
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextTarget {
+    Pane(u64),
+    Tab(u64),
+    Workspace,
 }
 
 /// One open popup menu and its keyboard selection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MenuState {
     pub kind: MenuKind,
     pub selected: usize,
@@ -133,6 +144,8 @@ pub struct AgentModel {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecentModel {
     pub id: String,
+    /// A live CrewDesk tab is focused directly; other rows resume indexed sessions.
+    pub tab_id: Option<u64>,
     pub title: String,
     /// "agent · project"
     pub detail: String,
@@ -181,10 +194,10 @@ pub struct WorkspaceNode {
     pub tabs: Vec<TabNode>,
 }
 
-/// Recent sessions grouped by project, in first-seen (most recent) order.
+/// Sessions grouped by tool, with live CrewDesk tabs in their own group.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecentGroup {
-    /// Project label; also the `NodeKey::RecentGroup` key.
+    /// Stable tool key; also the `NodeKey::RecentGroup` key.
     pub key: String,
     pub expanded: bool,
     pub items: Vec<RecentModel>,
@@ -293,6 +306,8 @@ pub struct ChromeModel {
     pub can_close_tab: bool,
     /// r11 titlebar: open popup menu.
     pub menu: Option<MenuState>,
+    /// A nonempty terminal selection, used to enable the matching context-menu Copy.
+    pub copy_pane: Option<u64>,
     /// r11 titlebar: rows of the `▾` menu.
     pub new_tab_menu: NewTabMenu,
     /// No panes are visible in the active tab.

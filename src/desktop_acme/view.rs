@@ -46,7 +46,7 @@ pub struct PaneView {
     pub selection: Vec<(u16, u16, u16)>,
     /// Role of this pane in a header drag-to-move gesture.
     pub drag: PaneDrag,
-    /// Snap mode: the frame was grown to touch its neighbours, so it is drawn square.
+    /// Snap mode: the frame was grown to touch its neighbours; suppress the outer glow.
     pub snapped: bool,
 }
 
@@ -192,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn snap_mode_grows_frames_and_marks_them_square() {
+    fn snap_mode_grows_frames_and_marks_them_snapped() {
         let frame = super::super::snapshot::sample_frame();
         let plain = panes(&frame, (8.0, 18.0), true, None, None);
         let snapped = panes(&frame, (8.0, 18.0), true, None, Some((1600.0, 900.0)));

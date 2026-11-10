@@ -156,14 +156,20 @@ pub(super) fn pane_message(
     action: GuiAction,
 ) -> Result<Message, String> {
     Ok(match action {
-        GuiAction::NewPane => Message::Action {
-            request_id: id,
-            daemon_epoch: frame.daemon_epoch.clone(),
-            action: GridAction::NewPane {
-                pane_id: frame.active_pane.ok_or("No active pane")?,
-                profile,
-            },
-        },
+        GuiAction::NewPane | GuiAction::NewPaneAt { .. } => {
+            let pane_id = match action {
+                GuiAction::NewPaneAt { pane_id } => pane_id,
+                _ => frame.active_pane.ok_or("No active pane")?,
+            };
+            if !frame.panes.iter().any(|pane| pane.pane_id == pane_id) {
+                return Err("Pane unavailable".into());
+            }
+            Message::Action {
+                request_id: id,
+                daemon_epoch: frame.daemon_epoch.clone(),
+                action: GridAction::NewPane { pane_id, profile },
+            }
+        }
         GuiAction::NewTab => Message::Action {
             request_id: id,
             daemon_epoch: frame.daemon_epoch.clone(),

@@ -15,12 +15,13 @@ impl Host {
             }
         }
         match self.app.paste_request.take() {
-            Some(PasteRequest::Text) => {
+            Some(PasteRequest::Text(target)) => {
                 let text = self.clipboard.as_ref().and_then(|c| c.get_text().ok());
                 let text = text.filter(|t| !t.is_empty());
                 let pasted = text.is_some();
                 if let Some(text) = text {
-                    self.app.text(&text);
+                    self.app.send(GuiAction::Paste { target, text });
+                    self.app.wake_caret();
                 }
                 self.app.paste_finished(pasted);
             }

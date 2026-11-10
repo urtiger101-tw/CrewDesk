@@ -123,6 +123,7 @@ fn titlebar_registers_every_action_and_one_hit_per_tab() {
         UiAction::TitleDrag,
         UiAction::ToggleSidebar,
         UiAction::NewTab,
+        UiAction::NewPane,
         UiAction::ToggleNewTabMenu,
         UiAction::ToggleOverflowMenu,
         UiAction::SwitchTab(1),
@@ -136,6 +137,33 @@ fn titlebar_registers_every_action_and_one_hit_per_tab() {
         .count();
     assert_eq!(switches, 2);
     assert!(scene.validate().is_ok());
+}
+
+#[test]
+fn new_pane_button_fits_the_minimum_window_in_both_languages() {
+    for zh in [false, true] {
+        let model = ChromeModel {
+            zh,
+            custom_caption: true,
+            attention: 99,
+            tabs: (0..20)
+                .map(|id| tab(id, "Long task title", id == 19))
+                .collect(),
+            ..Default::default()
+        };
+        let (_, hits) = run(zh, |c| titlebar(c, [0.0, 0.0, 720.0, 32.0], &model));
+        let pane = rect_of(&hits, &UiAction::NewPane);
+        for action in [
+            UiAction::SwitchTab(19),
+            UiAction::NewTab,
+            UiAction::ToggleNewTabMenu,
+            UiAction::ToggleOverflowMenu,
+        ] {
+            let other = rect_of(&hits, &action);
+            assert!(other[0] + other[2] <= pane[0] || pane[0] + pane[2] <= other[0]);
+        }
+        assert!(pane[0] >= 0.0 && pane[0] + pane[2] <= 720.0 - 3.0 * CAPTION_W);
+    }
 }
 
 #[test]

@@ -16,8 +16,8 @@ use std::path::PathBuf;
 /// A clipboard read the UI must perform; the controller cannot touch the clipboard itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PasteRequest {
-    /// Paste the clipboard text through the IME field.
-    Text,
+    /// Paste clipboard text to the pane that requested it.
+    Text(GridTarget),
     /// Resolve the canonical occupant through the existing API off the UI thread.
     Agent(GridTarget, ClipboardKind),
     /// Read copied files or save an image off-thread, then paste their quoted paths here.
@@ -200,7 +200,7 @@ impl App {
         self.local_notice = self.backend.send(action).err();
     }
 
-    fn pane(&self, pane_id: u64) -> Option<(GridTarget, &PaneGrid)> {
+    pub(super) fn pane(&self, pane_id: u64) -> Option<(GridTarget, &PaneGrid)> {
         let frame = self.state.frame.as_ref()?;
         let pane = frame.panes.iter().find(|p| p.pane_id == pane_id)?;
         let target = GridTarget {
@@ -336,7 +336,7 @@ impl App {
         self.paste_armed = false;
         let kind = (self.clipboard_probe)();
         if kind == ClipboardKind::Text {
-            self.paste_request = Some(PasteRequest::Text);
+            self.paste_request = Some(PasteRequest::Text(target));
             self.paste_armed = true;
         } else {
             self.paste_request = Some(PasteRequest::Agent(target, kind));
@@ -372,7 +372,7 @@ impl App {
         };
         match route {
             PasteRoute::Text => {
-                self.paste_request = Some(PasteRequest::Text);
+                self.paste_request = Some(PasteRequest::Text(target));
                 self.paste_armed = true;
             }
             PasteRoute::Path => {
@@ -434,7 +434,7 @@ impl App {
             }
             // The clipboard changed between the probe and read: try its current text.
             Ok(_) => {
-                self.paste_request = Some(PasteRequest::Text);
+                self.paste_request = Some(PasteRequest::Text(target));
                 self.paste_armed = true;
                 false
             }
@@ -1166,7 +1166,7 @@ mod tests {
         app.paths_ready(app.active().unwrap(), Ok(None));
         assert_eq!(
             app.paste_request,
-            Some(PasteRequest::Text),
+            Some(PasteRequest::Text(app.active().unwrap())),
             "no image: fall back to text"
         );
     }
@@ -1256,11 +1256,29 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_text_and_path_fallback_keep_the_requested_pane() {
+        let (mut app, _) = app();
+        app.clipboard_probe = || ClipboardKind::Text;
+        let target = app.pane(2).unwrap().0;
+        assert_eq!(app.active().unwrap().pane_id, 1);
+        app.request_paste(target.clone());
+        assert_eq!(
+            app.paste_request.take(),
+            Some(PasteRequest::Text(target.clone()))
+        );
+        app.paths_ready(target.clone(), Ok(None));
+        assert_eq!(app.paste_request.take(), Some(PasteRequest::Text(target)));
+    }
+
+    #[test]
     fn pasted_text_is_sent_as_a_bracketed_paste() {
         let (mut app, sent) = app();
         app.clipboard_probe = || ClipboardKind::Text;
         assert!(app.key(KeyInput::Text("v"), true, false, false, false));
-        assert_eq!(app.paste_request.take(), Some(PasteRequest::Text));
+        assert_eq!(
+            app.paste_request.take(),
+            Some(PasteRequest::Text(app.active().unwrap()))
+        );
         app.text("ab");
         assert!(matches!(&sent.lock().unwrap()[0], GuiAction::Paste { text, .. } if text == "ab"));
         // The arm lasts for one commit only.
@@ -1354,7 +1372,10 @@ mod tests {
         app.paste_overrides
             .insert("codex".into(), PasteOverride::Raw);
         app.request_paste(app.active().unwrap());
-        assert_eq!(app.paste_request.take(), Some(PasteRequest::Text));
+        assert_eq!(
+            app.paste_request.take(),
+            Some(PasteRequest::Text(app.active().unwrap()))
+        );
         app.text("文字\ntext");
         assert!(
             matches!(&sent.lock().unwrap()[0], GuiAction::Paste {text, ..} if text == "文字\ntext")

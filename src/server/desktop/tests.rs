@@ -634,6 +634,129 @@ fn queue_refresh_replaces_stale_generations_and_preserves_independent_viewer_edg
 }
 
 #[test]
+fn enabling_native_autofocus_rechecks_existing_attention_once_with_guards() {
+    for (status, reported) in [
+        (crate::api::Status::Done, true),
+        (crate::api::Status::Done, false),
+        (crate::api::Status::Blocked, true),
+    ] {
+        let (mut state, input, _) = super::super::arrangements::tests::mock_pane_state();
+        state.cfg.auto_focus = autofocus::Mode::Off;
+        state.sessions[0].windows[0].zoomed = false;
+        if reported {
+            report_attention(&mut state, &[(3, status)]);
+        } else {
+            let pane = state.panes.get_mut(&3).unwrap();
+            pane.detected_agent = Some(crate::agent_detection::Detection {
+                agent: "claude".into(),
+                process_id: 1003,
+                executable: "claude.exe".into(),
+                evidence: "test-process-detection",
+            });
+            pane.last_output = Instant::now() - Duration::from_secs(60);
+            pane.attention = true;
+        }
+        state
+            .desktop
+            .clients
+            .insert(1, subscription(&["autofocus"]));
+        state.autofocus_update(Instant::now());
+        assert_eq!(state.active_pane(0), 9);
+        let epoch = state.events.epoch().to_owned();
+        let shared = Arc::new(Mutex::new(state));
+        action(
+            &shared,
+            1,
+            GridClientMessage::Action {
+                request_id: 1,
+                daemon_epoch: epoch.clone(),
+                action: GridAction::SetAutoFocus {
+                    pane_id: 9,
+                    enabled: true,
+                },
+            },
+        )
+        .unwrap();
+        let mut state = shared.lock().unwrap();
+        let now = Instant::now();
+        state.autofocus_update(now);
+        assert_eq!(
+            state.active_pane(0),
+            9,
+            "the click still starts the idle guard"
+        );
+        let later = now + Duration::from_secs(10);
+        state.desktop.clients.get_mut(&1).unwrap().composition = Some(GridTarget {
+            daemon_epoch: epoch,
+            pane_id: 9,
+            grid_epoch: 1,
+        });
+        state.autofocus_update(later);
+        assert_eq!(state.active_pane(0), 9, "IME must hold queued attention");
+        state.desktop.clients.get_mut(&1).unwrap().composition = None;
+        state.autofocus_update(later);
+        assert_eq!(
+            state.active_pane(0),
+            3,
+            "enable must revisit existing {status:?}"
+        );
+        state.focus_pane(9);
+        state.autofocus_update(later + Duration::from_secs(10));
+        assert_eq!(
+            state.active_pane(0),
+            9,
+            "the same status must not steal focus again"
+        );
+        assert_eq!(input.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn enabling_native_autofocus_preserves_blocked_queue_order() {
+    let (mut state, input, _) = super::super::arrangements::tests::mock_pane_state();
+    state.cfg.auto_focus = autofocus::Mode::Blocked;
+    state.sessions[0].windows[0].zoomed = false;
+    let now = Instant::now();
+    for id in [1, 2] {
+        let mut client = subscription(&["autofocus"]);
+        client.focus.last_input = Some(now);
+        state.desktop.clients.insert(id, client);
+    }
+    report_attention(&mut state, &[(7, crate::api::Status::Blocked)]);
+    state.autofocus_update(now);
+    report_attention(&mut state, &[(3, crate::api::Status::Blocked)]);
+    state.autofocus_update(now);
+    let pending = state.desktop.clients[&1].focus.queue.clone();
+    assert_eq!(
+        pending.iter().map(|edge| edge.pane).collect::<Vec<_>>(),
+        [7, 3]
+    );
+    let epoch = state.events.epoch().to_owned();
+    let shared = Arc::new(Mutex::new(state));
+    action(
+        &shared,
+        1,
+        GridClientMessage::Action {
+            request_id: 1,
+            daemon_epoch: epoch,
+            action: GridAction::SetAutoFocus {
+                pane_id: 9,
+                enabled: true,
+            },
+        },
+    )
+    .unwrap();
+    let mut state = shared.lock().unwrap();
+    state.autofocus_update(Instant::now());
+    for id in [1, 2] {
+        assert_eq!(state.desktop.clients[&id].focus.queue, pending);
+    }
+    state.autofocus_update(Instant::now() + Duration::from_secs(10));
+    assert_eq!(state.active_pane(0), 7, "the older blocked edge must win");
+    assert_eq!(input.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn resume_nonce_returns_original_receipt_without_resolving_or_spawning_again() {
     let mut state = super::super::test_state();
     let epoch = state.events.epoch().to_owned();

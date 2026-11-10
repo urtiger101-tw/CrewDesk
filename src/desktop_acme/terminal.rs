@@ -95,7 +95,7 @@ pub fn pane(
     draw_glow(canvas, frame, view);
     draw_frame(canvas, frame, view);
     draw_header(canvas, frame, view);
-    draw_body_background(canvas, frame, view);
+    draw_body_background(canvas, frame);
     let grid = body_rect(frame, view, cell);
     paint::push_clip(canvas.scene, grid);
     draw_runs(canvas, grid, view, cell);
@@ -147,7 +147,7 @@ fn draw_glow(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
         colors.ring
     };
     let edge = canvas.color(edge.with_alpha(0.16));
-    let radius = frame_radius(canvas, view) + if view.snapped { 0.0 } else { GLOW_OUTSET };
+    let radius = canvas.theme.radii.md + if view.snapped { 0.0 } else { GLOW_OUTSET };
     let [x, y, w, h] = frame;
     let outset = [
         x - GLOW_OUTSET,
@@ -171,26 +171,16 @@ fn draw_frame(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
         canvas.scene,
         frame,
         canvas.color(colors.surface),
-        frame_radius(canvas, view),
+        canvas.theme.radii.md,
         (if view.focused { 0.75 } else { 1.0 }, canvas.color(edge)),
     );
-}
-
-/// Snapped frames touch their neighbours, so they are square: rounded corners would leave
-/// notches where four panes meet.
-fn frame_radius(canvas: &Canvas<'_>, view: &PaneView) -> f32 {
-    if view.snapped {
-        0.0
-    } else {
-        canvas.theme.radii.md
-    }
 }
 
 /// Compact header: pane ID, title, autofocus marker, state glyph and close button.
 /// Hovering the state shows its label within the header, without changing grid geometry.
 fn draw_header(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
     let colors = canvas.theme.colors;
-    let radius = frame_radius(canvas, view);
+    let radius = canvas.theme.radii.md;
     let [x, y, w, _] = frame;
     canvas.fill(
         [x, y, w, HEADER_H],
@@ -331,7 +321,7 @@ fn draw_autofocus_marker(canvas: &mut Canvas<'_>, y: f32, right: f32) -> f32 {
 }
 
 /// Terminal body background at the inset below the header.
-fn draw_body_background(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneView) {
+fn draw_body_background(canvas: &mut Canvas<'_>, frame: [f32; 4]) {
     let [x, y, w, h] = frame;
     let rect = [
         x + BODY_INSET_X,
@@ -340,11 +330,7 @@ fn draw_body_background(canvas: &mut Canvas<'_>, frame: [f32; 4], view: &PaneVie
         h - BODY_TOP - BODY_BOTTOM,
     ];
     let fill = theme::terminal_bg(canvas.theme);
-    let radius = if view.snapped {
-        0.0
-    } else {
-        canvas.theme.radii.sm
-    };
+    let radius = canvas.theme.radii.sm;
     canvas.fill(rect, fill, radius);
 }
 

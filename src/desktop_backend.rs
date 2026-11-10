@@ -553,7 +553,7 @@ impl DesktopBackend for Backend {
             GuiAction::FocusPane { .. } | GuiAction::SwitchTab { .. } => "focus",
             GuiAction::Resize { .. } => "resize",
             GuiAction::History { .. } => "scroll",
-            GuiAction::NewPane => "new_pane",
+            GuiAction::NewPane | GuiAction::NewPaneAt { .. } => "new_pane",
             GuiAction::NewTab => "new_tab",
             GuiAction::ClosePane { .. } => "close_pane",
             GuiAction::CloseTab { .. } => "close_tab",
@@ -603,6 +603,7 @@ impl DesktopBackend for Backend {
             | GuiAction::SwitchTab { .. }
             | GuiAction::Resize { .. }) => view_message(&mut s, &frame, id, action)?,
             action @ (GuiAction::NewPane
+            | GuiAction::NewPaneAt { .. }
             | GuiAction::NewTab
             | GuiAction::ClosePane { .. }
             | GuiAction::CloseTab { .. }

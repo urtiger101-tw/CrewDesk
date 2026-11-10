@@ -12,6 +12,10 @@ impl Host {
         match action {
             UiAction::NewTab
             | UiAction::NewPane
+            | UiAction::NewPaneAt(_)
+            | UiAction::CopyPane(_)
+            | UiAction::PastePane(_)
+            | UiAction::RenameTab(_)
             | UiAction::ToggleAutofocus
             | UiAction::SwitchTab(_)
             | UiAction::SelectWorkspace(_)
@@ -39,6 +43,23 @@ impl Host {
         match action {
             UiAction::NewTab => self.app.send(GuiAction::NewTab),
             UiAction::NewPane => self.app.send(GuiAction::NewPane),
+            UiAction::NewPaneAt(pane_id) => self.app.send(GuiAction::NewPaneAt { pane_id }),
+            UiAction::CopyPane(pane_id) => {
+                if self
+                    .app
+                    .selection
+                    .as_ref()
+                    .is_some_and(|s| s.pane_id == pane_id)
+                {
+                    self.app.copy_selection();
+                }
+            }
+            UiAction::PastePane(pane_id) => {
+                if let Some((target, _)) = self.app.pane(pane_id) {
+                    self.app.request_paste(target);
+                }
+            }
+            UiAction::RenameTab(tab_id) => self.begin_rename(tab_id),
             UiAction::ToggleAutofocus => self.app.send(GuiAction::ToggleAutofocus),
             UiAction::SubmitRename => self.submit_rename(),
             UiAction::SwitchTab(tab_id) => self.switch_tab(tab_id),
@@ -80,7 +101,7 @@ impl Host {
                 self.app.send(GuiAction::SwitchTab { tab_id });
                 self.app.send(GuiAction::FocusPane { pane_id });
             }
-            UiAction::Resume(id) => self.app.send(GuiAction::Resume { id, new_tab: true }),
+            UiAction::Resume(id) => self.app.send(GuiAction::Resume { id, new_tab: false }),
             UiAction::RefreshSessions => self.app.send(GuiAction::RefreshSessions),
             UiAction::FocusPane(pane_id) => self.focus_pane(pane_id),
             UiAction::ClosePane(pane_id) => self.ask_close_pane(pane_id),

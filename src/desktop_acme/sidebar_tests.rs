@@ -46,6 +46,7 @@ fn center([x, y, w, h]: [f32; 4]) -> (f32, f32) {
 fn recent(id: &str, pending: bool) -> RecentModel {
     RecentModel {
         id: id.into(),
+        tab_id: None,
         title: format!("title {id}"),
         detail: "agent · project".into(),
         pending,
@@ -289,6 +290,22 @@ fn pending_recent_item_is_not_clickable() {
         "pending row is not clickable"
     );
     assert!(got.contains(&UiAction::Resume("ok".into())));
+}
+
+#[test]
+fn crewdesk_session_row_switches_to_its_live_tab() {
+    let mut tab = recent("crewdesk-tab-42", false);
+    tab.tab_id = Some(42);
+    let model = ChromeModel {
+        recent_groups: vec![group("crewdesk", vec![tab], true)],
+        ..Default::default()
+    };
+    let (_, hits) = run(false, |c| {
+        sidebar(c, SIDEBAR, &model);
+    });
+    let got = actions(&hits);
+    assert!(got.contains(&UiAction::SwitchTab(42)));
+    assert!(!got.iter().any(|a| matches!(a, UiAction::Resume(_))));
 }
 
 #[test]

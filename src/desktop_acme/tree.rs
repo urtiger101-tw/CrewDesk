@@ -1,4 +1,4 @@
-//! Builds the sidebar tree (workspace ▸ tab ▸ pane) and the project-grouped recent list
+//! Builds the sidebar tree (workspace ▸ tab ▸ pane) and the tool-grouped session list
 //! from daemon state. Pure functions so grouping and collapse rules are unit tested.
 use super::canvas::UiAction;
 use super::model::{NodeKey, PaneNode, RecentGroup, RecentModel, TabNode, WorkspaceNode};
@@ -6,7 +6,7 @@ use crate::desktop_model::{AgentRow, RecentRow};
 use crate::desktop_protocol::{GridFrame, PaneState};
 use std::collections::{BTreeSet, HashSet};
 
-/// Most recent sessions shown across all groups.
+/// Most recent sessions shown per tool.
 pub const RECENT_LIMIT: usize = 24;
 
 /// Workspace ▸ tab ▸ pane. Panes are listed only under the tab they belong to; the
@@ -53,55 +53,82 @@ pub fn workspaces(
         .collect()
 }
 
-/// Group key for sessions without a project. It cannot collide with a real project
-/// name (project names never start with a control character) and does not change with
-/// the language, so a collapsed group stays collapsed.
-pub const NO_PROJECT: &str = "\u{1}no-project";
-
-/// Group label for a session without a project.
-pub fn no_project(zh: bool) -> &'static str {
-    if zh {
-        "（無專案）"
-    } else {
-        "(no project)"
-    }
-}
-
 /// What a group header shows for `key`.
-pub fn group_label(key: &str, zh: bool) -> &str {
-    if key == NO_PROJECT {
-        no_project(zh)
-    } else {
-        key
+pub fn group_label(key: &str, _zh: bool) -> &str {
+    match key {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "agy" => "agy",
+        "sigma" => "Sigma",
+        "crewdesk" => "CrewDesk",
+        "opencode" => "OpenCode",
+        _ => key,
     }
 }
 
-/// Recent sessions grouped by project, groups in order of their newest session.
+/// Tool groups have stable ordering; each retains its source's recency order.
 pub fn recent_groups(
     recent: &[RecentRow],
     pending: &HashSet<String>,
     collapsed: &BTreeSet<NodeKey>,
+    frame: Option<&GridFrame>,
 ) -> Vec<RecentGroup> {
-    let mut groups: Vec<RecentGroup> = Vec::new();
-    for r in recent.iter().take(RECENT_LIMIT) {
-        let key = if r.project.trim().is_empty() {
-            NO_PROJECT.to_owned()
-        } else {
-            r.project.clone()
+    let mut groups: Vec<RecentGroup> = ["claude", "codex", "agy", "sigma", "crewdesk"]
+        .into_iter()
+        .map(|key| RecentGroup {
+            key: key.into(),
+            expanded: !collapsed.contains(&NodeKey::RecentGroup(key.into())),
+            items: Vec::new(),
+        })
+        .collect();
+    for r in recent {
+        let key = match r.agent.to_ascii_lowercase().as_str() {
+            "antigravity" => "agy".into(),
+            agent => agent.to_owned(),
         };
         let item = RecentModel {
             id: r.id.clone(),
-            title: r.title.clone(),
-            detail: r.agent.clone(),
+            tab_id: None,
+            title: if r.generic_title {
+                format!("{} · {}", r.agent, r.id.chars().take(8).collect::<String>())
+            } else {
+                r.title.clone()
+            },
+            detail: match r
+                .activity_at
+                .and_then(crate::desktop_sessions::local_activity_timestamp)
+            {
+                Some(at) if !r.project.is_empty() => format!("{} · {at}", r.project),
+                Some(at) => at,
+                None => r.project.clone(),
+            },
             pending: pending.contains(&r.id) || r.resume_unavailable.is_some(),
         };
         match groups.iter_mut().find(|g| g.key == key) {
-            Some(group) => group.items.push(item),
+            Some(group) if group.items.len() < RECENT_LIMIT => group.items.push(item),
+            Some(_) => (),
             None => groups.push(RecentGroup {
                 expanded: !collapsed.contains(&NodeKey::RecentGroup(key.clone())),
                 key,
                 items: vec![item],
             }),
+        }
+    }
+    if let Some(frame) = frame {
+        let group = &mut groups[4];
+        for tab in frame.tabs.iter().take(RECENT_LIMIT) {
+            group.items.push(RecentModel {
+                id: format!("crewdesk-tab-{}", tab.tab_id),
+                tab_id: Some(tab.tab_id),
+                title: tab.title.clone(),
+                detail: frame
+                    .workspaces
+                    .iter()
+                    .find(|w| w.workspace_id == tab.workspace_id)
+                    .map(|w| w.name.clone())
+                    .unwrap_or_default(),
+                pending: false,
+            });
         }
     }
     groups
@@ -169,30 +196,64 @@ mod tests {
     }
 
     #[test]
-    fn recent_sessions_group_by_project_in_recency_order() {
-        let rows = [
-            row("a", "crew"),
-            row("b", "acme"),
-            row("c", "crew"),
-            row("d", ""),
+    fn recent_sessions_group_by_tool_in_fixed_order() {
+        let mut rows = [
+            row("a", "codex"),
+            row("b", "crewdesk"),
+            row("c", "sigma"),
+            row("d", "agy"),
         ];
+        rows[1].agent = "Codex".into();
+        rows[3].agent = "Sigma".into();
         let pending: HashSet<String> = ["c".to_owned()].into();
-        let groups = recent_groups(&rows, &pending, &BTreeSet::new());
+        let groups = recent_groups(&rows, &pending, &BTreeSet::new(), None);
         let keys: Vec<_> = groups.iter().map(|g| g.key.as_str()).collect();
-        assert_eq!(keys, ["crew", "acme", NO_PROJECT]);
-        assert_eq!(group_label(NO_PROJECT, false), "(no project)");
-        assert_eq!(group_label(NO_PROJECT, true), "（無專案）");
-        assert_eq!(group_label("crew", true), "crew");
+        assert_eq!(keys, ["claude", "codex", "agy", "sigma", "crewdesk"]);
+        assert_eq!(group_label("claude", false), "Claude");
+        assert_eq!(group_label("crewdesk", true), "CrewDesk");
         assert_eq!(groups[0].items.len(), 2);
+        assert_eq!(groups[1].items[0].id, "b");
+        assert!(groups[2].items.is_empty());
+        assert_eq!(groups[3].items[0].id, "d");
         assert!(groups[0].items[1].pending);
         assert!(groups.iter().all(|g| g.expanded));
 
         let mut collapsed = BTreeSet::new();
-        toggle(&mut collapsed, NodeKey::RecentGroup("crew".into()));
-        let groups = recent_groups(&rows, &pending, &collapsed);
+        toggle(&mut collapsed, NodeKey::RecentGroup("claude".into()));
+        let groups = recent_groups(&rows, &pending, &collapsed, None);
         assert!(!groups[0].expanded);
-        toggle(&mut collapsed, NodeKey::RecentGroup("crew".into()));
+        toggle(&mut collapsed, NodeKey::RecentGroup("claude".into()));
         assert!(collapsed.is_empty());
+    }
+
+    #[test]
+    fn recent_sessions_show_real_titles_and_distinguish_untitled_rows() {
+        let mut named = row("named", "crew");
+        named.title = "修復左側工作階段".into();
+        named.activity_at = Some(1_767_225_600_000);
+        let mut untitled = row("0123456789abcdef", "crew");
+        untitled.generic_title = true;
+        untitled.title = crewdesk_sessions::GENERIC_TITLE.into();
+        let groups = recent_groups(&[named, untitled], &HashSet::new(), &BTreeSet::new(), None);
+        assert_eq!(groups[0].items[0].title, "修復左側工作階段");
+        assert!(groups[0].items[0].detail.starts_with("crew · "));
+        assert_eq!(groups[0].items[1].title, "claude · 01234567");
+    }
+
+    #[test]
+    fn crewdesk_group_lists_live_tabs_and_busy_tools_do_not_hide_other_sources() {
+        let frame = super::super::snapshot::sample_frame();
+        let mut rows: Vec<_> = (0..30).map(|i| row(&format!("c{i}"), "project")).collect();
+        let mut codex = row("codex-session", "other");
+        codex.agent = "Codex".into();
+        rows.push(codex);
+        let groups = recent_groups(&rows, &HashSet::new(), &BTreeSet::new(), Some(&frame));
+        assert_eq!(groups[0].items.len(), RECENT_LIMIT);
+        assert_eq!(groups[1].items[0].id, "codex-session");
+        assert_eq!(groups[4].items.len(), frame.tabs.len());
+        assert_eq!(groups[4].items[0].tab_id, Some(frame.tabs[0].tab_id));
+        assert_eq!(groups[4].items[0].title, frame.tabs[0].title);
+        assert!(!groups[4].items[0].pending);
     }
 
     #[test]

@@ -285,7 +285,8 @@ pub fn valid_id(agent: Agent, id: &str) -> bool {
     }
 }
 
-/// Reads at most line_limit bytes of each line, without ever allocating an oversized line.
+/// Buffers at most line_limit bytes per record; oversized lines are drained within
+/// the total budget and reported as partial, without inspecting their contents.
 pub fn parse_jsonl<R: Read>(
     reader: R,
     agent: Agent,
@@ -312,6 +313,8 @@ pub fn parse_jsonl<R: Read>(
     let mut activity: Option<String> = None;
     let mut prompt: Option<String> = None;
     let mut custom: Option<String> = None;
+    let mut summary: Option<String> = None;
+    let mut automatic: Option<String> = None;
     'records: loop {
         if let Err(e) = budget.check() {
             result.completeness = Completeness::Partial;
@@ -325,6 +328,14 @@ pub fn parse_jsonl<R: Read>(
         let mut oversized = false;
         let mut ended = false;
         loop {
+            if let Err(e) = budget.check() {
+                result.completeness = Completeness::Partial;
+                result.diagnostics.push(e);
+                if e == Diagnostic::Budget {
+                    break 'records;
+                }
+                return result;
+            }
             let available = match reader.fill_buf() {
                 Ok(v) => v,
                 Err(_) => {
@@ -355,9 +366,6 @@ pub fn parse_jsonl<R: Read>(
             let newline = available[n - 1] == b'\n';
             reader.consume(n);
             budget.bytes_left -= n;
-            if oversized {
-                break;
-            }
             if newline {
                 break;
             }
@@ -369,8 +377,13 @@ pub fn parse_jsonl<R: Read>(
         }
         if oversized {
             result.completeness = Completeness::Partial;
-            result.diagnostics.push(Diagnostic::Oversized);
-            return result;
+            if !result.diagnostics.contains(&Diagnostic::Oversized) {
+                result.diagnostics.push(Diagnostic::Oversized);
+            }
+            // Large tool payloads and injected instructions are not titles. Drain
+            // the record within the total budget, then read the next JSONL record.
+            budget.records_left -= 1;
+            continue;
         }
         if line.is_empty() && ended {
             break;
@@ -392,7 +405,14 @@ pub fn parse_jsonl<R: Read>(
         };
         let known_claude = matches!(
             kind,
-            "user" | "assistant" | "system" | "progress" | "attachment" | "summary"
+            "user"
+                | "assistant"
+                | "system"
+                | "progress"
+                | "attachment"
+                | "summary"
+                | "custom-title"
+                | "ai-title"
         );
         let row_id = if agent == Agent::Claude && known_claude {
             source.get("sessionId")
@@ -436,12 +456,26 @@ pub fn parse_jsonl<R: Read>(
             activity = Some(t.to_owned());
         }
         if agent == Agent::Claude && kind == "summary" {
-            custom = row
+            summary = row
                 .get("customTitle")
                 .or_else(|| row.get("summary"))
                 .and_then(Value::as_str)
                 .map(str::to_owned)
+                .or(summary);
+        }
+        if agent == Agent::Claude && kind == "custom-title" {
+            custom = row
+                .get("customTitle")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
                 .or(custom);
+        }
+        if agent == Agent::Claude && kind == "ai-title" {
+            automatic = row
+                .get("aiTitle")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or(automatic);
         }
         if prompt.is_none()
             && agent == Agent::Claude
@@ -483,7 +517,14 @@ pub fn parse_jsonl<R: Read>(
         } else {
             Profile::CodexRollout
         },
-        title: safe_title(custom.as_deref().or(prompt.as_deref()), privacy),
+        title: safe_title(
+            custom
+                .as_deref()
+                .or(summary.as_deref())
+                .or(automatic.as_deref())
+                .or(prompt.as_deref()),
+            privacy,
+        ),
         cwd: cwd.map(PathBuf::from),
         activity_epoch_ms: activity.as_deref().and_then(utc_millis),
         activity,
@@ -564,15 +605,9 @@ fn text_content(content: Option<&Value>, kind: &str) -> Option<String> {
         return prompt_candidate(text);
     }
     let blocks = content.as_array()?;
-    if blocks.is_empty()
-        || blocks
-            .iter()
-            .any(|b| b.get("type").and_then(Value::as_str) != Some(kind))
-    {
-        return None;
-    }
     blocks
         .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some(kind))
         .find_map(|b| prompt_candidate(b.get("text")?.as_str()?))
 }
 

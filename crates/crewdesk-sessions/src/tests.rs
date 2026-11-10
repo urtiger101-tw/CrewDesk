@@ -165,6 +165,130 @@ fn codex_mixed_input_blocks_use_the_first_non_harness_block() {
 }
 
 #[test]
+fn session_title_survives_large_harness_and_tool_records() {
+    let large = "x".repeat(70_000);
+    for (agent, id, lines) in [
+        (
+            Agent::Codex,
+            CODEX_ID,
+            vec![
+                codex_meta(),
+                codex_message("developer", json!([{"type":"input_text","text":large}])),
+                codex_message(
+                    "user",
+                    json!([{"type":"input_text","text":"修復左側工作階段清單"}]),
+                ),
+            ],
+        ),
+        (
+            Agent::Claude,
+            CLAUDE_ID,
+            vec![
+                claude_record("2026-01-01T00:00:00Z", false, json!("修復左側工作階段清單")),
+                json!({"type":"api-request-blob","body":large}),
+            ],
+        ),
+    ] {
+        let text = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = parse_jsonl(Cursor::new(text), agent, id, b"store", &mut budget(), false);
+        assert_eq!(parsed.completeness, crate::Completeness::Partial);
+        assert_eq!(parsed.diagnostics, [crate::Diagnostic::Oversized]);
+        let entry = parsed
+            .entry
+            .expect("oversized records must not hide the session");
+        assert_eq!(entry.title, "修復左側工作階段清單");
+        assert_eq!(entry.id, id);
+    }
+}
+
+#[test]
+fn oversized_records_still_obey_total_budget_and_later_identity_checks() {
+    let lines = [
+        codex_meta(),
+        codex_message(
+            "developer",
+            json!([{"type":"input_text","text":"x".repeat(70_000)}]),
+        ),
+        json!({"type":"session_meta","payload":{"id":CLAUDE_ID,"cwd":"C:\\fixture\\codex"}}),
+    ];
+    let text = lines
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parsed = parse_jsonl(
+        Cursor::new(&text),
+        Agent::Codex,
+        CODEX_ID,
+        b"store",
+        &mut budget(),
+        false,
+    );
+    assert!(parsed.entry.is_none());
+    assert!(parsed.diagnostics.contains(&crate::Diagnostic::IdMismatch));
+
+    let mut limited = budget();
+    limited.bytes_left = 4096;
+    limited.line_limit = 1024;
+    let parsed = parse_jsonl(
+        Cursor::new(text),
+        Agent::Codex,
+        CODEX_ID,
+        b"store",
+        &mut limited,
+        false,
+    );
+    assert_eq!(limited.bytes_left, 0);
+    assert!(parsed.diagnostics.contains(&crate::Diagnostic::Budget));
+    assert_eq!(parsed.entry.unwrap().title, GENERIC_TITLE);
+}
+
+#[test]
+fn claude_named_sessions_prefer_custom_title_over_ai_title_and_prompt() {
+    let mut lines = vec![
+        claude_record("2026-01-01T00:00:00Z", false, json!("First request")),
+        json!({"type":"ai-title","sessionId":CLAUDE_ID,"aiTitle":"Sidebar sessions"}),
+    ];
+    assert_eq!(
+        parse(Agent::Claude, CLAUDE_ID, &lines).unwrap().title,
+        "Sidebar sessions"
+    );
+    lines.push(json!({"type":"custom-title","sessionId":CLAUDE_ID,"customTitle":"我的工作階段"}));
+    lines.push(json!({"type":"ai-title","sessionId":CLAUDE_ID,"aiTitle":"Later generated name"}));
+    lines.push(
+        json!({"type":"summary","sessionId":CLAUDE_ID,"summary":"Later conversation summary"}),
+    );
+    assert_eq!(
+        parse(Agent::Claude, CLAUDE_ID, &lines).unwrap().title,
+        "我的工作階段"
+    );
+    lines.push(json!({"type":"custom-title","sessionId":CODEX_ID,"customTitle":"Wrong session"}));
+    assert!(parse(Agent::Claude, CLAUDE_ID, &lines).is_none());
+}
+
+#[test]
+fn prompt_with_an_image_uses_its_text_block() {
+    let lines = [
+        codex_meta(),
+        codex_message(
+            "user",
+            json!([
+                {"type":"input_image","image_url":"data:image/png;base64,fixture"},
+                {"type":"input_text","text":"調整這個側邊欄"},
+            ]),
+        ),
+    ];
+    assert_eq!(
+        parse(Agent::Codex, CODEX_ID, &lines).unwrap().title,
+        "調整這個側邊欄"
+    );
+}
+
+#[test]
 fn secrets_hidden_by_harness_markup_still_fall_back_to_generic() {
     for text in [
         "Use <note-x>password=hunter2</note-x> please",
