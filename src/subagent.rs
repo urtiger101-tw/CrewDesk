@@ -6,18 +6,17 @@
 //! Child text is display data: nothing here writes to a PTY, runs it, or answers an approval.
 use crate::api::{ApiError, ApiResult, Reply, lock, pane_id_str};
 use crate::server::{Shared, State};
+pub use crewdesk_proto::subagent::{
+    ChildState, ChildView, MAX_CHILDREN, MAX_CONTENT_BYTES, MAX_LABEL_CHARS, MAX_MESSAGE_CHARS,
+    Snapshot, is_identifier,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::VecDeque;
 
 pub const MAX_CHILDREN_PER_PANE: usize = 16;
-pub const MAX_CHILDREN: usize = 64;
-/// Retained text per child; older text is dropped from the front.
-pub const MAX_CONTENT_BYTES: usize = 8 * 1024;
 /// One output event; a longer one keeps its tail.
 pub const MAX_CHUNK_BYTES: usize = 4 * 1024;
-pub const MAX_LABEL_CHARS: usize = 80;
-pub const MAX_MESSAGE_CHARS: usize = 160;
 /// Output ids remembered per child. An id older than this window could be applied twice.
 const RECENT_EVENT_IDS: usize = 64;
 /// Completed children remembered, so a late or repeated event cannot reopen a view.
@@ -36,26 +35,6 @@ pub struct ChildKey {
     pub pane: usize,
     pub source: String,
     pub child: String,
-}
-
-/// Non-terminal display state. `Unknown` and `Error` stay visible until `complete`.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ChildState {
-    Running,
-    Unknown,
-    Error,
-}
-
-impl ChildState {
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "running" => Self::Running,
-            "unknown" => Self::Unknown,
-            "error" => Self::Error,
-            _ => return None,
-        })
-    }
 }
 
 /// Terminal outcome, stated by something that observed the child finish.
@@ -119,51 +98,6 @@ pub enum Applied {
     Changed,
     Closed,
     Duplicate,
-}
-
-/// One child as a viewer sees it. All text is already sanitized and bounded by the daemon.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct ChildView {
-    pub pane_id: u64,
-    pub source: String,
-    pub child: String,
-    pub agent: Option<String>,
-    pub label: String,
-    pub state: ChildState,
-    pub message: Option<String>,
-    pub content: String,
-    /// Older text was dropped, by the daemon's bound or by a smaller snapshot budget.
-    pub truncated: bool,
-    /// The last lifecycle signal was a stop attempt with no confirmed end.
-    #[serde(default)]
-    pub stop_reported: bool,
-}
-
-/// Complete replacement of the daemon's children for one epoch. Absent means closed.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
-pub struct Snapshot {
-    pub daemon_epoch: String,
-    pub revision: u64,
-    pub children: Vec<ChildView>,
-}
-
-impl Snapshot {
-    /// Receiver-side bound check: a frame from the daemon is still an external input.
-    pub fn validate(&self) -> bool {
-        self.daemon_epoch.len() <= 256
-            && self.children.len() <= MAX_CHILDREN
-            && self.children.iter().all(|child| {
-                is_identifier(&child.source)
-                    && is_identifier(&child.child)
-                    && child.agent.as_deref().is_none_or(is_identifier)
-                    && child.label.chars().count() <= MAX_LABEL_CHARS
-                    && child
-                        .message
-                        .as_deref()
-                        .is_none_or(|m| m.chars().count() <= MAX_MESSAGE_CHARS)
-                    && child.content.len() <= MAX_CONTENT_BYTES
-            })
-    }
 }
 
 #[derive(Debug)]
@@ -455,15 +389,6 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
         }
         None => {}
     }
-}
-
-/// `1..=80` ASCII letters, digits, colon, dot, underscore or hyphen.
-pub fn is_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 80
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
 }
 
 fn validate(key: &ChildKey, event: &Event) -> Result<(), ApiError> {

@@ -29,7 +29,9 @@ mod desktop_index_worker;
 pub mod desktop_lifecycle;
 #[cfg(feature = "desktop")]
 pub mod desktop_model;
-pub mod desktop_protocol;
+pub use crewdesk_proto::desktop_protocol;
+#[cfg(test)]
+mod desktop_protocol_wire_tests;
 #[cfg(test)]
 mod desktop_reflow_tests;
 pub mod desktop_sessions;

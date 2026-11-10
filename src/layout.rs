@@ -5,13 +5,7 @@ pub use presets::Preset;
 /// Maximum persisted tree depth, including the root leaf.
 pub const MAX_DEPTH: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Dir {
-    /// side by side (left | right)
-    H,
-    /// stacked (top / bottom)
-    V,
-}
+pub use crewdesk_proto::layout::Dir;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
