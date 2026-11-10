@@ -1,0 +1,316 @@
+//! Pointer, wheel and cursor handling of the desktop host.
+use super::*;
+
+impl Host {
+    // ── Pointer ─────────────────────────────────────────────────────────────────────
+
+    pub(super) fn body_of(&self, pane_id: u64) -> Option<[f32; 4]> {
+        self.bodies
+            .iter()
+            .find(|(id, _)| *id == pane_id)
+            .map(|(_, r)| *r)
+    }
+
+    pub(super) fn cell_at(&self, pane_id: u64, point: (f32, f32)) -> Option<(i32, i32)> {
+        let body = self.body_of(pane_id)?;
+        let cell = self.app.cell?;
+        Some(terminal::cell_at(body, cell, point))
+    }
+
+    pub(super) fn pointer_button(
+        &mut self,
+        pressed: bool,
+        (x, y): (f32, f32),
+        button: u16,
+    ) -> bool {
+        self.pointer.pos = Some((x, y));
+        self.pointer.pressed = pressed && button == 0;
+        // Back/forward (3, 4) and anything else are not terminal buttons.
+        let Some(name) = (match button {
+            0 => Some("left"),
+            1 => Some("right"),
+            2 => Some("middle"),
+            _ => None,
+        }) else {
+            return false;
+        };
+        if pressed {
+            self.press_at((x, y), button, name);
+            return true;
+        }
+        match self.press.take() {
+            Some(Press::Pane(pane_id, pressed_name)) => {
+                if let Some((row, col)) = self.cell_at(pane_id, (x, y)) {
+                    self.app
+                        .pointer(pane_id, row, col, pressed_name, "release", self.shift, 1);
+                }
+            }
+            // Chrome controls are clicked with the left button only, like Slint's `clicked`.
+            Some(Press::Chrome(action)) if button == 0 => {
+                let still = canvas::hit_at(&self.hits, (x, y)).map(|h| &h.action) == Some(&action);
+                if still {
+                    self.run_action(action);
+                }
+            }
+            Some(Press::Header(drag)) if button == 0 => {
+                if let Some((pane_id, other_pane_id)) = drag.release().filter(|_| !self.modal()) {
+                    self.app.send(GuiAction::SwapPanes {
+                        pane_id,
+                        other_pane_id,
+                    });
+                }
+                self.sync_cursor((x, y));
+            }
+            Some(Press::Resize(drag)) if button == 0 => {
+                if drag.valid(&self.app.state, self.resize_blocked()) {
+                    if let Some(action) = self.pane_resize.release(drag, (x, y), Instant::now()) {
+                        self.send_final_resize(action);
+                    }
+                } else {
+                    self.pane_resize.cancel();
+                }
+                self.sync_cursor((x, y));
+            }
+            Some(Press::Resize(drag)) => self.press = Some(Press::Resize(drag)),
+            // Another button released mid-drag: keep the drag.
+            Some(Press::Header(drag)) => self.press = Some(Press::Header(drag)),
+            // Released before the pointer travelled far enough to move the window: a click.
+            Some(Press::Caption(press)) if button == 0 => {
+                if self
+                    .title_clicks
+                    .click(Instant::now(), press.origin, frame::DOUBLE_CLICK)
+                {
+                    self.run_action(UiAction::WindowToggleMaximize);
+                }
+            }
+            Some(Press::Caption(_) | Press::Chrome(_)) | None => {}
+        }
+        true
+    }
+
+    pub(super) fn press_at(&mut self, point: (f32, f32), button: u16, name: &'static str) {
+        // A second button during a pane drag cancels it instead of starting
+        // something new under the pointer.
+        if matches!(self.press, Some(Press::Header(_) | Press::Resize(_))) {
+            self.cancel_drag();
+            return;
+        }
+        // Resize bands come before hit testing, so they also work while a dialog is open.
+        if button == 0
+            && let Some(edge) = self.resize_edge(point)
+        {
+            self.requests.push(WindowRequest::DragResize(edge));
+            // The OS move/resize loop takes the pointer and swallows the release.
+            self.press = None;
+            self.pointer.pressed = false;
+            return;
+        }
+        if button == 0
+            && let Some(boundary) =
+                self.pane_resize
+                    .hit(&self.app.state, self.resize_blocked(), point)
+        {
+            self.press = self.pane_resize.begin(boundary, point).map(Press::Resize);
+            self.set_cursor(boundary.cursor());
+            return;
+        }
+        self.pane_resize.cancel();
+        let action = canvas::hit_at(&self.hits, point).map(|h| h.action.clone());
+        self.press = match action {
+            Some(UiAction::PaneBody(pane_id)) if !self.modal() => {
+                self.pane_press(pane_id, point, name);
+                Some(Press::Pane(pane_id, name))
+            }
+            Some(UiAction::FocusPane(pane_id)) if !self.modal() => {
+                self.focus_pane(pane_id);
+                (button == 0).then(|| Press::Header(HeaderDrag::new(pane_id, point)))
+            }
+            // With native decorations the titlebar is not ours to drag: a press only dismisses
+            // an open menu, as any click outside it does.
+            Some(UiAction::TitleDrag) if !self.custom_caption() => {
+                self.menu = None;
+                None
+            }
+            // Only the press is recorded here; the window move starts once the pointer leaves
+            // the threshold (see `caption_moved`), because the OS loop would eat the release.
+            Some(UiAction::TitleDrag) if button == 0 => {
+                self.menu = None;
+                Some(Press::Caption(frame::TitlePress { origin: point }))
+            }
+            Some(UiAction::TitleDrag) if button == 1 => {
+                self.requests.push(WindowRequest::ShowSystemMenu {
+                    x: point.0,
+                    y: point.1,
+                });
+                None
+            }
+            // Middle click on a tab closes it, like the tab's ×.
+            Some(UiAction::SwitchTab(tab_id)) if button == 2 => {
+                self.run_action(UiAction::CloseTab(tab_id));
+                None
+            }
+            Some(action) if button == 0 => Some(Press::Chrome(action)),
+            _ => None,
+        };
+    }
+
+    /// A titlebar press becomes a window move once the pointer leaves the threshold. The OS
+    /// move loop swallows the release, so the press is dropped at that point; a press whose
+    /// button is already up never starts a move.
+    pub(super) fn caption_moved(&mut self, press: frame::TitlePress, point: (f32, f32)) {
+        if !self.pointer.pressed {
+            self.press = None;
+        } else if frame::exceeds_threshold(press.origin, point) {
+            self.press = None;
+            self.pointer.pressed = false;
+            self.requests.push(WindowRequest::DragMove);
+        }
+    }
+
+    pub(super) fn pointer_moved(&mut self, point: (f32, f32)) -> bool {
+        let before = self.hovered();
+        self.pointer.pos = Some(point);
+        if let Some(Press::Caption(press)) = self.press {
+            self.caption_moved(press, point);
+        }
+        if matches!(self.press, Some(Press::Resize(_))) {
+            let blocked = self.resize_blocked();
+            if let Some(Press::Resize(mut drag)) = self.press.take() {
+                if !drag.valid(&self.app.state, blocked) {
+                    self.pane_resize.cancel();
+                    self.pointer.pressed = false;
+                    self.set_cursor(CursorIcon::Default);
+                    return true;
+                }
+                if let Some(action) = drag.moved(point, Instant::now()) {
+                    self.app.send(action);
+                    // Only a delivered newer motion supersedes an older final position.
+                    if self.app.local_notice.is_none() {
+                        self.pane_resize.clear_pending();
+                    }
+                }
+                self.set_cursor(drag.boundary.cursor());
+                self.press = Some(Press::Resize(drag));
+            }
+            return false; // Daemon frames drive painting; no speculative local layout.
+        }
+        if let Some(Press::Header(drag)) = &mut self.press {
+            let over = pane_under(&self.hits, point);
+            let changed = drag.moved(point, over);
+            let icon = if drag.live() {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::Default
+            };
+            self.set_cursor(icon);
+            return changed;
+        }
+        // Hovering a menu row selects it, as the keyboard would.
+        if let Some(open) = self.menu
+            && let Some(UiAction::SelectMenuItem(index)) =
+                canvas::hit_at(&self.hits, point).map(|h| h.action.clone())
+            && open.selected != index
+        {
+            self.set_menu_selection(index);
+            return true;
+        }
+        self.sync_cursor(point);
+        if let Some(Press::Pane(pane_id, _)) = self.press
+            && let Some((row, col)) = self.cell_at(pane_id, point)
+            && self.app.pointer_move(pane_id, row, col)
+        {
+            return true;
+        }
+        if self.press.is_none()
+            && !self.modal()
+            && let Some(UiAction::PaneBody(pane_id)) =
+                canvas::hit_at(&self.hits, point).map(|h| h.action.clone())
+            && let Some((row, col)) = self.cell_at(pane_id, point)
+        {
+            self.app.pointer_hover(pane_id, row, col);
+        }
+        before != self.hovered()
+    }
+
+    /// I-beam over a terminal grid (selection works there), arrow elsewhere.
+    pub(super) fn sync_cursor(&mut self, point: (f32, f32)) {
+        if let Some(edge) = self.resize_edge(point) {
+            self.set_cursor(frame::edge_cursor(edge));
+            return;
+        }
+        if let Some(boundary) = self
+            .pane_resize
+            .hit(&self.app.state, self.resize_blocked(), point)
+        {
+            self.set_cursor(boundary.cursor());
+            return;
+        }
+        let over_grid = !self.modal()
+            && self
+                .bodies
+                .iter()
+                .any(|(_, body)| canvas::contains(*body, point));
+        let icon = if over_grid {
+            CursorIcon::Text
+        } else {
+            CursorIcon::Default
+        };
+        self.set_cursor(icon);
+    }
+
+    pub(super) fn set_cursor(&mut self, icon: CursorIcon) {
+        if self.cursor != icon {
+            self.cursor = icon;
+            self.requests.push(WindowRequest::SetCursor(icon));
+        }
+    }
+
+    pub(super) fn hovered(&self) -> Option<usize> {
+        let p = self.pointer.pos?;
+        self.hits.iter().rposition(|h| canvas::contains(h.rect, p))
+    }
+
+    /// `delta_y` is in logical pixels for both line and pixel wheels (a line is 32 px).
+    pub(super) fn scroll(&mut self, point: (f32, f32), delta_y: f32) -> bool {
+        if delta_y == 0.0 {
+            return false;
+        }
+        if self.modal() {
+            return super::super::dialogs::scroll_lan(
+                &mut self.dialog,
+                self.size.1,
+                delta_y,
+                self.app.zh,
+            );
+        }
+        match canvas::hit_at(&self.hits, point).map(|h| h.action.clone()) {
+            Some(UiAction::PaneBody(pane_id)) => {
+                self.app.scroll(pane_id, if delta_y > 0.0 { 3 } else { -3 });
+                return false;
+            }
+            Some(UiAction::SubagentCard { key, rows }) => {
+                let delta = if delta_y > 0.0 { 3 } else { -3 };
+                return self
+                    .floats
+                    .scroll_content(&self.app.state.active_hub, &key, rows, delta);
+            }
+            _ => {}
+        }
+        let Some(m) = self.sidebar else {
+            return false;
+        };
+        let (offset, max) = if canvas::contains(m.tree, point) {
+            (&mut self.tree_scroll, m.tree_max())
+        } else if canvas::contains(m.recent, point) {
+            (&mut self.recent_scroll, m.recent_max())
+        } else if canvas::contains(m.agents, point) {
+            (&mut self.agent_scroll, m.agent_max())
+        } else {
+            return false;
+        };
+        let next = (*offset - delta_y).clamp(0.0, max);
+        let changed = next != *offset;
+        *offset = next;
+        changed
+    }
+}

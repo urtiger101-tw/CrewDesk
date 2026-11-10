@@ -1,0 +1,149 @@
+use super::*;
+use crate::desktop_model::{AgentRow, DesktopBackend};
+mod chrome_menu;
+mod keys_rename;
+mod resize_gestures;
+use self::keys_rename::key_event;
+
+struct FakeBackend(Arc<Mutex<Vec<GuiAction>>>);
+
+impl DesktopBackend for FakeBackend {
+    fn poll(&mut self) -> Option<crate::desktop_model::GuiState> {
+        None
+    }
+    fn send(&mut self, action: GuiAction) -> Result<(), String> {
+        self.0.lock().unwrap().push(action);
+        Ok(())
+    }
+}
+
+fn host() -> (Host, Arc<Mutex<Vec<GuiAction>>>) {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let mut app = App::new(Box::new(FakeBackend(sent.clone())), false);
+    app.state.frame = Some(Arc::new(super::super::snapshot::sample_frame()));
+    app.state.agents = vec![AgentRow {
+        pane_id: 1,
+        tab_id: 1,
+        title: "Review changes".into(),
+        state: PaneState::Working,
+    }];
+    (
+        Host::new(app, Remote::default(), WindowConfig::default()),
+        sent,
+    )
+}
+
+fn resize_host(snap: bool) -> (Host, Arc<Mutex<Vec<GuiAction>>>, (f32, f32)) {
+    let (mut host, sent) = host();
+    host.app.snap = snap;
+    host.app.state.connection = crate::desktop_model::ConnectionState::Connected;
+    host.app.state.pane_resize = true;
+    host.size = (1800.0, 1200.0); // `frame` normally sets this before painting.
+    host.paint(1800.0, 1200.0);
+    let frame = |id| {
+        host.hits
+            .iter()
+            .find_map(|h| (h.action == UiAction::FocusPane(id)).then_some(h.rect))
+            .expect("painted pane frame")
+    };
+    let left = frame(1);
+    let right = frame(2);
+    let gap = right[0] - (left[0] + left[2]);
+    if snap {
+        assert!(gap.abs() < 0.01, "snap fixture must use touching frames");
+    } else {
+        assert!(gap > 0.0, "plain fixture must have a gap");
+    }
+    let point = ((left[0] + left[2] + right[0]) / 2.0, left[1] + 50.0);
+    sent.lock().unwrap().clear(); // Ignore the viewport request from initial paint.
+    (host, sent, point)
+}
+
+struct QueueBackend {
+    outgoing: std::sync::mpsc::SyncSender<GuiAction>,
+    next: Arc<Mutex<Option<crate::desktop_model::GuiState>>>,
+    switch_to: Arc<Mutex<Option<crate::desktop_model::GuiState>>>,
+}
+
+impl DesktopBackend for QueueBackend {
+    fn poll(&mut self) -> Option<crate::desktop_model::GuiState> {
+        self.next.lock().unwrap().take()
+    }
+    fn send(&mut self, action: GuiAction) -> Result<(), String> {
+        if let GuiAction::SwitchHub { hub } = &action {
+            let next = self.switch_to.lock().unwrap().take().ok_or("Unknown hub")?;
+            if next.active_hub != *hub {
+                return Err("Unknown hub".into());
+            }
+            *self.next.lock().unwrap() = Some(next);
+            return Ok(());
+        }
+        let resize = matches!(action, GuiAction::ResizePane { .. });
+        self.outgoing.try_send(action).map_err(|error| match error {
+            std::sync::mpsc::TrySendError::Full(_) if resize => {
+                crate::desktop_model::RESIZE_QUEUE_FULL.into()
+            }
+            _ => "Desktop action queue unavailable".into(),
+        })
+    }
+}
+
+struct QueueFixture {
+    host: Host,
+    sender: std::sync::mpsc::SyncSender<GuiAction>,
+    receiver: Receiver<GuiAction>,
+    next: Arc<Mutex<Option<crate::desktop_model::GuiState>>>,
+    switch_to: Arc<Mutex<Option<crate::desktop_model::GuiState>>>,
+    point: (f32, f32),
+    cell: f32,
+}
+
+impl QueueFixture {
+    fn new() -> Self {
+        let (mut host, _, point) = resize_host(false);
+        let cell = host.app.cell.unwrap().0;
+        let state = std::mem::take(&mut host.app.state);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let next = Arc::new(Mutex::new(None));
+        let switch_to = Arc::new(Mutex::new(None));
+        let mut app = App::new(
+            Box::new(QueueBackend {
+                outgoing: sender.clone(),
+                next: next.clone(),
+                switch_to: switch_to.clone(),
+            }),
+            false,
+        );
+        app.state = state;
+        host.app = app;
+        Self {
+            host,
+            sender,
+            receiver,
+            next,
+            switch_to,
+            point,
+            cell,
+        }
+    }
+
+    fn release(&mut self, cells: f32) {
+        self.host.pointer_button(true, self.point, 0);
+        assert!(matches!(self.host.press, Some(Press::Resize(_))));
+        self.host
+            .pointer_button(false, (self.point.0 + cells * self.cell, self.point.1), 0);
+        assert!(self.host.pane_resize.has_pending());
+    }
+
+    fn fill(&mut self) {
+        self.sender.try_send(GuiAction::NewPane).unwrap();
+    }
+}
+
+fn key_release() -> PlatformEvent {
+    let mut event = key_event(PlatformKey::ArrowRight);
+    if let PlatformEvent::Key { pressed, .. } = &mut event {
+        *pressed = false;
+    }
+    event
+}

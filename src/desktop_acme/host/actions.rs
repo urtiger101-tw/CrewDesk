@@ -1,0 +1,169 @@
+//! UI action dispatch. `run_action` routes each `UiAction` to the session helper (daemon
+//! commands, tabs, panes, focus) or the app helper (preferences, dialogs, window, menus,
+//! tree and subagent floats). Arms are moved unchanged from the former single match.
+use super::*;
+
+impl Host {
+    pub(super) fn run_action(&mut self, action: UiAction) {
+        // Any action outside the open menu's own controls dismisses the menu first.
+        if self.menu.is_some() && !keeps_menu_open(&action) {
+            self.menu = None;
+        }
+        match action {
+            UiAction::NewTab
+            | UiAction::NewPane
+            | UiAction::ToggleAutofocus
+            | UiAction::SwitchTab(_)
+            | UiAction::SelectWorkspace(_)
+            | UiAction::Layout(_)
+            | UiAction::FocusAgent { .. }
+            | UiAction::Resume(_)
+            | UiAction::RefreshSessions
+            | UiAction::FocusPane(_)
+            | UiAction::ClosePane(_)
+            | UiAction::ConfirmClosePane(_)
+            | UiAction::NextAttention
+            | UiAction::FocusDirection(_)
+            | UiAction::ResizeDirection(_)
+            | UiAction::CloseFocusedPane
+            | UiAction::CycleTab(_)
+            | UiAction::CloseTab(_)
+            | UiAction::ConfirmCloseTab(_)
+            | UiAction::NewTabFrom(_)
+            | UiAction::SubmitRename => self.run_session_action(action),
+            _ => self.run_app_action(action),
+        }
+    }
+
+    fn run_session_action(&mut self, action: UiAction) {
+        match action {
+            UiAction::NewTab => self.app.send(GuiAction::NewTab),
+            UiAction::NewPane => self.app.send(GuiAction::NewPane),
+            UiAction::ToggleAutofocus => self.app.send(GuiAction::ToggleAutofocus),
+            UiAction::SubmitRename => self.submit_rename(),
+            UiAction::SwitchTab(tab_id) => self.switch_tab(tab_id),
+            UiAction::SelectWorkspace(workspace_id) => {
+                if let Some(tab_id) = self
+                    .app
+                    .state
+                    .frame
+                    .as_deref()
+                    .and_then(|frame| {
+                        frame
+                            .tabs
+                            .iter()
+                            .find(|tab| {
+                                tab.workspace_id == workspace_id
+                                    && Some(tab.tab_id) == frame.active_tab
+                            })
+                            .or_else(|| {
+                                frame
+                                    .tabs
+                                    .iter()
+                                    .find(|tab| tab.workspace_id == workspace_id)
+                            })
+                    })
+                    .map(|tab| tab.tab_id)
+                {
+                    self.tree_scroll = 0.0;
+                    self.app.send(GuiAction::SwitchTab { tab_id });
+                } else {
+                    self.app.local_notice = Some(if self.app.zh {
+                        "此工作區沒有可切換的分頁".into()
+                    } else {
+                        "This workspace has no tab to select".into()
+                    });
+                }
+            }
+            UiAction::Layout(name) => self.app.send(GuiAction::Layout { name: name.into() }),
+            UiAction::FocusAgent { tab_id, pane_id } => {
+                self.app.send(GuiAction::SwitchTab { tab_id });
+                self.app.send(GuiAction::FocusPane { pane_id });
+            }
+            UiAction::Resume(id) => self.app.send(GuiAction::Resume { id, new_tab: true }),
+            UiAction::RefreshSessions => self.app.send(GuiAction::RefreshSessions),
+            UiAction::FocusPane(pane_id) => self.focus_pane(pane_id),
+            UiAction::ClosePane(pane_id) => self.ask_close_pane(pane_id),
+            UiAction::ConfirmClosePane(pane_id) => {
+                self.set_dialog(Dialog::None);
+                self.app.send(GuiAction::ClosePane {
+                    pane_id,
+                    confirmed: true,
+                });
+            }
+            UiAction::NextAttention => self.next_attention(),
+            UiAction::FocusDirection(dir) => {
+                self.focus_direction(dir);
+            }
+            UiAction::ResizeDirection(dir) => {
+                self.resize_direction(dir, false, Instant::now());
+            }
+            UiAction::CloseFocusedPane => {
+                if let Some(pane_id) = self.active_pane() {
+                    self.ask_close_pane(pane_id);
+                }
+            }
+            UiAction::CycleTab(forward) => {
+                self.cycle_tab(forward);
+            }
+            UiAction::CloseTab(tab_id) => self.ask_close_tab(tab_id),
+            UiAction::ConfirmCloseTab(tab_id) => {
+                self.set_dialog(Dialog::None);
+                self.app.send(GuiAction::CloseTab {
+                    tab_id,
+                    confirmed: true,
+                });
+            }
+            UiAction::NewTabFrom(id) => {
+                self.menu = None;
+                let menu = NewTabMenu::from_hubs(&self.app.state.hubs);
+                if menu
+                    .entries
+                    .iter()
+                    .any(|entry| entry.id == id && entry.enabled)
+                {
+                    if id == "local:default" {
+                        if self.app.state.active_hub != "local" {
+                            self.app.send(GuiAction::SwitchHub {
+                                hub: "local".into(),
+                            });
+                        }
+                        self.app.send(GuiAction::NewTab);
+                    } else if let Some((hub, profile)) = id.split_once('\u{1f}') {
+                        if self.app.state.active_hub != hub {
+                            self.app.send(GuiAction::SwitchHub { hub: hub.into() });
+                        }
+                        self.app.send(GuiAction::NewTabWith {
+                            profile: (!profile.is_empty()).then(|| profile.into()),
+                        });
+                    }
+                }
+            }
+            // Routed to run_app_action by run_action.
+            _ => {}
+        }
+    }
+
+    pub(super) fn open_controller(&mut self) {
+        let mut panel = self.controller_panel.take().unwrap_or_default();
+        self.controller_jobs
+            .load(&mut panel, self.remote.clone(), self.app.zh);
+        self.set_dialog(Dialog::Controller(panel));
+    }
+
+    pub(super) fn submit_launch(&mut self) {
+        let zh = self.app.zh;
+        let Dialog::Launch(state) = &mut self.dialog else {
+            return;
+        };
+        let Some(parent) = state.parent.filter(|_| !state.unavailable) else {
+            return;
+        };
+        let started = launch::validate(state, zh)
+            .and_then(|argv| self.launches.start(parent, argv, self.remote.clone(), zh));
+        match started {
+            Ok(()) => self.set_dialog(Dialog::None),
+            Err(message) => state.message = message,
+        }
+    }
+}
