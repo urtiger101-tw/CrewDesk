@@ -921,6 +921,25 @@ mod tests {
         (shared, pane, bytes, guard)
     }
 
+    /// Wait until the fixture child has echoed `text` into its composer. The production settle
+    /// is a fixed window; under load the echo can arrive after it, so the test waits explicitly.
+    fn wait_for_echo(shared: &Shared, pane: usize, text: &str) {
+        let expected = format!("› {text}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let echoed = lock(shared).panes[&pane]
+                .parser
+                .screen()
+                .contents()
+                .contains(&expected);
+            if echoed {
+                return;
+            }
+            assert!(Instant::now() < deadline, "fixture did not echo {text:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn bracketed_composer_clear_and_swallowed_enter() {
         for (fixture_name, expected) in [
@@ -928,14 +947,9 @@ mod tests {
             ("fixture_swallow", "unconfirmed"),
         ] {
             let (shared, pane, bytes, _fixture) = spawn_fixture(fixture_name);
-            let Reply::Json(reply) = crate::api::handle(
-                &shared,
-                crate::api::Request::PaneSubmit {
-                    pane,
-                    text: "hello".into(),
-                    settle_ms: Some(250),
-                },
-            )
+            let Reply::Json(reply) = submit_with_settle(&shared, pane, "hello", Some(250), |_| {
+                wait_for_echo(&shared, pane, "hello")
+            })
             .unwrap() else {
                 panic!("expected json")
             };
@@ -1033,8 +1047,10 @@ mod tests {
                 }))
                 .unwrap();
             }
-            let Reply::Json(reply) = submit_checked(&shared, pane, "hello", Some(250)).unwrap()
-            else {
+            let Reply::Json(reply) = submit_with_settle(&shared, pane, "hello", Some(250), |_| {
+                wait_for_echo(&shared, pane, "hello")
+            })
+            .unwrap() else {
                 panic!("expected json")
             };
             assert_eq!(reply["status"], "unconfirmed");

@@ -12,6 +12,16 @@ that evidence only for the same clean checkout and the same tested binaries.
 This is a separate path from `scripts/package_release.py`. The existing release
 publisher continues to require its own hosted CI and release provenance.
 
+## Hermetic unit tests
+
+`cargo test --workspace` passes with no `CREWDESK_*` or `CREW_*` variable set. Unit tests
+find the packaged `crewdesk-hub` and `crew` binaries in the parent of `target/<profile>/deps`,
+so build them first with `cargo build --locked --workspace --bins`. If a binary is missing
+the test fails with a `missing packaged crewdesk-hub` error; it is never skipped. When
+`CREWDESK_HOME` is unset, unit tests use a private per-process home under the temp
+directory, not the real user profile. Setting `CREWDESK_TEST_PACKAGE_BIN` still overrides
+the binary directory.
+
 ## Run a complete native check
 
 Use Python 3.11 or later, Git, and the Rust version in `rust-toolchain.toml`.
