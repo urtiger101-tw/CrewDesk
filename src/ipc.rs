@@ -10,7 +10,20 @@ use std::{sync::mpsc, time::Duration};
 pub fn base_name() -> String {
     crate::brand::env_os("SOCKET")
         .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(default_base_name)
+        .unwrap_or_else(unset_base_name)
+}
+
+/// Endpoint used when CREWDESK_SOCKET is unset. Production resolves the real per-user endpoint.
+#[cfg(not(test))]
+fn unset_base_name() -> String {
+    default_base_name()
+}
+
+/// Unit tests never fall through to the real user's socket: each test process gets its own
+/// endpoint, and `configure_child` exports that name to any child the test spawns.
+#[cfg(test)]
+fn unset_base_name() -> String {
+    format!("crewdesk-unit-{}.sock", std::process::id())
 }
 
 /// Default endpoint name for this user.

@@ -1040,6 +1040,70 @@ fn names_in(dir: &Path) -> Vec<String> {
 }
 
 #[test]
+fn autosave_planned_before_clear_cannot_recreate_the_state_file() {
+    let dir = scratch_dir("autosave-before-clear");
+    let path = dir.join("state.json");
+    let st = one_session_state();
+    let mut last: Option<String> = None;
+    // The tick serializes under the hub lock, then the lock is released before the write.
+    let plan = plan_autosave_at(Some(path.as_path()), &st, last.as_deref());
+    // kill-server clears the file while the planned write is still pending.
+    clear_at(Some(path.as_path()));
+    commit_autosave(plan, &mut last);
+    assert!(!path.exists(), "a cleared state file stays cleared");
+    assert_eq!(last, None, "a superseded autosave does not advance last");
+}
+
+#[test]
+fn autosave_planned_before_save_now_cannot_overwrite_the_newer_save() {
+    let dir = scratch_dir("autosave-before-save-now");
+    let path = dir.join("state.json");
+    let older = one_session_state();
+    let mut newer = one_session_state();
+    newer
+        .sessions
+        .push(crate::server::test_session("second", 80, 24, 2));
+    let mut last: Option<String> = None;
+    let plan = plan_autosave_at(Some(path.as_path()), &older, last.as_deref());
+    save_now_at(Some(path.as_path()), &newer);
+    let saved = fs::read_to_string(&path).unwrap();
+    commit_autosave(plan, &mut last);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        saved,
+        "the older snapshot must not replace the newer save"
+    );
+    assert_eq!(last, None, "a superseded autosave does not advance last");
+}
+
+#[test]
+fn autosave_failed_write_keeps_last_snapshot_for_retry() {
+    let dir = scratch_dir("autosave-failed-write");
+    // A regular file where the state directory should be makes every write fail.
+    let blocker = dir.join("blocker");
+    put(&blocker, "not a directory");
+    let path = blocker.join("state.json");
+    let st = one_session_state();
+    let mut last: Option<String> = None;
+    autosave_at(Some(path.as_path()), &st, &mut last);
+    assert_eq!(last, None, "a failed write must not count as saved");
+    let plan = plan_autosave_at(Some(path.as_path()), &st, last.as_deref());
+    assert!(plan.is_some(), "the next tick retries the same snapshot");
+}
+
+#[test]
+fn autosave_planned_without_a_clear_still_writes_and_advances_last() {
+    let dir = scratch_dir("autosave-no-supersede");
+    let path = dir.join("state.json");
+    let st = one_session_state();
+    let mut last: Option<String> = None;
+    let plan = plan_autosave_at(Some(path.as_path()), &st, last.as_deref());
+    commit_autosave(plan, &mut last);
+    assert!(path.exists(), "an unsuperseded autosave writes the file");
+    assert!(last.is_some(), "a successful write advances last");
+}
+
+#[test]
 fn deferred_resolution_makes_save_autosave_clear_and_restore_write_nothing() {
     let base = scratch_dir("legacy-socket-api-deferred");
     let crew_legacy = base.join("crew").join(LEGACY_SOCKET_FILE);
@@ -1082,4 +1146,113 @@ fn the_same_write_paths_do_write_when_a_state_file_is_selected() {
     clear_at(Some(path.as_path()));
     assert!(!path.exists(), "clear removes a selected file");
     fs::remove_dir_all(base).unwrap();
+}
+
+/// The v1 state file as it is written today. The v1 format must keep reading this file.
+const V1_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/persist/state-v1.json");
+
+#[test]
+fn v1_fixture_decodes_to_the_expected_snapshot() {
+    let snap = decode_snapshot(V1_FIXTURE).unwrap();
+
+    assert_eq!(snap.version, 1);
+    assert_eq!(snap.next_workspace_id, 3);
+    assert_eq!(snap.focused_workspace_id, Some(2));
+    assert_eq!(snap.sessions.len(), 1);
+    assert_eq!(snap.sessions[0].name, "main");
+    assert_eq!(snap.sessions[0].windows[0].active, 1);
+    let reread = parse_snapshot(&serialize(&snap).unwrap()).unwrap();
+    assert_eq!(reread, snap);
+}
+
+#[test]
+fn migrate_rejects_a_version_newer_than_this_build_with_a_clear_message() {
+    let mut raw: serde_json::Value = serde_json::from_slice(V1_FIXTURE).unwrap();
+    raw["version"] = serde_json::json!(VERSION + 1);
+
+    let error = migrate(raw).unwrap_err();
+
+    assert!(
+        error.contains("newer than this CrewDesk supports"),
+        "{error}"
+    );
+    assert!(error.contains(&format!("{}", VERSION + 1)), "{error}");
+}
+
+#[test]
+fn decode_rejects_a_newer_version_file() {
+    let text = String::from_utf8(V1_FIXTURE.to_vec()).unwrap().replacen(
+        "\"version\": 1",
+        "\"version\": 2",
+        1,
+    );
+
+    assert!(decode_snapshot(text.as_bytes()).is_err());
+}
+
+#[test]
+fn migrate_rejects_version_zero_as_unsupported() {
+    let mut raw: serde_json::Value = serde_json::from_slice(V1_FIXTURE).unwrap();
+    raw["version"] = serde_json::json!(0);
+
+    assert_eq!(migrate(raw).unwrap_err(), "unsupported version 0");
+}
+
+#[test]
+fn migrate_reports_a_missing_version_field() {
+    let mut raw: serde_json::Value = serde_json::from_slice(V1_FIXTURE).unwrap();
+    raw.as_object_mut().unwrap().remove("version");
+
+    assert!(migrate(raw).unwrap_err().starts_with("parse:"));
+}
+
+fn add_trail_v1_to_v2(mut raw: serde_json::Value) -> Result<serde_json::Value, String> {
+    raw["trail"] = serde_json::json!(["v1->v2"]);
+    Ok(raw)
+}
+
+fn add_trail_v2_to_v3(mut raw: serde_json::Value) -> Result<serde_json::Value, String> {
+    let mut trail = raw["trail"].as_array().cloned().unwrap_or_default();
+    trail.push(serde_json::json!("v2->v3"));
+    raw["trail"] = serde_json::Value::Array(trail);
+    Ok(raw)
+}
+
+#[test]
+fn migration_chain_applies_steps_in_order_and_stamps_each_version() {
+    let raw = serde_json::json!({"version": 1, "sessions": []});
+    let chain: &[Migration] = &[add_trail_v1_to_v2, add_trail_v2_to_v3];
+
+    let upgraded = migrate_with(raw, chain, 3).unwrap();
+
+    assert_eq!(upgraded["version"], 3);
+    assert_eq!(upgraded["trail"], serde_json::json!(["v1->v2", "v2->v3"]));
+}
+
+#[test]
+fn migration_chain_is_a_no_op_at_the_current_version() {
+    let raw = serde_json::json!({"version": 1, "sessions": []});
+
+    let upgraded = migrate_with(raw.clone(), &[], 1).unwrap();
+
+    assert_eq!(upgraded, raw);
+}
+
+#[test]
+fn migration_chain_reports_a_missing_step() {
+    let raw = serde_json::json!({"version": 1, "sessions": []});
+
+    let error = migrate_with(raw, &[], 2).unwrap_err();
+
+    assert_eq!(error, "unsupported version 1");
+}
+
+#[test]
+fn migration_chain_rejects_a_step_that_leaves_a_non_object() {
+    fn to_array(_raw: serde_json::Value) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!([]))
+    }
+    let raw = serde_json::json!({"version": 1, "sessions": []});
+
+    assert!(migrate_with(raw, &[to_array as Migration], 2).is_err());
 }

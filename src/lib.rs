@@ -2,14 +2,7 @@
 #[macro_export]
 macro_rules! log {
     ($($t:tt)*) => {{
-        if let Ok(paths) = $crate::brand::paths() {
-            if let Some(p) = &paths.log {
-            use std::io::Write as _;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-                let _ = writeln!(f, "[{:?}] {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0), format!($($t)*));
-            }
-            }
-        }
+        $crate::logging::write(format_args!($($t)*));
     }};
 }
 
@@ -36,7 +29,9 @@ mod desktop_index_worker;
 pub mod desktop_lifecycle;
 #[cfg(feature = "desktop")]
 pub mod desktop_model;
-pub mod desktop_protocol;
+pub use crewdesk_proto::desktop_protocol;
+#[cfg(test)]
+mod desktop_protocol_wire_tests;
 #[cfg(test)]
 mod desktop_reflow_tests;
 pub mod desktop_sessions;
@@ -51,6 +46,7 @@ mod integrations;
 mod ipc;
 mod keys;
 mod layout;
+mod logging;
 mod metadata;
 pub mod net;
 #[cfg(windows)]

@@ -548,6 +548,7 @@ dependencies = [
  "acme-text",
  "acme-theme",
  "anyhow",
+ "crewdesk-proto",
  "crewdesk-sessions",
  "crossterm",
  "dirs",
@@ -567,6 +568,15 @@ dependencies = [
  "unicode-width",
  "vt100",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "crewdesk-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vt100",
 ]
 
 [[package]]

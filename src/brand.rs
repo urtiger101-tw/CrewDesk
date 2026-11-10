@@ -217,10 +217,28 @@ pub(crate) fn paths() -> Result<&'static RuntimePaths, ApiError> {
             protected.push(resolved_absolute(Path::new("D:/Crew/target/releases"))?);
             let socket = crate::ipc::base_name();
             crate::ipc::validate_base_name(&socket).map_err(|error| error.to_string())?;
-            RuntimePaths::resolve(Some(&roaming), &protected, &socket, env_os)
+            #[cfg(not(test))]
+            let lookup = env_os;
+            #[cfg(test)]
+            let lookup = test_env_os;
+            RuntimePaths::resolve(Some(&roaming), &protected, &socket, lookup)
         })
         .as_ref()
         .map_err(|error| ApiError::invalid(error.clone()))
+}
+
+/// Unit tests without CREWDESK_HOME use a private per-process home, never the real user profile.
+/// The Known Folder roaming directory ignores APPDATA, so the default must be replaced here.
+#[cfg(test)]
+fn test_env_os(suffix: &str) -> Option<OsString> {
+    env_os(suffix).or_else(|| (suffix == "HOME").then(test_home))
+}
+
+#[cfg(test)]
+fn test_home() -> OsString {
+    std::env::temp_dir()
+        .join(format!("crewdesk-unit-home-{}", std::process::id()))
+        .into_os_string()
 }
 
 /// Validate a new explicit file boundary such as source-file; internal paths stay typed.
@@ -238,8 +256,20 @@ pub(crate) fn cli_executable() -> anyhow::Result<PathBuf> {
         .ok_or_else(|| anyhow::anyhow!("executable has no package directory"))?
         .to_owned();
     #[cfg(test)]
-    let bin = paths()?.test_package_bin.clone().unwrap_or(bin);
+    let bin = paths()?
+        .test_package_bin
+        .clone()
+        .unwrap_or_else(|| test_package_dir(&bin));
     cli_executable_in(&bin)
+}
+
+/// Unit-test executables run from `target/<profile>/deps`; the packaged binaries sit one level up.
+#[cfg(test)]
+fn test_package_dir(exe_dir: &Path) -> PathBuf {
+    match exe_dir.file_name() {
+        Some(name) if name == "deps" => exe_dir.parent().unwrap_or(exe_dir).to_path_buf(),
+        _ => exe_dir.to_path_buf(),
+    }
 }
 
 fn cli_executable_in(bin: &Path) -> anyhow::Result<PathBuf> {

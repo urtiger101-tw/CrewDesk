@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "next_workspace_id": 3,
+  "next_tab_id": 5,
+  "focused_workspace_id": 2,
+  "sessions": [
+    {
+      "id": 2,
+      "name": "main",
+      "cwd": "/work",
+      "env": {
+        "FIXTURE_FLAG": "1"
+      },
+      "cols": 120,
+      "rows": 40,
+      "sidebar": true,
+      "active_window": 0,
+      "windows": [
+        {
+          "id": 4,
+          "name": "sh",
+          "manual_name": false,
+          "zoomed": false,
+          "active": 1,
+          "layout": {
+            "Split": {
+              "dir": "H",
+              "ratio": 0.4,
+              "a": {
+                "Leaf": {
+                  "cwd": "/work",
+                  "env": {},
+                  "label": "shell",
+                  "agent": null,
+                  "agent_name": null
+                }
+              },
+              "b": {
+                "Leaf": {
+                  "cwd": "/work/api",
+                  "env": {},
+                  "label": "api",
+                  "agent": "claude",
+                  "agent_name": "reviewer",
+                  "resume": [
+                    "claude",
+                    "--resume",
+                    "abc123"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

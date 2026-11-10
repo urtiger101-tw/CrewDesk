@@ -97,11 +97,62 @@ pub(super) fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, String> {
     parse_snapshot(text)
 }
 
-/// Parse and validate a state file. Pure.
+/// Parse, upgrade and validate a state file. Pure.
 pub(super) fn parse_snapshot(text: &str) -> Result<Snapshot, String> {
-    let snap: Snapshot = serde_json::from_str(text).map_err(|e| format!("parse: {e}"))?;
+    let raw: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("parse: {e}"))?;
+    let snap = migrate(raw)?;
     validate(&snap)?;
     Ok(snap)
+}
+
+/// One upgrade step: takes a file at version `n` and returns it at version `n + 1`.
+pub(super) type Migration = fn(serde_json::Value) -> Result<serde_json::Value, String>;
+
+/// Ordered upgrade steps. `MIGRATIONS[i]` upgrades version `i + 1` to version `i + 2`. Empty while
+/// v1 is the only format.
+const MIGRATIONS: &[Migration] = &[];
+
+/// Upgrade a raw state file to `VERSION` and decode it. Versions newer than `VERSION` are
+/// rejected, never guessed at.
+pub(super) fn migrate(raw: serde_json::Value) -> Result<Snapshot, String> {
+    let upgraded = migrate_with(raw, MIGRATIONS, VERSION)?;
+    serde_json::from_value(upgraded).map_err(|e| format!("parse: {e}"))
+}
+
+/// `migrate` with the chain and target version as arguments, so the chain logic can be tested
+/// before a real step exists.
+pub(super) fn migrate_with(
+    mut raw: serde_json::Value,
+    chain: &[Migration],
+    current: u32,
+) -> Result<serde_json::Value, String> {
+    let mut version = version_of(&raw)?;
+    let target = u64::from(current);
+    if version > target {
+        return Err(format!(
+            "state file version {version} is newer than this CrewDesk supports (version {target}); \
+             upgrade CrewDesk or move the file aside"
+        ));
+    }
+    while version < target {
+        let step = version
+            .checked_sub(1)
+            .and_then(|index| chain.get(index as usize))
+            .ok_or_else(|| format!("unsupported version {version}"))?;
+        raw = step(raw)?;
+        version += 1;
+        let object = raw.as_object_mut().ok_or_else(|| {
+            format!("migration to version {version} did not produce a JSON object")
+        })?;
+        object.insert("version".into(), version.into());
+    }
+    Ok(raw)
+}
+
+fn version_of(raw: &serde_json::Value) -> Result<u64, String> {
+    raw.get("version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "parse: missing or invalid field `version`".into())
 }
 
 /// Structural checks on a whole snapshot. Ratios must be finite; out-of-range finite values are

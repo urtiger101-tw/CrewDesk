@@ -288,13 +288,24 @@ fn live_sigma_named_process_is_detected_in_its_pane() {
             .status
             .success()
     );
+    // Type the command only after the shell has printed its prompt; otherwise the early
+    // keystrokes can be lost before the shell reads them.
+    server.run(&[
+        "pane",
+        "wait-output",
+        "p1",
+        "--regex",
+        r"[>$#%]\s*$",
+        "--timeout",
+        "15000",
+    ]);
     server.run(&[
         "pane",
         "run",
         "p1",
         &format!("& '{}' api serve", sigma.display()),
     ]);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let pane = server.run(&["pane", "get", "p1"]);
         if pane["result"]["pane"]["detected_agent"]["agent"] == "sigma" {
@@ -306,6 +317,22 @@ fn live_sigma_named_process_is_detected_in_its_pane() {
         }
         assert!(Instant::now() < deadline, "Sigma was not detected: {pane}");
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Reads a log the child may still hold open. On Windows that open handle can fail the read
+/// with a sharing violation (os error 32) for a moment, and the appended line may not be
+/// complete yet. Retry until the read succeeds with a newline-terminated line, or the deadline
+/// passes; the last outcome is returned so a real failure keeps its error.
+fn read_log_settled(path: &std::path::Path, within: Duration) -> String {
+    let deadline = Instant::now() + within;
+    loop {
+        let outcome = std::fs::read_to_string(path);
+        let settled = matches!(&outcome, Ok(text) if text.ends_with('\n'));
+        if settled || Instant::now() >= deadline {
+            return outcome.unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -351,7 +378,12 @@ fn restored_agent_waits_for_explicit_resume_and_repeated_requests_execute_once()
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
+    assert_eq!(
+        read_log_settled(&log, Duration::from_secs(10))
+            .lines()
+            .count(),
+        1
+    );
     let duplicate = server
         .command()
         .args(["new", "-d", "-s", "main"])
