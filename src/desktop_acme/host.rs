@@ -20,8 +20,8 @@ use super::input::KeyInput;
 use super::lan;
 use super::launch;
 use super::model::{
-    AgentModel, ChromeModel, Dialog, HostBadge, MenuKind, MenuState, NewTabMenu, NodeKey,
-    RecentGroup, RenameField, TabModel,
+    AgentModel, ChromeModel, ContextTarget, Dialog, HostBadge, MenuKind, MenuState, NewTabMenu,
+    NodeKey, RecentGroup, RenameField, TabModel,
 };
 use super::paint::{Fonts, Painter, TextSpec};
 use super::pane_resize::{ResizeDrag, ResizeState};
@@ -657,6 +657,10 @@ impl Host {
             // explicitly so that a new `UiAction` variant is a compile error here.
             UiAction::NewTab
             | UiAction::NewPane
+            | UiAction::NewPaneAt(_)
+            | UiAction::CopyPane(_)
+            | UiAction::PastePane(_)
+            | UiAction::RenameTab(_)
             | UiAction::ToggleAutofocus
             | UiAction::SwitchTab(_)
             | UiAction::SelectWorkspace(_)

@@ -163,6 +163,7 @@ pub(super) struct BarSlots {
     tab_widths: Vec<Option<f32>>,
     new_tab: [f32; 4],
     pub(super) dropdown: [f32; 4],
+    new_pane: [f32; 4],
     chip: Option<([f32; 4], String)>,
     pub(super) overflow: [f32; 4],
 }
@@ -188,14 +189,16 @@ pub(super) fn bar_slots(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeM
     };
     let right_end = rect[0] + rect[2] - caption_w - RIGHT_PAD;
     let overflow = [right_end - OVERFLOW_W, y, OVERFLOW_W, CONTROL_H];
+    let new_pane_w = canvas.button_width(canvas.t("+ Pane", "+ 窗格"), ButtonKind::Metal);
+    let new_pane = [overflow[0] - SPACING - new_pane_w, y, new_pane_w, CONTROL_H];
     let chip = if model.attention > 0 {
         let text = attention_text(canvas.zh, model.attention);
         let w = attention_chip_width(canvas, &text);
-        Some(([overflow[0] - SPACING - w, y, w, CONTROL_H], text))
+        Some(([new_pane[0] - SPACING - w, y, w, CONTROL_H], text))
     } else {
         None
     };
-    let group_left = chip.as_ref().map_or(overflow[0], |(r, _)| r[0]);
+    let group_left = chip.as_ref().map_or(new_pane[0], |(r, _)| r[0]);
     // `+` and `▾` (plus their gap) are reserved after the tabs; see the proof in chrome_tests.
     let plus_w = NEWTAB_W + DROPDOWN_W + TAB_GAP;
     let tabs_avail = (group_left - SPACING - plus_w - x).max(0.0);
@@ -217,6 +220,7 @@ pub(super) fn bar_slots(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeM
         tab_widths,
         new_tab: [plus_x, tab_y, NEWTAB_W, TAB_H],
         dropdown: [plus_x + NEWTAB_W, tab_y, DROPDOWN_W, TAB_H],
+        new_pane,
         chip,
         overflow,
     }
@@ -253,6 +257,12 @@ pub fn titlebar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) {
     if let Some((chip_rect, text)) = &slots.chip {
         attention_chip(canvas, *chip_rect, text);
     }
+    canvas.button(
+        slots.new_pane,
+        canvas.t("+ Pane", "+ 窗格"),
+        ButtonKind::Metal,
+        UiAction::NewPane,
+    );
     canvas.button(
         slots.overflow,
         "⋯",
@@ -565,7 +575,7 @@ pub fn empty_panes(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel)
 }
 
 /// Bottom strip: connection, AutoFocus, font and agent count on the left; the notice and the
-/// keyboard hint on the right. The strip registers no hits.
+/// keyboard hint on the right. Only the AutoFocus switch registers a hit.
 pub fn statusbar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) {
     let c = canvas.theme.colors;
     let radius = canvas.theme.radii.md;
@@ -667,7 +677,20 @@ fn status_chips(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) ->
         c.info
     };
     let af_w = canvas.chip_width(&af_text);
-    canvas.chip([x, chip_y, af_w, CHIP_H], af_color, &af_text);
+    let af_rect = [x, chip_y, af_w, CHIP_H];
+    canvas.chip(af_rect, af_color, &af_text);
+    if let Some(hit) = visible(af_rect, rect) {
+        if canvas.hovered(hit) {
+            canvas.panel(
+                af_rect,
+                c.ghost_hover
+                    .with_alpha(if canvas.pointer.pressed { 0.5 } else { 0.2 }),
+                c.ring,
+                CHIP_H / 2.0,
+            );
+        }
+        canvas.hit(hit, UiAction::ToggleAutofocus);
+    }
     x += af_w + CHIP_GAP;
     x = font_chip(canvas, x, chip_y, model.font_size);
     let agents_text = format!("{}{}", canvas.t("Agents: ", "代理："), model.agents.len());

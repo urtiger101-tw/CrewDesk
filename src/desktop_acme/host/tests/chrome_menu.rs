@@ -2,6 +2,192 @@ use super::keys_rename::open_new_tab_menu;
 use super::*;
 
 #[test]
+fn right_clicking_terminal_opens_a_menu_without_pasting_or_sending_input() {
+    let (mut host, sent) = host();
+    host.paint(1280.0, 800.0);
+    let rect = host
+        .hits
+        .iter()
+        .find(|hit| hit.action == UiAction::PaneBody(1))
+        .unwrap()
+        .rect;
+    let point = (rect[0] + 20.0, rect[1] + 20.0);
+    sent.lock().unwrap().clear();
+    host.pointer_button(true, point, 1);
+    host.pointer_button(false, point, 1);
+    assert!(host.menu.is_some(), "right click opens a context menu");
+    assert!(host.app.paste_request.is_none());
+    assert!(sent.lock().unwrap().is_empty());
+    host.event(key_event(PlatformKey::Escape));
+    assert!(host.menu.is_none());
+}
+
+#[test]
+fn context_pane_actions_use_the_clicked_pane_and_close_requires_confirmation() {
+    let (mut host, sent) = host();
+    host.app.clipboard_probe = || crate::clipboard::ClipboardKind::Text;
+    host.app.state.agents.push(AgentRow {
+        pane_id: 2,
+        tab_id: 1,
+        title: "second".into(),
+        state: PaneState::Idle,
+    });
+    for choice in [1, 2, 3] {
+        host.paint(1280.0, 800.0);
+        let r = host
+            .hits
+            .iter()
+            .find(|hit| hit.action == UiAction::PaneBody(2))
+            .unwrap()
+            .rect;
+        let point = (r[0] + 20.0, r[1] + 20.0);
+        sent.lock().unwrap().clear();
+        host.pointer_button(true, point, 1);
+        host.pointer_button(false, point, 1);
+        assert!(matches!(
+            host.menu.unwrap().kind,
+            MenuKind::Context {
+                target: ContextTarget::Pane(2),
+                ..
+            }
+        ));
+        assert_eq!(host.active_pane(), Some(1));
+        host.select_menu_item(choice);
+        assert!(host.menu.is_none());
+        match choice {
+            1 => {
+                assert!(
+                    matches!(host.app.paste_request.take(), Some(PasteRequest::Text(target)) if target.pane_id == 2)
+                );
+                assert!(sent.lock().unwrap().is_empty());
+            }
+            2 => assert!(matches!(
+                sent.lock().unwrap().as_slice(),
+                [GuiAction::NewPaneAt { pane_id: 2 }]
+            )),
+            _ => {
+                assert!(matches!(host.dialog, Dialog::ClosePane { pane_id: 2, .. }));
+                assert!(sent.lock().unwrap().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn context_copy_preserves_selection_until_copy_and_outside_click_is_inert() {
+    use crate::desktop_acme::selection::Selection;
+    let (mut host, sent) = host();
+    host.app.selection = Some(Selection {
+        head: (0, 5),
+        dragging: false,
+        ..Selection::start(1, (0, 0))
+    });
+    host.paint(1280.0, 800.0);
+    let r = host
+        .hits
+        .iter()
+        .find(|hit| hit.action == UiAction::PaneBody(1))
+        .unwrap()
+        .rect;
+    let point = (r[0] + 20.0, r[1] + 20.0);
+    sent.lock().unwrap().clear();
+    host.pointer_button(true, point, 1);
+    host.pointer_button(false, point, 1);
+    assert!(host.app.selection.is_some());
+    assert!(host.app.copy_request.is_none());
+    host.select_menu_item(0);
+    assert!(!host.app.copy_request.as_ref().unwrap().is_empty());
+    assert!(host.app.selection.is_none());
+    host.paint(1280.0, 800.0);
+    host.pointer_button(true, point, 1);
+    host.pointer_button(false, point, 1);
+    host.paint(1280.0, 800.0);
+    host.pointer_button(true, (1200.0, 760.0), 0);
+    host.pointer_button(false, (1200.0, 760.0), 0);
+    assert!(host.menu.is_none());
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn tab_context_menu_routes_rename_and_close_without_executing_on_open() {
+    for choice in [1, 2] {
+        let (mut host, sent) = host();
+        host.paint(1280.0, 800.0);
+        let r = host
+            .hits
+            .iter()
+            .find(|h| h.action == UiAction::SwitchTab(1))
+            .unwrap()
+            .rect;
+        let point = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        sent.lock().unwrap().clear();
+        host.pointer_button(true, point, 1);
+        host.pointer_button(false, point, 1);
+        assert!(matches!(
+            host.menu.unwrap().kind,
+            MenuKind::Context {
+                target: ContextTarget::Tab(1),
+                ..
+            }
+        ));
+        assert!(sent.lock().unwrap().is_empty());
+        host.select_menu_item(choice);
+        if choice == 1 {
+            assert!(matches!(host.dialog, Dialog::Rename(_)));
+            assert_eq!(host.app.rename_tab, Some(1));
+        } else {
+            assert!(matches!(host.dialog, Dialog::CloseTab { tab_id: 1, .. }));
+        }
+        assert!(sent.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn new_pane_toolbar_click_dispatches_once() {
+    let (mut host, sent) = host();
+    host.paint(1280.0, 800.0);
+    let r = host
+        .hits
+        .iter()
+        .find(|h| h.action == UiAction::NewPane)
+        .unwrap()
+        .rect;
+    let point = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+    sent.lock().unwrap().clear();
+    host.pointer_button(true, point, 0);
+    host.pointer_button(false, point, 0);
+    assert!(matches!(
+        sent.lock().unwrap().as_slice(),
+        [GuiAction::NewPane]
+    ));
+}
+
+#[test]
+fn clicking_statusbar_autofocus_sends_one_toggle_without_terminal_input() {
+    let (mut host, sent) = host();
+    host.app.state.autofocus = "off".into();
+    host.paint(1280.0, 800.0);
+    let rect = host
+        .hits
+        .iter()
+        .find(|hit| hit.action == UiAction::ToggleAutofocus)
+        .expect("AutoFocus has a hit target")
+        .rect;
+    let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    sent.lock().unwrap().clear();
+    host.pointer_button(true, point, 0);
+    host.pointer_button(false, point, 0);
+    assert!(matches!(
+        sent.lock().unwrap().as_slice(),
+        [GuiAction::ToggleAutofocus]
+    ));
+    assert_eq!(
+        host.app.state.autofocus, "off",
+        "wait for daemon confirmation"
+    );
+}
+
+#[test]
 fn real_hubs_and_profiles_populate_new_tab_menu_with_local_fallback() {
     use crate::desktop_model::{ConnectionState, HubInfo};
     let (mut host, _) = host();

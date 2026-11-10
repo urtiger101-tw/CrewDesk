@@ -33,6 +33,42 @@ fn host() -> (Host, Arc<Mutex<Vec<GuiAction>>>) {
     )
 }
 
+#[test]
+fn clicking_a_recent_session_opens_that_session_in_a_pane() {
+    let (mut host, sent) = host();
+    let id = "a".repeat(64);
+    host.app.state.recent = vec![crate::desktop_model::RecentRow {
+        id: id.clone(),
+        title: "修復左側工作階段".into(),
+        agent: "Codex".into(),
+        project: "CrewDesk".into(),
+        activity: String::new(),
+        activity_at: None,
+        activity_source: crate::desktop_sessions::ActivitySource::Unknown,
+        message_count: None,
+        resume_unavailable: None,
+        stale: false,
+        generic_title: false,
+    }];
+    host.paint(1280.0, 800.0);
+    let hit = host
+        .hits
+        .iter()
+        .find(|hit| hit.action == UiAction::Resume(id.clone()))
+        .unwrap();
+    let point = (
+        hit.rect[0] + hit.rect[2] / 2.0,
+        hit.rect[1] + hit.rect[3] / 2.0,
+    );
+    sent.lock().unwrap().clear();
+    host.pointer_button(true, point, 0);
+    host.pointer_button(false, point, 0);
+    let sent = sent.lock().unwrap();
+    assert!(
+        matches!(sent.as_slice(), [GuiAction::Resume { id: key, new_tab: false }] if key == &id)
+    );
+}
+
 fn resize_host(snap: bool) -> (Host, Arc<Mutex<Vec<GuiAction>>>, (f32, f32)) {
     let (mut host, sent) = host();
     host.app.snap = snap;

@@ -205,6 +205,12 @@ impl Host {
             // answers the action with "not supported" instead of closing anything.
             can_close_tab: true,
             menu: self.menu,
+            copy_pane: self
+                .app
+                .selection
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.pane_id),
             new_tab_menu: NewTabMenu::from_hubs(&s.hubs),
             no_panes,
             dialog,
@@ -213,7 +219,12 @@ impl Host {
 
     pub(super) fn recent_groups(&self) -> Vec<RecentGroup> {
         let s = &self.app.state;
-        tree::recent_groups(&s.recent, &s.pending_resumes, &self.collapsed)
+        tree::recent_groups(
+            &s.recent,
+            &s.pending_resumes,
+            &self.collapsed,
+            s.frame.as_deref(),
+        )
     }
 
     pub(super) fn header_drag(&self) -> Option<&HeaderDrag> {

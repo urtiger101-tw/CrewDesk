@@ -88,6 +88,11 @@ pub(super) fn set_auto_focus(
         .get_mut(&pane)
         .ok_or(GridError::StaleTarget)?
         .auto_focus_disabled = !enabled;
+    if enabled && state.cfg.auto_focus == autofocus::Mode::Off {
+        // An explicit GUI enable includes attention that arrived while disabled.
+        // Re-observe on the next tick so the normal typing/IME/history guards apply.
+        state.autofocus = autofocus::Tracker::default();
+    }
     state.cfg.auto_focus = if enabled {
         autofocus::Mode::On
     } else {

@@ -116,6 +116,39 @@ impl Host {
         }
         self.pane_resize.cancel();
         let action = canvas::hit_at(&self.hits, point).map(|h| h.action.clone());
+        if button == 1 && !self.modal() {
+            let target = match action {
+                Some(
+                    UiAction::PaneBody(id) | UiAction::FocusPane(id) | UiAction::ClosePane(id),
+                ) => Some(ContextTarget::Pane(id)),
+                Some(UiAction::FocusAgent { pane_id, .. }) => Some(ContextTarget::Pane(pane_id)),
+                Some(
+                    UiAction::SwitchTab(id)
+                    | UiAction::CloseTab(id)
+                    | UiAction::ToggleNode(NodeKey::Tab(id)),
+                ) => Some(ContextTarget::Tab(id)),
+                None => Some(ContextTarget::Workspace),
+                Some(UiAction::CloseMenu) => {
+                    self.menu = None;
+                    self.press = None;
+                    return;
+                }
+                _ => None,
+            };
+            if let Some(target) = target {
+                self.toggle_menu(MenuKind::Context { target, at: point });
+                let enabled: Vec<bool> = self
+                    .current_menu_items()
+                    .iter()
+                    .map(|item| item.enabled)
+                    .collect();
+                if let Some(first) = frame::edge_selection(&enabled, false) {
+                    self.set_menu_selection(first);
+                }
+                self.press = None;
+                return;
+            }
+        }
         self.press = match action {
             Some(UiAction::PaneBody(pane_id)) if !self.modal() => {
                 self.pane_press(pane_id, point, name);

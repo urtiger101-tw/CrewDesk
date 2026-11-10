@@ -308,6 +308,67 @@ fn rename_frame() -> grid::GridFrame {
 }
 
 #[test]
+fn context_new_pane_uses_explicit_target_and_rejects_missing_panes() {
+    let (handle, receiver) = handle(Arc::new(AtomicUsize::new(0)));
+    let mut frame = rename_frame();
+    let mut other = frame.panes[0].clone();
+    other.pane_id = 3;
+    frame.panes.push(other);
+    {
+        let mut shared = handle.shared.lock().unwrap();
+        shared.state.connection = ConnectionState::Connected;
+        shared.capabilities = vec!["new_pane".into()];
+        shared.state.frame = Some(Arc::new(frame));
+    }
+    let mut backend = Backend {
+        outgoing: handle.shared.lock().unwrap().wake_writer.clone(),
+        shared: handle.shared.clone(),
+    };
+    backend.send(GuiAction::NewPaneAt { pane_id: 3 }).unwrap();
+    assert!(matches!(
+        receiver.try_recv().unwrap(),
+        Message::Action {
+            action: GridAction::NewPane { pane_id: 3, .. },
+            ..
+        }
+    ));
+    assert!(backend.send(GuiAction::NewPaneAt { pane_id: 999 }).is_err());
+    assert!(receiver.try_recv().is_err());
+    backend.send(GuiAction::NewPane).unwrap();
+    assert!(matches!(
+        receiver.try_recv().unwrap(),
+        Message::Action {
+            action: GridAction::NewPane { pane_id: 9, .. },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn autofocus_toggle_uses_the_confirmed_frame_state_and_current_pane() {
+    let (handle, receiver) = handle(Arc::new(AtomicUsize::new(0)));
+    let mut backend = Backend {
+        outgoing: handle.shared.lock().unwrap().wake_writer.clone(),
+        shared: handle.shared.clone(),
+    };
+    for enabled in [false, true] {
+        let mut frame = rename_frame();
+        frame.focus.autofocus = enabled;
+        {
+            let mut shared = handle.shared.lock().unwrap();
+            shared.state.connection = ConnectionState::Connected;
+            shared.capabilities = vec!["autofocus".into()];
+            shared.state.frame = Some(Arc::new(frame));
+        }
+        backend.send(GuiAction::ToggleAutofocus).unwrap();
+        assert!(matches!(receiver.try_recv().unwrap(), Message::Action {
+            action: GridAction::SetAutoFocus { pane_id: 9, enabled: next }, ..
+        } if next != enabled));
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[test]
 fn pane_resize_maps_absolute_boundary_and_is_silent_without_capability() {
     let (handle, receiver) = handle(Arc::new(AtomicUsize::new(0)));
     let mut frame = rename_frame();

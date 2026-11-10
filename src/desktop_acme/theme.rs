@@ -75,10 +75,10 @@ pub fn theme_for(mode: ThemeMode) -> Theme {
     };
     Theme {
         radii: RadiusTokens {
-            sm: 3.0,
-            md: 4.0,
-            lg: 5.0,
-            xl: 8.0,
+            sm: 6.0,
+            md: 10.0,
+            lg: 14.0,
+            xl: 18.0,
             ..base.radii
         },
         ..Theme::from_colors(mode, colors, base.shadows)
@@ -88,6 +88,33 @@ pub fn theme_for(mode: ThemeMode) -> Theme {
 /// Terminal body background (the glass pane interior).
 pub fn terminal_bg(theme: &Theme) -> ThemeColor {
     theme.colors.input
+}
+
+/// Stable identity accent, independent of the agent's current working state.
+pub fn agent_color(theme: &Theme, name: Option<&str>) -> ThemeColor {
+    let Some(name) = name.filter(|name| !name.is_empty()) else {
+        return theme.colors.muted_foreground;
+    };
+    let name = name.to_ascii_lowercase();
+    let index = match name.as_str() {
+        "codex" => 0,
+        "claude" => 1,
+        "agy" | "antigravity" => 2,
+        "sigma" => 3,
+        "gemini" => 4,
+        "opencode" => 5,
+        _ => {
+            name.bytes().fold(0usize, |hash, b| {
+                hash.wrapping_mul(31).wrapping_add(usize::from(b))
+            }) % 6
+        }
+    };
+    let palette = if theme.mode == ThemeMode::Light {
+        [0x176495, 0x954219, 0x6e42ac, 0x126b55, 0x9c315f, 0x725b08]
+    } else {
+        [0x7cc9ff, 0xffb580, 0xc4a0ff, 0x70dcb6, 0xff9cc5, 0xe6ce77]
+    };
+    hex(palette[index])
 }
 
 /// Agent state colour: working/info, blocked/warning, done/success, idle/muted.
@@ -136,6 +163,31 @@ pub fn rgb((r, g, b): (u8, u8, u8)) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_identity_accents_are_distinct_and_readable_in_both_themes() {
+        let names = ["codex", "claude", "agy", "sigma", "gemini", "opencode"];
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = theme_for(mode);
+            for (i, name) in names.iter().enumerate() {
+                let color = agent_color(&theme, Some(name));
+                for background in [theme.colors.surface, theme.colors.ghost_hover] {
+                    assert!(theme.contrast(color, background) >= 4.5, "{mode:?} {name}");
+                }
+                for other in &names[i + 1..] {
+                    assert_ne!(color, agent_color(&theme, Some(other)));
+                }
+            }
+            assert_eq!(
+                agent_color(&theme, Some("Codex")),
+                agent_color(&theme, Some("codex"))
+            );
+            assert_eq!(
+                agent_color(&theme, Some("antigravity")),
+                agent_color(&theme, Some("agy"))
+            );
+        }
+    }
 
     #[test]
     fn crewdesk_theme_is_valid_and_readable() {

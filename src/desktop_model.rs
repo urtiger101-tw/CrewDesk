@@ -140,6 +140,10 @@ pub enum GuiAction {
         rows: u16,
     },
     NewPane,
+    /// Create next to a specific pane, as selected by a context menu.
+    NewPaneAt {
+        pane_id: u64,
+    },
     NewTab,
     SwitchHub {
         hub: HubId,

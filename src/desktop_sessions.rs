@@ -18,6 +18,7 @@ use std::{
 };
 
 const MAX_ROOTS: usize = 16;
+const MAX_NATIVE_CANDIDATES: usize = 256;
 const MAX_ROWS: usize = 100;
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_RECORDS: usize = 4096;
@@ -103,6 +104,12 @@ pub struct SessionRoot {
 }
 pub struct SessionConfig {
     roots: Vec<SessionRoot>,
+    codex_titles_path: Option<PathBuf>,
+}
+#[derive(Deserialize)]
+struct CodexTitleRecord {
+    id: String,
+    thread_name: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,7 +149,10 @@ impl SessionConfig {
         {
             return Err(SafeReason::Configuration);
         }
-        Ok(Self { roots })
+        Ok(Self {
+            roots,
+            codex_titles_path: None,
+        })
     }
 
     /// `CREWDESK_SESSION_ROOTS` is either a JSON array of root objects or an
@@ -201,7 +211,7 @@ impl SessionConfig {
                     .unwrap_or_else(|| home.join(".local/share"))
                     .join("opencode")
             });
-        Self::explicit(vec![
+        let mut config = Self::explicit(vec![
             SessionRoot {
                 agent: Agent::Claude,
                 profile: Profile::ClaudeSdk,
@@ -217,7 +227,9 @@ impl SessionConfig {
                 profile: Profile::OpenCode1193,
                 path: opencode,
             },
-        ])
+        ])?;
+        config.codex_titles_path = Some(codex.join("session_index.jsonl"));
+        Ok(config)
     }
 }
 
@@ -398,6 +410,7 @@ fn check_listing(check: &mut ListingCheck, deadline: u64, clock: &dyn Clock) -> 
 
 pub struct SessionService {
     config: SessionConfig,
+    codex_titles: HashMap<String, String>,
     resolver: Box<dyn NativeResolver>,
     scans: Vec<SourceScan>,
     entries: Vec<Entry>,
@@ -423,6 +436,7 @@ impl SessionService {
     pub fn with_resolver(config: SessionConfig, resolver: Box<dyn NativeResolver>) -> Self {
         Self {
             config,
+            codex_titles: HashMap::new(),
             resolver,
             scans: Vec::new(),
             entries: Vec::new(),
@@ -456,14 +470,22 @@ impl SessionService {
             .take(MAX_ROWS)
             .map(|entry| {
                 let id = opaque_key(entry);
+                let title = self
+                    .owners
+                    .get(&entry.key)
+                    .filter(|_| entry.agent == Agent::Codex)
+                    .and_then(|owner| filename_id(entry.agent, &owner.path))
+                    .and_then(|id| self.codex_titles.get(&id))
+                    .filter(|title| title.as_str() != core::GENERIC_TITLE)
+                    .unwrap_or(&entry.title);
                 SessionRow {
                     stale: self.seen.get(&entry.key) != Some(&self.generation),
                     id,
-                    generic_title: privacy || entry.title == core::GENERIC_TITLE,
+                    generic_title: privacy || title == core::GENERIC_TITLE,
                     title: if privacy {
                         core::GENERIC_TITLE.into()
                     } else {
-                        entry.title.clone()
+                        title.clone()
                     },
                     agent: agent_label(entry.agent).into(),
                     project: if privacy {
@@ -537,6 +559,28 @@ impl SessionService {
         if due {
             self.last_tick = Some(now);
             if !self.scanning {
+                // Names only enrich verified rollout entries. Explicit source roots
+                // never implicitly read a sibling index or the user's real home.
+                self.codex_titles.clear();
+                if let Some(path) = self.config.codex_titles_path.as_ref()
+                    && discovery::approved_local(path)
+                    && let Ok(bytes) = bounded_file(path, MAX_BYTES)
+                {
+                    for line in bytes.split(|b| *b == b'\n').take(MAX_RECORDS) {
+                        if cancel.cancelled() || clock.now_ms() >= now.saturating_add(TICK_MS) {
+                            break;
+                        }
+                        if line.len() <= LINE_LIMIT
+                            && let Ok(record) = serde_json::from_slice::<CodexTitleRecord>(line)
+                            && core::valid_id(Agent::Codex, &record.id)
+                        {
+                            self.codex_titles.insert(
+                                record.id,
+                                core::safe_title(Some(&record.thread_name), false),
+                            );
+                        }
+                    }
+                }
                 self.generation = self.generation.saturating_add(1);
                 self.partial = false;
                 self.diagnostics.clear();
@@ -937,7 +981,7 @@ pub fn prepare_default(key: &str) -> Result<NativeResumePlan, SafeReason> {
     }
     let mut service = SessionService::new(SessionConfig::from_environment()?);
     let clock = SystemClock::default();
-    for _ in 0..8 {
+    for _ in 0..40 {
         let snapshot = service.refresh(
             RefreshRequest {
                 force: true,
@@ -949,11 +993,14 @@ pub fn prepare_default(key: &str) -> Result<NativeResumePlan, SafeReason> {
         if snapshot.rows.iter().any(|row| row.id == key) {
             return service.prepare_resume(key, &clock, &NeverCancel);
         }
-        if !snapshot.scanning || clock.now_ms() >= 2_000 {
-            break;
+        if !snapshot.scanning {
+            return Err(SafeReason::Stale);
+        }
+        if clock.now_ms() >= 10_000 {
+            return Err(SafeReason::Budget);
         }
     }
-    Err(SafeReason::Stale)
+    Err(SafeReason::Budget)
 }
 
 const MINUTE_MS: i64 = 60_000;
@@ -1366,7 +1413,7 @@ impl NativeResolver for InstalledNativeResolver {
             }
             if let Some(value) = std::env::var_os("PATH") {
                 for dir in std::env::split_paths(&value)
-                    .take(64)
+                    .take(MAX_NATIVE_CANDIDATES)
                     .filter(|p| p.is_absolute())
                 {
                     direct.push((
@@ -1378,7 +1425,7 @@ impl NativeResolver for InstalledNativeResolver {
             }
         }
         let mut failure = SafeReason::NativeUnavailable;
-        for (candidate_agent, path) in direct.into_iter().take(64) {
+        for (candidate_agent, path) in direct.into_iter().take(MAX_NATIVE_CANDIDATES) {
             if candidate_agent != agent || !path.is_file() {
                 continue;
             }
@@ -1398,7 +1445,7 @@ impl NativeResolver for InstalledNativeResolver {
                 Err(reason) => failure = reason,
             }
         }
-        for bin in bins.into_iter().take(64) {
+        for bin in bins.into_iter().take(MAX_NATIVE_CANDIDATES) {
             match resolve_npm(&bin, agent, profile, self.architecture) {
                 Ok(native) => return Ok(native),
                 Err(SafeReason::NativeUnavailable) => (),
@@ -1450,9 +1497,14 @@ fn package(path: &Path, name: &str) -> Result<Package, SafeReason> {
     Ok(parsed)
 }
 fn compatible(agent: Agent, profile: Profile, version: &str) -> bool {
+    // Windows PE FileVersion uses a fourth, zero revision component.
+    let version = version
+        .strip_suffix(".0")
+        .filter(|v| semver(v))
+        .unwrap_or(version);
     match (agent, profile) {
         (Agent::Claude, Profile::ClaudeSdk) => version.starts_with("2.") && semver(version),
-        (Agent::Codex, Profile::CodexRollout) => version == "0.166.0",
+        (Agent::Codex, Profile::CodexRollout) => matches!(version, "0.166.0" | "0.167.0"),
         (Agent::OpenCode, Profile::OpenCode1193) => version == "1.19.3",
         (Agent::OpenCode, Profile::OpenCodeV2) => version == "dev",
         _ => false,
@@ -1857,6 +1909,58 @@ mod tests {
     }
 
     #[test]
+    fn codex_index_names_enrich_only_real_sessions_and_refresh_without_reparsing_rollouts() {
+        let f = Fixture::new();
+        let store = f.dir("sessions");
+        let cwd = f.dir("project");
+        let id = "00000000-0000-4000-8000-000000000101";
+        jsonl(Agent::Codex, &store, &cwd, id, "First real request");
+        let index = f.0.join("session_index.jsonl");
+        fs::write(&index, format!("{{\"id\":\"{id}\",\"thread_name\":\"Old name\"}}\n{{\"id\":\"{id}\",\"thread_name\":\"我的實際工作階段\"}}\n{{\"id\":\"00000000-0000-4000-8000-000000000102\",\"thread_name\":\"No rollout\"}}\n")).unwrap();
+        let mut service = service(vec![root(Agent::Codex, store)], &f);
+        let clock = Fixed(Cell::new(0));
+        let original = finish(&mut service, &clock);
+        assert_eq!(
+            original.rows[0].title, "First real request",
+            "explicit roots do not read sibling indexes"
+        );
+        service.config.codex_titles_path = Some(index.clone());
+        let named = finish(&mut service, &clock);
+        assert_eq!(
+            named.rows.len(),
+            1,
+            "a name index cannot invent resumable sessions"
+        );
+        assert_eq!(named.rows[0].title, "我的實際工作階段");
+        assert_eq!(named.rows[0].id, original.rows[0].id);
+        assert!(!named.rows[0].generic_title);
+        assert_eq!(service.snapshot(true).rows[0].title, core::GENERIC_TITLE);
+        fs::write(
+            &index,
+            format!("{{\"id\":\"{id}\",\"thread_name\":\"Renamed session\"}}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            finish(&mut service, &clock).rows[0].title,
+            "Renamed session"
+        );
+        fs::write(
+            &index,
+            format!("{{\"id\":\"{id}\",\"thread_name\":\"api_key=hidden\"}}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            finish(&mut service, &clock).rows[0].title,
+            "First real request"
+        );
+        fs::remove_file(index).unwrap();
+        assert_eq!(
+            finish(&mut service, &clock).rows[0].title,
+            "First real request"
+        );
+    }
+
+    #[test]
     fn stale_source_and_deleted_cwd_never_produce_a_plan() {
         let f = Fixture::new();
         let store = f.dir("claude");
@@ -2068,6 +2172,32 @@ mod tests {
         assert_eq!(
             resolver.resolve(Agent::OpenCode, Profile::OpenCodeV2).err(),
             Some(SafeReason::NativeVersion)
+        );
+    }
+
+    #[test]
+    fn installed_agent_versions_accept_windows_revision_and_codex_0167() {
+        for version in ["2.1.322", "2.1.322.0"] {
+            assert!(compatible(Agent::Claude, Profile::ClaudeSdk, version));
+        }
+        for version in ["2.1.322.1", "2.1.322.0.extra", "3.0.0"] {
+            assert!(!compatible(Agent::Claude, Profile::ClaudeSdk, version));
+        }
+        for version in ["0.166.0", "0.167.0", "0.167.0.0"] {
+            assert!(compatible(Agent::Codex, Profile::CodexRollout, version));
+        }
+        assert!(!compatible(Agent::Codex, Profile::CodexRollout, "0.168.0"));
+        let f = Fixture::new();
+        let (bin, program) = npm(&f, Agent::Codex, "0.167.0");
+        let mut bins = vec![f.dir("empty-path-entry"); 91];
+        bins.push(bin);
+        let resolver = InstalledNativeResolver::explicit(vec![], bins, NativeArchitecture::X64);
+        assert_eq!(
+            resolver
+                .resolve(Agent::Codex, Profile::CodexRollout)
+                .unwrap()
+                .program,
+            fs::canonicalize(program).unwrap()
         );
     }
 

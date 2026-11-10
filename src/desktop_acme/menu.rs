@@ -2,7 +2,7 @@
 //! model, the anchor rectangle and the drawing; `chrome.rs` re-exports the entry points.
 use super::canvas::{Canvas, SMALL_SIZE, TINY_SIZE, UI_SIZE, UiAction};
 use super::chrome::{HEADER_SIZE, TITLEBAR_H, bar_slots, pick};
-use super::model::{ChromeModel, Dialog, MenuKind, NewTabEntry, NewTabMenu};
+use super::model::{ChromeModel, ContextTarget, Dialog, MenuKind, NewTabEntry, NewTabMenu};
 use super::paint::{Face, TextSpec};
 
 pub(super) const MENU_W: f32 = 260.0;
@@ -145,6 +145,83 @@ pub(super) fn menu_rows(kind: MenuKind, model: &ChromeModel) -> Vec<MenuRow> {
     match kind {
         MenuKind::NewTab => new_tab_rows(model.zh, &model.new_tab_menu),
         MenuKind::Overflow => overflow_rows(model.zh, &model.autofocus),
+        MenuKind::Context { target, .. } => {
+            let zh = model.zh;
+            let mut items = match target {
+                ContextTarget::Pane(id) => {
+                    let live = model.agents.iter().any(|agent| agent.pane_id == id);
+                    vec![
+                        MenuItem {
+                            enabled: live && model.copy_pane == Some(id),
+                            shortcut: Some("Ctrl+Shift+C".into()),
+                            ..plain_item(pick(zh, "Copy", "複製"), UiAction::CopyPane(id))
+                        },
+                        MenuItem {
+                            enabled: live,
+                            shortcut: Some("Ctrl+V".into()),
+                            ..plain_item(pick(zh, "Paste", "貼上"), UiAction::PastePane(id))
+                        },
+                        MenuItem {
+                            enabled: live,
+                            separator_before: true,
+                            ..plain_item(
+                                pick(zh, "New pane here", "在此新增窗格"),
+                                UiAction::NewPaneAt(id),
+                            )
+                        },
+                        MenuItem {
+                            enabled: live,
+                            danger: true,
+                            ..plain_item(
+                                pick(zh, "Close pane…", "關閉窗格…"),
+                                UiAction::ClosePane(id),
+                            )
+                        },
+                    ]
+                }
+                ContextTarget::Tab(id) => {
+                    let live = model.tabs.iter().any(|tab| tab.tab_id == id);
+                    vec![
+                        plain_item(pick(zh, "New tab", "新增分頁"), UiAction::NewTab),
+                        MenuItem {
+                            enabled: live,
+                            ..plain_item(
+                                pick(zh, "Rename tab…", "重新命名分頁…"),
+                                UiAction::RenameTab(id),
+                            )
+                        },
+                        MenuItem {
+                            enabled: live && model.can_close_tab,
+                            danger: true,
+                            separator_before: true,
+                            ..plain_item(
+                                pick(zh, "Close tab…", "關閉分頁…"),
+                                UiAction::CloseTab(id),
+                            )
+                        },
+                    ]
+                }
+                ContextTarget::Workspace => vec![
+                    plain_item(pick(zh, "New pane", "新增窗格"), UiAction::NewPane),
+                    plain_item(pick(zh, "New tab", "新增分頁"), UiAction::NewTab),
+                    MenuItem {
+                        checked: model.autofocus != "off",
+                        ..plain_item(pick(zh, "AutoFocus", "自動焦點"), UiAction::ToggleAutofocus)
+                    },
+                    plain_item(
+                        pick(zh, "Toggle sidebar", "顯示／隱藏側欄"),
+                        UiAction::ToggleSidebar,
+                    ),
+                ],
+            };
+            if target == ContextTarget::Workspace {
+                items.push(MenuItem {
+                    separator_before: true,
+                    ..plain_item(pick(zh, "Settings…", "設定…"), UiAction::OpenSettings)
+                });
+            }
+            items.into_iter().map(MenuRow::Item).collect()
+        }
     }
 }
 
@@ -186,6 +263,7 @@ pub fn menu_rect(
     let anchor = match state.kind {
         MenuKind::NewTab => slots.dropdown,
         MenuKind::Overflow => slots.overflow,
+        MenuKind::Context { at: (x, y), .. } => [x, y, 0.0, 0.0],
     };
     let height = menu_height(&menu_rows(state.kind, model));
     let right_limit = window[0] + window[2] - MENU_PAD;

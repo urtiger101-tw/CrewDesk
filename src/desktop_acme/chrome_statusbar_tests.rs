@@ -2,7 +2,26 @@
 use super::*;
 
 #[test]
-fn statusbar_draws_visible_state_dots_without_adding_input_hits() {
+fn autofocus_chip_is_clickable_in_both_languages_and_modes() {
+    for zh in [false, true] {
+        for mode in ["off", "on"] {
+            let model = ChromeModel {
+                connection: "connected",
+                autofocus: mode.into(),
+                ..Default::default()
+            };
+            let area = [10.0, 760.0, 720.0, 30.0];
+            let (_, hits) = run(zh, |c| statusbar(c, area, &model));
+            assert_eq!(actions(&hits), vec![UiAction::ToggleAutofocus]);
+            let r = hits[0].rect;
+            assert!(r[0] >= area[0] && r[0] + r[2] <= area[0] + area[2]);
+            assert!(r[1] >= area[1] && r[1] + r[3] <= area[1] + area[3]);
+        }
+    }
+}
+
+#[test]
+fn statusbar_draws_visible_state_dots_without_adding_extra_input_hits() {
     let mut model = ChromeModel {
         connection: "connected",
         autofocus: "off".into(),
@@ -26,10 +45,7 @@ fn statusbar_draws_visible_state_dots_without_adding_input_hits() {
             .count()
     };
     assert_eq!(quads(&scene), quads(&base) + 3);
-    assert!(
-        hits.is_empty(),
-        "decorative states do not intercept terminal input"
-    );
+    assert_eq!(actions(&hits), vec![UiAction::ToggleAutofocus]);
     assert!(scene.validate().is_ok());
 }
 
@@ -75,14 +91,14 @@ fn status_dots_are_bounded_and_yield_space_to_a_notice() {
                         && dot.rect.origin.y.get() + dot.rect.size.height.get() <= 790.0
                 );
             }
-            assert!(hits.is_empty());
+            assert_eq!(actions(&hits), vec![UiAction::ToggleAutofocus]);
             assert!(scene.validate().is_ok());
         }
     }
 }
 
 #[test]
-fn statusbar_has_no_hits_and_a_valid_scene() {
+fn statusbar_has_only_the_autofocus_hit_and_a_valid_scene() {
     let model = ChromeModel {
         connection: "connected",
         autofocus: "off".into(),
@@ -90,13 +106,13 @@ fn statusbar_has_no_hits_and_a_valid_scene() {
         ..Default::default()
     };
     let (scene, hits) = run(true, |c| statusbar(c, [10.0, 760.0, 1180.0, 30.0], &model));
-    assert!(hits.is_empty());
+    assert_eq!(actions(&hits), vec![UiAction::ToggleAutofocus]);
     assert!(!scene.commands().is_empty());
     assert!(scene.validate().is_ok());
 }
 
 #[test]
-fn hint_text_is_bilingual_and_the_status_bar_has_no_hits() {
+fn hint_text_is_bilingual_and_does_not_add_hits() {
     assert!(hint_text(false).starts_with("Ctrl+Shift+A next agent"));
     assert!(hint_text(false).contains("Alt+Shift+D split"));
     assert!(hint_text(false).ends_with("Ctrl+= zoom"));
@@ -109,7 +125,7 @@ fn hint_text_is_bilingual_and_the_status_bar_has_no_hits() {
         ..Default::default()
     };
     let (scene, hits) = run(false, |c| statusbar(c, [10.0, 760.0, 1180.0, 30.0], &model));
-    assert!(hits.is_empty());
+    assert_eq!(actions(&hits), vec![UiAction::ToggleAutofocus]);
     assert!(scene.validate().is_ok());
 }
 
@@ -124,7 +140,10 @@ fn status_bar_elides_hint_and_keeps_the_notice_when_narrow() {
     };
     for width in [60.0, 200.0, 420.0] {
         let (scene, hits) = run(false, |c| statusbar(c, [10.0, 760.0, width, 30.0], &model));
-        assert!(hits.is_empty());
+        for hit in hits {
+            assert_eq!(hit.action, UiAction::ToggleAutofocus);
+            assert!(hit.rect[0] >= 10.0 && hit.rect[0] + hit.rect[2] <= 10.0 + width);
+        }
         assert!(scene.validate().is_ok(), "width {width}");
     }
 }
