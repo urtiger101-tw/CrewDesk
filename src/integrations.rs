@@ -31,6 +31,7 @@ const HELP: &str = "Crew explicit integration hooks
   crewdesk-hub integration subagent launch [--pane pN] [--source ID] [--child ID]
                                   [--agent KIND] [--label TEXT] [--cwd DIR] -- PROGRAM [ARG...]
   crewdesk-hub integration subagent-hook claude|codex    (hook JSON on stdin)
+  crewdesk-hub integration image-preview --pane pN --file PATH
 
 Subagent views close only on complete or when the parent pane closes; silence never closes
 one. stop-reported keeps the view as unconfirmed, and later output marks it running again.
@@ -169,6 +170,7 @@ enum Action {
     Subagent(Request),
     SubagentHook(subagent::Provider),
     SubagentLaunch(Box<crate::subagent_launch::Spec>),
+    ImagePreview(Vec<String>),
 }
 
 /// CLI entry point. The caller passes arguments after the `integration` group word.
@@ -247,6 +249,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         Action::CodexProgress(options) => codex_progress::run(options),
         Action::SubagentHook(provider) => Ok(subagent::run_hook(provider, current)),
         Action::SubagentLaunch(spec) => Ok(subagent::run_launch(&spec)),
+        Action::ImagePreview(preview_args) => crate::image_preview::run_cli(&preview_args, current),
     }
 }
 
@@ -341,6 +344,7 @@ fn parse(args: &[String], current: Option<usize>) -> std::result::Result<Action,
         }
         "subagent" => subagent::parse(rest, current).map(Action::Subagent),
         "subagent-hook" => subagent::parse_hook(rest).map(Action::SubagentHook),
+        "image-preview" => Ok(Action::ImagePreview(rest.to_vec())),
         "codex-progress" => codex_progress::parse(rest)
             .map(|options| options.map_or(Action::Help, Action::CodexProgress)),
         _ => Err(format!(

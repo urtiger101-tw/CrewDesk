@@ -87,6 +87,7 @@ impl State {
         cmd.env("CREWDESK", format!("{id}"));
         cmd.env("CREWDESK_PANE_ID", crate::api::pane_id_str(id));
         cmd.env("CREWDESK_SOCKET", ipc::base_name());
+        bind_image_preview_cli(&mut cmd, crate::brand::cli_executable());
         cmd.env("CREWDESK_HOME", &crate::brand::paths()?.home);
         #[cfg(windows)]
         cmd.env(
@@ -225,6 +226,24 @@ fn apply_pane_env(cmd: &mut CommandBuilder, env: &BTreeMap<String, String>) {
     }
 }
 
+fn bind_image_preview_cli(cmd: &mut CommandBuilder, resolved: anyhow::Result<std::path::PathBuf>) {
+    let normalized = resolved
+        .and_then(|path| crate::process_path::for_child(&path).map_err(|error| anyhow!("{error}")));
+    match normalized {
+        Ok(path) => {
+            cmd.env("CREWDESK_IMAGE_PREVIEW_CLI", path);
+        }
+        Err(err) => {
+            cmd.env_remove("CREWDESK_IMAGE_PREVIEW_CLI");
+            let id = cmd
+                .get_env("CREWDESK")
+                .map(|v| v.to_string_lossy())
+                .unwrap_or_else(|| "?".into());
+            crate::log!("pane {id}: image preview CLI unavailable: {err}");
+        }
+    }
+}
+
 fn spawn_pane_reader(shared: Shared, id: usize, mut reader: Box<dyn Read + Send>) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 16384];
@@ -289,4 +308,114 @@ fn spawn_pane_reader(shared: Shared, id: usize, mut reader: Box<dyn Read + Send>
         let mut st = crate::api::lock(&shared);
         st.pane_host_ended(id);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn inherited_value_is_replaced_by_resolved_path() {
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.env("CREWDESK_IMAGE_PREVIEW_CLI", "evil");
+        let target = if cfg!(windows) {
+            PathBuf::from(r"C:\bin\crewdesk-hub.exe")
+        } else {
+            PathBuf::from("/bin/crewdesk-hub")
+        };
+        bind_image_preview_cli(&mut cmd, Ok(target.clone()));
+        assert_eq!(
+            cmd.get_env("CREWDESK_IMAGE_PREVIEW_CLI"),
+            Some(target.as_os_str())
+        );
+    }
+
+    #[test]
+    fn pane_configured_value_is_replaced_by_resolved_path() {
+        let mut cmd = CommandBuilder::new("sh");
+        let mut env = BTreeMap::new();
+        env.insert(
+            "CREWDESK_IMAGE_PREVIEW_CLI".to_string(),
+            "pane_evil".to_string(),
+        );
+        apply_pane_env(&mut cmd, &env);
+        assert_eq!(
+            cmd.get_env("CREWDESK_IMAGE_PREVIEW_CLI"),
+            Some(std::ffi::OsStr::new("pane_evil"))
+        );
+
+        let target = if cfg!(windows) {
+            PathBuf::from(r"C:\bin\crewdesk-hub.exe")
+        } else {
+            PathBuf::from("/bin/crewdesk-hub")
+        };
+        bind_image_preview_cli(&mut cmd, Ok(target.clone()));
+        assert_eq!(
+            cmd.get_env("CREWDESK_IMAGE_PREVIEW_CLI"),
+            Some(target.as_os_str())
+        );
+    }
+
+    #[test]
+    fn bound_value_is_absolute_and_matches_normalized_cli_executable() {
+        let mut cmd = CommandBuilder::new("sh");
+        let target = if cfg!(windows) {
+            PathBuf::from(r"\\?\C:\bin\crewdesk-hub.exe")
+        } else {
+            PathBuf::from("/bin/crewdesk-hub")
+        };
+        bind_image_preview_cli(&mut cmd, Ok(target));
+        let val = cmd
+            .get_env("CREWDESK_IMAGE_PREVIEW_CLI")
+            .expect("should be set");
+        let val_str = val.to_str().expect("valid utf-8");
+        let val_path = Path::new(val_str);
+        assert!(val_path.is_absolute());
+        #[cfg(windows)]
+        {
+            assert!(!val_str.starts_with(r"\\?\"));
+            assert_eq!(val_str, r"C:\bin\crewdesk-hub.exe");
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(val_str, "/bin/crewdesk-hub");
+        }
+
+        if let Ok(cli) = crate::brand::cli_executable() {
+            let mut cmd2 = CommandBuilder::new("sh");
+            bind_image_preview_cli(&mut cmd2, Ok(cli.clone()));
+            let val = cmd2
+                .get_env("CREWDESK_IMAGE_PREVIEW_CLI")
+                .expect("should be set");
+            let val_str = val.to_str().expect("valid utf-8");
+            let val_path = Path::new(val_str);
+            assert!(val_path.is_absolute());
+            #[cfg(windows)]
+            assert!(!val_str.starts_with(r"\\?\"));
+            let expected = crate::process_path::for_child(&cli).expect("normalize expected");
+            assert_eq!(val_path, expected);
+        }
+    }
+
+    #[test]
+    fn resolution_error_removes_variable_with_no_fallback() {
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.env("CREWDESK", "1");
+        cmd.env("CREWDESK_IMAGE_PREVIEW_CLI", "inherited_or_configured");
+        bind_image_preview_cli(
+            &mut cmd,
+            Err(anyhow::anyhow!("missing binary in package dir")),
+        );
+        assert_eq!(cmd.get_env("CREWDESK_IMAGE_PREVIEW_CLI"), None);
+
+        #[cfg(windows)]
+        {
+            let mut cmd2 = CommandBuilder::new("sh");
+            cmd2.env("CREWDESK", "2");
+            cmd2.env("CREWDESK_IMAGE_PREVIEW_CLI", "inherited_or_configured");
+            bind_image_preview_cli(&mut cmd2, Ok(PathBuf::from(r"\\.\device_not_supported")));
+            assert_eq!(cmd2.get_env("CREWDESK_IMAGE_PREVIEW_CLI"), None);
+        }
+    }
 }

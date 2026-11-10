@@ -556,6 +556,7 @@ dependencies = [
  "hmac",
  "interprocess",
  "libc",
+ "png",
  "portable-pty",
  "rcgen",
  "regex",

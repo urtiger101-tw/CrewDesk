@@ -59,9 +59,97 @@ pub(super) fn withhold_unfit_subagents(welcome: &mut grid::GridWelcome) {
     }
 }
 
+pub(crate) fn image_preview_frames_update(
+    shared: &Shared,
+    published: Option<u64>,
+    limits: &GridLimits,
+) -> Option<Vec<GridServerMessage>> {
+    let (epoch, revision, previews) = {
+        let state = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if published == Some(state.image_previews.revision()) {
+            return None;
+        }
+        let epoch = state.events.epoch().to_string();
+        let revision = state.image_previews.revision();
+        let previews = state
+            .image_previews
+            .snapshot(&epoch, limits.frame_bytes as usize)
+            .previews;
+        (epoch, revision, previews)
+    };
+
+    if previews.is_empty() {
+        let empty_snapshot = crate::image_preview::Snapshot {
+            daemon_epoch: epoch,
+            revision,
+            previews: Vec::new(),
+        };
+        return Some(vec![GridServerMessage::ImagePreviews(empty_snapshot)]);
+    }
+
+    let count = previews.len() as u32;
+    let mut frames = Vec::with_capacity(previews.len());
+    for (index, preview) in previews.into_iter().enumerate() {
+        let frame = crate::image_preview::ImagePreviewFrame {
+            daemon_epoch: epoch.clone(),
+            revision,
+            index: index as u32,
+            count,
+            preview,
+        };
+        let msg = GridServerMessage::ImagePreviewPart(frame);
+        let wire = ServerMsg::Grid(Box::new(msg.clone()));
+        if !grid::fits_frame(&wire, limits.frame_bytes) {
+            crate::log!("image preview part does not fit the negotiated frame; skipped");
+            return None;
+        }
+        frames.push(msg);
+    }
+    Some(frames)
+}
+
+#[allow(dead_code)]
+pub(crate) fn image_previews_update(
+    shared: &Shared,
+    published: Option<u64>,
+    limits: &GridLimits,
+) -> Option<crate::image_preview::Snapshot> {
+    let mut snapshot = {
+        let state = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if published == Some(state.image_previews.revision()) {
+            return None;
+        }
+        state
+            .image_previews
+            .snapshot(state.events.epoch(), limits.frame_bytes as usize)
+    };
+    let wire = |snapshot: &crate::image_preview::Snapshot| {
+        ServerMsg::Grid(Box::new(GridServerMessage::ImagePreviews(snapshot.clone())))
+    };
+    if !grid::fits_frame(&wire(&snapshot), limits.frame_bytes) {
+        while snapshot.previews.len() > 1 && !grid::fits_frame(&wire(&snapshot), limits.frame_bytes)
+        {
+            snapshot.previews.remove(0);
+        }
+        if !grid::fits_frame(&wire(&snapshot), limits.frame_bytes) {
+            crate::log!("image preview snapshot does not fit the negotiated frame; skipped");
+            return None;
+        }
+    }
+    Some(snapshot)
+}
+
+pub(crate) fn withhold_unfit_image_previews(welcome: &mut grid::GridWelcome, local: bool) {
+    if !local || welcome.limits.frame_bytes < crate::image_preview::MIN_FRAME_BYTES {
+        welcome
+            .enabled_capabilities
+            .retain(|c| c != "image_previews");
+    }
+}
+
 /// Called after the bounded outer AttachGrid hello, before legacy TUI splitting.
 /// No caller may put this stream in State.clients or send it ANSI output.
-pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared) {
+pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, local: bool) {
     let (wake, receiver) = mpsc::sync_channel(1);
     let closed = Arc::new(AtomicBool::new(false));
     let dirty = Arc::new(AtomicBool::new(true));
@@ -74,7 +162,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared) {
     });
     let watchdog = connection.clone();
     let watchdog_thread = std::thread::spawn(move || watch_deadline(watchdog));
-    let registration = register(&shared, &hello, &wake, &closed, &dirty);
+    let registration = register(&shared, &hello, &wake, &closed, &dirty, local);
     let welcome = match registration {
         Ok(welcome) => welcome,
         Err(error) => {
@@ -100,6 +188,10 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared) {
         .enabled_capabilities
         .iter()
         .any(|c| c == "subagents");
+    let welcome_image_previews = welcome
+        .enabled_capabilities
+        .iter()
+        .any(|c| c == "image_previews");
     if connection
         .write(GridServerMessage::Welcome(welcome), limits.frame_bytes)
         .is_err()
@@ -122,6 +214,8 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared) {
     let mut published_controls = None;
     let wants_subagents = welcome_subagents;
     let mut published_subagents = None;
+    let wants_image_previews = welcome_image_previews;
+    let mut published_image_previews = None;
     'connection: loop {
         if closed.load(Ordering::Acquire) {
             break;
@@ -143,6 +237,36 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared) {
                 connection.arm(None);
             }
             published_subagents = Some(revision);
+        }
+        if wants_image_previews
+            && let Some(messages) =
+                image_preview_frames_update(&shared, published_image_previews, &limits)
+        {
+            let mut failed = false;
+            let mut new_rev = None;
+            for msg in messages {
+                if let GridServerMessage::ImagePreviewPart(ref f) = msg {
+                    new_rev = Some(f.revision);
+                } else if let GridServerMessage::ImagePreviews(ref s) = msg {
+                    new_rev = Some(s.revision);
+                }
+                if pending.is_none() {
+                    connection.arm(Some(Instant::now() + ACK_TIMEOUT));
+                }
+                if connection.write(msg, limits.frame_bytes).is_err() {
+                    failed = true;
+                    break;
+                }
+                if pending.is_none() {
+                    connection.arm(None);
+                }
+            }
+            if failed {
+                break;
+            }
+            if let Some(rev) = new_rev {
+                published_image_previews = Some(rev);
+            }
         }
         if pending.is_none() && dirty.swap(false, Ordering::AcqRel) {
             let prepared = prepare_frame(&shared, id, &limits);
@@ -313,6 +437,7 @@ fn register(
     wake: &mpsc::SyncSender<Wake>,
     closed: &Arc<AtomicBool>,
     dirty: &Arc<AtomicBool>,
+    local: bool,
 ) -> Result<GridWelcome, GridError> {
     let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
     let next = state
@@ -327,6 +452,7 @@ fn register(
             grid::negotiate(hello, state.events.epoch(), id, CAPABILITIES).and_then(
                 |mut welcome| {
                     withhold_unfit_subagents(&mut welcome);
+                    withhold_unfit_image_previews(&mut welcome, local);
                     let workspace = match hello.workspace_id {
                         Some(workspace) => usize::try_from(workspace)
                             .ok()

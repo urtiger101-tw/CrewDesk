@@ -7,6 +7,7 @@ impl State {
     pub fn pane_exited(&mut self, pid: usize) {
         if let Some(mut p) = self.panes.remove(&pid) {
             self.subagents.pane_removed(pid);
+            self.image_previews.pane_removed(pid);
             self.desktop.pane_removed(pid);
             self.events
                 .record("pane.closed", Some(pid), serde_json::json!({}));
@@ -112,6 +113,7 @@ impl State {
             for pid in w.panes() {
                 if let Some(mut p) = self.panes.remove(&pid) {
                     self.subagents.pane_removed(pid);
+                    self.image_previews.pane_removed(pid);
                     self.desktop.pane_removed(pid);
                     self.events
                         .record("pane.closed", Some(pid), serde_json::json!({}));

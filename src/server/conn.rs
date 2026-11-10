@@ -109,7 +109,7 @@ pub(super) fn handle_conn(shared: Shared, cid: usize, stream: interprocess::loca
         cmd
     };
     if let Command::AttachGrid(hello) = cmd {
-        desktop::attach(hello, Arc::new(stream), shared);
+        desktop::attach(hello, Arc::new(stream), shared, true);
         return;
     }
     let (r, mut w) = stream.split();

@@ -404,6 +404,74 @@ fn a_subagent_card_keeps_focus_and_pointer_input_away_from_the_terminal() {
 }
 
 #[test]
+fn an_image_preview_card_keeps_focus_and_pointer_input_away_from_the_terminal() {
+    use crate::desktop_model::{DecodedImagePreview, ImagePreviewSnapshot};
+    use acme_core::{ImageKey, Rgba8Image};
+    let (mut host, sent) = host();
+    host.app.state.connection = crate::desktop_model::ConnectionState::Connected;
+    let key = ImageKey::new(1);
+    let pixels: Arc<[u8]> = vec![255u8; 100 * 100 * 4].into();
+    let img = Rgba8Image::new(key, 1, 100, 100, pixels).expect("rgba8 image");
+    host.app.state.image_previews = Some(Arc::new(ImagePreviewSnapshot {
+        daemon_epoch: "e".into(),
+        revision: 1,
+        previews: vec![DecodedImagePreview {
+            pane_id: 1,
+            id: 1,
+            revision: 1,
+            width: 100,
+            height: 100,
+            sha256: "0".repeat(64),
+            image: img,
+        }],
+    }));
+    host.size = (1800.0, 1200.0);
+    host.paint(1800.0, 1200.0);
+    let focused = host.active_pane();
+    let card = host
+        .hits
+        .iter()
+        .rev()
+        .find(|h| matches!(h.action, UiAction::ImagePreviewCard { .. }))
+        .expect("painted image preview card")
+        .rect;
+    let point = (card[0] + card[2] / 2.0, card[1] + card[3] / 2.0);
+    sent.lock().unwrap().clear();
+    host.pointer_button(true, point, 0);
+    host.pointer_button(false, point, 0);
+    host.scroll(point, 3.0);
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "the card sent input or focus to a pane: {:?}",
+        sent.lock().unwrap()
+    );
+    assert_eq!(host.active_pane(), focused);
+
+    let close = host
+        .hits
+        .iter()
+        .rev()
+        .find(|h| matches!(h.action, UiAction::DismissImagePreview { .. }))
+        .expect("close button")
+        .rect;
+    let close_point = (close[0] + close[2] / 2.0, close[1] + close[3] / 2.0);
+    sent.lock().unwrap().clear();
+    host.pointer_button(true, close_point, 0);
+    host.pointer_button(false, close_point, 0);
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(host.active_pane(), focused);
+
+    host.event(ime_commit("x"));
+    assert!(
+        matches!(
+            sent.lock().unwrap().as_slice(),
+            [GuiAction::TextCommit { .. }]
+        ),
+        "typing must still reach the parent terminal"
+    );
+}
+
+#[test]
 fn paging_to_the_last_subagent_never_touches_the_terminal() {
     use crate::subagent::{ChildState, ChildView, Snapshot};
     let (mut host, sent) = host();

@@ -43,6 +43,7 @@ anyhow = "1.0.104"
 crossterm = { version = "0.29.0", features = ["serde"] }
 dirs = "7.0.0"
 interprocess = "2.4.4"
+png = "0.18"
 portable-pty = "0.9.0"
 regex = { version = "1.11", default-features = false, features = ["std", "unicode"] }
 serde = { version = "1.0.229", features = ["derive"] }

@@ -402,6 +402,14 @@ pub fn pop_clip(scene: &mut Scene) {
     scene.push(DrawCommand::PopClip);
 }
 
+/// Paint an RGBA8 image fitted inside `r` with aspect ratio preserved.
+pub fn image(scene: &mut Scene, r: [f32; 4], img: acme_core::Rgba8Image) {
+    scene.push(DrawCommand::Image(acme_core::ImagePrimitive::contain(
+        img,
+        rect(r),
+    )));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -406,6 +406,9 @@ impl Host {
                     .floats
                     .scroll_content(&self.app.state.active_hub, &key, rows, delta);
             }
+            Some(UiAction::ImagePreviewCard { .. }) => {
+                return false;
+            }
             _ => {}
         }
         let Some(m) = self.sidebar else {

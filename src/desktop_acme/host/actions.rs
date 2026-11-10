@@ -185,6 +185,9 @@ impl Host {
             | UiAction::SubagentPage { .. }
             | UiAction::SubagentExpand(_)
             | UiAction::CancelSubagent(_)
+            | UiAction::DismissImagePreview { .. }
+            | UiAction::ImagePreviewPage { .. }
+            | UiAction::ImagePreviewCard { .. }
             | UiAction::OpenController
             | UiAction::Controller(_)
             | UiAction::OpenLaunch

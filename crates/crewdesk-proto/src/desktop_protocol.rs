@@ -891,6 +891,10 @@ pub enum GridServerMessage {
     Clipboard(GridClipboard),
     /// Full child list; sent only to clients that enabled the `subagents` capability.
     Subagents(crate::subagent::Snapshot),
+    /// Generated image previews; sent only to local clients that enabled the `image_previews` capability.
+    ImagePreviews(crate::image_preview::Snapshot),
+    /// Generated image preview chunk in multi-frame revision stream.
+    ImagePreviewPart(crate::image_preview::ImagePreviewFrame),
 }
 
 /// An app in a pane copied text with OSC 52. The daemon never writes the system

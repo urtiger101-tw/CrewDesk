@@ -274,6 +274,7 @@ impl Host {
         }
         let model = self.chrome_model(panes.is_empty());
         self.floats.sync(&self.app.state);
+        self.image_floats.sync(&self.app.state);
         self.floats.set_cancellable(self.launches.keys());
         let mut scene = Scene::with_clear(theme::to_color(self.theme.colors.background));
         let mut canvas = Canvas {
@@ -312,6 +313,13 @@ impl Host {
         subagent_float::paint(
             &mut canvas,
             &self.floats,
+            &self.app.state,
+            &frames,
+            layout.panes,
+        );
+        super::image_float::paint(
+            &mut canvas,
+            &self.image_floats,
             &self.app.state,
             &frames,
             layout.panes,
