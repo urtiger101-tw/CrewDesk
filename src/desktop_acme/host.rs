@@ -91,6 +91,11 @@ enum Press {
     Header(HeaderDrag),
     /// Captured divider press, independent of later hit-test/daemon frames.
     Resize(ResizeDrag),
+    Scrollbar {
+        target: GridTarget,
+        bar: terminal::Scrollbar,
+        grab: f32,
+    },
     /// Left press on the titlebar's drag area: a click (maximize on double click) or, once
     /// the pointer travels past the threshold, a window move.
     Caption(frame::TitlePress),
@@ -608,7 +613,10 @@ impl Host {
                 self.painter.mono_size = prefs::zoom(self.painter.mono_size, step);
                 self.save_prefs();
             }
-            UiAction::PaneBody(_) | UiAction::Swallow | UiAction::TitleDrag => {}
+            UiAction::PaneBody(_)
+            | UiAction::PaneScrollbar(_)
+            | UiAction::Swallow
+            | UiAction::TitleDrag => {}
             UiAction::DismissSubagent(key) => {
                 self.floats.dismiss(&self.app.state.active_hub, &key);
             }

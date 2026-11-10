@@ -3,6 +3,7 @@ use crate::desktop_model::{AgentRow, DesktopBackend};
 mod chrome_menu;
 mod keys_rename;
 mod resize_gestures;
+mod scrollbar;
 use self::keys_rename::key_event;
 
 struct FakeBackend(Arc<Mutex<Vec<GuiAction>>>);

@@ -5,7 +5,10 @@ impl Host {
     /// Drop a pane drag (Escape, focus loss, second button); never dispatch a swap/reset.
     pub(super) fn cancel_drag(&mut self) -> bool {
         self.pane_resize.cancel();
-        if !matches!(self.press, Some(Press::Header(_) | Press::Resize(_))) {
+        if !matches!(
+            self.press,
+            Some(Press::Header(_) | Press::Resize(_) | Press::Scrollbar { .. })
+        ) {
             return false;
         }
         self.press = None;

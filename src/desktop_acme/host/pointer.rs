@@ -72,6 +72,17 @@ impl Host {
                 self.sync_cursor((x, y));
             }
             Some(Press::Resize(drag)) => self.press = Some(Press::Resize(drag)),
+            Some(Press::Scrollbar { target, bar, grab }) if button == 0 => {
+                if !self.modal()
+                    && self
+                        .app
+                        .pane(target.pane_id)
+                        .is_some_and(|(current, _)| current == target)
+                {
+                    self.app.scroll_to(target.pane_id, bar.offset_at(y, grab));
+                }
+            }
+            Some(drag @ Press::Scrollbar { .. }) => self.press = Some(drag),
             // Another button released mid-drag: keep the drag.
             Some(Press::Header(drag)) => self.press = Some(Press::Header(drag)),
             // Released before the pointer travelled far enough to move the window: a click.
@@ -91,12 +102,18 @@ impl Host {
     pub(super) fn press_at(&mut self, point: (f32, f32), button: u16, name: &'static str) {
         // A second button during a pane drag cancels it instead of starting
         // something new under the pointer.
-        if matches!(self.press, Some(Press::Header(_) | Press::Resize(_))) {
+        if matches!(
+            self.press,
+            Some(Press::Header(_) | Press::Resize(_) | Press::Scrollbar { .. })
+        ) {
             self.cancel_drag();
             return;
         }
-        // Resize bands come before hit testing, so they also work while a dialog is open.
+        let action = canvas::hit_at(&self.hits, point).map(|h| h.action.clone());
+        let over_scrollbar = matches!(action, Some(UiAction::PaneScrollbar(_))) && !self.modal();
+        // Scrollbars own their right gutter, even beside a snapped divider.
         if button == 0
+            && !over_scrollbar
             && let Some(edge) = self.resize_edge(point)
         {
             self.requests.push(WindowRequest::DragResize(edge));
@@ -106,6 +123,7 @@ impl Host {
             return;
         }
         if button == 0
+            && !over_scrollbar
             && let Some(boundary) =
                 self.pane_resize
                     .hit(&self.app.state, self.resize_blocked(), point)
@@ -115,7 +133,6 @@ impl Host {
             return;
         }
         self.pane_resize.cancel();
-        let action = canvas::hit_at(&self.hits, point).map(|h| h.action.clone());
         if button == 1 && !self.modal() {
             let target = match action {
                 Some(
@@ -150,6 +167,34 @@ impl Host {
             }
         }
         self.press = match action {
+            Some(UiAction::PaneScrollbar(pane_id)) if button == 0 && !self.modal() => {
+                let track = canvas::hit_at(&self.hits, point).unwrap().rect;
+                let Some((target, pane)) = self.app.pane(pane_id) else {
+                    return;
+                };
+                if pane.modes.alternate_screen || pane.history.available_rows == 0 {
+                    return;
+                }
+                let offset = self.app.history_offset(pane_id);
+                let bar =
+                    terminal::Scrollbar::new(track, pane.rows, pane.history.available_rows, offset);
+                if canvas::contains(bar.thumb, point) {
+                    Some(Press::Scrollbar {
+                        target,
+                        bar,
+                        grab: point.1 - bar.thumb[1],
+                    })
+                } else {
+                    let page = u32::from(pane.rows);
+                    let next = if point.1 < bar.thumb[1] {
+                        offset.saturating_add(page)
+                    } else {
+                        offset.saturating_sub(page)
+                    };
+                    self.app.scroll_to(pane_id, next);
+                    None
+                }
+            }
             Some(UiAction::PaneBody(pane_id)) if !self.modal() => {
                 self.pane_press(pane_id, point, name);
                 Some(Press::Pane(pane_id, name))
@@ -203,6 +248,21 @@ impl Host {
     pub(super) fn pointer_moved(&mut self, point: (f32, f32)) -> bool {
         let before = self.hovered();
         self.pointer.pos = Some(point);
+        if let Some(Press::Scrollbar { target, bar, grab }) = &self.press {
+            let (target, bar, grab) = (target.clone(), *bar, *grab);
+            if self.modal()
+                || !self
+                    .app
+                    .pane(target.pane_id)
+                    .is_some_and(|(current, _)| current == target)
+            {
+                self.cancel_drag();
+            } else {
+                self.app
+                    .scroll_to(target.pane_id, bar.offset_at(point.1, grab));
+            }
+            return true;
+        }
         if let Some(Press::Caption(press)) = self.press {
             self.caption_moved(press, point);
         }
@@ -267,6 +327,15 @@ impl Host {
 
     /// I-beam over a terminal grid (selection works there), arrow elsewhere.
     pub(super) fn sync_cursor(&mut self, point: (f32, f32)) {
+        if !self.modal()
+            && matches!(
+                canvas::hit_at(&self.hits, point).map(|h| &h.action),
+                Some(UiAction::PaneScrollbar(_))
+            )
+        {
+            self.set_cursor(CursorIcon::Default);
+            return;
+        }
         if let Some(edge) = self.resize_edge(point) {
             self.set_cursor(frame::edge_cursor(edge));
             return;
@@ -320,6 +389,16 @@ impl Host {
             Some(UiAction::PaneBody(pane_id)) => {
                 self.app.scroll(pane_id, if delta_y > 0.0 { 3 } else { -3 });
                 return false;
+            }
+            Some(UiAction::PaneScrollbar(pane_id)) => {
+                let current = self.app.history_offset(pane_id);
+                let next = if delta_y > 0.0 {
+                    current.saturating_add(3)
+                } else {
+                    current.saturating_sub(3)
+                };
+                self.app.scroll_to(pane_id, next);
+                return true;
             }
             Some(UiAction::SubagentCard { key, rows }) => {
                 let delta = if delta_y > 0.0 { 3 } else { -3 };
