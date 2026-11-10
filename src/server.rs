@@ -342,7 +342,11 @@ pub fn run() -> Result<()> {
                     }
                 }
                 if st.cfg.persist {
-                    crate::persist::autosave(&st, &mut last_saved);
+                    // Serialize under the lock; the file write runs after it is released.
+                    let plan = crate::persist::plan_autosave(&st, last_saved.as_deref());
+                    drop(st);
+                    crate::persist::commit_autosave(plan, &mut last_saved);
+                    st = crate::api::lock(&sh);
                 }
                 for c in st.clients.values_mut() {
                     if c.message.as_ref().is_some_and(|m| m.at.elapsed() > m.ttl()) {

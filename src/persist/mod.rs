@@ -10,12 +10,13 @@ use crate::api::{AgentInfo, Status};
 use crate::server::{Session, Shared, State, Window};
 pub(crate) use resume::quote_resume;
 use snapshot::{LeafSnap, SessionSnap};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 /// Same minimum sizes as `State::new_session`.
@@ -298,39 +299,109 @@ fn sanitize_file_part(s: &str) -> String {
         .collect()
 }
 
-/// Called by the render loop every tick. Writes only when the snapshot changed.
-pub fn autosave(st: &State, last: &mut Option<String>) {
-    autosave_at(state_path().as_deref(), st, last);
+/// Serializes state-file writes and deletes. `save_now` and `clear` bump the file's generation
+/// under this gate, so an autosave planned from an older snapshot is skipped instead of landing
+/// after them. Keyed by path so separate state files never share a counter.
+static STATE_GATE: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+fn state_gate() -> MutexGuard<'static, BTreeMap<PathBuf, u64>> {
+    STATE_GATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `autosave` with its path already resolved. `None` means no state may be written.
-fn autosave_at(path: Option<&Path>, st: &State, last: &mut Option<String>) {
-    let Some(path) = path else { return };
+fn current_generation(gate: &BTreeMap<PathBuf, u64>, path: &Path) -> u64 {
+    gate.get(path).copied().unwrap_or(0)
+}
+
+/// Record a newer save or clear of `path`; every autosave planned before it is now stale.
+fn supersede(gate: &mut BTreeMap<PathBuf, u64>, path: &Path) {
+    *gate.entry(path.to_path_buf()).or_insert(0) += 1;
+}
+
+/// An autosave decided under the hub lock and performed after the lock is released.
+pub struct AutosavePlan {
+    path: PathBuf,
+    generation: u64,
+    action: AutosaveAction,
+}
+
+enum AutosaveAction {
+    /// No sessions remain, so the state file is removed.
+    Remove,
+    /// The serialized snapshot to write.
+    Write(String),
+}
+
+/// Called by the render loop every tick while the hub lock is held. Serializes the snapshot and
+/// compares it with `last`, but does no file I/O. `None` means there is nothing to do.
+pub fn plan_autosave(st: &State, last: Option<&str>) -> Option<AutosavePlan> {
+    plan_autosave_at(state_path().as_deref(), st, last)
+}
+
+/// `plan_autosave` with its path already resolved. `None` means no state may be written.
+fn plan_autosave_at(path: Option<&Path>, st: &State, last: Option<&str>) -> Option<AutosavePlan> {
+    let path = path?;
     let snap = snapshot::current_snapshot(st);
-    if snap.sessions.is_empty() {
-        if last.as_deref() != Some("") {
-            remove_state_file(path);
+    let action = if snap.sessions.is_empty() {
+        if last == Some("") {
+            return None;
+        }
+        AutosaveAction::Remove
+    } else {
+        let json = match snapshot::serialize(&snap) {
+            Ok(j) => j,
+            Err(e) => {
+                crate::log!("autosave: serialize failed: {e}");
+                return None;
+            }
+        };
+        if last == Some(json.as_str()) {
+            return None;
+        }
+        AutosaveAction::Write(json)
+    };
+    let generation = current_generation(&state_gate(), path);
+    Some(AutosavePlan {
+        path: path.to_path_buf(),
+        generation,
+        action,
+    })
+}
+
+/// Performs a planned autosave after the hub lock is released. `last` advances only when the
+/// write or removal succeeds. A plan superseded by a newer save or clear writes nothing.
+pub fn commit_autosave(plan: Option<AutosavePlan>, last: &mut Option<String>) {
+    let Some(AutosavePlan {
+        path,
+        generation,
+        action,
+    }) = plan
+    else {
+        return;
+    };
+    let gate = state_gate();
+    if current_generation(&gate, &path) != generation {
+        return;
+    }
+    match action {
+        AutosaveAction::Remove => {
+            remove_state_file(&path);
             *last = Some(String::new());
         }
-        return;
-    }
-    let json = match snapshot::serialize(&snap) {
-        Ok(j) => j,
-        Err(e) => {
-            crate::log!("autosave: serialize failed: {e}");
-            return;
-        }
-    };
-    if last.as_deref() == Some(json.as_str()) {
-        return;
-    }
-    match write_atomic(path, &json) {
-        Ok(()) => *last = Some(json),
-        Err(e) => crate::log!("autosave: write {} failed: {e}", path.display()),
+        AutosaveAction::Write(json) => match write_atomic(&path, &json) {
+            Ok(()) => *last = Some(json),
+            Err(e) => crate::log!("autosave: write {} failed: {e}", path.display()),
+        },
     }
 }
 
-/// Write the current snapshot immediately (used by `server stop`).
+/// `autosave` as one step, for tests that do not need the lock split.
+#[cfg(test)]
+fn autosave_at(path: Option<&Path>, st: &State, last: &mut Option<String>) {
+    let plan = plan_autosave_at(path, st, last.as_deref());
+    commit_autosave(plan, last);
+}
+
+/// Write the current snapshot immediately (used by `server stop`). Call with the hub lock held.
 pub fn save_now(st: &State) {
     save_now_at(state_path().as_deref(), st);
 }
@@ -338,10 +409,13 @@ pub fn save_now(st: &State) {
 /// `save_now` with its path already resolved. `None` means no state may be written.
 fn save_now_at(path: Option<&Path>, st: &State) {
     let snap = snapshot::current_snapshot(st);
+    let Some(path) = path else { return };
+    // Supersede any planned autosave even when nothing is written, so it cannot land afterwards.
+    let mut gate = state_gate();
+    supersede(&mut gate, path);
     if snap.sessions.is_empty() {
         return;
     }
-    let Some(path) = path else { return };
     match snapshot::serialize(&snap)
         .map_err(|e| e.to_string())
         .and_then(|j| write_atomic(path, &j).map_err(|e| e.to_string()))
@@ -351,7 +425,7 @@ fn save_now_at(path: Option<&Path>, st: &State) {
     }
 }
 
-/// Delete the state file (used by `kill-server`).
+/// Delete the state file (used by `kill-server`). Call with the hub lock held.
 pub fn clear() {
     clear_at(state_path().as_deref());
 }
@@ -359,6 +433,8 @@ pub fn clear() {
 /// `clear` with its path already resolved. `None` means there is nothing to delete.
 fn clear_at(path: Option<&Path>) {
     if let Some(path) = path {
+        let mut gate = state_gate();
+        supersede(&mut gate, path);
         remove_state_file(path);
     }
 }

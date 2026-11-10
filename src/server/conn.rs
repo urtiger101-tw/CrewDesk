@@ -189,6 +189,7 @@ pub(super) fn handle_conn(shared: Shared, cid: usize, stream: interprocess::loca
             let name = match name {
                 Ok(n) => n,
                 Err(e) => {
+                    drop(st);
                     let _ = write_msg(&mut w, &ServerMsg::Error(e.to_string()));
                     return;
                 }
@@ -259,18 +260,19 @@ fn conn_list(shared: &Shared, mut w: impl Write) {
 
 fn conn_kill(shared: &Shared, mut w: impl Write, session: String) {
     let mut st = crate::api::lock(shared);
-    match st.sidx(&session) {
+    let reply = match st.sidx(&session) {
         Some(si) => {
             st.kill_session(si);
-            let _ = write_msg(&mut w, &ServerMsg::Text(String::new()));
+            ServerMsg::Text(String::new())
         }
-        None => {
-            let _ = write_msg(
-                &mut w,
-                &ServerMsg::Error(format!("can't find session: {session}")),
-            );
-        }
+        None => ServerMsg::Error(format!("can't find session: {session}")),
+    };
+    // Keep the lock through the reply when no sessions are left: the render tick then exits the
+    // daemon as soon as it gets the lock, so the reply must already be written.
+    if !st.sessions.is_empty() {
+        drop(st);
     }
+    let _ = write_msg(&mut w, &reply);
 }
 
 fn conn_kill_server(shared: &Shared, mut w: impl Write) {
@@ -303,18 +305,40 @@ fn conn_run(shared: &Shared, mut w: impl Write, line: String) {
     let parsed = commands::parse(&line);
     let _plugin_paths = matches!(&parsed, Ok(Cmd::SplitWindow { .. } | Cmd::NewWindow { .. }))
         .then(plugin_paths::prepare);
+    // The config file is read and parsed before the hub lock; only applying it locks.
+    let source = match &parsed {
+        Ok(Cmd::SourceFile(path)) => Some(super::control::load_config_source(path.as_deref())),
+        _ => None,
+    };
     let mut st = crate::api::lock(shared);
-    let res = parsed.and_then(|c| match c {
+    let res = match (parsed, source) {
+        (Ok(Cmd::SourceFile(_)), Some(source)) => source
+            .and_then(|source| st.apply_config_source(source))
+            .map(|_| String::new()),
+        (parsed, _) => parsed.and_then(|c| run_cli_command(&mut st, shared, c)),
+    };
+    let msg = match res {
+        Ok(t) => ServerMsg::Text(t),
+        Err(e) => ServerMsg::Error(e),
+    };
+    // Keep the lock through the reply when no sessions are left (see conn_kill).
+    if !st.sessions.is_empty() {
+        drop(st);
+    }
+    let _ = write_msg(&mut w, &msg);
+}
+
+/// Runs one parsed CLI command against the locked hub state.
+fn run_cli_command(st: &mut State, shared: &Shared, c: Cmd) -> Result<String, String> {
+    match c {
         Cmd::CapturePane {
             target,
             print: true,
         } => st.capture(target.as_deref()),
-        Cmd::DebugFrame { target, opts } => {
-            commands::debug_frame(&mut st, target.as_deref(), &opts)
-        }
+        Cmd::DebugFrame { target, opts } => commands::debug_frame(st, target.as_deref(), &opts),
         // headless: the CLI gets the chosen pane on its own line
         Cmd::NextAttention { backward } => {
-            commands::headless_attention(&mut st, backward).map(|t| format!("{t}\n"))
+            commands::headless_attention(st, backward).map(|t| format!("{t}\n"))
         }
         Cmd::SplitWindow {
             horizontal,
@@ -337,12 +361,7 @@ fn conn_run(shared: &Shared, mut w: impl Write, line: String) {
                 .map_err(|e| e.to_string())
         }
         c => st.exec_global(c).map(|_| String::new()),
-    });
-    let msg = match res {
-        Ok(t) => ServerMsg::Text(t),
-        Err(e) => ServerMsg::Error(e),
-    };
-    let _ = write_msg(&mut w, &msg);
+    }
 }
 
 fn pump_client_messages(shared: &Shared, cid: usize, mut r: impl Read) {
@@ -362,5 +381,81 @@ fn pump_client_messages(shared: &Shared, cid: usize, mut r: impl Read) {
             ClientMsg::Hello(_) => {}
             ClientMsg::Grid(_) => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Stands in for the CLI socket. Each write records whether the hub lock was held, which
+    /// is the window in which the render tick can still be blocked from exiting the daemon.
+    struct LockProbe {
+        shared: Shared,
+        held: Vec<bool>,
+    }
+
+    impl Write for LockProbe {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.held.push(self.shared.try_lock().is_err());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn hub_with_sessions(names: &[&str]) -> Shared {
+        let mut st = crate::server::test_state();
+        for (i, name) in names.iter().enumerate() {
+            st.sessions
+                .push(crate::server::test_session(name, 80, 24, i + 1));
+        }
+        Arc::new(Mutex::new(st))
+    }
+
+    fn probe(shared: &Shared) -> LockProbe {
+        LockProbe {
+            shared: shared.clone(),
+            held: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn reply_to_the_last_session_kill_is_written_while_the_hub_is_locked() {
+        let shared = hub_with_sessions(&["only"]);
+        let mut w = probe(&shared);
+        conn_kill(&shared, &mut w, "only".to_string());
+        assert!(crate::api::lock(&shared).sessions.is_empty());
+        assert!(!w.held.is_empty(), "the reply was written");
+        assert!(
+            w.held.iter().all(|&held| held),
+            "the lock stays held: the tick may exit the daemon once the sessions are gone"
+        );
+    }
+
+    #[test]
+    fn reply_to_a_kill_that_leaves_sessions_is_written_after_unlock() {
+        let shared = hub_with_sessions(&["a", "b"]);
+        let mut w = probe(&shared);
+        conn_kill(&shared, &mut w, "a".to_string());
+        assert_eq!(crate::api::lock(&shared).sessions.len(), 1);
+        assert!(!w.held.is_empty(), "the reply was written");
+        assert!(
+            w.held.iter().all(|&held| !held),
+            "the lock is released before the reply"
+        );
+    }
+
+    #[test]
+    fn run_that_kills_the_last_session_keeps_the_lock_for_the_reply() {
+        let shared = hub_with_sessions(&["only"]);
+        let mut w = probe(&shared);
+        conn_run(&shared, &mut w, "kill-session -t only".to_string());
+        assert!(crate::api::lock(&shared).sessions.is_empty());
+        assert!(!w.held.is_empty(), "the reply was written");
+        assert!(w.held.iter().all(|&held| held));
     }
 }

@@ -26,49 +26,47 @@ impl State {
     }
 
     pub fn reload_config(&mut self, path: Option<&str>) -> Result<String, String> {
-        let p = match path {
-            Some(p) => crate::brand::external_path(std::path::Path::new(p))
-                .map_err(|error| error.message)?,
-            None => config_path().map_err(|error| error.message)?,
-        };
-        let is_toml = p.extension().is_some_and(|e| e == "toml");
-        if is_toml {
-            let cfg = if p.exists() {
-                Config::load_from(&p)?
-            } else {
-                Config::default()
-            };
-            self.cfg = cfg;
-            let (b, errs) = self.cfg.bindings();
-            self.bindings = b;
-            let mut errs = errs;
-            for c in self.cfg.commands.clone() {
-                if let Err(e) = commands::parse(&c).and_then(|cmd| self.exec_global(cmd)) {
-                    errs.push(e);
+        let source = load_config_source(path)?;
+        self.apply_config_source(source)
+    }
+
+    /// Apply a config file that `load_config_source` already read. Call with the hub lock held.
+    pub(crate) fn apply_config_source(&mut self, source: ConfigSource) -> Result<String, String> {
+        let ConfigSource { path: p, body } = source;
+        match body {
+            ConfigBody::Toml(cfg) => {
+                self.cfg = *cfg;
+                let (b, errs) = self.cfg.bindings();
+                self.bindings = b;
+                let mut errs = errs;
+                for c in self.cfg.commands.clone() {
+                    if let Err(e) = commands::parse(&c).and_then(|cmd| self.exec_global(cmd)) {
+                        errs.push(e);
+                    }
+                }
+                self.relayout_all();
+                if errs.is_empty() {
+                    Ok(format!("sourced {}", p.display()))
+                } else {
+                    Err(errs.join("; "))
                 }
             }
-            self.relayout_all();
-            if errs.is_empty() {
-                Ok(format!("sourced {}", p.display()))
-            } else {
-                Err(errs.join("; "))
-            }
-        } else {
-            let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-            let mut errs = vec![];
-            for line in text.lines() {
-                if commands::tokenize(line).is_empty() {
-                    continue;
+            ConfigBody::Lines(text) => {
+                let mut errs = vec![];
+                for line in text.lines() {
+                    if commands::tokenize(line).is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = commands::parse(line).and_then(|cmd| self.exec_global(cmd)) {
+                        errs.push(e);
+                    }
                 }
-                if let Err(e) = commands::parse(line).and_then(|cmd| self.exec_global(cmd)) {
-                    errs.push(e);
+                self.relayout_all();
+                if errs.is_empty() {
+                    Ok(format!("sourced {}", p.display()))
+                } else {
+                    Err(errs.join("; "))
                 }
-            }
-            self.relayout_all();
-            if errs.is_empty() {
-                Ok(format!("sourced {}", p.display()))
-            } else {
-                Err(errs.join("; "))
             }
         }
     }
@@ -104,4 +102,40 @@ impl State {
         }
         Ok(out)
     }
+}
+
+/// A config file that has been resolved and read, waiting to be applied to a `State`.
+pub(crate) struct ConfigSource {
+    path: std::path::PathBuf,
+    body: ConfigBody,
+}
+
+enum ConfigBody {
+    // Boxed so the variant sizes stay close (clippy::large_enum_variant).
+    Toml(Box<Config>),
+    Lines(String),
+}
+
+/// Resolve `path` (or the private daemon config) and read it. Needs no hub state, so it can run
+/// before the hub lock is taken. Errors are the same as `State::reload_config` reports.
+pub(crate) fn load_config_source(path: Option<&str>) -> Result<ConfigSource, String> {
+    let p = match path {
+        Some(p) => {
+            crate::brand::external_path(std::path::Path::new(p)).map_err(|error| error.message)?
+        }
+        None => config_path().map_err(|error| error.message)?,
+    };
+    let is_toml = p.extension().is_some_and(|e| e == "toml");
+    let body = if is_toml {
+        let cfg = if p.exists() {
+            Config::load_from(&p)?
+        } else {
+            Config::default()
+        };
+        ConfigBody::Toml(Box::new(cfg))
+    } else {
+        let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        ConfigBody::Lines(text)
+    };
+    Ok(ConfigSource { path: p, body })
 }

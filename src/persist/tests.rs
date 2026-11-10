@@ -1040,6 +1040,70 @@ fn names_in(dir: &Path) -> Vec<String> {
 }
 
 #[test]
+fn autosave_planned_before_clear_cannot_recreate_the_state_file() {
+    let dir = scratch_dir("autosave-before-clear");
+    let path = dir.join("state.json");
+    let st = one_session_state();
+    let mut last: Option<String> = None;
+    // The tick serializes under the hub lock, then the lock is released before the write.
+    let plan = plan_autosave_at(Some(path.as_path()), &st, last.as_deref());
+    // kill-server clears the file while the planned write is still pending.
+    clear_at(Some(path.as_path()));
+    commit_autosave(plan, &mut last);
+    assert!(!path.exists(), "a cleared state file stays cleared");
+    assert_eq!(last, None, "a superseded autosave does not advance last");
+}
+
+#[test]
+fn autosave_planned_before_save_now_cannot_overwrite_the_newer_save() {
+    let dir = scratch_dir("autosave-before-save-now");
+    let path = dir.join("state.json");
+    let older = one_session_state();
+    let mut newer = one_session_state();
+    newer
+        .sessions
+        .push(crate::server::test_session("second", 80, 24, 2));
+    let mut last: Option<String> = None;
+    let plan = plan_autosave_at(Some(path.as_path()), &older, last.as_deref());
+    save_now_at(Some(path.as_path()), &newer);
+    let saved = fs::read_to_string(&path).unwrap();
+    commit_autosave(plan, &mut last);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        saved,
+        "the older snapshot must not replace the newer save"
+    );
+    assert_eq!(last, None, "a superseded autosave does not advance last");
+}
+
+#[test]
+fn autosave_failed_write_keeps_last_snapshot_for_retry() {
+    let dir = scratch_dir("autosave-failed-write");
+    // A regular file where the state directory should be makes every write fail.
+    let blocker = dir.join("blocker");
+    put(&blocker, "not a directory");
+    let path = blocker.join("state.json");
+    let st = one_session_state();
+    let mut last: Option<String> = None;
+    autosave_at(Some(path.as_path()), &st, &mut last);
+    assert_eq!(last, None, "a failed write must not count as saved");
+    let plan = plan_autosave_at(Some(path.as_path()), &st, last.as_deref());
+    assert!(plan.is_some(), "the next tick retries the same snapshot");
+}
+
+#[test]
+fn autosave_planned_without_a_clear_still_writes_and_advances_last() {
+    let dir = scratch_dir("autosave-no-supersede");
+    let path = dir.join("state.json");
+    let st = one_session_state();
+    let mut last: Option<String> = None;
+    let plan = plan_autosave_at(Some(path.as_path()), &st, last.as_deref());
+    commit_autosave(plan, &mut last);
+    assert!(path.exists(), "an unsuperseded autosave writes the file");
+    assert!(last.is_some(), "a successful write advances last");
+}
+
+#[test]
 fn deferred_resolution_makes_save_autosave_clear_and_restore_write_nothing() {
     let base = scratch_dir("legacy-socket-api-deferred");
     let crew_legacy = base.join("crew").join(LEGACY_SOCKET_FILE);
