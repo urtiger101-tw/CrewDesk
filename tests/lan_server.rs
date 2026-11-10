@@ -120,6 +120,25 @@ fn until(mut condition: impl FnMut() -> bool) {
     }
 }
 
+/// Reads until the server closes the stream (`Ok(0)` or a reset) or `within` elapses. A
+/// still-open socket returns its final timeout error, so callers assert on the outcome.
+fn read_until_closed(stream: &mut TcpStream, within: Duration) -> std::io::Result<usize> {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let deadline = Instant::now() + within;
+    loop {
+        match stream.read(&mut [0]) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) && Instant::now() < deadline => {}
+            outcome => return outcome,
+        }
+    }
+}
+
 struct Hub {
     handle: Option<server::ServerHandle>,
     echo: Option<Echo>,
@@ -363,28 +382,25 @@ fn drop_cancels_raw_and_tls_preauthentication_reads() {
 
 #[test]
 fn forbidden_cidr_and_seventeenth_unauthenticated_connection_are_closed() {
+    // Generous bound: the server closes these as soon as it accepts them, but a loaded
+    // runner may take seconds to schedule the accept loop.
+    const CLOSE_WITHIN: Duration = Duration::from_secs(10);
     let hub = Hub::with_config(|config| config.allow_cidrs = vec!["10.0.0.0/8".into()]);
     let mut forbidden = TcpStream::connect(hub.address).unwrap();
-    forbidden
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .unwrap();
-    let result = forbidden.read(&mut [0]);
+    let result = read_until_closed(&mut forbidden, CLOSE_WITHIN);
     assert!(
         !matches!(&result, Err(error) if matches!(error.kind(),std::io::ErrorKind::TimedOut|std::io::ErrorKind::WouldBlock)),
         "forbidden source was left open"
     );
     assert!(matches!(result, Ok(0) | Err(_)));
     let hub = Hub::new();
-    thread::sleep(Duration::from_millis(150));
+    // The accept loop is single-threaded and counts each connection on accept. Connections
+    // complete in connect order, so the excess connection below is counted after all 16.
     let pending: Vec<_> = (0..16)
         .map(|_| TcpStream::connect(hub.address).unwrap())
         .collect();
-    thread::sleep(Duration::from_millis(250));
     let mut excess = TcpStream::connect(hub.address).unwrap();
-    excess
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .unwrap();
-    let result = excess.read(&mut [0]);
+    let result = read_until_closed(&mut excess, CLOSE_WITHIN);
     assert!(
         !matches!(&result, Err(error) if matches!(error.kind(),std::io::ErrorKind::TimedOut|std::io::ErrorKind::WouldBlock)),
         "seventeenth connection was left open"

@@ -940,6 +940,28 @@ mod tests {
         }
     }
 
+    /// Wait until the plain shell shows a prompt. Any earlier output is not proof the shell is
+    /// reading input, so typing before the prompt can race the shell's startup.
+    fn wait_for_prompt(shared: &Shared, pane: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let screen = lock(shared).panes[&pane].parser.screen().contents();
+            let prompted = screen
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .is_some_and(|line| line.trim_end().ends_with(['>', '$', '#', '%']));
+            if prompted {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "shell prompt not shown: {screen}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn bracketed_composer_clear_and_swallowed_enter() {
         for (fixture_name, expected) in [
@@ -1062,9 +1084,17 @@ mod tests {
     #[test]
     fn closing_pane_after_paste_cancels_enter_without_holding_lock() {
         let (shared, pane, bytes, _fixture) = spawn_fixture("fixture_clear");
+        // The settle is gated on an explicit signal, not a timer: the pane is removed inside
+        // the settle window however long the runner takes to schedule this thread.
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
         let worker_shared = shared.clone();
         let worker = std::thread::spawn(move || {
-            submit_checked(&worker_shared, pane, "hello", Some(1000)).unwrap()
+            submit_with_settle(&worker_shared, pane, "hello", Some(1000), |_| {
+                closed_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("pane close signal did not arrive; settle may be holding the lock");
+            })
+            .unwrap()
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         while bytes.lock().unwrap().is_empty() {
@@ -1073,6 +1103,7 @@ mod tests {
         }
         let mut removed = lock(&shared).panes.remove(&pane).unwrap();
         let _ = removed.child.kill();
+        let _ = closed_tx.send(());
         let Reply::Json(reply) = worker.join().unwrap() else {
             panic!("expected json")
         };
@@ -1101,20 +1132,8 @@ mod tests {
         );
         let shared = std::sync::Arc::new(std::sync::Mutex::new(st));
         let pane = lock(&shared).spawn_pane(&shared, 12, 100, None).unwrap();
+        wait_for_prompt(&shared, pane);
         let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if !lock(&shared).panes[&pane]
-                .parser
-                .screen()
-                .contents()
-                .trim()
-                .is_empty()
-            {
-                break;
-            }
-            assert!(Instant::now() < deadline, "shell did not start");
-            std::thread::sleep(Duration::from_millis(20));
-        }
         let Reply::Json(reply) =
             submit_checked(&shared, pane, "echo B1_SHELL_OK", Some(100)).unwrap()
         else {

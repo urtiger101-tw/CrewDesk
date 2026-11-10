@@ -94,6 +94,11 @@ impl Drop for Fixture {
         ] {
             let _ = std::fs::remove_file(self.0.join(name));
         }
+        // Per-task cwd dirs used by the cancellation test; each holds only its "started" marker.
+        for dir in ["task_a", "task_b", "task_c"] {
+            let _ = std::fs::remove_file(self.0.join(dir).join("started"));
+            let _ = std::fs::remove_dir(self.0.join(dir));
+        }
         let _ = std::fs::remove_dir(&self.0);
     }
 }
@@ -523,12 +528,17 @@ fn active_worker_cancellation_drains_in_flight_tasks_and_resumes_without_replay(
     let f = Fixture::new();
     let mut plan = f.plan();
     plan.max_parallel = 2;
+    // Each task runs in its own cwd so its worker can create a "started" marker there.
+    let task_dirs = ["task_a", "task_b", "task_c"].map(|id| f.0.join(id));
+    for dir in &task_dirs {
+        std::fs::create_dir(dir).unwrap();
+    }
     plan.tasks = vec![
         Task {
             id: "task_a".into(),
             capability: "code".into(),
             prompt: "worker a".into(),
-            cwd: f.0.clone(),
+            cwd: task_dirs[0].clone(),
             write_scopes: vec!["scope_a".into()],
             depends_on: vec![],
             priority: 10,
@@ -540,7 +550,7 @@ fn active_worker_cancellation_drains_in_flight_tasks_and_resumes_without_replay(
             id: "task_b".into(),
             capability: "code".into(),
             prompt: "worker b".into(),
-            cwd: f.0.clone(),
+            cwd: task_dirs[1].clone(),
             write_scopes: vec!["scope_b".into()],
             depends_on: vec![],
             priority: 10,
@@ -552,7 +562,7 @@ fn active_worker_cancellation_drains_in_flight_tasks_and_resumes_without_replay(
             id: "task_c".into(),
             capability: "code".into(),
             prompt: "worker c".into(),
-            cwd: f.0.clone(),
+            cwd: task_dirs[2].clone(),
             write_scopes: vec!["scope_c".into()],
             depends_on: vec!["task_a".into()],
             priority: 5,
@@ -562,17 +572,30 @@ fn active_worker_cancellation_drains_in_flight_tasks_and_resumes_without_replay(
         },
     ];
 
-    let script = "Start-Sleep -Milliseconds 200; [Console]::Out.Write('{\"usage\":{\"input_tokens\":2,\"output_tokens\":1},\"summary\":\"done\"}')";
+    // The worker marks its start in its cwd, then stays in flight long enough for the cancel
+    // (sent only after both markers exist) to land before it exits.
+    let script = "Set-Content -LiteralPath started -Value started; Start-Sleep -Milliseconds 1000; [Console]::Out.Write('{\"usage\":{\"input_tokens\":2,\"output_tokens\":1},\"summary\":\"done\"}')";
     for agent in &mut plan.agents {
         agent.command[4] = script.into();
     }
 
     let mut state = f.state(&plan);
     let cancel = std::sync::atomic::AtomicBool::new(false);
+    let markers = [task_dirs[0].join("started"), task_dirs[1].join("started")];
 
     std::thread::scope(|s| {
         s.spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            for marker in &markers {
+                while !marker.exists() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "worker marker {} was not written within 30 s",
+                        marker.display()
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         });
         execute_with_cancel(&plan, &mut state, &plan.state_file, Some(&cancel)).unwrap();

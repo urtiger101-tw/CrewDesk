@@ -14,21 +14,26 @@ use std::sync::{
     mpsc,
 };
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 struct Root(PathBuf);
+static NEXT_ROOT: AtomicUsize = AtomicUsize::new(0);
 impl Root {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "crewdesk-client-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
+        // pid + process-wide counter: unique within a run without a clock, so parallel tests
+        // in the same millisecond cannot collide. A stale directory is skipped, not reused.
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "crewdesk-client-test-{}-{}",
+                std::process::id(),
+                NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create test root {}: {error}", path.display()),
+            }
+        }
     }
     fn socket(&self) -> String {
         format!("{}.sock", self.0.file_name().unwrap().to_str().unwrap())

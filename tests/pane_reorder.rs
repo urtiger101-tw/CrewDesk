@@ -144,6 +144,17 @@ fn swapping_and_client_drags_preserve_live_occupants_and_saved_order() {
     let mut identities = Vec::new();
     for id in ["p1", "p2", "p3"] {
         server.api(&["pane", "rename", id, id]);
+        // Type only once the new shell prints its prompt. Input sent during startup races the
+        // shell's first read, and the READY marker wait below cannot tell that case apart.
+        server.api(&[
+            "pane",
+            "wait-output",
+            id,
+            "--regex",
+            r"[>$#%]\s*$",
+            "--timeout",
+            "15000",
+        ]);
         let command = if cfg!(windows) {
             format!("set \"REORDER_VALUE={id}\"&echo READY_{id}")
         } else {
