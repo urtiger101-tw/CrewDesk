@@ -264,6 +264,9 @@ impl Host {
             let snap = self.app.snap.then_some((layout.panes[2], layout.panes[3]));
             view::panes(f, cell, on, self.app.selection.as_ref(), snap)
         });
+        for pane in &mut panes {
+            pane.history_offset = self.app.history_offset(pane.pane_id);
+        }
         if let Some(drag) = self.header_drag() {
             for pane in &mut panes {
                 pane.drag = drag.role(pane.pane_id);

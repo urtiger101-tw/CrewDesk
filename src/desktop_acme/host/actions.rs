@@ -177,6 +177,7 @@ impl Host {
             | UiAction::ToggleNode(_)
             | UiAction::FontZoom(_)
             | UiAction::PaneBody(_)
+            | UiAction::PaneScrollbar(_)
             | UiAction::Swallow
             | UiAction::TitleDrag
             | UiAction::DismissSubagent(_)

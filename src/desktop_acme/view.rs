@@ -37,6 +37,8 @@ pub struct PaneView {
     pub autofocus: bool,
     pub rows: u16,
     pub cols: u16,
+    pub history_rows: u32,
+    pub history_offset: u32,
     pub caret: Caret,
     pub caret_cell: CaretCell,
     /// Pixel box of the whole pane frame, relative to the pane area origin.
@@ -123,6 +125,12 @@ pub fn panes(
                 autofocus,
                 rows: pane.rows,
                 cols: pane.cols,
+                history_rows: if pane.modes.alternate_screen {
+                    0
+                } else {
+                    pane.history.available_rows
+                },
+                history_offset: 0,
                 caret,
                 caret_cell,
                 frame: [px, py, pw.max(40.0), ph.max(40.0)],

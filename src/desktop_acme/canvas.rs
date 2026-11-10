@@ -45,6 +45,8 @@ pub enum UiAction {
     FocusPane(u64),
     /// The terminal grid of a pane: pointer events map to cells.
     PaneBody(u64),
+    /// Scrollback control; never forwards mouse events to the terminal application.
+    PaneScrollbar(u64),
     /// Expand or collapse a sidebar tree node.
     ToggleNode(super::model::NodeKey),
     /// Ask to close a pane (opens the confirmation dialog).

@@ -117,6 +117,25 @@ impl App {
         let Some(state) = self.backend.poll() else {
             return false;
         };
+        if self.state.active_hub != state.active_hub
+            || self.state.frame.as_ref().map(|f| &f.daemon_epoch)
+                != state.frame.as_ref().map(|f| &f.daemon_epoch)
+        {
+            self.history.clear();
+        }
+        if let Some(frame) = &state.frame {
+            self.history.retain(|id, offset| {
+                let Some(pane) = frame.panes.iter().find(|p| p.pane_id == *id) else {
+                    // Frames contain only visible panes; other tabs keep their scroll.
+                    return true;
+                };
+                if pane.modes.alternate_screen {
+                    return true;
+                }
+                *offset = (*offset).min(pane.history.available_rows);
+                *offset > 0
+            });
+        }
         self.state = state;
         if let (Some(outcome), Some(tab)) = (&self.state.rename_outcome, self.rename_tab)
             && outcome.attempt.id == tab
@@ -197,7 +216,20 @@ impl App {
     }
 
     pub fn send(&mut self, action: GuiAction) {
+        // The daemon returns to live output when it accepts terminal input.
+        let input_pane = match &action {
+            GuiAction::Key { target, .. }
+            | GuiAction::TextCommit { target, .. }
+            | GuiAction::Paste { target, .. }
+            | GuiAction::Pointer { target, .. } => Some(target.pane_id),
+            _ => None,
+        };
         self.local_notice = self.backend.send(action).err();
+        if self.local_notice.is_none()
+            && let Some(pane_id) = input_pane
+        {
+            self.history.remove(&pane_id);
+        }
     }
 
     pub(super) fn pane(&self, pane_id: u64) -> Option<(GridTarget, &PaneGrid)> {
@@ -659,19 +691,47 @@ impl App {
             return;
         }
         let max = pane.history.available_rows;
-        let current = self.history.get(&pane_id).copied().unwrap_or(0);
+        let current = self.history_offset(pane_id);
         let next = if lines > 0 {
             current.saturating_add(lines as u32).min(max)
         } else {
             current.saturating_sub(lines.unsigned_abs())
         };
-        if next != current {
+        self.scroll_to(pane_id, next);
+    }
+
+    pub(super) fn history_offset(&self, pane_id: u64) -> u32 {
+        self.pane(pane_id).map_or(0, |(_, pane)| {
+            if pane.modes.alternate_screen {
+                return 0;
+            }
+            self.history
+                .get(&pane_id)
+                .copied()
+                .unwrap_or(0)
+                .min(pane.history.available_rows)
+        })
+    }
+
+    /// Absolute scrollback navigation, including when the application captures the wheel.
+    pub(super) fn scroll_to(&mut self, pane_id: u64, offset: u32) {
+        let Some((target, pane)) = self.pane(pane_id) else {
+            return;
+        };
+        if pane.modes.alternate_screen {
+            return;
+        }
+        let next = offset.min(pane.history.available_rows);
+        if next == self.history_offset(pane_id) {
+            return;
+        }
+        self.send(GuiAction::History {
+            target,
+            offset: next,
+        });
+        if self.local_notice.is_none() {
             self.history.insert(pane_id, next);
             self.selection = None;
-            self.send(GuiAction::History {
-                target,
-                offset: next,
-            });
         }
     }
 
@@ -848,6 +908,54 @@ mod tests {
         assert!(matches!(&sent[0], GuiAction::Key { target, .. } if target.pane_id == 1));
         assert!(matches!(&sent[1], GuiAction::TextCommit { text, .. } if text == "注音"));
         assert!(matches!(&sent[2], GuiAction::Paste { .. }));
+    }
+
+    #[test]
+    fn scrollbar_preserves_history_across_hidden_and_alternate_panes() {
+        let (mut app, sent) = app();
+        app.scroll_to(1, 5);
+        let original = app.state.clone();
+        let mut hidden = original.clone();
+        Arc::make_mut(hidden.frame.as_mut().unwrap())
+            .panes
+            .retain(|p| p.pane_id != 1);
+        let mut alternate = original.clone();
+        let pane = Arc::make_mut(alternate.frame.as_mut().unwrap())
+            .panes
+            .iter_mut()
+            .find(|p| p.pane_id == 1)
+            .unwrap();
+        pane.modes.alternate_screen = true;
+        pane.history.available_rows = 0;
+        for state in [hidden, original.clone(), alternate, original] {
+            app.backend = Box::new(Fake {
+                sent: sent.clone(),
+                next: Some(state),
+            });
+            assert!(app.poll());
+            assert_eq!(app.history.get(&1), Some(&5));
+        }
+        assert_eq!(app.history_offset(1), 5);
+        app.scroll_to(1, 0);
+        assert!(matches!(
+            sent.lock().unwrap().last(),
+            Some(GuiAction::History { offset: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn scrollbar_returns_to_live_on_input_and_clamps_absolute_requests() {
+        let (mut app, sent) = app();
+        app.scroll_to(1, u32::MAX);
+        let max = app.pane(1).unwrap().1.history.available_rows;
+        assert_eq!(app.history_offset(1), max);
+        app.text("x");
+        assert_eq!(app.history_offset(1), 0);
+        app.scroll(1, 3);
+        assert!(matches!(
+            sent.lock().unwrap().last(),
+            Some(GuiAction::History { offset: 3, .. })
+        ));
     }
 
     #[test]

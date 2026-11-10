@@ -105,7 +105,60 @@ pub fn pane(
         draw_preedit(canvas, grid, view, cell, text);
     }
     paint::pop_clip(canvas.scene);
+    let track = [frame[0] + frame[2] - 8.0, grid[1], 7.0, grid[3]];
+    let bar = Scrollbar::new(track, view.rows, view.history_rows, view.history_offset);
+    canvas.hit(track, UiAction::PaneScrollbar(view.pane_id));
+    canvas.fill(track, canvas.theme.colors.surface_elevated, 3.0);
+    let color = if view.history_rows == 0 {
+        canvas.theme.colors.border
+    } else if canvas.hovered(track) {
+        canvas.theme.colors.accent
+    } else {
+        canvas.theme.colors.muted_foreground
+    };
+    canvas.fill(bar.thumb, color, 3.0);
     draw_drag(canvas, frame, view);
+}
+
+/// Shared geometry for painting, track clicks and captured thumb drags.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Scrollbar {
+    pub track: [f32; 4],
+    pub thumb: [f32; 4],
+    pub max: u32,
+}
+
+impl Scrollbar {
+    pub fn new(track: [f32; 4], rows: u16, max: u32, offset: u32) -> Self {
+        let visible = f32::from(rows.max(1));
+        let height = (track[3] * visible / (visible + max as f32))
+            .max(24.0_f32.min(track[3] / 2.0))
+            .min(track[3]);
+        let fraction = if max == 0 {
+            0.0
+        } else {
+            1.0 - offset.min(max) as f32 / max as f32
+        };
+        Self {
+            track,
+            thumb: [
+                track[0],
+                track[1] + fraction * (track[3] - height),
+                track[2],
+                height,
+            ],
+            max,
+        }
+    }
+
+    pub fn offset_at(self, y: f32, grab: f32) -> u32 {
+        let travel = self.track[3] - self.thumb[3];
+        if travel <= 0.0 {
+            return 0;
+        }
+        ((1.0 - ((y - grab - self.track[1]) / travel).clamp(0.0, 1.0)) * self.max as f32).round()
+            as u32
+    }
 }
 
 fn window_rect([x, y, w, h]: [f32; 4], (ox, oy): (f32, f32)) -> [f32; 4] {
@@ -540,6 +593,32 @@ mod tests {
     }
 
     #[test]
+    fn scrollbar_stays_outside_cells_and_maps_both_ends() {
+        let mut view = focused_view();
+        view.history_rows = 1000;
+        let (_, hits) = painted(&view, ORIGIN, None);
+        let track = hits
+            .iter()
+            .find(|h| h.action == UiAction::PaneScrollbar(view.pane_id))
+            .unwrap()
+            .rect;
+        assert!(!overlaps(track, body_rect(frame_of(&view), &view, CELL)));
+        let live = Scrollbar::new(track, view.rows, 1000, 0);
+        assert!((live.thumb[1] + live.thumb[3] - track[1] - track[3]).abs() < 0.01);
+        assert_eq!(live.offset_at(track[1] - 100.0, 0.0), 1000);
+        assert_eq!(live.offset_at(track[1] + track[3] + 100.0, 0.0), 0);
+        let oldest = Scrollbar::new(track, view.rows, 1000, 1000);
+        assert_eq!(oldest.thumb[1], track[1]);
+        let empty = Scrollbar::new(track, view.rows, 0, 0);
+        assert_eq!(empty.thumb, track);
+        assert_eq!(empty.offset_at(track[1], 0.0), 0);
+        let tiny = Scrollbar::new([0.0, 0.0, 7.0, 18.0], 1, 100, 0);
+        assert!(tiny.thumb[3] < tiny.track[3]);
+        assert_eq!(tiny.offset_at(0.0, 0.0), 100);
+        assert_eq!(tiny.offset_at(18.0, 0.0), 0);
+    }
+
+    #[test]
     fn state_hover_keeps_header_and_grid_input_targets_unchanged() {
         let view = focused_view();
         let frame = frame_of(&view);
@@ -660,8 +739,8 @@ mod tests {
         let (scene, hits) = painted(&view, ORIGIN, None);
         assert_eq!(
             hits.len(),
-            4,
-            "frame, close, grid and state-hover focus: {hits:?}"
+            5,
+            "frame, close, grid, state-hover focus and scrollbar: {hits:?}"
         );
         let frame = frame_of(&view);
         assert_eq!(hits[0].action, UiAction::FocusPane(view.pane_id));
@@ -672,6 +751,8 @@ mod tests {
         assert_eq!(hits[2].rect, body_rect(frame, &view, CELL));
         assert_eq!(hits[3].action, UiAction::FocusPane(view.pane_id));
         assert!(!overlaps(hits[3].rect, hits[2].rect));
+        assert_eq!(hits[4].action, UiAction::PaneScrollbar(view.pane_id));
+        assert!(!overlaps(hits[4].rect, hits[2].rect));
         assert!(scene.validate().is_ok(), "{:?}", scene.validate());
     }
 
