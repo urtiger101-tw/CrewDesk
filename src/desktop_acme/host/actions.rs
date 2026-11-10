@@ -139,8 +139,41 @@ impl Host {
                     }
                 }
             }
-            // Routed to run_app_action by run_action.
-            _ => {}
+            // Routed to run_app_action by run_action; never reaches this match. Listed
+            // explicitly so that a new `UiAction` variant is a compile error here.
+            UiAction::ToggleSidebar
+            | UiAction::ToggleLanguage
+            | UiAction::OpenAbout
+            | UiAction::OpenSettings
+            | UiAction::OpenMachines
+            | UiAction::OpenLan
+            | UiAction::Lan(_)
+            | UiAction::OpenQuit
+            | UiAction::CloseDialog
+            | UiAction::QuitAll
+            | UiAction::ToggleSnap
+            | UiAction::ToggleRecent
+            | UiAction::ToggleNode(_)
+            | UiAction::FontZoom(_)
+            | UiAction::PaneBody(_)
+            | UiAction::Swallow
+            | UiAction::TitleDrag
+            | UiAction::DismissSubagent(_)
+            | UiAction::SubagentCard { .. }
+            | UiAction::SubagentPage { .. }
+            | UiAction::SubagentExpand(_)
+            | UiAction::CancelSubagent(_)
+            | UiAction::OpenController
+            | UiAction::Controller(_)
+            | UiAction::OpenLaunch
+            | UiAction::SubmitLaunch
+            | UiAction::WindowMinimize
+            | UiAction::WindowToggleMaximize
+            | UiAction::WindowClose
+            | UiAction::ToggleNewTabMenu
+            | UiAction::ToggleOverflowMenu
+            | UiAction::CloseMenu
+            | UiAction::SelectMenuItem(_) => {}
         }
     }
 

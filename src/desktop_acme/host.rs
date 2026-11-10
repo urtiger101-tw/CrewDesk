@@ -653,8 +653,29 @@ impl Host {
             // The top of run_action already dismissed the menu.
             UiAction::CloseMenu => {}
             UiAction::SelectMenuItem(index) => self.select_menu_item(index),
-            // Routed to run_session_action by run_action.
-            _ => {}
+            // Routed to run_session_action by run_action; never reaches this match. Listed
+            // explicitly so that a new `UiAction` variant is a compile error here.
+            UiAction::NewTab
+            | UiAction::NewPane
+            | UiAction::ToggleAutofocus
+            | UiAction::SwitchTab(_)
+            | UiAction::SelectWorkspace(_)
+            | UiAction::Layout(_)
+            | UiAction::FocusAgent { .. }
+            | UiAction::Resume(_)
+            | UiAction::RefreshSessions
+            | UiAction::FocusPane(_)
+            | UiAction::ClosePane(_)
+            | UiAction::ConfirmClosePane(_)
+            | UiAction::NextAttention
+            | UiAction::FocusDirection(_)
+            | UiAction::ResizeDirection(_)
+            | UiAction::CloseFocusedPane
+            | UiAction::CycleTab(_)
+            | UiAction::CloseTab(_)
+            | UiAction::ConfirmCloseTab(_)
+            | UiAction::NewTabFrom(_)
+            | UiAction::SubmitRename => {}
         }
     }
 }
