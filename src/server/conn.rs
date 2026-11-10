@@ -1,0 +1,366 @@
+//! Client connection handling: the first request on a socket, attach and the attached client event loop.
+
+use crate::server::*;
+
+// The caller must keep this State lock through client registration. A daemon
+// restart may reuse an ID even when the replacement also has the old name.
+pub(super) fn workspace_attach_name(st: &State, id: usize, epoch: Option<&str>) -> Result<String> {
+    if epoch.is_some_and(|expected| expected != st.events.epoch()) {
+        return Err(anyhow!(
+            "server changed since selection; refresh federation and select again"
+        ));
+    }
+    st.sessions
+        .iter()
+        .find(|session| session.id == id)
+        .map(|s| s.name.clone())
+        .ok_or_else(|| anyhow!("can't find workspace: w{id}"))
+}
+
+pub(super) fn event_may_spawn(st: &State, cid: usize, event: &crossterm::event::Event) -> bool {
+    use crossterm::event::{Event, KeyEventKind, MouseButton, MouseEventKind};
+
+    let Some(client) = st.clients.get(&cid) else {
+        return false;
+    };
+    let Some(si) = st.client_si(cid) else {
+        return false;
+    };
+    if client.popup.is_some() || client.chooser.is_some() {
+        return false;
+    }
+    match event {
+        Event::Key(key) if key.kind != KeyEventKind::Release => {
+            if let Some(prompt) = &client.prompt {
+                return match prompt.kind {
+                    PromptKind::Command => key.code == KeyCode::Enter,
+                    PromptKind::Confirm => {
+                        matches!(key.code, KeyCode::Char('y' | 'Y'))
+                            && !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    }
+                    _ => false,
+                };
+            }
+            if client.prefix {
+                if st.cfg.is_prefix(key) {
+                    return false;
+                }
+                let line = commands::key_name(key)
+                    .and_then(|name| st.bindings.get(&name).cloned())
+                    .or_else(|| st.toolbar_fkey_line(si, key));
+                return line.is_some_and(|line| {
+                    let mut command = commands::parse(&line);
+                    loop {
+                        match command {
+                            Ok(Cmd::SplitWindow { .. } | Cmd::NewWindow { .. }) => break true,
+                            Ok(Cmd::ConfirmBefore { command: inner, .. })
+                                if !st.cfg.confirm_close =>
+                            {
+                                command = commands::parse(&inner);
+                            }
+                            _ => break false,
+                        }
+                    }
+                });
+            }
+            st.cfg.toolbar_fkeys && st.toolbar_fkey_line(si, key).is_some()
+        }
+        Event::Mouse(mouse)
+            if st.cfg.mouse
+                && client.prompt.is_none()
+                && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) =>
+        {
+            let session = &st.sessions[si];
+            crate::render::toolbar_hit_at(st, client, session, mouse.column, mouse.row).is_some()
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn handle_client_event(
+    shared: &Shared,
+    cid: usize,
+    event: crossterm::event::Event,
+) -> bool {
+    let mut plugin_paths = None;
+    loop {
+        let mut st = crate::api::lock(shared);
+        if !st.clients.contains_key(&cid) {
+            return false;
+        }
+        if plugin_paths.is_none() && event_may_spawn(&st, cid, &event) {
+            drop(st);
+            plugin_paths = Some(plugin_paths::prepare());
+            continue;
+        }
+        st.handle_event(shared, cid, event);
+        return true;
+    }
+}
+
+pub(super) fn handle_conn(shared: Shared, cid: usize, stream: interprocess::local_socket::Stream) {
+    let cmd = {
+        let mut initial = &stream;
+        let Ok(cmd) = crate::proto::read_hello(&mut initial) else {
+            return;
+        };
+        cmd
+    };
+    if let Command::AttachGrid(hello) = cmd {
+        desktop::attach(hello, Arc::new(stream), shared);
+        return;
+    }
+    let (r, mut w) = stream.split();
+    // Keep both the stable ID and the observed daemon epoch until the same lock
+    // that registers the client. Separate preflight reads could race a restart.
+    let (cmd, workspace_id, expected_epoch) = match cmd {
+        Command::AttachWorkspaceEpoch {
+            workspace_id,
+            epoch,
+            cols,
+            rows,
+            env,
+        } => (
+            Command::Attach {
+                session: None,
+                create: false,
+                cols,
+                rows,
+                cwd: None,
+                detached: false,
+                env,
+            },
+            Some(workspace_id),
+            Some(epoch),
+        ),
+        Command::AttachWorkspace {
+            workspace_id,
+            cols,
+            rows,
+            env,
+        } => (
+            Command::Attach {
+                session: None,
+                create: false,
+                cols,
+                rows,
+                cwd: None,
+                detached: false,
+                env,
+            },
+            Some(workspace_id),
+            None,
+        ),
+        other => (other, None, None),
+    };
+    match cmd {
+        Command::List => conn_list(&shared, w),
+        Command::Kill { session } => conn_kill(&shared, w, session),
+        Command::KillServer => conn_kill_server(&shared, w),
+        Command::Api(req) => conn_api(&shared, w, req),
+        Command::Run { line } => conn_run(&shared, w, line),
+        Command::Attach {
+            session,
+            create,
+            cols,
+            rows,
+            cwd,
+            detached,
+            env,
+        } => {
+            let _plugin_paths = create.then(plugin_paths::prepare);
+            let mut st = crate::api::lock(&shared);
+            let name = match workspace_id {
+                Some(id) => workspace_attach_name(&st, id, expected_epoch.as_deref()),
+                None => match session {
+                    Some(n) if st.sidx(&n).is_some() && !create => Ok(n),
+                    Some(n) if !create => Err(anyhow!("can't find session: {n}")),
+                    None if !create => st
+                        .sessions
+                        .iter()
+                        .max_by_key(|s| (s.last_used, s.id))
+                        .map(|s| s.name.clone())
+                        .ok_or_else(|| anyhow!("no sessions")),
+                    n => st.new_session(&shared, n, cols, rows, cwd),
+                },
+            };
+            let name = match name {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = write_msg(&mut w, &ServerMsg::Error(e.to_string()));
+                    return;
+                }
+            };
+            let si = st.sidx(&name).unwrap();
+            if detached {
+                let _ = write_msg(&mut w, &ServerMsg::Text(String::new()));
+                return;
+            }
+            {
+                let s = &mut st.sessions[si];
+                s.cols = cols.max(10);
+                s.rows = rows.max(3);
+                s.last_used = Instant::now();
+            }
+            st.relayout(si);
+            st.clients.insert(
+                cid,
+                Client {
+                    focus: Default::default(),
+                    session: name,
+                    sender: Box::new(w),
+                    prefix: false,
+                    frame: Frame::default(),
+                    prompt: None,
+                    chooser: None,
+                    popup: None,
+                    message: None,
+                    drag: None,
+                    env,
+                },
+            );
+            let first = commands::first_attach();
+            if first && st.cfg.hints && !st.aurora() {
+                commands::attach_hint(&mut st, cid);
+            }
+            st.mark_dirty();
+            drop(st);
+            drop(_plugin_paths);
+            pump_client_messages(&shared, cid, r);
+            crate::api::lock(&shared).clients.remove(&cid);
+        }
+        Command::AttachGrid(_) => {
+            unreachable!("native attachment was routed before the ANSI split")
+        }
+        Command::AttachWorkspace { .. } | Command::AttachWorkspaceEpoch { .. } => {
+            unreachable!("workspace attachment was normalized above")
+        }
+    }
+}
+
+fn conn_list(shared: &Shared, mut w: impl Write) {
+    let st = crate::api::lock(shared);
+    let mut out = String::new();
+    for s in &st.sessions {
+        let n = st.clients.values().filter(|c| c.session == s.name).count();
+        out += &format!(
+            "{}: {} windows ({}x{}){}\n",
+            s.name,
+            s.windows.len(),
+            s.cols,
+            s.rows,
+            if n > 0 { " (attached)" } else { "" }
+        );
+    }
+    let _ = write_msg(&mut w, &ServerMsg::Text(out));
+}
+
+fn conn_kill(shared: &Shared, mut w: impl Write, session: String) {
+    let mut st = crate::api::lock(shared);
+    match st.sidx(&session) {
+        Some(si) => {
+            st.kill_session(si);
+            let _ = write_msg(&mut w, &ServerMsg::Text(String::new()));
+        }
+        None => {
+            let _ = write_msg(
+                &mut w,
+                &ServerMsg::Error(format!("can't find session: {session}")),
+            );
+        }
+    }
+}
+
+fn conn_kill_server(shared: &Shared, mut w: impl Write) {
+    let mut st = crate::api::lock(shared);
+    // under the lock so the render tick cannot autosave it back before exit
+    crate::persist::clear();
+    while !st.sessions.is_empty() {
+        st.kill_session(0);
+    }
+    let _ = write_msg(&mut w, &ServerMsg::Text(String::new()));
+    std::process::exit(0);
+}
+
+fn conn_api(shared: &Shared, mut w: impl Write, req: crate::api::Request) {
+    let stop = matches!(req, crate::api::Request::ServerStop);
+    // handlers lock `shared` themselves so waits can release it between polls
+    let reply = crate::api::handle(shared, req);
+    let _ = write_msg(&mut w, &ServerMsg::Api(reply));
+    if stop {
+        // the state file was saved by the handler; pane processes do not survive
+        let mut st = crate::api::lock(shared);
+        while !st.sessions.is_empty() {
+            st.kill_session(0);
+        }
+        std::process::exit(0);
+    }
+}
+
+fn conn_run(shared: &Shared, mut w: impl Write, line: String) {
+    let parsed = commands::parse(&line);
+    let _plugin_paths = matches!(&parsed, Ok(Cmd::SplitWindow { .. } | Cmd::NewWindow { .. }))
+        .then(plugin_paths::prepare);
+    let mut st = crate::api::lock(shared);
+    let res = parsed.and_then(|c| match c {
+        Cmd::CapturePane {
+            target,
+            print: true,
+        } => st.capture(target.as_deref()),
+        Cmd::DebugFrame { target, opts } => {
+            commands::debug_frame(&mut st, target.as_deref(), &opts)
+        }
+        // headless: the CLI gets the chosen pane on its own line
+        Cmd::NextAttention { backward } => {
+            commands::headless_attention(&mut st, backward).map(|t| format!("{t}\n"))
+        }
+        Cmd::SplitWindow {
+            horizontal,
+            command,
+        } => {
+            let si = st.target_session(None)?;
+            st.split(
+                shared,
+                si,
+                if horizontal { Dir::H } else { Dir::V },
+                command,
+            )
+            .map(|id| format!("{}\n", crate::api::pane_id_str(id)))
+            .map_err(|e| e.to_string())
+        }
+        Cmd::NewWindow { name, command } => {
+            let si = st.target_session(None)?;
+            st.new_window(shared, si, name, command)
+                .map(|id| format!("{}\n", crate::api::pane_id_str(id)))
+                .map_err(|e| e.to_string())
+        }
+        c => st.exec_global(c).map(|_| String::new()),
+    });
+    let msg = match res {
+        Ok(t) => ServerMsg::Text(t),
+        Err(e) => ServerMsg::Error(e),
+    };
+    let _ = write_msg(&mut w, &msg);
+}
+
+fn pump_client_messages(shared: &Shared, cid: usize, mut r: impl Read) {
+    while let Ok(msg) = read_msg::<ClientMsg>(&mut r) {
+        match msg {
+            ClientMsg::Event(ev) => {
+                if !handle_client_event(shared, cid, ev) {
+                    break;
+                }
+            }
+            ClientMsg::Hello(Command::Run { line }) => {
+                // Only local UI notices are accepted on the attached stream.
+                if let Ok(Cmd::DisplayMessage(text)) = commands::parse(&line) {
+                    crate::api::lock(shared).message(cid, text);
+                }
+            }
+            ClientMsg::Hello(_) => {}
+            ClientMsg::Grid(_) => break,
+        }
+    }
+}
