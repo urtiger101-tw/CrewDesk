@@ -117,6 +117,15 @@ pub struct Policy {
     pub dwell: Duration,
 }
 
+pub(super) fn policy_from_config(cfg: &crate::config::Config) -> Policy {
+    Policy {
+        mode: cfg.auto_focus,
+        scope: cfg.auto_focus_scope,
+        idle: Duration::from_millis(cfg.auto_focus_idle_ms),
+        dwell: Duration::from_millis(cfg.auto_focus_dwell_ms),
+    }
+}
+
 pub fn eligible(edge: Edge, candidate: &Candidate, viewer: &Viewer, policy: Policy) -> bool {
     edge == candidate.edge
         && candidate.enabled
@@ -227,12 +236,7 @@ impl State {
             }
             return;
         }
-        let policy = Policy {
-            mode: self.cfg.auto_focus,
-            scope: self.cfg.auto_focus_scope,
-            idle: Duration::from_millis(self.cfg.auto_focus_idle_ms),
-            dwell: Duration::from_millis(self.cfg.auto_focus_dwell_ms),
-        };
+        let policy = policy_from_config(&self.cfg);
         let panes = self.autofocus_candidates();
         let mut client_ids: Vec<_> = self.clients.keys().copied().collect();
         client_ids.sort_unstable();
@@ -328,12 +332,7 @@ impl State {
     pub(crate) fn queued_autofocus_target(&self, cid: usize) -> Option<(usize, Status)> {
         let viewer = self.autofocus_viewers().into_iter().find(|v| v.id == cid)?;
         let panes = self.autofocus_candidates();
-        let policy = Policy {
-            mode: self.cfg.auto_focus,
-            scope: self.cfg.auto_focus_scope,
-            idle: Duration::from_millis(self.cfg.auto_focus_idle_ms),
-            dwell: Duration::from_millis(self.cfg.auto_focus_dwell_ms),
-        };
+        let policy = policy_from_config(&self.cfg);
         queued_target(
             &self.clients.get(&cid)?.focus.queue,
             &panes,

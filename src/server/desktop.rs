@@ -340,12 +340,7 @@ impl State {
         if self.desktop.clients.is_empty() {
             return false;
         }
-        let policy = Policy {
-            mode: self.cfg.auto_focus,
-            scope: self.cfg.auto_focus_scope,
-            idle: Duration::from_millis(self.cfg.auto_focus_idle_ms),
-            dwell: Duration::from_millis(self.cfg.auto_focus_dwell_ms),
-        };
+        let policy = autofocus::policy_from_config(&self.cfg);
         let panes = self.autofocus_candidates();
         let mut ids: Vec<_> = self.desktop.clients.keys().copied().collect();
         ids.sort_unstable();
