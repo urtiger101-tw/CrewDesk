@@ -1,0 +1,159 @@
+{
+  "schema_version": "1.0",
+  "project": "CrewDesk",
+  "goal": "Fix session pane activation and launch cwd; preserve behavior while deduplicating autofocus policy construction",
+  "base_ref": "8ae8a243df93df70f47b0fd38ea9d65c505a3a11",
+  "behavior_contract": "docs/team/refactor-kit-20261112/behavior-contract.md",
+  "status": "approved",
+  "tasks": [
+    {
+      "id": "DISCOVERY",
+      "title": "Independent map, smell, contract and test analysis",
+      "mode": "analysis",
+      "agent": "analysis-team",
+      "parallel_group": "discovery",
+      "depends_on": [],
+      "write_set": [],
+      "techniques": [],
+      "risk": {
+        "impact": 1,
+        "likelihood": 1,
+        "uncertainty": 2
+      },
+      "verification": [
+        "Four bounded read-only reports, exact baseline and ownership"
+      ],
+      "rollback": "No production changes"
+    },
+    {
+      "id": "FIX-CWD",
+      "title": "Preserve GUI launch cwd in initial workspace",
+      "mode": "implement",
+      "agent": "crewdesk_cwd_fix",
+      "parallel_group": "implementation",
+      "depends_on": [
+        "DISCOVERY"
+      ],
+      "write_set": [
+        "src/desktop_backend.rs",
+        "src/desktop_backend/tests.rs"
+      ],
+      "techniques": [],
+      "risk": {
+        "impact": 2,
+        "likelihood": 2,
+        "uncertainty": 2
+      },
+      "verification": [
+        "Startup API RED/GREEN regression",
+        "Existing workspace unchanged"
+      ],
+      "rollback": "Revert isolated fix commit"
+    },
+    {
+      "id": "FIX-SESSION",
+      "title": "Resume verified installed Codex patch in native pane",
+      "mode": "implement",
+      "agent": "crewdesk_session_fix",
+      "parallel_group": "implementation",
+      "depends_on": [
+        "DISCOVERY"
+      ],
+      "write_set": [
+        "src/desktop_sessions.rs",
+        "tests/crewdesk_native_resume.rs"
+      ],
+      "techniques": [],
+      "risk": {
+        "impact": 3,
+        "likelihood": 2,
+        "uncertainty": 2
+      },
+      "verification": [
+        "Version regression RED/GREEN",
+        "Native probe argv/cwd/nonce",
+        "Identity and unsupported-version negatives"
+      ],
+      "rollback": "Revert isolated fix commit"
+    },
+    {
+      "id": "RF-AUTOFOCUS",
+      "title": "Extract shared internal policy construction",
+      "mode": "implement",
+      "agent": "crewdesk_autofocus_refactor",
+      "parallel_group": "implementation",
+      "depends_on": [
+        "DISCOVERY"
+      ],
+      "write_set": [
+        "src/server/autofocus.rs",
+        "src/server/desktop.rs"
+      ],
+      "techniques": [
+        26
+      ],
+      "risk": {
+        "impact": 2,
+        "likelihood": 1,
+        "uncertainty": 1
+      },
+      "verification": [
+        "Green baseline before edit",
+        "Frozen-test hashes",
+        "Autofocus tests",
+        "Write-set and contract comparison"
+      ],
+      "rollback": "Revert isolated refactor commit"
+    },
+    {
+      "id": "VERIFY",
+      "title": "Integrated CI-equivalent isolated verification",
+      "mode": "verify",
+      "agent": "supervisor",
+      "parallel_group": "verification",
+      "depends_on": [
+        "FIX-CWD",
+        "FIX-SESSION",
+        "RF-AUTOFOCUS"
+      ],
+      "write_set": [],
+      "techniques": [],
+      "risk": {
+        "impact": 2,
+        "likelihood": 2,
+        "uncertainty": 2
+      },
+      "verification": [
+        "fmt",
+        "locked workspace clippy",
+        "build bins",
+        "isolated workspace suite",
+        "Native isolated GUI checks or explicit NOT_RUN"
+      ],
+      "rollback": "Return confirmed failures to owners"
+    },
+    {
+      "id": "REVIEW",
+      "title": "One independent scoped Rust and security-boundary review",
+      "mode": "review",
+      "agent": "independent-rust-reviewer",
+      "parallel_group": "review",
+      "depends_on": [
+        "VERIFY"
+      ],
+      "write_set": [],
+      "techniques": [],
+      "risk": {
+        "impact": 2,
+        "likelihood": 2,
+        "uncertainty": 1
+      },
+      "verification": [
+        "Current diff review",
+        "No unresolved blocking findings",
+        "Protected native/nonce/cwd invariants"
+      ],
+      "rollback": "Return confirmed findings to authors"
+    }
+  ]
+}

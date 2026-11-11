@@ -1,0 +1,13 @@
+{
+  "task_id": "RF-AUTOFOCUS",
+  "mode": "implement",
+  "base_ref": "8ae8a243df93df70f47b0fd38ea9d65c505a3a11",
+  "write_owner": "crewdesk_autofocus_refactor",
+  "allowed_write_paths": ["src/server/autofocus.rs", "src/server/desktop.rs"],
+  "forbidden_write_paths": ["**/.env*", "**/secrets/**", "Cargo.toml", "Cargo.lock", "tests/**", "src/server/desktop/tests.rs"],
+  "allow_protected_paths": [],
+  "technique_ids": [26],
+  "behavior_contract": "D:/CrewDesk/docs/team/refactor-kit-20261112/behavior-contract.md",
+  "verification_commands": ["cargo +1.96.1 fmt --all --check", "cargo +1.96.1 test --locked -p crew --lib autofocus -- --test-threads=1", "cargo +1.96.1 test --locked -p crew --test pane_autofocus -- --test-threads=1"],
+  "rollback": "Discard only isolated uncommitted refactor diff or revert eventual isolated refactor commit; preserve all unrelated work"
+}

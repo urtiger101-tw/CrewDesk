@@ -1,0 +1,9 @@
+task_id,owner,model,reasoning,write_set,status,evidence
+DISCOVERY,mapper+smell+contract+tests,gpt-6.1-sol/gpt-6.1-terra,xhigh,none,PASS,repository-map.md;diagnosis-report.md;behavior-contract.md;test-safety.md
+FIX-CWD,crewdesk_cwd_fix,gpt-6.1-sol,xhigh,src/desktop_backend.rs;src/desktop_backend/tests.rs,PASS,cwd-implementation.md;native-verification.md
+FIX-SESSION,crewdesk_session_fix,gpt-6.1-terra,xhigh,src/desktop_sessions.rs;tests/crewdesk_native_resume.rs,PASS,session-implementation.md
+RF-AUTOFOCUS,crewdesk_autofocus_refactor,gpt-6.1-sol,xhigh,src/server/autofocus.rs;src/server/desktop.rs,PASS,autofocus-implementation.md
+RUNNER-REVIEW,crewdesk_runner_review,gpt-6.1-terra,xhigh,report only,APPROVE,runner-review.md
+VERIFY,supervisor,current host,inherited,report only,PASS,final-verification.md
+RUST-REVIEW,independent reviewer,gpt-6.1-terra,xhigh,report only,APPROVE,rust-review.md
+DELIVERY,supervisor,current host,inherited,task-only staging,LOCAL_COMMITTED,handoff.md;push authorized;no merge/install

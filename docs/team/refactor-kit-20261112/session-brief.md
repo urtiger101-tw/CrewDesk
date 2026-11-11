@@ -1,0 +1,10 @@
+# FIX-SESSION implementation brief
+
+Read root AGENTS.md, agents/implementer/AGENTS.md, D:/CrewDesk/docs/team/refactor-kit-20261112/brief.md and behavior-contract.md. User explicitly authorizes sidebar session launch correction and GPT-6.1 Terra xhigh.
+Worktree: D:/CrewDesk/target/refactor-kit-20261112/worktrees/session.
+Base: 8ae8a243df93df70f47b0fd38ea9d65c505a3a11.
+Write-set ONLY: src/desktop_sessions.rs, tests/crewdesk_native_resume.rs. Report: D:/CrewDesk/docs/team/refactor-kit-20261112/session-implementation.md. Scratch under target/ only. Ask supervisor before expanding.
+Goal: clicking an indexed supported session opens a pane with its corresponding native agent. Existing click wiring already sends Resume(new_tab=false); a concrete candidate is installed @openai/codex 0.167.1 rejected by compatible() supporting only 0.166.0/0.167.0. Reproduce this exact version rejection in a focused regression and inspect installed package/CLI resume contract. Add only verified supported patch version(s), not arbitrary future releases. Preserve native PE identity/architecture, package agreement, local-source/cwd validation, profile mapping, nonce, shell-free argv, and unsupported-version rejection. Do not execute a real paid agent session during tests. Existing native probe integration can verify the process/argv/cwd path without consuming a model.
+Keep fix separate from pure refactor. Avoid unrelated cleanup, new features, unsupported agent connectors or broad shell/wrapper fallback. Show negative version/identity regression coverage as well as positive current patch case.
+Use isolated build target D:/CrewDesk/target/refactor-kit-20261112/build-session. Targeted tests first; do not run full suite/overwrite running binaries. Ask test analyst/supervisor for precise isolation if needed. Preserve RED/GREEN evidence, commands/exits/counts. No full-tree formatting.
+No Git writes, commits, branch operations, dependencies, global settings, services, app replacement or subagents. You are not alone; preserve others' changes. Deliver exact diff, scoped evidence and shared report block. Supervisor integrates/final-tests/reviews.

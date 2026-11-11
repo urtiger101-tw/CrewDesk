@@ -1,0 +1,10 @@
+# FIX-CWD implementation brief
+
+Read root AGENTS.md, agents/implementer/AGENTS.md, D:/CrewDesk/docs/team/refactor-kit-20261112/brief.md and behavior-contract.md. User explicitly authorizes this bug fix and GPT-6.1 Sol xhigh.
+Worktree: D:/CrewDesk/target/refactor-kit-20261112/worktrees/cwd.
+Base: 8ae8a243df93df70f47b0fd38ea9d65c505a3a11.
+Write-set ONLY: src/desktop_backend.rs, src/desktop_backend/tests.rs. Report: D:/CrewDesk/docs/team/refactor-kit-20261112/cwd-implementation.md. Scratch artifacts under target/ only. Do not touch source outside write-set; request ownership first if needed.
+Goal: the initial desktop workspace/pane uses the directory where the GUI process was launched, even if its daemon uses a different cwd. Preserve existing workspaces; no global/default-shell changes. Capture/propagate the real GUI launch cwd to WorkspaceCreate; do not introduce user-facing flags unless evidence requires them. Do not change public signatures or protocol/schema.
+Reproduce regression before fix with a realistic test at the startup/API boundary (not a test mirroring a constant); existing-session behavior also matters. Apply smallest effective correction. Keep behavior-change task separate from pure refactor. Avoid preemptive single-use helpers, repeated validation, catch-all errors and speculative robustness.
+Use isolated build target D:/CrewDesk/target/refactor-kit-20261112/build-cwd. Start with targeted tests only; do not run full suite or overwrite target/debug binaries. If test environment setup is uncertain, obtain precise runner advice from crewdesk_tests or supervisor. Save command/exit/counts and test-before-fix failure. Run fmt only on owned files if formatting required; do not format unrelated files.
+No Git writes, commits, branch operations, dependencies, global settings, services, app replacement or subagents. You are not alone; preserve others' changes. Deliver exact diff, test evidence and shared report block. Supervisor integrates and runs final CI checks/review.
