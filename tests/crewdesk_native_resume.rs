@@ -85,8 +85,8 @@ impl Fixture {
         let exe = platform.join("vendor/x86_64-pc-windows-msvc/bin/codex.exe");
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::create_dir_all(&package).unwrap();
-        fs::write(package.join("package.json"), json!({"name":"@openai/codex","version":"0.166.0","optionalDependencies":{"@openai/codex-win32-x64":"0.166.0"}}).to_string()).unwrap();
-        fs::write(platform.join("package.json"), json!({"name":"@openai/codex-win32-x64","version":"0.166.0","os":["win32"],"cpu":["x64"]}).to_string()).unwrap();
+        fs::write(package.join("package.json"), json!({"name":"@openai/codex","version":"0.167.1","optionalDependencies":{"@openai/codex-win32-x64":"npm:@openai/codex@0.167.1-win32-x64"}}).to_string()).unwrap();
+        fs::write(platform.join("package.json"), json!({"name":"@openai/codex","version":"0.167.1-win32-x64","os":["win32"],"cpu":["x64"]}).to_string()).unwrap();
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
         let output = Command::new(rustc)
             .args(["--edition=2024", "--target", "x86_64-pc-windows-msvc"])

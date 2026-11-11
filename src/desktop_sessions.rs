@@ -1504,7 +1504,9 @@ fn compatible(agent: Agent, profile: Profile, version: &str) -> bool {
         .unwrap_or(version);
     match (agent, profile) {
         (Agent::Claude, Profile::ClaudeSdk) => version.starts_with("2.") && semver(version),
-        (Agent::Codex, Profile::CodexRollout) => matches!(version, "0.166.0" | "0.167.0"),
+        (Agent::Codex, Profile::CodexRollout) => {
+            matches!(version, "0.166.0" | "0.167.0" | "0.167.1")
+        }
         (Agent::OpenCode, Profile::OpenCode1193) => version == "1.19.3",
         (Agent::OpenCode, Profile::OpenCodeV2) => version == "dev",
         _ => false,
@@ -2198,6 +2200,44 @@ mod tests {
                 .unwrap()
                 .program,
             fs::canonicalize(program).unwrap()
+        );
+    }
+
+    #[test]
+    fn codex_0167_patch_alias_requires_matching_identity_version_and_architecture() {
+        let f = Fixture::new();
+        let (bin, program) = npm(&f, Agent::Codex, "0.167.1");
+        let root = bin.join("node_modules/@openai/codex");
+        let platform = root.join("node_modules/@openai/codex-win32-x64");
+        fs::write(root.join("package.json"), br#"{"name":"@openai/codex","version":"0.167.1","optionalDependencies":{"@openai/codex-win32-x64":"npm:@openai/codex@0.167.1-win32-x64"}}"#).unwrap();
+        let metadata = platform.join("package.json");
+        fs::write(&metadata, br#"{"name":"@openai/codex","version":"0.167.1-win32-x64","os":["win32"],"cpu":["x64"]}"#).unwrap();
+        let resolver =
+            InstalledNativeResolver::explicit(vec![], vec![bin], NativeArchitecture::X64);
+        assert_eq!(
+            resolver
+                .resolve(Agent::Codex, Profile::CodexRollout)
+                .unwrap()
+                .program,
+            fs::canonicalize(&program).unwrap()
+        );
+        assert!(compatible(Agent::Codex, Profile::CodexRollout, "0.167.1.0"));
+        assert!(!compatible(Agent::Codex, Profile::CodexRollout, "0.167.2"));
+        fs::write(&metadata, br#"{"name":"wrong-package","version":"0.167.1-win32-x64","os":["win32"],"cpu":["x64"]}"#).unwrap();
+        assert_eq!(
+            resolver.resolve(Agent::Codex, Profile::CodexRollout).err(),
+            Some(SafeReason::NativeVersion)
+        );
+        fs::write(&metadata, br#"{"name":"@openai/codex","version":"0.167.2-win32-x64","os":["win32"],"cpu":["x64"]}"#).unwrap();
+        assert_eq!(
+            resolver.resolve(Agent::Codex, Profile::CodexRollout).err(),
+            Some(SafeReason::NativeVersion)
+        );
+        fs::write(&metadata, br#"{"name":"@openai/codex","version":"0.167.1-win32-x64","os":["win32"],"cpu":["x64"]}"#).unwrap();
+        pe(&program, 0xaa64);
+        assert_eq!(
+            resolver.resolve(Agent::Codex, Profile::CodexRollout).err(),
+            Some(SafeReason::NativeArchitecture)
         );
     }
 
