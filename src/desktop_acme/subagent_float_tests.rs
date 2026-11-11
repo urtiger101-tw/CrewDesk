@@ -180,12 +180,12 @@ fn painted(floats: &Floats, state: &GuiState, frames: &[(u64, [f32; 4])]) -> Vec
 }
 
 #[test]
-fn live_cards_register_only_inert_hits_over_their_visible_parent() {
+fn live_cards_register_only_local_view_hits_over_their_visible_parent() {
     let mut floats = Floats::default();
     let state = gui("e1", 1, vec![child(1, "a"), child(9, "hidden-tab")]);
     floats.sync(&state);
     let hits = painted(&floats, &state, &[(1, [0.0, 0.0, 800.0, 600.0])]);
-    assert_eq!(hits.len(), 1, "the other tab's child waits for its parent");
+    assert_eq!(hits.len(), 3, "the other tab's child waits for its parent");
     assert!(matches!(hits[0].action, UiAction::SubagentCard { .. }));
 }
 
@@ -210,10 +210,12 @@ fn hostile_child_text_paints_without_producing_any_action() {
     let state = gui("e1", 1, vec![hostile]);
     floats.sync(&state);
     let hits = painted(&floats, &state, &[(1, [0.0, 0.0, 800.0, 600.0])]);
-    assert!(
-        hits.iter()
-            .all(|h| matches!(h.action, UiAction::SubagentCard { .. }))
-    );
+    assert!(hits.iter().all(|h| matches!(
+        h.action,
+        UiAction::SubagentCard { .. }
+            | UiAction::SubagentDrag(_)
+            | UiAction::SubagentScrollbar { .. }
+    )));
 }
 
 fn card_children(hits: &[Hit]) -> Vec<String> {
@@ -319,11 +321,42 @@ fn the_wheel_reaches_the_oldest_retained_line_and_returns_to_the_newest() {
         .join("\n");
     floats.sync(&gui("e1", 1, vec![long]));
     let key = floats.views[0].key();
-    assert!(floats.scroll_content("local", &key, 4, 100));
+    assert!(floats.scroll_content("local", &key, 4, 80, 100));
     assert_eq!(floats.views[0].scroll, 16);
-    assert!(!floats.scroll_content("local", &key, 4, 3));
-    assert!(floats.scroll_content("local", &key, 4, -100));
+    assert!(!floats.scroll_content("local", &key, 4, 80, 3));
+    assert!(floats.scroll_content("local", &key, 4, 80, -100));
     assert_eq!(floats.views[0].scroll, 0);
+}
+
+#[test]
+fn activity_replaces_opaque_ids_in_the_title_and_long_lines_wrap() {
+    let mut view = child(1, "a353d85bd2f0d7926");
+    view.label = view.child.clone();
+    view.content = "Read: README.md\nBash: 執行測試並修復錯誤\n".into();
+    assert_eq!(card_title(&view), "Bash: 執行測試並修復錯誤");
+    let lines = content_lines("Read: src/很長的檔案名稱.rs", 12);
+    assert!(lines.len() > 1);
+    assert_eq!(lines.concat(), "Read: src/很長的檔案名稱.rs");
+    assert!(
+        lines
+            .iter()
+            .all(|line| unicode_width::UnicodeWidthStr::width(line.as_str()) <= 12)
+    );
+    view.content.clear();
+    assert_eq!(card_title(&view), "Subagent");
+}
+
+#[test]
+fn moving_a_card_is_bounded_by_the_workspace_after_resize() {
+    let mut floats = Floats::default();
+    floats.sync(&gui("e1", 1, vec![child(1, "a")]));
+    let key = floats.views[0].key();
+    floats.move_card("local", &key, (5000.0, -200.0));
+    let area = [100.0, 40.0, 500.0, 300.0];
+    let rect = placed_rect(&floats.views[0], [0.0, 0.0, CARD_W, CARD_H], area);
+    assert_eq!(rect, [240.0, 40.0, CARD_W, CARD_H]);
+    let tiny = [100.0, 40.0, 200.0, 100.0];
+    assert_eq!(placed_rect(&floats.views[0], rect, tiny), tiny);
 }
 
 #[test]
@@ -356,7 +389,7 @@ fn long_ids_sharing_a_prefix_or_suffix_stay_apart() {
 }
 
 #[test]
-fn an_unconfirmed_stop_can_be_put_away_and_returns_on_new_activity() {
+fn a_reported_stop_is_automatically_hidden_and_returns_on_new_activity() {
     let mut floats = Floats::default();
     let mut stopped = child(1, "a");
     stopped.stop_reported = true;
@@ -365,11 +398,14 @@ fn an_unconfirmed_stop_can_be_put_away_and_returns_on_new_activity() {
     floats.sync(&state);
     let hits = painted(&floats, &state, &[(1, SPLIT)]);
     assert!(
-        hits.iter()
-            .any(|h| matches!(h.action, UiAction::DismissSubagent(_)))
+        hits.is_empty(),
+        "a stop report automatically folds the card"
     );
-    let key = floats.views[0].key();
-    floats.dismiss("local", &key);
+    assert_eq!(
+        floats.views.len(),
+        1,
+        "the lifecycle remains available for resumed activity"
+    );
     assert!(card_children(&painted(&floats, &state, &[(1, SPLIT)])).is_empty());
 
     floats.sync(&gui("e1", 2, vec![stopped.clone()]));

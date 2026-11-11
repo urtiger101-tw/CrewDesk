@@ -182,6 +182,8 @@ impl Host {
             | UiAction::TitleDrag
             | UiAction::DismissSubagent(_)
             | UiAction::SubagentCard { .. }
+            | UiAction::SubagentDrag(_)
+            | UiAction::SubagentScrollbar { .. }
             | UiAction::SubagentPage { .. }
             | UiAction::SubagentExpand(_)
             | UiAction::CancelSubagent(_)

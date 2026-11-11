@@ -96,6 +96,16 @@ pub enum UiAction {
     SubagentCard {
         key: super::subagent_float::FloatKey,
         rows: usize,
+        columns: usize,
+    },
+    /// Drag the floating view without moving or focusing its parent terminal.
+    SubagentDrag(super::subagent_float::FloatKey),
+    SubagentScrollbar {
+        key: super::subagent_float::FloatKey,
+        rows: usize,
+        columns: usize,
+        max: usize,
+        offset: usize,
     },
     /// Show a group's subagent cards from this child onward.
     SubagentPage {

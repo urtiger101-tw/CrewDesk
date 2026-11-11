@@ -83,6 +83,27 @@ impl Host {
                 }
             }
             Some(drag @ Press::Scrollbar { .. }) => self.press = Some(drag),
+            Some(Press::SubagentMove { hub, key, grab }) if button == 0 => {
+                if !self.modal() && self.app.state.active_hub == hub {
+                    self.floats.move_card(&hub, &key, (x - grab.0, y - grab.1));
+                }
+                self.sync_cursor((x, y));
+            }
+            Some(Press::SubagentScroll {
+                hub,
+                key,
+                bar,
+                grab,
+            }) if button == 0 => {
+                if !self.modal() && self.app.state.active_hub == hub {
+                    self.floats
+                        .scroll_to(&hub, &key, bar.offset_at(y, grab) as usize);
+                }
+                self.sync_cursor((x, y));
+            }
+            Some(drag @ (Press::SubagentMove { .. } | Press::SubagentScroll { .. })) => {
+                self.press = Some(drag)
+            }
             // Another button released mid-drag: keep the drag.
             Some(Press::Header(drag)) => self.press = Some(Press::Header(drag)),
             // Released before the pointer travelled far enough to move the window: a click.
@@ -104,16 +125,35 @@ impl Host {
         // something new under the pointer.
         if matches!(
             self.press,
-            Some(Press::Header(_) | Press::Resize(_) | Press::Scrollbar { .. })
+            Some(
+                Press::Header(_)
+                    | Press::Resize(_)
+                    | Press::Scrollbar { .. }
+                    | Press::SubagentMove { .. }
+                    | Press::SubagentScroll { .. }
+            )
         ) {
             self.cancel_drag();
             return;
         }
         let action = canvas::hit_at(&self.hits, point).map(|h| h.action.clone());
         let over_scrollbar = matches!(action, Some(UiAction::PaneScrollbar(_))) && !self.modal();
+        let over_float = matches!(
+            action,
+            Some(
+                UiAction::SubagentCard { .. }
+                    | UiAction::SubagentDrag(_)
+                    | UiAction::SubagentScrollbar { .. }
+                    | UiAction::DismissSubagent(_)
+                    | UiAction::CancelSubagent(_)
+                    | UiAction::SubagentPage { .. }
+                    | UiAction::SubagentExpand(_)
+            )
+        );
         // Scrollbars own their right gutter, even beside a snapped divider.
         if button == 0
             && !over_scrollbar
+            && !over_float
             && let Some(edge) = self.resize_edge(point)
         {
             self.requests.push(WindowRequest::DragResize(edge));
@@ -124,6 +164,7 @@ impl Host {
         }
         if button == 0
             && !over_scrollbar
+            && !over_float
             && let Some(boundary) =
                 self.pane_resize
                     .hit(&self.app.state, self.resize_blocked(), point)
@@ -167,6 +208,41 @@ impl Host {
             }
         }
         self.press = match action {
+            Some(UiAction::SubagentDrag(key)) if button == 0 && !self.modal() => {
+                let rect = canvas::hit_at(&self.hits, point).unwrap().rect;
+                let hub = self.app.state.active_hub.clone();
+                self.floats.move_card(&hub, &key, (rect[0], rect[1]));
+                self.set_cursor(CursorIcon::Grabbing);
+                Some(Press::SubagentMove {
+                    hub,
+                    key,
+                    grab: (point.0 - rect[0], point.1 - rect[1]),
+                })
+            }
+            Some(UiAction::SubagentScrollbar {
+                key,
+                rows,
+                max,
+                offset,
+                ..
+            }) if button == 0 && !self.modal() => {
+                let track = canvas::hit_at(&self.hits, point).unwrap().rect;
+                let bar = terminal::Scrollbar::new(track, rows as u16, max as u32, offset as u32);
+                let grab = if canvas::contains(bar.thumb, point) {
+                    point.1 - bar.thumb[1]
+                } else {
+                    bar.thumb[3] / 2.0
+                };
+                let hub = self.app.state.active_hub.clone();
+                self.floats
+                    .scroll_to(&hub, &key, bar.offset_at(point.1, grab) as usize);
+                Some(Press::SubagentScroll {
+                    hub,
+                    key,
+                    bar,
+                    grab,
+                })
+            }
             Some(UiAction::PaneScrollbar(pane_id)) if button == 0 && !self.modal() => {
                 let track = canvas::hit_at(&self.hits, point).unwrap().rect;
                 let Some((target, pane)) = self.app.pane(pane_id) else {
@@ -248,6 +324,31 @@ impl Host {
     pub(super) fn pointer_moved(&mut self, point: (f32, f32)) -> bool {
         let before = self.hovered();
         self.pointer.pos = Some(point);
+        if let Some(Press::SubagentMove { hub, key, grab }) = &self.press {
+            if self.modal() || self.app.state.active_hub != *hub {
+                self.cancel_drag();
+            } else {
+                self.floats
+                    .move_card(hub, key, (point.0 - grab.0, point.1 - grab.1));
+                self.set_cursor(CursorIcon::Grabbing);
+            }
+            return true;
+        }
+        if let Some(Press::SubagentScroll {
+            hub,
+            key,
+            bar,
+            grab,
+        }) = &self.press
+        {
+            if self.modal() || self.app.state.active_hub != *hub {
+                self.cancel_drag();
+            } else {
+                self.floats
+                    .scroll_to(hub, key, bar.offset_at(point.1, *grab) as usize);
+            }
+            return true;
+        }
         if let Some(Press::Scrollbar { target, bar, grab }) = &self.press {
             let (target, bar, grab) = (target.clone(), *bar, *grab);
             if self.modal()
@@ -327,6 +428,26 @@ impl Host {
 
     /// I-beam over a terminal grid (selection works there), arrow elsewhere.
     pub(super) fn sync_cursor(&mut self, point: (f32, f32)) {
+        if !self.modal() {
+            match canvas::hit_at(&self.hits, point).map(|h| &h.action) {
+                Some(UiAction::SubagentDrag(_)) => {
+                    self.set_cursor(CursorIcon::Grab);
+                    return;
+                }
+                Some(
+                    UiAction::SubagentCard { .. }
+                    | UiAction::SubagentScrollbar { .. }
+                    | UiAction::DismissSubagent(_)
+                    | UiAction::CancelSubagent(_)
+                    | UiAction::SubagentPage { .. }
+                    | UiAction::SubagentExpand(_),
+                ) => {
+                    self.set_cursor(CursorIcon::Default);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if !self.modal()
             && matches!(
                 canvas::hit_at(&self.hits, point).map(|h| &h.action),
@@ -400,12 +521,20 @@ impl Host {
                 self.app.scroll_to(pane_id, next);
                 return true;
             }
-            Some(UiAction::SubagentCard { key, rows }) => {
+            Some(UiAction::SubagentCard { key, rows, columns })
+            | Some(UiAction::SubagentScrollbar {
+                key, rows, columns, ..
+            }) => {
                 let delta = if delta_y > 0.0 { 3 } else { -3 };
-                return self
-                    .floats
-                    .scroll_content(&self.app.state.active_hub, &key, rows, delta);
+                return self.floats.scroll_content(
+                    &self.app.state.active_hub,
+                    &key,
+                    rows,
+                    columns,
+                    delta,
+                );
             }
+            Some(UiAction::SubagentDrag(_)) => return false,
             Some(UiAction::ImagePreviewCard { .. }) => {
                 return false;
             }

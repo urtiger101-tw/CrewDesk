@@ -1,5 +1,5 @@
 //! Read-only floating cards for subagents, painted over their parent pane. Painting is the
-//! only effect: no focus change, no input to a pane, no action derived from child text.
+//! only effect: moving/scrolling a card never sends input to its parent pane.
 use super::canvas::{ButtonKind, Canvas, SMALL_SIZE, TINY_SIZE, UiAction};
 use super::paint::{self, Face, TextSpec};
 use crate::desktop_model::{ConnectionState, GuiState};
@@ -27,6 +27,7 @@ const PILL_W: f32 = 112.0;
 const PILL_H: f32 = 22.0;
 const LINE_H: f32 = 15.0;
 const CLOSE_W: f32 = 22.0;
+const SCROLL_W: f32 = 12.0;
 /// Stale cards kept after daemon restarts; live children are bounded by the daemon.
 const MAX_ORPHANS: usize = 32;
 
@@ -38,7 +39,7 @@ pub struct FloatKey {
     pub child: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct FloatView {
     hub: String,
     epoch: String,
@@ -47,8 +48,10 @@ struct FloatView {
     orphaned: bool,
     /// Lines scrolled back from the newest; zero follows new output.
     scroll: usize,
-    /// The operator put away an unconfirmed stop; any later change shows it again.
+    /// Fold a stop report without declaring terminal completion; activity shows it again.
     hidden: bool,
+    /// User placement in the pane area, retained across activity updates.
+    position: Option<(f32, f32)>,
 }
 
 impl FloatView {
@@ -84,6 +87,7 @@ pub struct Floats {
     expanded: Option<(String, u64)>,
     /// Programs this window launched, which it can end from their cards.
     cancellable: Vec<FloatKey>,
+    raised: Option<(String, FloatKey)>,
 }
 
 impl Floats {
@@ -132,7 +136,8 @@ impl Floats {
                 child: child.clone(),
                 orphaned: false,
                 scroll: prior.map_or(0, |view| view.scroll),
-                hidden: prior.is_some_and(|view| view.hidden && view.child == *child),
+                hidden: child.stop_reported,
+                position: prior.and_then(|view| view.position),
             }
         }));
         self.views = next;
@@ -165,6 +170,32 @@ impl Floats {
         self.cancellable = keys;
     }
 
+    pub fn move_card(&mut self, hub: &str, key: &FloatKey, position: (f32, f32)) -> bool {
+        let Some(view) = self
+            .views
+            .iter_mut()
+            .find(|v| v.hub == hub && v.key() == *key)
+        else {
+            return false;
+        };
+        view.position = Some(position);
+        self.raised = Some((hub.to_owned(), key.clone()));
+        true
+    }
+
+    pub fn scroll_to(&mut self, hub: &str, key: &FloatKey, offset: usize) -> bool {
+        let Some(view) = self
+            .views
+            .iter_mut()
+            .find(|v| v.hub == hub && v.key() == *key)
+        else {
+            return false;
+        };
+        let changed = view.scroll != offset;
+        view.scroll = offset;
+        changed
+    }
+
     fn page(&self, hub: &str, group: u64) -> usize {
         self.pages
             .get(&(hub.to_owned(), group))
@@ -190,7 +221,14 @@ impl Floats {
 
     /// Move a card's text by `delta` lines (positive shows older text). `rows` is how many
     /// lines the card shows. Returns whether anything moved.
-    pub fn scroll_content(&mut self, hub: &str, key: &FloatKey, rows: usize, delta: i32) -> bool {
+    pub fn scroll_content(
+        &mut self,
+        hub: &str,
+        key: &FloatKey,
+        rows: usize,
+        columns: usize,
+        delta: i32,
+    ) -> bool {
         let Some(view) = self
             .views
             .iter_mut()
@@ -198,7 +236,9 @@ impl Floats {
         else {
             return false;
         };
-        let max = view.child.content.lines().count().saturating_sub(rows);
+        let max = content_lines(&view.child.content, columns)
+            .len()
+            .saturating_sub(rows);
         let next = view
             .scroll
             .min(max)
@@ -208,6 +248,43 @@ impl Floats {
         view.scroll = next;
         moved
     }
+}
+
+/// Wrap by display cells so paths, tool descriptions and CJK text remain readable.
+fn content_lines(content: &str, columns: usize) -> Vec<String> {
+    let columns = columns.max(2);
+    let mut result = Vec::new();
+    for line in content.lines() {
+        let mut row = String::new();
+        let mut width = 0;
+        for ch in line.chars() {
+            let cells = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if width + cells > columns && !row.is_empty() {
+                result.push(std::mem::take(&mut row));
+                width = 0;
+            }
+            row.push(ch);
+            width += cells;
+        }
+        result.push(row);
+    }
+    result
+}
+
+/// Keep the newest activity visible even while the operator reads older output.
+fn card_title(child: &ChildView) -> &str {
+    child
+        .content
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_else(|| {
+            if child.label == child.child {
+                "Subagent"
+            } else {
+                &child.label
+            }
+        })
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -354,6 +431,16 @@ fn identity_line(child: &ChildView) -> String {
     )
 }
 
+fn placed_rect(view: &FloatView, mut rect: [f32; 4], area: [f32; 4]) -> [f32; 4] {
+    if let Some((x, y)) = view.position {
+        rect[2] = rect[2].min(area[2]);
+        rect[3] = rect[3].min(area[3]);
+        rect[0] = x.clamp(area[0], area[0] + (area[2] - rect[2]).max(0.0));
+        rect[1] = y.clamp(area[1], area[1] + (area[3] - rect[3]).max(0.0));
+    }
+    rect
+}
+
 fn card(
     canvas: &mut Canvas<'_>,
     rect: [f32; 4],
@@ -376,6 +463,9 @@ fn card(
         .floor()
         .max(0.0) as usize;
     let body_rows = rows.saturating_sub(usize::from(child.message.is_some()));
+    let body_spec = TextSpec::mono(TINY_SIZE + 1.0);
+    let cell_width = canvas.painter.measure("M", body_spec).width.max(1.0);
+    let columns = ((w - 24.0 - SCROLL_W) / cell_width).floor().max(2.0) as usize;
     canvas.panel(
         rect,
         c.surface_overlay,
@@ -388,8 +478,10 @@ fn card(
         UiAction::SubagentCard {
             key: view.key(),
             rows: body_rows,
+            columns,
         },
     );
+    canvas.hit([x, y, w, CARD_HEADER], UiAction::SubagentDrag(view.key()));
     paint::push_clip(canvas.scene, rect);
     let word = canvas.t(en, zh).to_owned();
     let chip_w = canvas.chip_width(&word);
@@ -426,13 +518,9 @@ fn card(
     }
     right -= chip_w;
     canvas.chip([right, y + 5.0, chip_w, 16.0], color, &word);
-    let title = match &child.agent {
-        Some(agent) => format!("{} · {agent}", child.label),
-        None => child.label.clone(),
-    };
     canvas.label(
         [x + 8.0, y, (right - x - 12.0).max(0.0), CARD_HEADER],
-        &title,
+        card_title(child),
         TextSpec::ui(SMALL_SIZE).bold(),
         c.foreground,
     );
@@ -441,9 +529,17 @@ fn card(
         Some(nav) => nav_controls(canvas, x + w - 6.0, ident_y, nav),
         None => x + w - 6.0,
     };
+    let name = if child.label == child.child {
+        child
+            .agent
+            .as_deref()
+            .unwrap_or_else(|| child.source.split(':').next().unwrap_or("Subagent"))
+    } else {
+        &child.label
+    };
     canvas.label(
         [x + 8.0, ident_y, (ident_right - x - 12.0).max(0.0), IDENT_H],
-        &identity_line(child),
+        &format!("{name} · {}", identity_line(child)),
         TextSpec::mono(TINY_SIZE),
         c.muted_foreground,
     );
@@ -451,7 +547,7 @@ fn card(
     if let Some(message) = child.message.as_deref() {
         lines.push((message, color));
     }
-    let all: Vec<&str> = child.content.lines().collect();
+    let all = content_lines(&child.content, columns);
     let end = all.len() - view.scroll.min(all.len().saturating_sub(body_rows));
     let start = end.saturating_sub(body_rows);
     let empty = canvas.t("Waiting for output…", "等待輸出…").to_owned();
@@ -461,15 +557,55 @@ fn card(
     lines.extend(
         all[start..end]
             .iter()
-            .map(|line| (*line, c.muted_foreground)),
+            .map(|line| (line.as_str(), c.muted_foreground)),
     );
     let body_y = ident_y + IDENT_H;
     for (row, (line, tone)) in lines.iter().take(rows).enumerate() {
         canvas.label(
-            [x + 8.0, body_y + row as f32 * LINE_H, w - 16.0, LINE_H],
+            [
+                x + 8.0,
+                body_y + row as f32 * LINE_H,
+                w - 24.0 - SCROLL_W,
+                LINE_H,
+            ],
             line,
-            TextSpec::mono(TINY_SIZE + 1.0),
+            body_spec,
             *tone,
+        );
+    }
+    if body_rows > 0 {
+        let max = all.len().saturating_sub(body_rows);
+        let offset = view.scroll.min(max);
+        let track = [
+            x + w - SCROLL_W - 4.0,
+            body_y + (rows - body_rows) as f32 * LINE_H,
+            SCROLL_W,
+            body_rows as f32 * LINE_H,
+        ];
+        let bar =
+            super::terminal::Scrollbar::new(track, body_rows as u16, max as u32, offset as u32);
+        canvas.panel(
+            track,
+            c.muted_foreground.with_alpha(0.10),
+            c.muted_foreground.with_alpha(0.0),
+            4.0,
+        );
+        canvas.panel(
+            bar.thumb,
+            c.muted_foreground
+                .with_alpha(if max > 0 { 0.6 } else { 0.2 }),
+            c.muted_foreground.with_alpha(0.0),
+            4.0,
+        );
+        canvas.hit(
+            track,
+            UiAction::SubagentScrollbar {
+                key: view.key(),
+                rows: body_rows,
+                columns,
+                max,
+                offset,
+            },
         );
     }
     paint::pop_clip(canvas.scene);
@@ -493,14 +629,22 @@ struct Group<'a> {
     expanded: bool,
 }
 
-fn paint_group(canvas: &mut Canvas<'_>, floats: &Floats, hub: &str, group: Group<'_>, on: bool) {
+fn paint_group(
+    canvas: &mut Canvas<'_>,
+    floats: &Floats,
+    hub: &str,
+    group: &Group<'_>,
+    on: bool,
+    area: [f32; 4],
+    raised_pass: bool,
+) {
     // Children that need attention come first, so they are seen without paging.
-    let mut ordered = group.views;
+    let mut ordered = group.views.clone();
     ordered.sort_by_key(|view| {
         !view.orphaned && !view.child.stop_reported && view.child.state == ChildState::Running
     });
     let layout = stack(group.anchor, ordered.len());
-    if let Some(rect) = layout.pill {
+    if let Some(rect) = layout.pill.filter(|_| !raised_pass) {
         pill(canvas, rect, layout.hidden, group.id);
     }
     let start = floats.page(hub, group.id).min(layout.hidden);
@@ -511,10 +655,17 @@ fn paint_group(canvas: &mut Canvas<'_>, floats: &Floats, hub: &str, group: Group
         total: ordered.len(),
     });
     for (index, (rect, view)) in layout.cards.iter().zip(&ordered[start..]).enumerate() {
+        let raised = floats
+            .raised
+            .as_ref()
+            .is_some_and(|(owner, key)| owner == hub && *key == view.key());
+        if raised != raised_pass {
+            continue;
+        }
         let first = index == 0;
         card(
             canvas,
-            *rect,
+            placed_rect(view, *rect, area),
             view,
             on,
             nav.filter(|_| first),
@@ -577,8 +728,10 @@ pub fn paint(
         }
     }
     groups.sort_by_key(|group| group.expanded);
-    for group in groups {
-        paint_group(canvas, floats, hub, group, on);
+    for raised_pass in [false, true] {
+        for group in &groups {
+            paint_group(canvas, floats, hub, group, on, area, raised_pass);
+        }
     }
 }
 

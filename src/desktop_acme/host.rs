@@ -97,6 +97,17 @@ enum Press {
         bar: terminal::Scrollbar,
         grab: f32,
     },
+    SubagentMove {
+        hub: String,
+        key: subagent_float::FloatKey,
+        grab: (f32, f32),
+    },
+    SubagentScroll {
+        hub: String,
+        key: subagent_float::FloatKey,
+        bar: terminal::Scrollbar,
+        grab: f32,
+    },
     /// Left press on the titlebar's drag area: a click (maximize on double click) or, once
     /// the pointer travels past the threshold, a window move.
     Caption(frame::TitlePress),
@@ -623,7 +634,9 @@ impl Host {
             UiAction::DismissSubagent(key) => {
                 self.floats.dismiss(&self.app.state.active_hub, &key);
             }
-            UiAction::SubagentCard { .. } => {}
+            UiAction::SubagentCard { .. }
+            | UiAction::SubagentDrag(_)
+            | UiAction::SubagentScrollbar { .. } => {}
             UiAction::DismissImagePreview { pane, id, revision } => {
                 self.image_floats
                     .dismiss(&self.app.state.active_hub, pane, id, revision);

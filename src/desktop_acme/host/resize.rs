@@ -7,7 +7,13 @@ impl Host {
         self.pane_resize.cancel();
         if !matches!(
             self.press,
-            Some(Press::Header(_) | Press::Resize(_) | Press::Scrollbar { .. })
+            Some(
+                Press::Header(_)
+                    | Press::Resize(_)
+                    | Press::Scrollbar { .. }
+                    | Press::SubagentMove { .. }
+                    | Press::SubagentScroll { .. }
+            )
         ) {
             return false;
         }
