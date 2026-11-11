@@ -107,6 +107,103 @@ fn handle(counter: Arc<AtomicUsize>) -> (SessionsHandle, mpsc::Receiver<Message>
     (SessionsHandle { shared }, receiver)
 }
 
+fn startup_requests(
+    sessions: serde_json::Value,
+    launch_cwd: Option<String>,
+) -> Vec<crate::api::Request> {
+    use interprocess::local_socket::{
+        GenericFilePath, GenericNamespaced, ListenerOptions, prelude::*,
+    };
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let endpoint = format!("crewdesk-startup-{}-{nanos}.sock", std::process::id());
+    let name = if GenericNamespaced::is_supported() {
+        endpoint.clone().to_ns_name::<GenericNamespaced>().unwrap()
+    } else {
+        std::env::temp_dir()
+            .join(&endpoint)
+            .to_fs_name::<GenericFilePath>()
+            .unwrap()
+    };
+    let listener = ListenerOptions::new().name(name).create_sync().unwrap();
+    let request_count = if sessions.as_array().unwrap().is_empty() {
+        2
+    } else {
+        1
+    };
+    let worker = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for index in 0..request_count {
+            let stream = listener.accept().unwrap();
+            let mut io = &stream;
+            let message = grid::read_frame::<ClientMsg>(&mut io, grid::MAX_FRAME_BYTES).unwrap();
+            let ClientMsg::Hello(Command::Api(request)) = message else {
+                panic!("startup must use the API request boundary");
+            };
+            requests.push(request);
+            let value = if index == 0 {
+                serde_json::json!({"sessions": sessions})
+            } else {
+                serde_json::json!({})
+            };
+            grid::write_frame(
+                &mut io,
+                &ServerMsg::Api(Ok(crate::api::Reply::Json(value))),
+                grid::MAX_FRAME_BYTES,
+            )
+            .unwrap();
+        }
+        requests
+    });
+    let (handle, _receiver) = handle(Arc::new(AtomicUsize::new(0)));
+    handle.shared.lock().unwrap().endpoint = Some(endpoint);
+    assert_eq!(startup(&handle.shared, launch_cwd), Ok(()));
+    worker.join().unwrap()
+}
+
+#[test]
+fn startup_creates_first_workspace_in_gui_launch_directory() {
+    let launch_cwd = std::env::current_dir()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let requests = startup_requests(serde_json::json!([]), Some(launch_cwd.clone()));
+    assert!(matches!(requests[0], crate::api::Request::SessionList));
+    let crate::api::Request::Workspace(crate::workspace::Request::WorkspaceCreate { cwd, .. }) =
+        &requests[1]
+    else {
+        panic!("empty desktop startup must create its first workspace");
+    };
+    assert_eq!(cwd.as_deref(), Some(launch_cwd.as_str()));
+}
+
+#[test]
+fn startup_preserves_existing_workspace_without_creating_another() {
+    let requests = startup_requests(
+        serde_json::json!([{"id": "existing-workspace"}]),
+        Some("unused-launch-directory".into()),
+    );
+    assert!(matches!(
+        requests.as_slice(),
+        [crate::api::Request::SessionList]
+    ));
+}
+
+#[test]
+fn startup_keeps_hub_default_when_no_local_launch_directory_is_supplied() {
+    let requests = startup_requests(serde_json::json!([]), None);
+    assert!(matches!(
+        &requests[1],
+        crate::api::Request::Workspace(crate::workspace::Request::WorkspaceCreate {
+            cwd: None,
+            ..
+        })
+    ));
+}
+
 fn entry(title: &str) -> SessionEntry {
     SessionEntry {
         row: RecentRow {

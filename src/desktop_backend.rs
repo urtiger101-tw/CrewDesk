@@ -306,7 +306,7 @@ fn clipboard_agent_snapshot(
         .map(|kind| kind.agent))
 }
 
-fn startup(shared: &Arc<Mutex<Shared>>) -> Result<(), ()> {
+fn startup(shared: &Arc<Mutex<Shared>>, cwd: Option<String>) -> Result<(), ()> {
     let reply = api_call(shared, crate::api::Request::SessionList)?;
     let crate::api::Reply::Json(value) = reply else {
         return Err(());
@@ -317,7 +317,7 @@ fn startup(shared: &Arc<Mutex<Shared>>) -> Result<(), ()> {
             shared,
             crate::api::Request::Workspace(crate::workspace::Request::WorkspaceCreate {
                 name: None,
-                cwd: None,
+                cwd,
                 env: BTreeMap::new(),
                 command: None,
                 profile: None,
@@ -364,6 +364,13 @@ impl Backend {
             }
             HubTarget::Lan { machine_id } => Some(crate::net::client::relay::endpoint(machine_id)?),
         };
+        // Capture the GUI's launch directory before starting the connection worker.
+        let startup_cwd = match &target {
+            HubTarget::Local => std::env::current_dir()
+                .ok()
+                .map(|cwd| cwd.to_string_lossy().into_owned()),
+            HubTarget::Lan { .. } => None,
+        };
         let (outgoing, receiver) = mpsc::sync_channel(QUEUE);
         let shared = Arc::new(Mutex::new(Shared {
             endpoint: endpoint.clone(),
@@ -394,7 +401,7 @@ impl Backend {
         }
         std::thread::spawn(move || {
             wake(&worker_shared);
-            if startup(&worker_shared).is_err() {
+            if startup(&worker_shared, startup_cwd).is_err() {
                 disconnected(&worker_shared, true);
                 return;
             }
