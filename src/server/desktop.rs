@@ -24,6 +24,8 @@ mod target;
 mod tests;
 
 pub(crate) use attach::attach;
+#[cfg(test)]
+pub(crate) use attach::withhold_unfit_image_previews;
 
 const CAPABILITIES: &[&str] = &[
     "full",
@@ -51,6 +53,7 @@ const CAPABILITIES: &[&str] = &[
     "pane_resize",
     "clipboard",
     "subagents",
+    "image_previews",
 ];
 const METADATA_ITEMS: usize = 256;
 const METADATA_BYTES: usize = 256;

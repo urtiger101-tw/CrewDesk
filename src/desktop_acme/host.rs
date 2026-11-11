@@ -16,6 +16,7 @@ use super::chrome;
 use super::controller;
 use super::drag::HeaderDrag;
 use super::frame;
+use super::image_float;
 use super::input::KeyInput;
 use super::lan;
 use super::launch;
@@ -96,6 +97,17 @@ enum Press {
         bar: terminal::Scrollbar,
         grab: f32,
     },
+    SubagentMove {
+        hub: String,
+        key: subagent_float::FloatKey,
+        grab: (f32, f32),
+    },
+    SubagentScroll {
+        hub: String,
+        key: subagent_float::FloatKey,
+        bar: terminal::Scrollbar,
+        grab: f32,
+    },
     /// Left press on the titlebar's drag area: a click (maximize on double click) or, once
     /// the pointer travels past the threshold, a window move.
     Caption(frame::TitlePress),
@@ -153,6 +165,7 @@ pub struct Host {
     /// CrewDesk owns the caption and resize edges (true on Windows, `custom_caption`).
     own_caption: bool,
     floats: subagent_float::Floats,
+    image_floats: image_float::ImageFloats,
     controller_jobs: controller::Jobs,
     /// The controller dialog's state while it is closed; a run continues behind it.
     controller_panel: Option<Box<controller::Panel>>,
@@ -203,6 +216,7 @@ impl Host {
             title_clicks: frame::TitleClicks::default(),
             own_caption: cfg!(windows),
             floats: subagent_float::Floats::default(),
+            image_floats: image_float::ImageFloats::default(),
             controller_jobs: controller::Jobs::default(),
             controller_panel: None,
             launches: launch::Launches::default(),
@@ -620,7 +634,18 @@ impl Host {
             UiAction::DismissSubagent(key) => {
                 self.floats.dismiss(&self.app.state.active_hub, &key);
             }
-            UiAction::SubagentCard { .. } => {}
+            UiAction::SubagentCard { .. }
+            | UiAction::SubagentDrag(_)
+            | UiAction::SubagentScrollbar { .. } => {}
+            UiAction::DismissImagePreview { pane, id, revision } => {
+                self.image_floats
+                    .dismiss(&self.app.state.active_hub, pane, id, revision);
+            }
+            UiAction::ImagePreviewPage { pane, page } => {
+                self.image_floats
+                    .set_page(&self.app.state.active_hub, pane, page);
+            }
+            UiAction::ImagePreviewCard { .. } => {}
             UiAction::CancelSubagent(key) => self.launches.cancel(&key),
             UiAction::OpenController => self.open_controller(),
             UiAction::Controller(action) => {

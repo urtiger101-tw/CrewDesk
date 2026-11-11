@@ -40,6 +40,7 @@ mod desktop_snapshot_budget;
 mod doctor;
 mod events;
 mod i18n;
+pub mod image_preview;
 mod inbox;
 mod input;
 mod integrations;

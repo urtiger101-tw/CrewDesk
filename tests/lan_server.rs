@@ -12,8 +12,8 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1093,4 +1093,236 @@ fn isolated_cli_lifecycle_never_logs_issued_credentials() {
             "server log contained credential material"
         );
     }
+}
+
+struct IngressRecorder {
+    socket: String,
+    stop: Arc<AtomicBool>,
+    accepted: Arc<Mutex<Vec<Stream>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl IngressRecorder {
+    fn new(socket: String) -> Self {
+        let listener = ListenerOptions::new()
+            .name(local_name(&socket))
+            .create_sync()
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        let accepted_clone = accepted.clone();
+        let worker = thread::spawn(move || {
+            while let Ok(stream) = listener.accept() {
+                if stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                accepted_clone.lock().unwrap().push(stream);
+            }
+        });
+        Self {
+            socket,
+            stop,
+            accepted,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for IngressRecorder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = Stream::connect(local_name(&self.socket));
+        let _ = self.worker.take().unwrap().join();
+    }
+}
+
+#[test]
+fn lan_bridge_ingress_strips_image_previews_and_preserves_trailing_and_downstream() {
+    let root = PrivateRoot::new();
+    let dir = root.0.join("lan");
+    let address = free_address();
+    let config = server::LanConfig {
+        enabled: true,
+        listen: address,
+        ..Default::default()
+    };
+    server::save_config(&dir, &config).unwrap();
+    let recorder = IngressRecorder::new(root.socket());
+    let _handle = server::start_at(dir.clone(), root.socket()).unwrap();
+    until(|| dir.join("cert.pem").is_file());
+    until(|| TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok());
+
+    let code = pairing::create_at(&dir, server::now()).unwrap().code;
+    let mut peer = Peer::connect(&dir, address, tls::ALPN);
+    let proof = pairing::proof(
+        &code,
+        &peer.reader.exporter(b"crewdesk-pair").unwrap(),
+        "ingress-client",
+    );
+    let result = peer.hello(Auth::Pair {
+        device_name: "ingress-client".into(),
+        proof,
+    });
+    assert!(matches!(result.result, HelloResult::Accepted { .. }));
+
+    until(|| !recorder.accepted.lock().unwrap().is_empty());
+    let mut local = recorder.accepted.lock().unwrap().remove(0);
+
+    // 1. Paired remote sends AttachGrid with optional image_previews + trailing bytes.
+    let hello = crew::desktop_protocol::GridHello {
+        optional_capabilities: vec![
+            "terminal".into(),
+            "image_previews".into(),
+            "custom_cap".into(),
+        ],
+        ..Default::default()
+    };
+    let hello_json = serde_json::to_vec(&serde_json::json!({
+        "Hello": {
+            "AttachGrid": hello
+        }
+    }))
+    .unwrap();
+    let trailing = b"__TRAILING_STREAM_VERBATIM__";
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&(hello_json.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&hello_json);
+    wire.extend_from_slice(trailing);
+
+    peer.writer.write_all(&wire).unwrap();
+
+    // 2. Fake local IPC receives valid frame without image_previews followed by trailing bytes verbatim.
+    let mut len_bytes = [0u8; 4];
+    local.read_exact(&mut len_bytes).unwrap();
+    let frame_len = u32::from_le_bytes(len_bytes) as usize;
+    let mut body = vec![0u8; frame_len];
+    local.read_exact(&mut body).unwrap();
+
+    let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let optional: Vec<String> =
+        serde_json::from_value(val["Hello"]["AttachGrid"]["optional_capabilities"].clone())
+            .unwrap();
+    assert_eq!(optional, vec!["terminal", "custom_cap"]);
+    assert!(!optional.contains(&"image_previews".to_string()));
+
+    let mut trailing_recv = vec![0u8; trailing.len()];
+    local.read_exact(&mut trailing_recv).unwrap();
+    assert_eq!(&trailing_recv, trailing);
+
+    // 3. Downstream bytes reach the client.
+    let downstream_msg = b"DOWNSTREAM_REPLY_TO_CLIENT";
+    local.write_all(downstream_msg).unwrap();
+    local.flush().unwrap();
+
+    let mut peer_recv = vec![0u8; downstream_msg.len()];
+    peer.reader.read_exact(&mut peer_recv).unwrap();
+    assert_eq!(&peer_recv, downstream_msg);
+}
+
+#[test]
+fn lan_bridge_ingress_passes_non_grid_command_byte_identical() {
+    let root = PrivateRoot::new();
+    let dir = root.0.join("lan");
+    let address = free_address();
+    let config = server::LanConfig {
+        enabled: true,
+        listen: address,
+        ..Default::default()
+    };
+    server::save_config(&dir, &config).unwrap();
+    let recorder = IngressRecorder::new(root.socket());
+    let _handle = server::start_at(dir.clone(), root.socket()).unwrap();
+    until(|| dir.join("cert.pem").is_file());
+    until(|| TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok());
+
+    let code = pairing::create_at(&dir, server::now()).unwrap().code;
+    let mut peer = Peer::connect(&dir, address, tls::ALPN);
+    let proof = pairing::proof(
+        &code,
+        &peer.reader.exporter(b"crewdesk-pair").unwrap(),
+        "ingress-non-grid",
+    );
+    let result = peer.hello(Auth::Pair {
+        device_name: "ingress-non-grid".into(),
+        proof,
+    });
+    assert!(matches!(result.result, HelloResult::Accepted { .. }));
+
+    until(|| !recorder.accepted.lock().unwrap().is_empty());
+    let mut local = recorder.accepted.lock().unwrap().remove(0);
+
+    let list_json = serde_json::to_vec(&serde_json::json!({
+        "Hello": "List"
+    }))
+    .unwrap();
+    let trailing = b"tail_bytes_verbatim";
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&(list_json.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&list_json);
+    wire.extend_from_slice(trailing);
+
+    peer.writer.write_all(&wire).unwrap();
+
+    let mut received = vec![0u8; wire.len()];
+    local.read_exact(&mut received).unwrap();
+    assert_eq!(received, wire);
+}
+
+#[test]
+fn lan_bridge_ingress_fails_closed_when_image_previews_required() {
+    let root = PrivateRoot::new();
+    let dir = root.0.join("lan");
+    let address = free_address();
+    let config = server::LanConfig {
+        enabled: true,
+        listen: address,
+        ..Default::default()
+    };
+    server::save_config(&dir, &config).unwrap();
+    let recorder = IngressRecorder::new(root.socket());
+    let _handle = server::start_at(dir.clone(), root.socket()).unwrap();
+    until(|| dir.join("cert.pem").is_file());
+    until(|| TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok());
+
+    let code = pairing::create_at(&dir, server::now()).unwrap().code;
+    let mut peer = Peer::connect(&dir, address, tls::ALPN);
+    let proof = pairing::proof(
+        &code,
+        &peer.reader.exporter(b"crewdesk-pair").unwrap(),
+        "ingress-required",
+    );
+    let result = peer.hello(Auth::Pair {
+        device_name: "ingress-required".into(),
+        proof,
+    });
+    assert!(matches!(result.result, HelloResult::Accepted { .. }));
+
+    until(|| !recorder.accepted.lock().unwrap().is_empty());
+    let mut local = recorder.accepted.lock().unwrap().remove(0);
+
+    let hello = crew::desktop_protocol::GridHello {
+        required_capabilities: vec!["image_previews".into()],
+        ..Default::default()
+    };
+    let hello_json = serde_json::to_vec(&serde_json::json!({
+        "Hello": {
+            "AttachGrid": hello
+        }
+    }))
+    .unwrap();
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&(hello_json.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&hello_json);
+
+    peer.writer.write_all(&wire).unwrap();
+
+    // The bridge must fail closed: peer connection closes, local receives 0 bytes.
+    peer.closed();
+    let mut buf = [0u8; 1];
+    let n = local.read(&mut buf).unwrap_or(0);
+    assert_eq!(
+        n, 0,
+        "local IPC should have received 0 bytes on fail-closed"
+    );
 }

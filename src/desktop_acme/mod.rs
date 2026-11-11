@@ -16,6 +16,7 @@ mod frame;
 mod geometry;
 mod grid;
 mod host;
+pub mod image_float;
 mod input;
 mod lan;
 mod launch;

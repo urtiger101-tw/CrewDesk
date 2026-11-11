@@ -182,9 +182,14 @@ impl Host {
             | UiAction::TitleDrag
             | UiAction::DismissSubagent(_)
             | UiAction::SubagentCard { .. }
+            | UiAction::SubagentDrag(_)
+            | UiAction::SubagentScrollbar { .. }
             | UiAction::SubagentPage { .. }
             | UiAction::SubagentExpand(_)
             | UiAction::CancelSubagent(_)
+            | UiAction::DismissImagePreview { .. }
+            | UiAction::ImagePreviewPage { .. }
+            | UiAction::ImagePreviewCard { .. }
             | UiAction::OpenController
             | UiAction::Controller(_)
             | UiAction::OpenLaunch

@@ -1,5 +1,6 @@
 //! Reader thread of one grid connection: applies snapshots, replies and pushes to shared state.
 use super::*;
+use sha2::Digest;
 
 /// Drop a connection whose welcome is missing or invalid.
 fn reject_welcome(
@@ -129,6 +130,7 @@ pub(super) fn reader(
         s.capabilities = welcome.enabled_capabilities.clone();
         s.state.pane_resize = s.capabilities.iter().any(|cap| cap == "pane_resize");
     }
+    let mut pending_accumulator = crate::desktop_model::PendingPreviewAccumulator::new();
     while let Ok(ServerMsg::Grid(message)) =
         grid::read_frame::<ServerMsg>(&mut io, welcome.limits.frame_bytes)
     {
@@ -244,6 +246,83 @@ pub(super) fn reader(
                     .state
                     .subagents = Some(Arc::new(snapshot));
                 wake(&shared);
+            }
+            grid::GridServerMessage::ImagePreviews(snapshot) => {
+                pending_accumulator.reset();
+                if !welcome
+                    .enabled_capabilities
+                    .iter()
+                    .any(|value| value == "image_previews")
+                    || !snapshot.validate()
+                {
+                    break;
+                }
+                let is_local = shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .endpoint
+                    .is_none();
+                if !is_local {
+                    continue;
+                }
+                let mut decoded = Vec::new();
+                for p in snapshot.previews {
+                    let hash = format!("{:x}", sha2::Sha256::digest(&p.png));
+                    if hash != p.sha256 {
+                        continue;
+                    }
+                    if let Ok(img) = crate::desktop_model::decode_preview_to_rgba8(
+                        p.id, p.revision, p.width, p.height, &p.sha256, &p.png,
+                    ) {
+                        decoded.push(DecodedImagePreview {
+                            pane_id: p.pane_id,
+                            id: p.id,
+                            revision: p.revision,
+                            width: p.width,
+                            height: p.height,
+                            sha256: p.sha256,
+                            image: img,
+                        });
+                    }
+                }
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .state
+                    .image_previews = Some(Arc::new(ImagePreviewSnapshot {
+                    daemon_epoch: snapshot.daemon_epoch,
+                    revision: snapshot.revision,
+                    previews: decoded,
+                }));
+                wake(&shared);
+            }
+            grid::GridServerMessage::ImagePreviewPart(frame) => {
+                if !welcome
+                    .enabled_capabilities
+                    .iter()
+                    .any(|value| value == "image_previews")
+                    || !frame.validate()
+                {
+                    break;
+                }
+                let is_local = shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .endpoint
+                    .is_none();
+                if !is_local {
+                    continue;
+                }
+                if let Some(snapshot) = pending_accumulator
+                    .ingest_frame(&frame, crate::image_preview::MAX_TOTAL_STORE_BYTES)
+                {
+                    shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .state
+                        .image_previews = Some(Arc::new(snapshot));
+                    wake(&shared);
+                }
             }
             grid::GridServerMessage::HistoryPage(_) => {}
             grid::GridServerMessage::ResyncRequired(reason) => {

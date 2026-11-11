@@ -1,7 +1,8 @@
 //! Private native-grid client. All socket operations run on worker threads.
 use crate::desktop_model::{
-    AgentRow, AppClipboard, ConnectionState, DesktopBackend, GuiAction, GuiState,
-    RESIZE_QUEUE_FULL, RecentRow, RenameAttempt, RenameOutcome, RenameReply, SessionIndexState,
+    AgentRow, AppClipboard, ConnectionState, DecodedImagePreview, DesktopBackend, GuiAction,
+    GuiState, ImagePreviewSnapshot, RESIZE_QUEUE_FULL, RecentRow, RenameAttempt, RenameOutcome,
+    RenameReply, SessionIndexState,
 };
 use crate::desktop_protocol::{self as grid, GridAction, GridClientMessage as Message};
 use crate::proto::{ClientMsg, Command, ServerMsg};
@@ -408,35 +409,44 @@ impl Backend {
             if !install_stream(&worker_shared, stream.clone()) {
                 return;
             }
+            let is_local = worker_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .endpoint
+                .is_none();
+            let mut optional_capabilities = [
+                "text",
+                "key",
+                "paste",
+                "pointer",
+                "focus",
+                "resize",
+                "history",
+                "scroll",
+                "composition",
+                "new_pane",
+                "new_tab",
+                "profile",
+                "rename",
+                "layout",
+                "autofocus",
+                "resume",
+                "quit_all",
+                "controls",
+                "close_pane",
+                "close_tab",
+                "move_pane",
+                "pane_resize",
+                "clipboard",
+                "subagents",
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            if is_local {
+                optional_capabilities.push("image_previews".into());
+            }
             let hello = grid::GridHello {
-                optional_capabilities: [
-                    "text",
-                    "key",
-                    "paste",
-                    "pointer",
-                    "focus",
-                    "resize",
-                    "history",
-                    "scroll",
-                    "composition",
-                    "new_pane",
-                    "new_tab",
-                    "profile",
-                    "rename",
-                    "layout",
-                    "autofocus",
-                    "resume",
-                    "quit_all",
-                    "controls",
-                    "close_pane",
-                    "close_tab",
-                    "move_pane",
-                    "pane_resize",
-                    "clipboard",
-                    "subagents",
-                ]
-                .map(str::to_owned)
-                .to_vec(),
+                optional_capabilities,
                 ..Default::default()
             };
             let mut io = &*stream;

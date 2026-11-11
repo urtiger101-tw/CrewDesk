@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod ingress;
+
 const WATCH_INTERVAL: Duration = Duration::from_millis(50);
 const RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 const IPC_TIMEOUT: Duration = Duration::from_secs(1);
@@ -699,7 +701,7 @@ fn serve(
     let upstream = thread::Builder::new()
         .name("crewdesk-lan-upstream".into())
         .spawn(move || {
-            let _ = pump(reader, &*upstream_local, &upstream_control.kill);
+            let _ = ingress::pump(reader, &*upstream_local, &upstream_control.kill);
             upstream_control.shutdown();
         })?;
     let _ = pump(&*local, writer, &control.kill);

@@ -96,6 +96,16 @@ pub enum UiAction {
     SubagentCard {
         key: super::subagent_float::FloatKey,
         rows: usize,
+        columns: usize,
+    },
+    /// Drag the floating view without moving or focusing its parent terminal.
+    SubagentDrag(super::subagent_float::FloatKey),
+    SubagentScrollbar {
+        key: super::subagent_float::FloatKey,
+        rows: usize,
+        columns: usize,
+        max: usize,
+        offset: usize,
     },
     /// Show a group's subagent cards from this child onward.
     SubagentPage {
@@ -106,6 +116,22 @@ pub enum UiAction {
     SubagentExpand(u64),
     /// End a program this window launched; its card closes when it has really exited.
     CancelSubagent(super::subagent_float::FloatKey),
+    /// Put away an image preview card (dismiss (pane, id, revision)).
+    DismissImagePreview {
+        pane: u64,
+        id: u64,
+        revision: u64,
+    },
+    /// Switch page within an image preview group for a pane.
+    ImagePreviewPage {
+        pane: u64,
+        page: usize,
+    },
+    /// An image preview card's body: inert on click and wheel.
+    ImagePreviewCard {
+        pane: u64,
+        id: u64,
+    },
     OpenController,
     Controller(super::controller::Action),
     OpenLaunch,
