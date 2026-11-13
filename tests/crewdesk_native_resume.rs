@@ -85,8 +85,8 @@ impl Fixture {
         let exe = platform.join("vendor/x86_64-pc-windows-msvc/bin/codex.exe");
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::create_dir_all(&package).unwrap();
-        fs::write(package.join("package.json"), json!({"name":"@openai/codex","version":"0.167.1","optionalDependencies":{"@openai/codex-win32-x64":"npm:@openai/codex@0.167.1-win32-x64"}}).to_string()).unwrap();
-        fs::write(platform.join("package.json"), json!({"name":"@openai/codex","version":"0.167.1-win32-x64","os":["win32"],"cpu":["x64"]}).to_string()).unwrap();
+        fs::write(package.join("package.json"), json!({"name":"@openai/codex","version":"0.168.0","optionalDependencies":{"@openai/codex-win32-x64":"npm:@openai/codex@0.168.0-win32-x64"}}).to_string()).unwrap();
+        fs::write(platform.join("package.json"), json!({"name":"@openai/codex","version":"0.168.0-win32-x64","os":["win32"],"cpu":["x64"]}).to_string()).unwrap();
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
         let output = Command::new(rustc)
             .args(["--edition=2024", "--target", "x86_64-pc-windows-msvc"])
@@ -230,6 +230,49 @@ fn reply(stream: &mut Stream, request_id: u64) -> grid::GridReply {
     }
 }
 
+fn snapshot(stream: &mut Stream) -> grid::FrameHeader {
+    let mut frame = None;
+    loop {
+        match receive(stream) {
+            GridServerMessage::SnapshotBegin(begin) => frame = Some(begin.frame),
+            GridServerMessage::SnapshotEnd(end) => {
+                send(
+                    stream,
+                    GridClientMessage::Ack {
+                        request_id: 10_000 + end.stream_id,
+                        stream_id: end.stream_id,
+                        applied_seq: end.seq,
+                    },
+                );
+                return frame.expect("snapshot must have a beginning");
+            }
+            GridServerMessage::ResyncRequired(error) => panic!("unexpected resync: {error:?}"),
+            _ => {}
+        }
+    }
+}
+
+fn attach(socket: &str) -> (Stream, String, grid::FrameHeader) {
+    let name = socket.to_owned().to_ns_name::<GenericNamespaced>().unwrap();
+    let mut stream = Stream::connect(name).unwrap();
+    let hello = GridHello {
+        required_capabilities: vec!["full".into(), "resume".into(), "resize".into()],
+        ..GridHello::default()
+    };
+    grid::write_frame(
+        &mut stream,
+        &json!({"Hello":{"AttachGrid":hello}}),
+        grid::MAX_FRAME_BYTES,
+    )
+    .unwrap();
+    let epoch = match receive(&mut stream) {
+        GridServerMessage::Welcome(w) => w.daemon_epoch,
+        other => panic!("expected welcome: {other:?}"),
+    };
+    let frame = snapshot(&mut stream);
+    (stream, epoch, frame)
+}
+
 fn decoded(path: &Path) -> Vec<OsString> {
     let bytes = fs::read(path).unwrap();
     let mut cursor = io::Cursor::new(bytes);
@@ -274,26 +317,9 @@ fn native_resume_preserves_arguments_directory_guard_and_nonce() {
     let deleted_key = session_key(&fixture.roots[1]);
     fs::remove_dir(&deleted).unwrap();
     fixture.start();
-    let name = fixture
-        .socket
-        .clone()
-        .to_ns_name::<GenericNamespaced>()
-        .unwrap();
-    let mut stream = Stream::connect(name).unwrap();
-    let hello = GridHello {
-        required_capabilities: vec!["full".into(), "resume".into()],
-        ..GridHello::default()
-    };
-    grid::write_frame(
-        &mut stream,
-        &json!({"Hello":{"AttachGrid":hello}}),
-        grid::MAX_FRAME_BYTES,
-    )
-    .unwrap();
-    let epoch = match receive(&mut stream) {
-        GridServerMessage::Welcome(w) => w.daemon_epoch,
-        other => panic!("expected welcome: {other:?}"),
-    };
+    let (mut stream, epoch, initial) = attach(&fixture.socket);
+    let original_pane = initial.active_pane.expect("fixture has an active pane");
+    let original_tab = initial.active_tab.expect("fixture has an active tab");
     let request = |request_id, key: &str, nonce| GridClientMessage::Resume {
         request_id,
         daemon_epoch: epoch.clone(),
@@ -317,6 +343,39 @@ fn native_resume_preserves_arguments_directory_guard_and_nonce() {
     assert_eq!(duplicate.pane_id, first.pane_id);
     assert_eq!(fresh.status, DeliveryStatus::Delivered);
     assert_ne!(fresh.pane_id, first.pane_id);
+    let (mut observer, _, after) = attach(&fixture.socket);
+    assert_eq!(after.active_tab, Some(original_tab));
+    assert_eq!(after.active_pane, fresh.pane_id);
+    for pane in [Some(original_pane), first.pane_id, fresh.pane_id] {
+        assert!(
+            after
+                .layouts
+                .iter()
+                .any(|rect| Some(rect.pane_id) == pane && rect.tab_id == original_tab)
+        );
+    }
+    send(
+        &mut observer,
+        GridClientMessage::ResizeViewport {
+            request_id: 6,
+            daemon_epoch: epoch.clone(),
+            viewport: grid::Viewport {
+                cols: 100,
+                rows: 30,
+            },
+            foreground: true,
+        },
+    );
+    assert_eq!(reply(&mut observer, 6).status, DeliveryStatus::Delivered);
+    let (_resized_observer, _, resized) = attach(&fixture.socket);
+    assert_eq!(resized.active_tab, Some(original_tab));
+    assert_eq!(resized.active_pane, fresh.pane_id);
+    assert!(
+        resized
+            .layouts
+            .iter()
+            .any(|rect| rect.pane_id == original_pane)
+    );
     let deadline = Instant::now() + Duration::from_secs(15);
     while fixture.records().len() < 2 {
         assert!(Instant::now() < deadline, "native probes did not finish");

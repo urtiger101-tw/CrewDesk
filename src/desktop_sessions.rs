@@ -1505,7 +1505,7 @@ fn compatible(agent: Agent, profile: Profile, version: &str) -> bool {
     match (agent, profile) {
         (Agent::Claude, Profile::ClaudeSdk) => version.starts_with("2.") && semver(version),
         (Agent::Codex, Profile::CodexRollout) => {
-            matches!(version, "0.166.0" | "0.167.0" | "0.167.1")
+            matches!(version, "0.166.0" | "0.167.0" | "0.167.1" | "0.168.0")
         }
         (Agent::OpenCode, Profile::OpenCode1193) => version == "1.19.3",
         (Agent::OpenCode, Profile::OpenCodeV2) => version == "dev",
@@ -2178,17 +2178,24 @@ mod tests {
     }
 
     #[test]
-    fn installed_agent_versions_accept_windows_revision_and_codex_0167() {
+    fn installed_agent_versions_accept_windows_revision_and_codex_0168() {
         for version in ["2.1.322", "2.1.322.0"] {
             assert!(compatible(Agent::Claude, Profile::ClaudeSdk, version));
         }
         for version in ["2.1.322.1", "2.1.322.0.extra", "3.0.0"] {
             assert!(!compatible(Agent::Claude, Profile::ClaudeSdk, version));
         }
-        for version in ["0.166.0", "0.167.0", "0.167.0.0"] {
+        for version in [
+            "0.166.0",
+            "0.167.0",
+            "0.167.0.0",
+            "0.167.1",
+            "0.168.0",
+            "0.168.0.0",
+        ] {
             assert!(compatible(Agent::Codex, Profile::CodexRollout, version));
         }
-        assert!(!compatible(Agent::Codex, Profile::CodexRollout, "0.168.0"));
+        assert!(!compatible(Agent::Codex, Profile::CodexRollout, "0.168.1"));
         let f = Fixture::new();
         let (bin, program) = npm(&f, Agent::Codex, "0.167.0");
         let mut bins = vec![f.dir("empty-path-entry"); 91];
