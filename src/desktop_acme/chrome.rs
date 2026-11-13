@@ -575,13 +575,28 @@ pub fn empty_panes(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel)
 }
 
 /// Bottom strip: connection, AutoFocus, font and agent count on the left; the notice and the
-/// keyboard hint on the right. Only the AutoFocus switch registers a hit.
+/// keyboard hint and version on the right. Only the AutoFocus switch registers a hit.
 pub fn statusbar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) {
     let c = canvas.theme.colors;
     let radius = canvas.theme.radii.md;
     canvas.panel(rect, c.surface, c.border, radius);
     paint::push_clip(canvas.scene, rect);
     let mut x = status_chips(canvas, rect, model);
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    let version_spec = TextSpec::ui(TINY_SIZE + 1.0);
+    let version_w = canvas.painter.measure(version, version_spec).width;
+    let notice_min = if model.notice.is_empty() {
+        0.0
+    } else {
+        canvas.painter.measure("…", TextSpec::ui(SMALL_SIZE)).width + CHIP_GAP
+    };
+    let version_x = rect[0] + rect[2] - PAD - version_w;
+    let show_version = version_x >= x + CHIP_GAP + notice_min;
+    let content_right = if show_version {
+        version_x - CHIP_GAP
+    } else {
+        rect[0] + rect[2] - PAD
+    };
     // Notices keep priority. Otherwise show the visible-pane states while reserving
     // room for the existing shortcut hint; excess states remain in the sidebar.
     if model.notice.is_empty() {
@@ -589,7 +604,7 @@ pub fn statusbar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) {
             .painter
             .measure(hint_text(canvas.zh), TextSpec::ui(TINY_SIZE + 1.0))
             .width;
-        let limit = rect[0] + rect[2] - PAD - hint.min(rect[2] * 0.45) - CHIP_GAP;
+        let limit = content_right - hint.min(rect[2] * 0.45) - CHIP_GAP;
         let count = ((limit - x) / 12.0).floor().max(0.0) as usize;
         for agent in model.agents.iter().take(count) {
             canvas.fill(
@@ -600,7 +615,16 @@ pub fn statusbar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) {
             x += 12.0;
         }
     }
-    status_text(canvas, rect, x, &model.notice);
+    let content_rect = [rect[0], rect[1], content_right - rect[0] + PAD, rect[3]];
+    status_text(canvas, content_rect, x, &model.notice);
+    if show_version {
+        canvas.label(
+            [version_x, rect[1], version_w, rect[3]],
+            version,
+            version_spec,
+            c.muted_foreground,
+        );
+    }
     paint::pop_clip(canvas.scene);
 }
 

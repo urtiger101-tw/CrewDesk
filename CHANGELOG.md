@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.10.1
+
+- Desktop: show the installed CrewDesk version in the status bar.
+- Desktop: open Codex 0.168.0 sessions from the sidebar in a new pane at the
+  session's project directory.
+- Desktop: route right-click copy to mouse-aware terminal applications.
+
 ## 0.10.0
 
 - Desktop: optional controller with a task composer and agent assignment, plus live

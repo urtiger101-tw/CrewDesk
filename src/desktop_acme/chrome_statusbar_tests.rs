@@ -2,6 +2,95 @@
 use super::*;
 
 #[test]
+fn version_is_rendered_without_colliding_at_minimum_window_width() {
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    let spec = TextSpec::ui(TINY_SIZE + 1.0);
+    for zh in [false, true] {
+        let (reference, _) = run(zh, |c| {
+            c.label(
+                [0.0, 760.0, 200.0, 30.0],
+                version,
+                spec,
+                c.theme.colors.muted_foreground,
+            );
+        });
+        let expected = reference
+            .commands()
+            .iter()
+            .find_map(|cmd| match cmd {
+                DrawCommand::Text(text) => Some(&text.glyphs),
+                _ => None,
+            })
+            .unwrap();
+        for notice in ["", "No image or files could be read"] {
+            let model = ChromeModel {
+                connection: "connected",
+                autofocus: "off".into(),
+                font_size: 16.0,
+                notice: notice.into(),
+                agents: vec![
+                    AgentModel {
+                        state: PaneState::Working,
+                        ..Default::default()
+                    };
+                    100
+                ],
+                ..Default::default()
+            };
+            let area = layout(720.0, 800.0, false).statusbar;
+            let (scene, hits) = run(zh, |c| statusbar(c, area, &model));
+            let texts: Vec<_> = scene
+                .commands()
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    DrawCommand::Text(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            let actual = texts.last().unwrap();
+            assert_eq!(
+                actual.glyphs.len(),
+                expected.len(),
+                "version glyphs, zh={zh}"
+            );
+            for (actual, expected) in actual.glyphs.iter().zip(expected) {
+                assert_eq!(
+                    (actual.x, actual.y, actual.width, actual.height),
+                    (expected.x, expected.y, expected.width, expected.height)
+                );
+            }
+            assert_eq!(
+                actual.color,
+                theme::to_color(theme::theme().colors.muted_foreground)
+            );
+            let version_x = actual.origin.x.get();
+            assert!(version_x >= area[0] && version_x < area[0] + area[2]);
+            for text in &texts[..texts.len() - 1] {
+                for glyph in &text.glyphs {
+                    assert!(
+                        text.origin.x.get() + glyph.x + glyph.width <= version_x,
+                        "text overlaps version, zh={zh}, notice={notice}"
+                    );
+                }
+            }
+            for hit in &hits {
+                assert!(hit.rect[0] + hit.rect[2] <= version_x);
+            }
+            if !notice.is_empty() {
+                assert!(
+                    texts
+                        .iter()
+                        .any(|text| text.color == theme::to_color(theme::theme().colors.warning)),
+                    "notice remains visible"
+                );
+            }
+            assert_eq!(actions(&hits), vec![UiAction::ToggleAutofocus]);
+            assert!(scene.validate().is_ok());
+        }
+    }
+}
+
+#[test]
 fn autofocus_chip_is_clickable_in_both_languages_and_modes() {
     for zh in [false, true] {
         for mode in ["off", "on"] {
