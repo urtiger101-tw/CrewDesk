@@ -176,6 +176,18 @@ impl Host {
         self.pane_resize.cancel();
         if button == 1 && !self.modal() {
             let target = match action {
+                Some(UiAction::PaneBody(id))
+                    if !self.shift
+                        && self.app.pane(id).is_some_and(|(_, pane)| {
+                            pane.modes.mouse_protocol
+                                != crate::desktop_protocol::MouseProtocol::None
+                        })
+                        && !self.app.selection.as_ref().is_some_and(|selection| {
+                            selection.pane_id == id && !selection.is_empty()
+                        }) =>
+                {
+                    None
+                }
                 Some(
                     UiAction::PaneBody(id) | UiAction::FocusPane(id) | UiAction::ClosePane(id),
                 ) => Some(ContextTarget::Pane(id)),
