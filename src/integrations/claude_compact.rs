@@ -77,11 +77,25 @@ fn shell_path() -> PathBuf {
 // PowerShell's encoded command has no shell metacharacters and works when Claude's
 // outer shell is either Git Bash or PowerShell. PowerShell string literals escape '.
 #[cfg(windows)]
-fn hook_command(exe: &Path, verb: &str) -> Result<String> {
-    let path = exe
-        .to_str()
-        .context("hub executable path is not Unicode")?
-        .replace('\'', "''");
+fn hook_command(exe: &Path, verb: &str, bash: bool) -> Result<String> {
+    let path = exe.to_str().context("hub executable path is not Unicode")?;
+    let direct_path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let forward_path = direct_path.replace('\\', "/");
+    let bytes = forward_path.as_bytes();
+    if bash
+        && bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1..3] == *b":/"
+        && !forward_path
+            .split('/')
+            .any(|part| part == "." || part == ".." || part.ends_with('.'))
+        && bytes[3..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    {
+        return Ok(format!("{forward_path} integration claude-compact {verb}"));
+    }
+    let path = path.replace('\'', "''");
     let script = format!("& '{path}' integration claude-compact {verb}");
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -109,7 +123,7 @@ fn hook_command(exe: &Path, verb: &str) -> Result<String> {
 }
 
 #[cfg(not(windows))]
-fn hook_command(exe: &Path, verb: &str) -> Result<String> {
+fn hook_command(exe: &Path, verb: &str, _bash: bool) -> Result<String> {
     let path = exe.to_str().context("hub executable path is not Unicode")?;
     Ok(format!(
         "'{}' integration claude-compact {verb}",
@@ -359,8 +373,17 @@ pub(super) fn run(args: &[String], current: Option<usize>) -> Result<i32> {
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    status_line["command"] = hook_command(&exe, "_status")?.into();
-    let settings = json!({"statusLine": status_line, "hooks": {"PostCompact": [{"matcher":"manual", "hooks":[{"type":"command", "command":hook_command(&exe, "_post")?}]}]}});
+    let bash = !shell_path().file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("powershell")
+    });
+    status_line["command"] = hook_command(&exe, "_status", bash)?.into();
+    let mut post_hook = json!({"type":"command", "command":hook_command(&exe, "_post", bash)?});
+    if bash {
+        post_hook["shell"] = "bash".into();
+    }
+    let settings = json!({"statusLine": status_line, "hooks": {"PostCompact": [{"matcher":"manual", "hooks":[post_hook]}]}});
     let mut random = [0u8; 32];
     getrandom::fill(&mut random)
         .map_err(|_| anyhow::anyhow!("operating system randomness unavailable"))?;
@@ -543,6 +566,113 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_safe_hook_path_uses_fast_direct_command() {
+        assert_eq!(
+            hook_command(
+                Path::new(r"C:\Users\eda\AppData\Local\Programs\CrewDesk\crewdesk-hub.exe"),
+                "_status",
+                true
+            )
+            .unwrap(),
+            "C:/Users/eda/AppData/Local/Programs/CrewDesk/crewdesk-hub.exe integration claude-compact _status"
+        );
+        assert_eq!(
+            hook_command(
+                Path::new(r"\\?\D:\CrewDesk\target\debug\crewdesk-hub.exe"),
+                "_status",
+                true
+            )
+            .unwrap(),
+            "D:/CrewDesk/target/debug/crewdesk-hub.exe integration claude-compact _status"
+        );
+        assert!(
+            hook_command(
+                Path::new(r"\\?\UNC\server\share\crewdesk.exe"),
+                "_status",
+                true
+            )
+            .unwrap()
+            .starts_with("powershell.exe ")
+        );
+        assert!(
+            hook_command(
+                Path::new(r"\\?\D:\CrewDesk\..\crewdesk.exe"),
+                "_status",
+                true
+            )
+            .unwrap()
+            .starts_with("powershell.exe ")
+        );
+        assert!(
+            hook_command(Path::new(r"C:\safe\crewdesk.exe"), "_status", false)
+                .unwrap()
+                .starts_with("powershell.exe ")
+        );
+        assert!(
+            hook_command(
+                Path::new(r"C:\Program Files\CrewDesk\crewdesk-hub.exe"),
+                "_status",
+                true
+            )
+            .unwrap()
+            .starts_with("powershell.exe ")
+        );
+        assert!(
+            hook_command(Path::new(r"C:\safe\unsafe&name.exe"), "_status", true)
+                .unwrap()
+                .starts_with("powershell.exe ")
+        );
+        let dir =
+            std::env::temp_dir().join(format!("crewdesk_compact_fast_{}", std::process::id()));
+        let exe = dir.join("fake.exe");
+        let command = hook_command(&exe, "_status", true).unwrap();
+        if command.starts_with("powershell.exe ") {
+            eprintln!(
+                "fast-shell execution NOT_RUN: temporary path contains shell-unsafe characters"
+            );
+            return;
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("fake.rs");
+        std::fs::write(&source, r#"use std::io::{Read,Write}; fn main(){let mut b=Vec::new();std::io::stdin().read_to_end(&mut b).unwrap();std::io::stdout().write_all(&b).unwrap();}"#).unwrap();
+        assert!(
+            Command::new("rustc")
+                .arg(&source)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bytes = b"JSON\r\n\x1b[31mtest\xff\n";
+        let shell = shell_path();
+        if shell
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("powershell")
+        {
+            eprintln!("fast-shell execution NOT_RUN: Git Bash is unavailable");
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        {
+            let mut child = Command::new(shell)
+                .arg("-c")
+                .arg(&command)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, bytes);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_hook_command_round_trips_bytes_through_both_shells() {
         let dir = std::env::temp_dir().join(format!("crewdesk compact ' {}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -558,7 +688,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let command = hook_command(&exe, "_status").unwrap();
+        let command = hook_command(&exe, "_status", false).unwrap();
         let bytes = b"JSON\r\n\x1b[31mtest\xff\n";
         for shell in [PathBuf::from("powershell.exe"), shell_path()] {
             let powershell = shell

@@ -27,6 +27,12 @@ On Windows, Claude reads the local project settings from the launch directory. R
 
 The remaining runtime gate is the supervisor's isolated Windows run. The layout guard depends on the recognizable Claude composer with adjacent dividers. Delivery status reflects the writer receipt. The PostCompact event remains separate and cannot establish which action caused the compaction. No real Claude model was used.
 
+## Follow-up review of the Windows hook fast path
+
+The Windows shell probe measured 22.8–23.5 seconds for a minimal no-profile PowerShell invocation, as observed by the supervisor. I inspected the probe and the saved baseline and candidate logs. The same existing controller test timed out after waiting 10 seconds for PowerShell on both builds. The isolated default `cargo +1.96.1 test` independently completed with exit 101, 1,430 passed, 24 failed and five ignored. The failures are in the existing automation and plugin suites. The shared controller timeout was reproduced on the baseline. The other failures were not individually compared against the baseline in this review. [Independent isolated test log](../../../target/refactor-kit-20261112/runs/review-claude-compact-d215afc1/command.log)
+
+The new Windows command emits an unquoted, forward-slash local drive path when Git Bash is available and the path uses a restricted set of characters. Ordinary and canonicalized drive paths use this branch. UNC paths, dot components, trailing dots, spaces, apostrophes and shell metacharacters retain the encoded fallback, as does a PowerShell-only installation. The fallback still escapes apostrophes inside the PowerShell script. Claude documents Git Bash as the Windows status-line shell when available, and `shell: "bash"` explicitly selects Bash for a command hook. The status-line shell remains Claude's choice. The test covers command generation and runs the direct byte round trip when Git Bash and a compatible scratch path are available. Real installed-binary execution belongs to the supervisor's final isolated fixture. [Claude status-line Windows configuration](https://code.claude.com/docs/en/statusline#windows-configuration), [Claude command-hook fields](https://code.claude.com/docs/en/hooks#command-hook-fields)
+
 ## Odin calls
 
 | Call | Result |
@@ -37,6 +43,7 @@ The remaining runtime gate is the supervisor's isolated Windows run. The layout 
 | `call_hierarchy(incoming, ready)` | Confirmed the same two call ranges in `submit_claude_compact`. |
 | `get_diagnostics_for_file(src/claude_compact.rs)` | Zero errors, zero warnings, one inactive `cfg` hint. |
 | `get_diagnostics_for_file(src/integrations/claude_compact.rs)` | Zero errors, zero warnings, two inactive non-Windows `cfg` hints. |
+| `find_symbol(hook_command, src/integrations/claude_compact.rs)` | Returned the Windows and non-Windows definitions through Rust LSP. |
 
 ```text
 Agent Role: Reviewer
@@ -44,8 +51,8 @@ Instruction File: agents/reviewer/AGENTS.md
 Assigned Task: Independently review the Claude five-hour quota compact working diff
 Files Modified: docs/team/claude-quota-compact/review.md
 Tests Executed: cargo +1.96.1 check, cargo +1.96.1 clippy -- -D warnings, cargo +1.96.1 fmt --all --check, isolated cargo +1.96.1 test launched via run_checks.py
-Verification Results: Check, Clippy, and format passed on the initial Windows candidate. The isolated test log had reached compilation without a recorded result. Rechecked the corrected paths and regression fixtures by source inspection. Git listed no unmerged entries.
-Unresolved Issues: Revised-candidate Windows checks and the isolated ConPTY fixture are supervisor-owned gates. Hosted Windows/Linux and a live Claude runtime are NOT_RUN by this reviewer.
+Verification Results: Check, Clippy, and format passed on the initial Windows candidate. The isolated default test completed with 1,430 passes, 24 failures and five ignored. The baseline comparison reproduced one PowerShell timeout. Rechecked the corrected paths, regression fixtures and Windows hook fast path by source inspection. Git listed no unmerged entries.
+Unresolved Issues: The final package's direct hook execution and isolated ConPTY results are supervisor-owned gates. Hosted Windows/Linux and a live Claude runtime are NOT_RUN by this reviewer.
 Handoff Notes: Findings and dispositions were sent to the supervisor. Approval covers the corrected source within the documented Windows scope and assumes the required verification gates pass.
 ```
 
