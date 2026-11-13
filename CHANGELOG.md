@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.11.0
+
+- Claude Code: opt in from a specific Windows pane to submit `/compact` once
+  per session and five-hour quota window at 95% usage, with Claude HUD output
+  and PostCompact evidence.
+
 ## 0.10.1
 
 - Desktop: show the installed CrewDesk version in the status bar.

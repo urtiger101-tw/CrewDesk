@@ -1,6 +1,7 @@
 //! Explicit, provider-independent hooks. These commands never install hooks into another
 //! product's configuration, start an agent, or infer a running agent from a PATH entry.
 //! `report` translates our documented events to the existing pane report/release API.
+mod claude_compact;
 mod codex_progress;
 mod subagent;
 use crate::api::{ApiError, Reply, Request, Status, Target};
@@ -19,6 +20,8 @@ const HELP: &str = "Crew explicit integration hooks
                           [--seq N] [--message TEXT] [-- RESUME_ARG...]
   crewdesk-hub integration codex-progress --session-file PATH --pane pN --source ID
                                   [--title TEXT] [--once]
+  crewdesk-hub integration claude-compact run [-- CLAUDE_ARG...]
+  crewdesk-hub integration claude-compact status [pN]
   crewdesk-hub integration subagent start --source ID --child ID [--pane pN]
                                   [--agent KIND] [--label TEXT]
   crewdesk-hub integration subagent output --source ID --child ID --event-id ID --text TEXT
@@ -178,6 +181,12 @@ pub fn run(args: &[String]) -> Result<i32> {
     let current = crate::brand::env_var("PANE_ID")
         .ok()
         .and_then(|v| crate::api::parse_pane_id(&v));
+    if let Some(("claude-compact", rest)) = args
+        .split_first()
+        .map(|(first, rest)| (first.as_str(), rest))
+    {
+        return claude_compact::run(rest, current);
+    }
     let action = match parse(args, current) {
         Ok(action) => action,
         Err(message) => {

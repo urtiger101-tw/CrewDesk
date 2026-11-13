@@ -55,6 +55,7 @@ pub struct State {
     pub(crate) metadata: crate::metadata::Store,
     pub(crate) subagents: crate::subagent::Store,
     pub(crate) image_previews: crate::image_preview::Store,
+    pub(crate) claude_compact: crate::claude_compact::Store,
     /// Canonical checkouts reserved by an in-flight removal; pane creation shares this lock.
     pub(crate) removing_worktrees: std::collections::HashSet<std::path::PathBuf>,
     pub(crate) cfg: Config,
@@ -133,6 +134,7 @@ pub(crate) fn test_state() -> State {
         metadata: crate::metadata::Store::default(),
         subagents: crate::subagent::Store::default(),
         image_previews: crate::image_preview::Store::default(),
+        claude_compact: crate::claude_compact::Store::default(),
         removing_worktrees: Default::default(),
         cfg,
         bindings,
@@ -244,6 +246,7 @@ pub fn run() -> Result<()> {
         metadata: crate::metadata::Store::default(),
         subagents: crate::subagent::Store::default(),
         image_previews: crate::image_preview::Store::default(),
+        claude_compact: crate::claude_compact::Store::default(),
         removing_worktrees: Default::default(),
         cfg,
         bindings,

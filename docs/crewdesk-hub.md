@@ -16,6 +16,24 @@ Data defaults to the roaming application configuration directory's `crewdesk` ch
 
 Children receive the verified sibling CLI/guard package directory first in PATH. Inherited and supplied `CREW*`/`TMUXLIKE*` control variables are removed. The intentional exception is `CREW_SOCKET=crewdesk-guard-<user>.sock`; the guard is reinstalled after environment clearing and caller overrides. Active pane controls use `CREWDESK`, `CREWDESK_PANE_ID`, `CREWDESK_SOCKET`, `CREWDESK_SERVER_PID` and `CREWDESK_HOME`. A deliberately invoked old executable is arbitrary same-user code; this boundary does not claim to sandbox it.
 
+## Claude Code 五小時額度自動壓縮
+
+需要 Windows、CrewDesk Hub 0.11.0 以上、啟用窗格行程偵測，以及 PATH 上的原生 `claude.exe`。在要啟用的 CrewDesk 窗格內，切到專案目錄後啟動 Claude：
+
+```powershell
+crewdesk-hub integration claude-compact run
+```
+
+接續既有對話時，先正常離開原本的 Claude，再於指定窗格執行：
+
+```powershell
+crewdesk-hub integration claude-compact run -- --resume SESSION_ID
+```
+
+此啟動方式沿用原本的 Claude HUD，使用本次啟動專用的設定。Claude 在 status line 回報五小時額度已用達 95% 時，CrewDesk 會在同一窗格的空白輸入列貼上 `/compact`，確認指令後按一次 Enter。若輸入列有草稿或目前無法確認目標，CrewDesk 會等到輸入列可用。每個 Claude Session ID 和五小時額度週期最多嘗試一次。退出這個 Claude 程序即可停止。若用 `/clear` 或 `/resume` 切換對話，請重新用上面的啟動命令為新對話啟用。
+
+在連到相同 Hub 的另一個終端執行 `crewdesk-hub integration claude-compact status p3`，將 `p3` 換成目標窗格。狀態會分別顯示 Enter 的送達狀態與是否收到 Claude 的手動 `PostCompact` 事件。Claude 只在支援的帳號和 API 回應提供額度資料時才會回報用量。受組織管理的 Claude 設定仍優先。 [Claude status line](https://code.claude.com/docs/en/statusline) · [Claude PostCompact](https://code.claude.com/docs/en/hooks#postcompact)
+
 ## LAN connections over TLS
 
 LAN access is off by default. Without `lan enable`, the hub opens no LAN listener and its watcher checks for configuration once a second without creating LAN state files. Local panes and existing local socket commands keep their normal workflow. The installer does not enable LAN or add a firewall rule.

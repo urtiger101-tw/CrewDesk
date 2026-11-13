@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // The wire can carry a 64 MiB input, plus bracketed-paste delimiters.
 const MAX_BYTES: usize = 128 * 1024 * 1024;
@@ -22,6 +22,9 @@ struct Pending {
     bytes: usize,
     messages: usize,
     next_id: u64,
+    last_enqueue: Option<Instant>,
+    last_enter: Option<u64>,
+    last_enter_ms: Option<u64>,
     closed: bool,
 }
 
@@ -50,6 +53,17 @@ fn unavailable() -> io::Error {
 }
 
 impl QueuedWriter {
+    /// Snapshot only when no input is queued or currently being written.
+    pub(crate) fn idle_activity(&self) -> Option<(u64, Option<Instant>)> {
+        let pending = self
+            .shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (!pending.closed && pending.messages == 0)
+            .then_some((pending.next_id, pending.last_enqueue))
+    }
+
     pub(crate) fn new(mut raw: Box<dyn Write + Send>) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             pending: Mutex::new(Pending::default()),
@@ -90,6 +104,7 @@ impl QueuedWriter {
                     }
                     let mut pending = worker.pending.lock().unwrap_or_else(|e| e.into_inner());
                     pending.active = None;
+                    pending.last_enqueue = Some(Instant::now());
                     pending.bytes -= job.bytes.len();
                     pending.messages -= 1;
                     let failed = result.is_err() || pending.closed;
@@ -158,6 +173,11 @@ impl QueuedWriter {
         }
         let id = pending.next_id;
         pending.next_id = pending.next_id.wrapping_add(1);
+        pending.last_enqueue = Some(Instant::now());
+        if bytes == b"\r" || bytes == b"\n" {
+            pending.last_enter = Some(id);
+            pending.last_enter_ms = Some(crate::claude_compact::now_ms());
+        }
         let (tx, rx) = mpsc::channel();
         pending.bytes += bytes.len();
         pending.messages += 1;
@@ -172,6 +192,22 @@ impl QueuedWriter {
             id,
             result: rx,
         })
+    }
+
+    pub(crate) fn last_enter(&self) -> Option<u64> {
+        self.shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_enter
+    }
+
+    pub(crate) fn last_enter_ms(&self) -> Option<u64> {
+        self.shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_enter_ms
     }
 }
 

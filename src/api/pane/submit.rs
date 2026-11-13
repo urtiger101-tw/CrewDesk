@@ -218,6 +218,24 @@ fn empty_composer_row(line: &str) -> bool {
         && chars.all(|c| c == ' ')
 }
 
+/// Real Claude's single-line composer is bounded by horizontal rules on both sides.
+fn claude_composer_row(screen: &str, cursor: (u16, u16)) -> Option<(u16, &str)> {
+    let rows: Vec<_> = screen.lines().collect();
+    let row = usize::from(cursor.0);
+    let divider = |line: &str| {
+        let line = line.trim();
+        line.chars().count() >= 3 && line.chars().all(|c| c == '─')
+    };
+    if row == 0 || !divider(rows.get(row - 1)?) || !divider(rows.get(row + 1)?) {
+        return None;
+    }
+    let line = *rows.get(row)?;
+    if !line.trim_start_matches(' ').starts_with('❯') || line.contains(BOX_BORDERS) {
+        return None;
+    }
+    parse_composer_row(line)
+}
+
 /// Known Codex hint literals are separate from an empty row; unknown hints do
 /// not confirm delivery, and boxed borders cannot be mistaken for empty input.
 fn known_hint_composer_row(line: &str, cursor_col: u16) -> bool {
@@ -250,6 +268,188 @@ fn result(status: &str, stage: &str, evidence: &str) -> ApiResult {
     Ok(Reply::Json(
         json!({"status": status, "stage": stage, "evidence": evidence}),
     ))
+}
+
+fn finish_compact_attempt(
+    st: &mut State,
+    pane: usize,
+    token: &str,
+    attempted: &crate::claude_compact::Sample,
+    stage: &'static str,
+) -> bool {
+    let Some(r) = st
+        .claude_compact
+        .panes
+        .get_mut(&pane)
+        .filter(|r| r.token == token)
+    else {
+        return true;
+    };
+    r.stage = stage;
+    let next = r.sample.as_ref().is_some_and(|s| {
+        (s.session_id != attempted.session_id || s.resets_at > attempted.resets_at)
+            && s.eligible
+            && s.resets_at > crate::claude_compact::now()
+    });
+    r.worker = next;
+    !next
+}
+
+/// Returns true when this worker must stop. A false result means that no write was
+/// attempted and the latest sample can be checked again after the next screen update.
+pub(crate) fn submit_claude_compact(shared: &Shared, pane: usize, token: &str) -> bool {
+    let (sample, generation, paste) = {
+        let mut st = lock(shared);
+        let Some(reg) = st
+            .claude_compact
+            .panes
+            .get_mut(&pane)
+            .filter(|r| r.token == token)
+        else {
+            return true;
+        };
+        let Some(sample) = reg.sample.clone() else {
+            reg.worker = false;
+            return true;
+        };
+        if !sample.eligible
+            || sample.resets_at <= crate::claude_compact::now()
+            || !st.panes.contains_key(&pane)
+        {
+            let reg = st.claude_compact.panes.get_mut(&pane).unwrap();
+            reg.worker = false;
+            reg.stage = "waiting_for_sample";
+            return true;
+        }
+        if st.panes[&pane].writer.last_enter() != sample.input_enter {
+            st.claude_compact.panes.get_mut(&pane).unwrap().stage = "waiting_for_fresh_sample";
+            return false;
+        }
+        if !crate::claude_compact::ready(&st, pane, token, &sample) {
+            return false;
+        }
+        let Some((generation, last_input)) = st.panes[&pane].writer.idle_activity() else {
+            return false;
+        };
+        if last_input.is_some_and(|last| last.elapsed() < Duration::from_millis(500)) {
+            return false;
+        }
+        let Ok((screen, cursor)) = capture(&mut st, pane) else {
+            return false;
+        };
+        let Some(line) = screen.lines().nth(usize::from(cursor.0)) else {
+            return false;
+        };
+        if !empty_composer_row(line)
+            || claude_composer_row(&screen, cursor).is_none_or(|(col, _)| col != cursor.1)
+        {
+            return false;
+        }
+        match crate::claude_compact::claim(&st, &sample) {
+            Ok(true) => {}
+            Ok(false) => {
+                let reg = st.claude_compact.panes.get_mut(&pane).unwrap();
+                reg.attempted = Some((sample.session_id.clone(), sample.resets_at));
+                reg.stage = "already_attempted";
+                reg.worker = false;
+                return true;
+            }
+            Err(_) => {
+                let reg = st.claude_compact.panes.get_mut(&pane).unwrap();
+                reg.stage = "claim_failed";
+                reg.worker = false;
+                return true;
+            }
+        }
+        let reg = st.claude_compact.panes.get_mut(&pane).unwrap();
+        reg.stage = "paste_attempted";
+        reg.attempted = Some((sample.session_id.clone(), sample.resets_at));
+        (sample, generation, st.paste_checked(pane, "/compact"))
+    };
+    if paste
+        .and_then(|r| r.wait_timeout(Duration::from_secs(2)))
+        .is_err()
+    {
+        let mut st = lock(shared);
+        return finish_compact_attempt(&mut st, pane, token, &sample, "paste_unconfirmed");
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let enter = {
+        let mut st = lock(shared);
+        if !crate::claude_compact::ready(&st, pane, token, &sample) {
+            return finish_compact_attempt(
+                &mut st,
+                pane,
+                token,
+                &sample,
+                "target_changed_before_enter",
+            );
+        }
+        if st.panes[&pane]
+            .writer
+            .idle_activity()
+            .is_none_or(|(current, _)| current != generation.wrapping_add(1))
+        {
+            return finish_compact_attempt(
+                &mut st,
+                pane,
+                token,
+                &sample,
+                "input_changed_before_enter",
+            );
+        }
+        let Ok((screen, cursor)) = capture(&mut st, pane) else {
+            return finish_compact_attempt(
+                &mut st,
+                pane,
+                token,
+                &sample,
+                "screen_unavailable_before_enter",
+            );
+        };
+        let exact = claude_composer_row(&screen, cursor).is_some_and(|(col, content)| {
+            content == "/compact" && usize::from(cursor.1) == usize::from(col) + "/compact".width()
+        });
+        if !exact {
+            return finish_compact_attempt(
+                &mut st,
+                pane,
+                token,
+                &sample,
+                "composer_changed_before_enter",
+            );
+        }
+        let result = st.write_pane_checked(pane, b"\r");
+        let r = st.claude_compact.panes.get_mut(&pane).unwrap();
+        if result.is_ok() {
+            r.stage = "enter_attempted";
+            r.enter_session = Some(sample.session_id.clone());
+            r.post_compact = false;
+        } else {
+            r.stage = "enter_not_queued";
+        }
+        result
+    };
+    let status = if enter
+        .and_then(|r| r.wait_timeout(Duration::from_secs(2)))
+        .is_ok()
+    {
+        "enter_delivered"
+    } else {
+        "enter_unconfirmed"
+    };
+    let mut st = lock(shared);
+    let stage = if st
+        .claude_compact
+        .panes
+        .get(&pane)
+        .is_some_and(|r| r.token == token && r.stage == "enter_not_queued")
+    {
+        "enter_not_queued"
+    } else {
+        status
+    };
+    finish_compact_attempt(&mut st, pane, token, &sample, stage)
 }
 
 pub(super) fn submit_checked(
@@ -395,6 +595,272 @@ fn submit_with_settle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn claude_compact_guarded_write_preserves_draft_and_rechecks_target() {
+        fn screen(content: &str) -> String {
+            format!(
+                "\x1b[2J\x1b[H──────────\r\n❯ {content}\r\n──────────\x1b[2;{}H",
+                content.chars().count() + 3
+            )
+        }
+        let (mut state, _, _) = crate::server::mock_pane_state();
+        let directory = std::env::temp_dir().join(format!(
+            "crewdesk-compact-submit-{}-{}",
+            std::process::id(),
+            crate::claude_compact::now()
+        ));
+        let token = crate::claude_compact::fixture(&mut state, 9, directory.clone());
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pane = state.panes.get_mut(&9).unwrap();
+        pane.parser.process(screen("human draft").as_bytes());
+        pane.writer = crate::server::input_writer::QueuedWriter::new(Box::new(RecordingWriter {
+            inner: Box::new(std::io::sink()),
+            bytes: bytes.clone(),
+        }))
+        .unwrap();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+        let reset = {
+            let mut st = lock(&shared);
+            let r = st.claude_compact.panes.get_mut(&9).unwrap();
+            r.worker = false;
+            r.sample.as_ref().unwrap().resets_at
+        };
+        let report = |used_percentage| crate::claude_compact::Request::Report {
+            pane: 9,
+            token: token.clone(),
+            session_id: "session-1".into(),
+            used_percentage,
+            resets_at: reset,
+            observed_at_ms: crate::claude_compact::now_ms(),
+        };
+        crate::claude_compact::handle(&shared, report(95.0)).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(2));
+        crate::claude_compact::handle(&shared, report(94.9)).unwrap();
+        assert!(
+            lock(&shared).claude_compact.panes[&9]
+                .sample
+                .as_ref()
+                .unwrap()
+                .eligible
+        );
+        assert!(bytes.lock().unwrap().is_empty());
+        lock(&shared).panes.get_mut(&9).unwrap().parser.process(
+            "\x1b[2J\x1b[H──────────\r\n❯ \r\n  hidden draft\r\n──────────\x1b[2;3H".as_bytes(),
+        );
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            bytes.lock().unwrap().is_empty(),
+            "blank first line is not an empty multiline composer"
+        );
+        lock(&shared)
+            .panes
+            .get_mut(&9)
+            .unwrap()
+            .parser
+            .process(screen("").as_bytes());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while bytes.lock().unwrap().len() < 8 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(&*bytes.lock().unwrap(), b"/compact");
+        lock(&shared)
+            .panes
+            .get_mut(&9)
+            .unwrap()
+            .parser
+            .process(screen("/compact").as_bytes());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while lock(&shared).claude_compact.panes[&9].worker && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(&*bytes.lock().unwrap(), b"/compact\r");
+        assert_eq!(
+            lock(&shared).claude_compact.panes[&9].stage,
+            "enter_delivered"
+        );
+        lock(&shared)
+            .panes
+            .get_mut(&9)
+            .unwrap()
+            .parser
+            .process(screen("").as_bytes());
+        crate::claude_compact::handle(&shared, report(94.9)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while lock(&shared).claude_compact.panes[&9].worker && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            lock(&shared).claude_compact.panes[&9].stage,
+            "enter_delivered"
+        );
+        assert_eq!(&*bytes.lock().unwrap(), b"/compact\r");
+
+        {
+            let mut st = lock(&shared);
+            let last_enter = st.panes[&9].writer.last_enter();
+            let r = st.claude_compact.panes.get_mut(&9).unwrap();
+            r.sample.as_mut().unwrap().resets_at += 1;
+            r.sample.as_mut().unwrap().input_enter = last_enter;
+            r.worker = true;
+            st.panes
+                .get_mut(&9)
+                .unwrap()
+                .parser
+                .process(screen("").as_bytes());
+        }
+        std::thread::sleep(Duration::from_millis(510));
+        let worker_shared = shared.clone();
+        let worker_token = token.clone();
+        let worker =
+            std::thread::spawn(move || submit_claude_compact(&worker_shared, 9, &worker_token));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while bytes.lock().unwrap().len() < 17 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let detected = lock(&shared)
+            .panes
+            .get_mut(&9)
+            .unwrap()
+            .detected_agent
+            .take();
+        assert!(worker.join().unwrap());
+        assert_eq!(&*bytes.lock().unwrap(), b"/compact\r/compact");
+        assert_eq!(
+            lock(&shared).claude_compact.panes[&9].stage,
+            "target_changed_before_enter"
+        );
+
+        let old_reset = {
+            let mut st = lock(&shared);
+            let last_enter = st.panes[&9].writer.last_enter();
+            let r = st.claude_compact.panes.get_mut(&9).unwrap();
+            let sample = r.sample.as_mut().unwrap();
+            sample.resets_at += 1;
+            sample.input_enter = last_enter;
+            let reset = sample.resets_at;
+            r.worker = true;
+            let p = st.panes.get_mut(&9).unwrap();
+            p.detected_agent = detected;
+            p.parser.process(screen("").as_bytes());
+            reset
+        };
+        std::thread::sleep(Duration::from_millis(510));
+        let worker_shared = shared.clone();
+        let worker_token = token.clone();
+        let worker =
+            std::thread::spawn(move || submit_claude_compact(&worker_shared, 9, &worker_token));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while bytes.lock().unwrap().len() < 25 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let report = |resets_at| crate::claude_compact::Request::Report {
+            pane: 9,
+            token: token.clone(),
+            session_id: "session-1".into(),
+            used_percentage: 95.0,
+            resets_at,
+            observed_at_ms: crate::claude_compact::now_ms(),
+        };
+        crate::claude_compact::handle(&shared, report(old_reset + 1)).unwrap();
+        assert!(!worker.join().unwrap(), "new window keeps the worker alive");
+        assert_eq!(&*bytes.lock().unwrap(), b"/compact\r/compact/compact");
+        let Reply::Json(stale) = crate::claude_compact::handle(&shared, report(old_reset)).unwrap()
+        else {
+            panic!("expected JSON")
+        };
+        assert_eq!(stale["reason"], "stale_window");
+        assert_eq!(
+            lock(&shared).claude_compact.panes[&9]
+                .sample
+                .as_ref()
+                .unwrap()
+                .resets_at,
+            old_reset + 1
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn claude_compact_waits_for_pending_human_input_and_cancels_on_new_input() {
+        use std::io::{self, Write};
+        use std::sync::mpsc;
+        struct GateWriter {
+            started: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+            bytes: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+            first: bool,
+        }
+        impl Write for GateWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.first {
+                    self.first = false;
+                    self.started.send(()).unwrap();
+                    self.release.recv().unwrap();
+                }
+                self.bytes.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut state, _, _) = crate::server::mock_pane_state();
+        let directory = std::env::temp_dir().join(format!(
+            "crewdesk-compact-input-{}-{}",
+            std::process::id(),
+            crate::claude_compact::now()
+        ));
+        let token = crate::claude_compact::fixture(&mut state, 9, directory.clone());
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let pane = state.panes.get_mut(&9).unwrap();
+        pane.writer = crate::server::input_writer::QueuedWriter::new(Box::new(GateWriter {
+            started: started_tx,
+            release: release_rx,
+            bytes: bytes.clone(),
+            first: true,
+        }))
+        .unwrap();
+        pane.parser
+            .process("\x1b[2J\x1b[H──────────\r\n❯ \r\n──────────\x1b[2;3H".as_bytes());
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+        let human = lock(&shared).write_pane_checked(9, b"x").unwrap();
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!submit_claude_compact(&shared, 9, &token));
+        release_tx.send(()).unwrap();
+        human.wait_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!submit_claude_compact(&shared, 9, &token));
+        std::thread::sleep(Duration::from_millis(510));
+        let worker_shared = shared.clone();
+        let worker_token = token.clone();
+        let worker =
+            std::thread::spawn(move || submit_claude_compact(&worker_shared, 9, &worker_token));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while bytes.lock().unwrap().len() < 9 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(&*bytes.lock().unwrap(), b"x/compact");
+        let human = lock(&shared).write_pane_checked(9, b"z").unwrap();
+        human.wait_timeout(Duration::from_secs(3)).unwrap();
+        lock(&shared)
+            .panes
+            .get_mut(&9)
+            .unwrap()
+            .parser
+            .process("\x1b[2J\x1b[H──────────\r\n❯ /compact\r\n──────────\x1b[2;11H".as_bytes());
+        assert!(worker.join().unwrap());
+        assert_eq!(&*bytes.lock().unwrap(), b"x/compactz");
+        assert_eq!(
+            lock(&shared).claude_compact.panes[&9].stage,
+            "input_changed_before_enter"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn fix1_submit_wrapped_mock_sends_one_enter_and_observes_known_hint() {

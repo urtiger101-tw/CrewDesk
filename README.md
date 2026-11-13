@@ -12,7 +12,7 @@ CrewDesk 是專為 AI 協作代理團隊打造的 Windows 優先原生桌面工�
 
 啟動 `crewdesk.exe` 會開啟桌面；帶上命令時（例如 `crewdesk.exe doctor --json` 或 `crewdesk.exe pane list`），會使用與 `crewdesk-hub.exe` 相同的命令列入口與 daemon。`crewdesk.exe` 是 GUI 子系統程式：在 cmd 或 PowerShell 主控台直接執行時，殼層不會等待它結束，也不提供可靠的結束碼；腳本與 agent 請改用 `crewdesk-hub.exe`，或經管線／重導捕獲輸出（例如 PowerShell `| Out-String`）。正式 CLI 檔名是 `crewdesk-hub.exe`。請將同次建置的 `crewdesk.exe`、`crewdesk-hub.exe`、相容別名 `crewdesk-cli.exe` 與拒絕守衛 `crew.exe` 放在同一目錄。
 
-Hub 命令、TLS 配對與防火牆手動設定請參閱 [Hub CLI 說明](docs/crewdesk-hub.md)。
+Hub 命令、TLS 配對與防火牆手動設定請參閱 [Hub CLI 說明](docs/crewdesk-hub.md)。可從指定 Windows 窗格啟用 [Claude 五小時額度自動壓縮](docs/crewdesk-hub.md#claude-code-五小時額度自動壓縮)。
 
 兩個入口均使用 `CREWDESK_SOCKET`。若窗格結果不一致，分別執行 `doctor --json` 核對 `client_executable`、`client_socket`、daemon 的 `executable`／`pid`／`socket`，即可辨識不同套件或端點。舊 Crew 使用自己的端點；CrewDesk 不會自動接管它。
 

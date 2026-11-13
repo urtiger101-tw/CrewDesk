@@ -30,6 +30,7 @@ pub mod desktop_lifecycle;
 #[cfg(feature = "desktop")]
 pub mod desktop_model;
 pub use crewdesk_proto::desktop_protocol;
+mod claude_compact;
 #[cfg(test)]
 mod desktop_protocol_wire_tests;
 #[cfg(test)]
