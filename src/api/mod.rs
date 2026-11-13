@@ -106,6 +106,7 @@ pub enum Request {
     Collab(crate::collab::Request),
     Metadata(Box<crate::metadata::Request>),
     Subagent(crate::subagent::Request),
+    ClaudeCompact(crate::claude_compact::Request),
     ImagePreview {
         pane: usize,
         key: String,
@@ -437,6 +438,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
         Request::Collab(req) => crate::collab::handle(shared, req),
         Request::Metadata(req) => crate::metadata::handle(shared, *req),
         Request::Subagent(req) => crate::subagent::handle(shared, req),
+        Request::ClaudeCompact(req) => crate::claude_compact::handle(shared, req),
         Request::ImagePreview {
             pane,
             key,

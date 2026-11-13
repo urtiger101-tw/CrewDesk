@@ -17,7 +17,7 @@ mod layout;
 mod query;
 mod read;
 mod resume;
-mod submit;
+pub(crate) mod submit;
 
 // Kept public path for `super::pane::key_bytes`; no caller outside this module uses it yet.
 #[allow(unused_imports)]
