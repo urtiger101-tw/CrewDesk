@@ -2,6 +2,147 @@ use super::keys_rename::open_new_tab_menu;
 use super::*;
 
 #[test]
+fn right_click_in_mouse_reporting_terminal_reaches_the_target_pane() {
+    use crate::desktop_acme::selection::Selection;
+    use crate::desktop_protocol::{MouseProtocol, PointerButton, PointerKind};
+
+    for selection in [
+        None,
+        Some(Selection::start(1, (0, 0))),
+        Some(Selection {
+            head: (0, 5),
+            dragging: false,
+            ..Selection::start(2, (0, 0))
+        }),
+    ] {
+        let (mut host, sent) = host();
+        host.app.selection = selection;
+        let frame = Arc::make_mut(host.app.state.frame.as_mut().unwrap());
+        frame
+            .panes
+            .iter_mut()
+            .find(|p| p.pane_id == 1)
+            .unwrap()
+            .modes
+            .mouse_protocol = MouseProtocol::ButtonMotion;
+        host.paint(1280.0, 800.0);
+        let rect = host
+            .hits
+            .iter()
+            .find(|h| h.action == UiAction::PaneBody(1))
+            .unwrap()
+            .rect;
+        let point = (rect[0] + 20.0, rect[1] + 20.0);
+        let target = host.app.pane(1).unwrap().0;
+        let (row, col) = host.cell_at(1, point).unwrap();
+        sent.lock().unwrap().clear();
+        host.pointer_button(true, point, 1);
+        host.pointer_button(false, point, 1);
+        assert!(host.menu.is_none());
+        assert!(matches!(sent.lock().unwrap().as_slice(), [
+        GuiAction::Pointer { target: press_target, row: press_row, col: press_col, button: PointerButton::Right, kind: PointerKind::Press, .. },
+        GuiAction::Pointer { target: release_target, row: release_row, col: release_col, button: PointerButton::Right, kind: PointerKind::Release, .. }
+    ] if *press_target == target && *release_target == target && i32::from(*press_row) == row && i32::from(*press_col) == col && i32::from(*release_row) == row && i32::from(*release_col) == col));
+        assert_eq!(host.app.selection, selection);
+        assert!(host.app.copy_request.is_none());
+    }
+}
+
+#[test]
+fn shift_right_click_opens_menu_in_mouse_reporting_terminal() {
+    let (mut host, sent) = host();
+    let frame = Arc::make_mut(host.app.state.frame.as_mut().unwrap());
+    frame
+        .panes
+        .iter_mut()
+        .find(|p| p.pane_id == 1)
+        .unwrap()
+        .modes
+        .mouse_protocol = crate::desktop_protocol::MouseProtocol::ButtonMotion;
+    host.paint(1280.0, 800.0);
+    let rect = host
+        .hits
+        .iter()
+        .find(|h| h.action == UiAction::PaneBody(1))
+        .unwrap()
+        .rect;
+    let point = (rect[0] + 20.0, rect[1] + 20.0);
+    sent.lock().unwrap().clear();
+    host.shift = true;
+    host.pointer_button(true, point, 1);
+    host.pointer_button(false, point, 1);
+    assert!(matches!(
+        host.menu.unwrap().kind,
+        MenuKind::Context {
+            target: ContextTarget::Pane(1),
+            ..
+        }
+    ));
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn shift_drag_selection_copies_via_mouse_menu_in_mouse_reporting_terminal() {
+    let (mut host, sent) = host();
+    let frame = Arc::make_mut(host.app.state.frame.as_mut().unwrap());
+    frame
+        .panes
+        .iter_mut()
+        .find(|p| p.pane_id == 1)
+        .unwrap()
+        .modes
+        .mouse_protocol = crate::desktop_protocol::MouseProtocol::ButtonMotion;
+    host.paint(1280.0, 800.0);
+    let rect = host
+        .hits
+        .iter()
+        .find(|h| h.action == UiAction::PaneBody(1))
+        .unwrap()
+        .rect;
+    let point = (rect[0] + 5.0, rect[1] + 5.0);
+    let end = (point.0 + 40.0, point.1);
+    sent.lock().unwrap().clear();
+    host.shift = true;
+    host.pointer_button(true, point, 0);
+    host.pointer_moved(end);
+    host.pointer_button(false, end, 0);
+    host.shift = false;
+    assert!(
+        host.app
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.pane_id == 1 && !s.is_empty())
+    );
+    host.pointer_button(true, point, 1);
+    host.pointer_button(false, point, 1);
+    assert!(matches!(
+        host.menu.unwrap().kind,
+        MenuKind::Context {
+            target: ContextTarget::Pane(1),
+            ..
+        }
+    ));
+    host.paint(1280.0, 800.0);
+    let rect = host
+        .hits
+        .iter()
+        .find(|h| h.action == UiAction::SelectMenuItem(0))
+        .unwrap()
+        .rect;
+    let copy = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    host.pointer_button(true, copy, 0);
+    host.pointer_button(false, copy, 0);
+    assert!(
+        host.app
+            .copy_request
+            .as_ref()
+            .is_some_and(|text| !text.is_empty())
+    );
+    assert!(host.app.selection.is_none());
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[test]
 fn right_clicking_terminal_opens_a_menu_without_pasting_or_sending_input() {
     let (mut host, sent) = host();
     host.paint(1280.0, 800.0);
