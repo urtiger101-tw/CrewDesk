@@ -16,6 +16,12 @@ Data defaults to the roaming application configuration directory's `crewdesk` ch
 
 Children receive the verified sibling CLI/guard package directory first in PATH. Inherited and supplied `CREW*`/`TMUXLIKE*` control variables are removed. The intentional exception is `CREW_SOCKET=crewdesk-guard-<user>.sock`; the guard is reinstalled after environment clearing and caller overrides. Active pane controls use `CREWDESK`, `CREWDESK_PANE_ID`, `CREWDESK_SOCKET`, `CREWDESK_SERVER_PID` and `CREWDESK_HOME`. A deliberately invoked old executable is arbitrary same-user code; this boundary does not claim to sandbox it.
 
+## Restart the local Hub from the desktop
+
+With the local Hub selected, open **⋯ → Restart CrewDesk Hub…** and confirm. Save any drafts and finish running commands first. The Hub closes its pane processes and the desktop connects to the replacement in the same window. With layout persistence enabled, the Hub restores workspaces, tabs and split panes. Open saved conversations from **Recent** to continue them.
+
+The status bar reports when the fresh connection is ready. A current Hub refuses to stop if it cannot save an enabled layout. An older Hub may acknowledge stopping without reporting a save error.
+
 ## Claude Code 五小時額度自動壓縮
 
 需要 Windows、CrewDesk Hub 0.11.0 以上、啟用窗格行程偵測，以及 PATH 上的原生 `claude.exe`。在要啟用的 CrewDesk 窗格內，切到專案目錄後啟動 Claude：

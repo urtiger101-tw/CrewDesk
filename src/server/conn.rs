@@ -287,17 +287,37 @@ fn conn_kill_server(shared: &Shared, mut w: impl Write) {
 }
 
 fn conn_api(shared: &Shared, mut w: impl Write, req: crate::api::Request) {
-    let stop = matches!(req, crate::api::Request::ServerStop);
-    // handlers lock `shared` themselves so waits can release it between polls
-    let reply = crate::api::handle(shared, req);
-    let _ = write_msg(&mut w, &ServerMsg::Api(reply));
-    if stop {
-        // the state file was saved by the handler; pane processes do not survive
-        let mut st = crate::api::lock(shared);
-        while !st.sessions.is_empty() {
-            st.kill_session(0);
+    let expected_epoch = match &req {
+        crate::api::Request::ServerStop => Some(None),
+        crate::api::Request::ServerStopForRestart { expected_epoch } => {
+            Some(Some(expected_epoch.as_str()))
         }
-        std::process::exit(0);
+        _ => None,
+    };
+    if let Some(expected_epoch) = expected_epoch {
+        // Keep the state lock from the epoch check and snapshot through teardown, so no
+        // mutation or render tick can replace the snapshot before the daemon exits.
+        let mut st = crate::api::lock(shared);
+        let reply = crate::api::prepare_server_stop(&st, expected_epoch, crate::persist::save_now);
+        let stop = reply.is_ok();
+        if let Err(error) = &reply {
+            crate::log!(
+                "server_stop rejected: code={} message={}",
+                error.code,
+                error.message
+            );
+        }
+        let _ = write_msg(&mut w, &ServerMsg::Api(reply));
+        if stop {
+            while !st.sessions.is_empty() {
+                st.kill_session(0);
+            }
+            std::process::exit(0);
+        }
+    } else {
+        // Other handlers lock `shared` themselves so waits can release it between polls.
+        let reply = crate::api::handle(shared, req);
+        let _ = write_msg(&mut w, &ServerMsg::Api(reply));
     }
 }
 
@@ -421,6 +441,25 @@ mod tests {
             shared: shared.clone(),
             held: Vec::new(),
         }
+    }
+
+    #[test]
+    fn stale_restart_stop_returns_error_without_stopping_the_hub() {
+        let shared = hub_with_sessions(&["only"]);
+        let mut bytes = Vec::new();
+        conn_api(
+            &shared,
+            &mut bytes,
+            crate::api::Request::ServerStopForRestart {
+                expected_epoch: "stale".into(),
+            },
+        );
+        let message: ServerMsg = crate::proto::read_msg(&mut bytes.as_slice()).unwrap();
+        let ServerMsg::Api(Err(error)) = message else {
+            panic!("expected a typed API error");
+        };
+        assert_eq!(error.code, "stale_epoch");
+        assert_eq!(crate::api::lock(&shared).sessions.len(), 1);
     }
 
     #[test]

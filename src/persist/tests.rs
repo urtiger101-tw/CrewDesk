@@ -1065,7 +1065,7 @@ fn autosave_planned_before_save_now_cannot_overwrite_the_newer_save() {
         .push(crate::server::test_session("second", 80, 24, 2));
     let mut last: Option<String> = None;
     let plan = plan_autosave_at(Some(path.as_path()), &older, last.as_deref());
-    save_now_at(Some(path.as_path()), &newer);
+    save_now_at(Some(path.as_path()), &newer).unwrap();
     let saved = fs::read_to_string(&path).unwrap();
     commit_autosave(plan, &mut last);
     assert_eq!(
@@ -1074,6 +1074,40 @@ fn autosave_planned_before_save_now_cannot_overwrite_the_newer_save() {
         "the older snapshot must not replace the newer save"
     );
     assert_eq!(last, None, "a superseded autosave does not advance last");
+}
+
+#[test]
+fn restart_stop_failures_leave_epoch_layout_and_old_snapshot_untouched() {
+    let dir = scratch_dir("restart-stop-failed-write");
+    let path = dir.join("state.json");
+    put(&path, "old snapshot");
+    // A directory at the temporary file path makes the real atomic write fail.
+    fs::create_dir(with_suffix(&path, ".tmp")).unwrap();
+    let mut st = one_session_state();
+    st.cfg.persist = true;
+    let epoch = st.events.epoch().to_owned();
+    let layout = snapshot::serialize(&snapshot::current_snapshot(&st)).unwrap();
+
+    let stale = crate::api::prepare_server_stop(&st, Some("stale"), |_| {
+        panic!("a stale epoch must not attempt a save")
+    });
+    assert_eq!(stale.unwrap_err().code, "stale_epoch");
+    assert_eq!(st.events.epoch(), epoch);
+    assert_eq!(
+        snapshot::serialize(&snapshot::current_snapshot(&st)).unwrap(),
+        layout
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "old snapshot");
+
+    let failed =
+        crate::api::prepare_server_stop(&st, Some(&epoch), |state| save_now_at(Some(&path), state));
+    assert_eq!(failed.unwrap_err().code, "snapshot_save_failed");
+    assert_eq!(st.events.epoch(), epoch);
+    assert_eq!(
+        snapshot::serialize(&snapshot::current_snapshot(&st)).unwrap(),
+        layout
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "old snapshot");
 }
 
 #[test]
@@ -1113,7 +1147,7 @@ fn deferred_resolution_makes_save_autosave_clear_and_restore_write_nothing() {
     let st = one_session_state();
     let mut last = None;
     autosave_at(path.as_deref(), &st, &mut last);
-    save_now_at(path.as_deref(), &st);
+    assert!(save_now_at(path.as_deref(), &st).is_err());
     clear_at(path.as_deref());
     let shared: Shared = Arc::new(Mutex::new(crate::server::test_state()));
     assert_eq!(restore_from(path.as_deref(), &shared), Ok(0));
@@ -1141,7 +1175,7 @@ fn the_same_write_paths_do_write_when_a_state_file_is_selected() {
     autosave_at(Some(path.as_path()), &st, &mut last);
     assert!(path.exists(), "autosave writes a selected file");
     fs::remove_file(&path).unwrap();
-    save_now_at(Some(path.as_path()), &st);
+    save_now_at(Some(path.as_path()), &st).unwrap();
     assert!(path.exists(), "save_now writes a selected file");
     clear_at(Some(path.as_path()));
     assert!(!path.exists(), "clear removes a selected file");

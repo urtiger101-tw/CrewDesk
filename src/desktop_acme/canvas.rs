@@ -24,6 +24,8 @@ pub enum UiAction {
     OpenLan,
     Lan(super::lan::Action),
     OpenQuit,
+    OpenRestartHub,
+    ConfirmRestartHub,
     /// Close whichever dialog is open.
     CloseDialog,
     QuitAll,

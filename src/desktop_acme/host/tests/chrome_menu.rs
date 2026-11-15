@@ -718,3 +718,134 @@ fn settings_and_machines_are_real_modal_entries_without_backend_execution() {
     assert!(!host.app.modal);
     assert!(sent.lock().unwrap().is_empty());
 }
+
+#[test]
+fn restart_hub_requires_local_connected_frame_and_cancellation_sends_nothing() {
+    let (mut host, sent) = host();
+    host.app.state.connection = ConnectionState::Connected;
+    host.run_action(UiAction::OpenRestartHub);
+    assert!(matches!(host.dialog, Dialog::RestartHub { .. }));
+    host.dialog_key(PlatformKey::Escape, None, None, false);
+    assert_eq!(host.dialog, Dialog::None);
+    assert!(sent.lock().unwrap().is_empty());
+    host.app.state.active_hub = "remote".into();
+    host.run_action(UiAction::OpenRestartHub);
+    assert_eq!(host.dialog, Dialog::None);
+    host.app.state.active_hub = "local".into();
+    host.app.state.connection = ConnectionState::Disconnected;
+    host.run_action(UiAction::OpenRestartHub);
+    assert_eq!(host.dialog, Dialog::None);
+    host.app.state.connection = ConnectionState::Connected;
+    host.app.state.frame = None;
+    host.run_action(UiAction::OpenRestartHub);
+    assert_eq!(host.dialog, Dialog::None);
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn restart_hub_consumes_confirmation_and_rejects_stale_epoch() {
+    let (mut host, sent) = host();
+    host.app.state.connection = ConnectionState::Connected;
+    let epoch = host.app.state.frame.as_ref().unwrap().daemon_epoch.clone();
+    host.run_action(UiAction::OpenRestartHub);
+    host.dialog_key(PlatformKey::Enter, None, None, false);
+    host.run_action(UiAction::ConfirmRestartHub);
+    assert!(
+        matches!(sent.lock().unwrap().as_slice(), [GuiAction::RestartHub { expected_epoch }] if *expected_epoch == epoch)
+    );
+    sent.lock().unwrap().clear();
+    host.run_action(UiAction::OpenRestartHub);
+    Arc::make_mut(host.app.state.frame.as_mut().unwrap()).daemon_epoch = "new epoch".into();
+    host.dialog_key(PlatformKey::Enter, None, None, false);
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(host.dialog, Dialog::None);
+    assert!(host.app.local_notice.is_some());
+}
+
+#[test]
+fn restarting_hub_disables_menu_and_status_reports_result() {
+    let (mut host, _) = host();
+    host.app.state.connection = ConnectionState::Connected;
+    assert!(host.chrome_model(false).can_restart_hub);
+    host.app.state.hub_restart = HubRestartStatus::Restarting;
+    host.app.local_notice = Some("resize rejected".into());
+    let model = host.chrome_model(false);
+    assert!(!model.can_restart_hub);
+    assert!(model.notice.contains("Restarting"));
+    host.run_action(UiAction::OpenRestartHub);
+    assert_eq!(host.dialog, Dialog::None);
+    host.app.local_notice = None;
+    host.app.state.hub_restart = HubRestartStatus::Completed;
+    assert!(host.chrome_model(false).notice.contains("restarted"));
+    host.app.state.hub_restart = HubRestartStatus::Failed("failure".into());
+    assert!(host.chrome_model(false).notice.contains("failure"));
+    // A settled success yields to later daemon notices; a failure does not.
+    host.app.state.notice = Some("Delivery uncertain; do not retry automatically".into());
+    host.app.state.hub_restart = HubRestartStatus::Completed;
+    assert!(
+        host.chrome_model(false)
+            .notice
+            .contains("Delivery uncertain")
+    );
+    host.app.state.hub_restart = HubRestartStatus::Failed("failure".into());
+    assert!(host.chrome_model(false).notice.contains("failure"));
+}
+
+#[test]
+fn held_enter_after_restart_confirmation_never_reaches_terminal() {
+    let (mut host, sent) = host();
+    host.app.state.connection = ConnectionState::Connected;
+    host.run_action(UiAction::OpenRestartHub);
+    host.event(key_event(PlatformKey::Enter));
+    let mut repeat = key_event(PlatformKey::Enter);
+    if let PlatformEvent::Key { repeat, .. } = &mut repeat {
+        *repeat = true;
+    }
+    host.event(repeat);
+    assert!(matches!(
+        sent.lock().unwrap().as_slice(),
+        [GuiAction::RestartHub { .. }]
+    ));
+    let mut release = key_event(PlatformKey::Enter);
+    if let PlatformEvent::Key { pressed, .. } = &mut release {
+        *pressed = false;
+    }
+    host.event(release);
+    host.event(key_event(PlatformKey::Enter));
+    assert!(matches!(
+        sent.lock().unwrap().as_slice(),
+        [GuiAction::RestartHub { .. }, GuiAction::Key { .. }]
+    ));
+}
+
+#[test]
+fn held_enter_opening_restart_from_menu_does_not_confirm_it() {
+    let (mut host, sent) = host();
+    host.app.state.connection = ConnectionState::Connected;
+    host.run_action(UiAction::ToggleOverflowMenu);
+    let restart_index = host
+        .current_menu_items()
+        .iter()
+        .position(|item| item.action == UiAction::OpenRestartHub)
+        .unwrap();
+    host.set_menu_selection(restart_index);
+    host.event(key_event(PlatformKey::Enter));
+    assert!(matches!(host.dialog, Dialog::RestartHub { .. }));
+    let mut repeat = key_event(PlatformKey::Enter);
+    if let PlatformEvent::Key { repeat, .. } = &mut repeat {
+        *repeat = true;
+    }
+    host.event(repeat);
+    assert!(matches!(host.dialog, Dialog::RestartHub { .. }));
+    assert!(sent.lock().unwrap().is_empty());
+    let mut release = key_event(PlatformKey::Enter);
+    if let PlatformEvent::Key { pressed, .. } = &mut release {
+        *pressed = false;
+    }
+    host.event(release);
+    host.event(key_event(PlatformKey::Enter));
+    assert!(matches!(
+        sent.lock().unwrap().as_slice(),
+        [GuiAction::RestartHub { .. }]
+    ));
+}

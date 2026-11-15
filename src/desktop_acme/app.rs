@@ -8,7 +8,7 @@ use super::selection::Selection;
 /// A caret that has not been touched for this long stops blinking: a full CPU repaint
 /// every half second is not worth it while nobody is typing.
 const BLINK_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
-use crate::desktop_model::{DesktopBackend, GuiAction, GuiState, RenameReply};
+use crate::desktop_model::{DesktopBackend, GuiAction, GuiState, HubRestartStatus, RenameReply};
 use crate::desktop_protocol::{GridTarget, MouseProtocol, PaneGrid, PointerButton, PointerKind};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -69,7 +69,9 @@ pub struct App {
     /// the selection locally even if Shift or the app's mouse mode changed meanwhile.
     local_drag: Option<u64>,
     /// `seq` of the last app clipboard copy this UI handled.
-    app_clipboard_seq: u64,
+    /// Last handled sequence per hub and daemon, including while another hub is active.
+    app_clipboard_sequences: HashMap<(String, String), u64>,
+    app_clipboard_scope: Option<(String, String)>,
     /// Snap (magnetic) pane mode: frames touch, with no empty strip between panes.
     pub snap: bool,
     /// The pane area for which the viewport was last requested.
@@ -105,7 +107,8 @@ impl App {
             mouse_drag: None,
             mouse_hover: None,
             local_drag: None,
-            app_clipboard_seq: 0,
+            app_clipboard_sequences: HashMap::new(),
+            app_clipboard_scope: None,
             snap: true,
             viewport_area: None,
             viewport_layout: None,
@@ -122,8 +125,14 @@ impl App {
                 != state.frame.as_ref().map(|f| &f.daemon_epoch)
         {
             self.history.clear();
+            self.selection = None;
+            self.local_drag = None;
+            self.mouse_drag = None;
+            self.mouse_hover = None;
         }
         if let Some(frame) = &state.frame {
+            let scope = (state.active_hub.clone(), frame.daemon_epoch.clone());
+            self.app_clipboard_scope = Some(scope);
             self.history.retain(|id, offset| {
                 let Some(pane) = frame.panes.iter().find(|p| p.pane_id == *id) else {
                     // Frames contain only visible panes; other tabs keep their scroll.
@@ -136,6 +145,11 @@ impl App {
                 *offset > 0
             });
         }
+        let restart_finished = state.hub_restart != self.state.hub_restart
+            && matches!(
+                state.hub_restart,
+                HubRestartStatus::Completed | HubRestartStatus::Failed(_)
+            );
         self.state = state;
         if let (Some(outcome), Some(tab)) = (&self.state.rename_outcome, self.rename_tab)
             && outcome.attempt.id == tab
@@ -152,6 +166,9 @@ impl App {
         self.take_app_clipboard();
         // A new frame can change the layout, so re-derive the viewport before painting.
         self.refit_if_needed();
+        if restart_finished {
+            self.local_notice = None;
+        }
         // Focus can arrive or leave with a frame; keep the caret phase in step.
         self.sync_caret();
         true
@@ -164,10 +181,17 @@ impl App {
         let Some(copy) = self.state.app_clipboard.clone() else {
             return;
         };
-        if copy.seq == self.app_clipboard_seq {
+        let Some(scope) = self
+            .app_clipboard_scope
+            .as_ref()
+            .filter(|(hub, _)| hub == &self.state.active_hub)
+        else {
+            return;
+        };
+        if self.app_clipboard_sequences.get(scope) == Some(&copy.seq) {
             return;
         }
-        self.app_clipboard_seq = copy.seq;
+        self.app_clipboard_sequences.insert(scope.clone(), copy.seq);
         if self.window_focused && self.pane_on_screen(copy.pane_id) {
             self.copy_request = Some(copy.text.clone());
         }
@@ -763,6 +787,11 @@ impl App {
     /// Size the PTY viewport from the layout and the real area, so the cell grid always fits
     /// the pane bodies that are painted. Returns true when the viewport changed.
     fn refit(&mut self) -> bool {
+        if self.state.active_hub == "local"
+            && self.state.hub_restart == HubRestartStatus::Restarting
+        {
+            return false;
+        }
         let (Some(area), Some(cell), Some(frame)) =
             (self.area, self.cell, self.state.frame.clone())
         else {
@@ -1113,6 +1142,57 @@ mod tests {
         app.window_focused = true;
         app.take_app_clipboard();
         assert_eq!(app.copy_request, None);
+    }
+
+    #[test]
+    fn clipboard_sequence_is_scoped_to_hub_and_daemon_epoch() {
+        let (mut app, sent) = app();
+        app_copy(&mut app, 1, 1, "old hub");
+        assert_eq!(app.copy_request.take().as_deref(), Some("old hub"));
+        let old = app.state.clone();
+        let mut disconnected = app.state.clone();
+        disconnected.frame = None;
+        app.backend = Box::new(Fake {
+            sent: sent.clone(),
+            next: Some(disconnected),
+        });
+        assert!(app.poll());
+        let mut restarted = sample_state();
+        Arc::make_mut(restarted.frame.as_mut().unwrap()).daemon_epoch = "new daemon".into();
+        restarted.app_clipboard = Some(Arc::new(crate::desktop_model::AppClipboard {
+            seq: 1,
+            pane_id: 1,
+            text: "new hub".into(),
+        }));
+        app.selection = Some(Selection::start(1, (0, 0)));
+        app.backend = Box::new(Fake {
+            sent: sent.clone(),
+            next: Some(restarted.clone()),
+        });
+        assert!(app.poll());
+        assert!(
+            app.selection.is_none(),
+            "old pane selection must not apply to a new daemon"
+        );
+        assert_eq!(app.copy_request.take().as_deref(), Some("new hub"));
+        app.backend = Box::new(Fake {
+            sent: sent.clone(),
+            next: Some(restarted),
+        });
+        assert!(app.poll());
+        assert!(
+            app.copy_request.is_none(),
+            "a repeated state must not copy twice"
+        );
+        app.backend = Box::new(Fake {
+            sent,
+            next: Some(old),
+        });
+        assert!(app.poll());
+        assert!(
+            app.copy_request.is_none(),
+            "returning to a prior hub must not replay its copy"
+        );
     }
 
     #[test]

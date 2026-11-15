@@ -402,27 +402,21 @@ fn autosave_at(path: Option<&Path>, st: &State, last: &mut Option<String>) {
 }
 
 /// Write the current snapshot immediately (used by `server stop`). Call with the hub lock held.
-pub fn save_now(st: &State) {
-    save_now_at(state_path().as_deref(), st);
+pub fn save_now(st: &State) -> Result<(), String> {
+    save_now_at(state_path().as_deref(), st)
 }
 
-/// `save_now` with its path already resolved. `None` means no state may be written.
-fn save_now_at(path: Option<&Path>, st: &State) {
-    let snap = snapshot::current_snapshot(st);
-    let Some(path) = path else { return };
-    // Supersede any planned autosave even when nothing is written, so it cannot land afterwards.
+/// `save_now` with its path already resolved. A missing path cannot preserve the layout.
+fn save_now_at(path: Option<&Path>, st: &State) -> Result<(), String> {
+    let path = path.ok_or_else(|| "no writable state file is available".to_owned())?;
+    // Supersede any planned autosave, so it cannot overwrite this snapshot afterwards.
     let mut gate = state_gate();
     supersede(&mut gate, path);
-    if snap.sessions.is_empty() {
-        return;
-    }
-    match snapshot::serialize(&snap)
-        .map_err(|e| e.to_string())
-        .and_then(|j| write_atomic(path, &j).map_err(|e| e.to_string()))
-    {
-        Ok(()) => crate::log!("state saved to {}", path.display()),
-        Err(e) => crate::log!("save_now: {} failed: {e}", path.display()),
-    }
+    let snap = snapshot::current_snapshot(st);
+    let json = snapshot::serialize(&snap).map_err(|e| e.to_string())?;
+    write_atomic(path, &json).map_err(|e| format!("save {} failed: {e}", path.display()))?;
+    crate::log!("state saved to {}", path.display());
+    Ok(())
 }
 
 /// Delete the state file (used by `kill-server`). Call with the hub lock held.

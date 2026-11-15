@@ -81,12 +81,10 @@ pub fn desktop_run(
     let paths = brand::paths()?;
     std::fs::create_dir_all(&paths.home)?;
     config::ensure_desktop_profile(&paths.config)?;
-    let mut backend = desktop_backend::Backend::new()?;
-    let index = desktop_index_worker::IndexWorker::start(backend.sessions_handle());
-    backend.set_session_refresh_callback(index.refresh_callback());
+    let backend = desktop_backend::Backend::new()?;
     let backend = desktop_hubs::HubSet::with_local(backend);
     let zh = i18n::Lang::detect() == Some(i18n::Lang::ZhTw);
-    let result = {
+    {
         #[allow(unused_mut)]
         let mut shell = desktop_acme::Shell::new(Box::new(backend), zh)?;
         #[cfg(windows)]
@@ -96,9 +94,7 @@ pub fn desktop_run(
             instance.start(shell.activator())?;
         }
         shell.run()
-    };
-    drop(index);
-    result
+    }
 }
 
 fn flag(args: &[String], f: &str) -> Option<String> {

@@ -147,12 +147,38 @@ impl Host {
         for workspace in &mut tree {
             workspace.expanded = self.expanded_workspaces.contains(&workspace.workspace_id);
         }
-        let notice = self
-            .app
-            .local_notice
-            .clone()
-            .or_else(|| s.notice.clone())
-            .unwrap_or_default();
+        let restart_notice = match &s.hub_restart {
+            HubRestartStatus::Idle => None,
+            HubRestartStatus::Restarting => {
+                Some(chrome::pick(self.app.zh, "Restarting Hub…", "Hub 重新啟動中…").to_owned())
+            }
+            HubRestartStatus::Completed => {
+                Some(chrome::pick(self.app.zh, "Hub restarted.", "Hub 已重新啟動。").to_owned())
+            }
+            HubRestartStatus::Failed(error) => Some(format!(
+                "{}: {error}",
+                chrome::pick(self.app.zh, "Hub restart failed", "Hub 重新啟動失敗")
+            )),
+        };
+        // A settled success must not mask later daemon notices; a failure
+        // still outranks the daemon's "connection unavailable" notice.
+        let settled_ok = s.hub_restart == HubRestartStatus::Completed;
+        let notice = if s.hub_restart == HubRestartStatus::Restarting {
+            restart_notice.or_else(|| s.notice.clone())
+        } else {
+            let (early, late) = if settled_ok {
+                (None, restart_notice)
+            } else {
+                (restart_notice, None)
+            };
+            self.app
+                .local_notice
+                .clone()
+                .or(early)
+                .or_else(|| s.notice.clone())
+                .or(late)
+        }
+        .unwrap_or_default();
         let mut dialog = self.dialog.clone();
         if let Dialog::Rename(field) = &mut dialog {
             field.error = self.app.rename_error.clone();
@@ -176,6 +202,7 @@ impl Host {
                 s.autofocus.clone()
             },
             notice,
+            can_restart_hub: self.can_restart_hub(),
             tabs: frame.map_or_else(Vec::new, |f| {
                 f.tabs
                     .iter()

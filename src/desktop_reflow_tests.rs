@@ -1,4 +1,37 @@
-//! Public-parser regressions for ConPTY's resize-driven logical-line reflow.
+//! Public-parser regressions for ConPTY's cursor movement and logical-line reflow.
+
+#[test]
+fn conpty_backward_tabs_keep_the_composer_text_contiguous() {
+    let mut parser = vt100::Parser::new(30, 123, 0);
+    parser.process(b"\x1b[11;1H> verify sample phrase, append main, rep");
+    // This redraw updates a status row and returns to the composer with two
+    // backward tab stops. A pipe read can end in the middle of that sequence.
+    parser.process(b"\x1b[?25l\x1b[10A\x08\x08\x08\x1b[90m (status update)\x1b[m");
+    parser.process(b"\n\n\n\n\n\n\n\n\n\n\x1b[2");
+    parser.process(b"Z\x1b[?25hlace local bin.");
+    assert_eq!(
+        parser.screen().contents().lines().nth(10),
+        Some("> verify sample phrase, append main, replace local bin.")
+    );
+}
+
+#[test]
+fn conpty_backward_tabs_use_default_stops_and_cancel_pending_wrap() {
+    for (start, sequence, expected) in [
+        (17, b"\x1b[Z".as_slice(), 16),
+        (16, b"\x1b[0Z".as_slice(), 8),
+        (16, b"\x1b[2Z".as_slice(), 0),
+        (1, b"\x1b[65535Z".as_slice(), 0),
+    ] {
+        let mut parser = vt100::Parser::new(3, 25, 0);
+        parser.process(format!("\x1b[2;{}H", start + 1).as_bytes());
+        parser.process(sequence);
+        assert_eq!(parser.screen().cursor_position(), (1, expected));
+    }
+    let mut parser = vt100::Parser::new(3, 25, 0);
+    parser.process(b"abcdefghijklmnopqrstuvwxy\x1b[Z!");
+    assert_eq!(parser.screen().contents(), "abcdefghijklmnop!rstuvwxy");
+}
 
 #[test]
 fn recorded_conpty_reorder_reflows_before_host_cursor_update() {

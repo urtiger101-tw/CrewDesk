@@ -30,7 +30,7 @@ struct Composer {
     exact: bool,
 }
 
-/// A composer row: optional box border and padding, a marker, one space, then content.
+/// A composer row: optional box border and padding, a marker, one separator, then content.
 /// Returns the display column where input starts and the content after the marker.
 fn parse_composer_row(line: &str) -> Option<(u16, &str)> {
     let start = line.trim_start_matches(|c: char| c == ' ' || BOX_BORDERS.contains(&c));
@@ -39,7 +39,10 @@ fn parse_composer_row(line: &str) -> Option<(u16, &str)> {
         return None;
     }
     let after = &start[marker.len_utf8()..];
-    let content = after.strip_prefix(' ').unwrap_or(after);
+    let content = after
+        .strip_prefix(' ')
+        .or_else(|| after.strip_prefix('\u{a0}'))
+        .unwrap_or(after);
     let prefix_width = UnicodeWidthStr::width(&line[..line.len() - start.len()]);
     let marker_width = UnicodeWidthStr::width(&start[..marker.len_utf8()]);
     let input_col = prefix_width + marker_width + 1;
@@ -596,6 +599,19 @@ fn submit_with_settle(
 mod tests {
     use super::*;
 
+    #[test]
+    fn claude_composer_accepts_one_observed_separator_without_relaxing_exact_match() {
+        for separator in [' ', '\u{a0}'] {
+            let screen = format!("──────────\n❯{separator}/compact\n──────────");
+            let cursor = (1, 10);
+            assert_eq!(claude_composer_row(&screen, cursor), Some((2, "/compact")));
+            assert!(composer_for_enter(&screen, cursor, "/compact", false).is_some());
+            assert!(composer_for_enter(&screen, (1, 9), "/compact", false).is_none());
+            let extra = format!("──────────\n❯{separator} /compact\n──────────");
+            assert_ne!(claude_composer_row(&extra, (1, 11)).unwrap().1, "/compact");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn claude_compact_guarded_write_preserves_draft_and_rechecks_target() {
@@ -666,12 +682,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(&*bytes.lock().unwrap(), b"/compact");
-        lock(&shared)
-            .panes
-            .get_mut(&9)
-            .unwrap()
-            .parser
-            .process(screen("/compact").as_bytes());
+        lock(&shared).panes.get_mut(&9).unwrap().parser.process(
+            "\x1b[2J\x1b[H──────────\r\n❯\u{a0}/compact\r\n──────────\x1b[2;11H".as_bytes(),
+        );
         let deadline = Instant::now() + Duration::from_secs(3);
         while lock(&shared).claude_compact.panes[&9].worker && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));

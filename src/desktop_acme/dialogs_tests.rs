@@ -512,3 +512,46 @@ fn lan_invite_keeps_full_fingerprint_and_close_visible_while_scrolling() {
         assert!(scene.validate().is_ok());
     }
 }
+
+#[test]
+fn restart_dialog_warns_and_all_lines_fit_the_card() {
+    let dialog = Dialog::RestartHub {
+        expected_epoch: "e1".into(),
+    };
+    for zh in [false, true] {
+        let parts = dialog_parts(zh, &dialog);
+        let lines: Vec<&str> = parts
+            .iter()
+            .filter_map(|part| match part {
+                DialogPart::Line(text, _) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let text = lines.join(" ");
+        for phrase in if zh {
+            ["執行程序", "終端輸入", "持久化", "視窗"]
+        } else {
+            ["processes", "terminal input", "persistence", "window"]
+        } {
+            assert!(text.contains(phrase), "missing {phrase}: {text}");
+        }
+        run(zh, |canvas| {
+            for part in &parts {
+                if let DialogPart::Line(line, tone) = part {
+                    let spec = match tone {
+                        Tone::Title => TextSpec::ui(crate::desktop_acme::chrome::BRAND_SIZE).bold(),
+                        Tone::Body => TextSpec::ui(crate::desktop_acme::canvas::UI_SIZE),
+                        Tone::Muted | Tone::Danger => TextSpec::ui(SMALL_SIZE),
+                    };
+                    let width = canvas.painter.measure(line, spec).width;
+                    assert!(
+                        width <= DIALOG_MAX_W - 2.0 * DIALOG_PAD,
+                        "{line:?}: {width}"
+                    );
+                }
+            }
+        });
+        let fitted = fit_parts(parts.clone(), 440.0 - 2.0 * DIALOG_MARGIN);
+        assert_eq!(fitted, parts);
+    }
+}

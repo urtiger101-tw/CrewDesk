@@ -209,6 +209,9 @@ pub enum Dialog {
     #[default]
     None,
     Quit,
+    RestartHub {
+        expected_epoch: String,
+    },
     About,
     Settings,
     Machines(super::lan::MachinesDialog),
@@ -279,6 +282,7 @@ pub struct ChromeModel {
     pub autofocus: String,
     /// Notice text for the status bar (empty = none).
     pub notice: String,
+    pub can_restart_hub: bool,
     pub tabs: Vec<TabModel>,
     /// Workspace ▸ tab ▸ pane tree.
     pub tree: Vec<WorkspaceNode>,

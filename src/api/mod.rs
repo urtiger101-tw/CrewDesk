@@ -123,6 +123,10 @@ pub enum Request {
     SessionList,
     ServerDoctor,
     ServerStop,
+    /// Stop only the daemon lifetime observed by the desktop before confirmation.
+    ServerStopForRestart {
+        expected_epoch: String,
+    },
     PaneList {
         session: Option<String>,
     },
@@ -457,17 +461,15 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
             Ok(Reply::Json(json!({
                 "epoch": st.events.epoch(), "workspaces": workspaces,
                 "agents": agents["agents"], "version": env!("CARGO_PKG_VERSION"),
+                "restart_stop_guard": true,
             })))
         }
-        Request::ServerStop => {
-            // keep persisted state so the next server start restores the layout;
-            // the connection handler exits the process after sending this reply
-            let st = lock(shared);
-            if st.cfg.persist {
-                crate::persist::save_now(&st);
-            }
-            Ok(Reply::Json(json!({ "stopped": true })))
-        }
+        Request::ServerStop => prepare_server_stop(&lock(shared), None, crate::persist::save_now),
+        Request::ServerStopForRestart { expected_epoch } => prepare_server_stop(
+            &lock(shared),
+            Some(&expected_epoch),
+            crate::persist::save_now,
+        ),
         Request::PaneReportAgent { .. }
         | Request::PaneReleaseAgent { .. }
         | Request::AgentList
@@ -482,9 +484,51 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
     }
 }
 
+/// Validate and save while the caller holds the state lock through the stop transition.
+pub(crate) fn prepare_server_stop(
+    st: &State,
+    expected_epoch: Option<&str>,
+    save: impl FnOnce(&State) -> Result<(), String>,
+) -> ApiResult {
+    if expected_epoch.is_some_and(|epoch| epoch != st.events.epoch()) {
+        return Err(ApiError::new(
+            "stale_epoch",
+            "the Hub changed since restart was confirmed",
+        ));
+    }
+    if st.cfg.persist {
+        save(st).map_err(|error| ApiError::new("snapshot_save_failed", error))?;
+    }
+    Ok(Reply::Json(json!({ "stopped": true })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_stop_rejects_stale_epoch_before_saving() {
+        let mut st = crate::server::test_state();
+        st.cfg.persist = true;
+        let result = prepare_server_stop(&st, Some("stale"), |_| panic!("must not save"));
+        assert_eq!(result.unwrap_err().code, "stale_epoch");
+    }
+
+    #[test]
+    fn restart_stop_reports_snapshot_failure_and_skips_save_when_disabled() {
+        let mut st = crate::server::test_state();
+        st.cfg.persist = true;
+        let epoch = st.events.epoch().to_owned();
+        let result = prepare_server_stop(&st, Some(&epoch), |_| Err("disk failure".into()));
+        let error = result.unwrap_err();
+        assert_eq!(error.code, "snapshot_save_failed");
+        assert_eq!(error.message, "disk failure");
+        st.cfg.persist = false;
+        assert_eq!(
+            prepare_server_stop(&st, Some(&epoch), |_| panic!("must not save")),
+            Ok(Reply::Json(json!({ "stopped": true })))
+        );
+    }
 
     #[test]
     fn cwd_display_handles_windows_drive_and_unc_without_changing_other_paths() {
@@ -521,6 +565,7 @@ mod tests {
             panic!("expected a JSON snapshot");
         };
         assert_eq!(first["epoch"], epoch);
+        assert_eq!(first["restart_stop_guard"], true);
         assert_eq!(first["workspaces"][0]["workspace_id"], "w1");
         assert_eq!(first["workspaces"][0]["name"], "first");
         assert_eq!(first["agents"], json!([]));
