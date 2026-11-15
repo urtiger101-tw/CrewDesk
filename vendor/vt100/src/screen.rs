@@ -1074,6 +1074,11 @@ impl Screen {
         self.grid_mut().erase_cells(count, attrs);
     }
 
+    // CSI Z
+    pub(crate) fn cbt(&mut self, count: u16) {
+        self.grid_mut().col_back_tab(count);
+    }
+
     // CSI d
     pub(crate) fn vpa(&mut self, row: u16) {
         self.grid_mut().row_set(row - 1);

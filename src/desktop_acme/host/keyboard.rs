@@ -130,6 +130,9 @@ impl Host {
                 );
             }
             Dialog::Quit if key == PlatformKey::Enter => self.run_action(UiAction::QuitAll),
+            Dialog::RestartHub { .. } if key == PlatformKey::Enter => {
+                self.run_action(UiAction::ConfirmRestartHub);
+            }
             Dialog::About | Dialog::Settings if key == PlatformKey::Enter => {
                 self.run_action(UiAction::CloseDialog);
             }

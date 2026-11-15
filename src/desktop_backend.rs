@@ -521,7 +521,7 @@ impl DesktopBackend for Backend {
         let (action, profile) = match action {
             GuiAction::NewPaneWith { profile } => (GuiAction::NewPane, profile),
             GuiAction::NewTabWith { profile } => (GuiAction::NewTab, profile),
-            GuiAction::SwitchHub { .. } | GuiAction::RefreshHubs => {
+            GuiAction::SwitchHub { .. } | GuiAction::RefreshHubs | GuiAction::RestartHub { .. } => {
                 return Err("Hub selection is managed by the hub set".into());
             }
             action => (action, None),
@@ -583,6 +583,7 @@ impl DesktopBackend for Backend {
             GuiAction::QuitAll => "quit_all",
             GuiAction::InvokeControl { .. } | GuiAction::SetCopyBuffer { .. } => "controls",
             GuiAction::SwitchHub { .. }
+            | GuiAction::RestartHub { .. }
             | GuiAction::RefreshHubs
             | GuiAction::NewPaneWith { .. }
             | GuiAction::NewTabWith { .. } => return Err("Invalid hub action routing".into()),
@@ -607,6 +608,7 @@ impl DesktopBackend for Backend {
         let message = match action {
             GuiAction::RefreshSessions => return Ok(()),
             GuiAction::SwitchHub { .. }
+            | GuiAction::RestartHub { .. }
             | GuiAction::RefreshHubs
             | GuiAction::NewPaneWith { .. }
             | GuiAction::NewTabWith { .. } => return Err("Invalid hub action routing".into()),

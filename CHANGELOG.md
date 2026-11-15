@@ -7,6 +7,15 @@
 - Claude Code: opt in from a specific Windows pane to submit `/compact` once
   per session and five-hour quota window at 95% usage, with Claude HUD output
   and PostCompact evidence.
+- Claude Code: auto `/compact` at 95% usage also recognises a Claude prompt that
+  separates `❯` from the text with a non-breaking space.
+- Desktop: restart the local Hub from the ⋯ menu (**Restart CrewDesk Hub…**) after
+  confirmation. The window reconnects to the new Hub, and the status bar reports
+  the result.
+- Hub: a restart requested from the desktop stops only the Hub that was confirmed,
+  and the Hub refuses to stop when it cannot save an enabled layout.
+- Terminal: back-tab (`CSI Z`) moves the cursor to the previous tab stop, so the
+  AGY composer input stays intact during status repaints.
 
 ## 0.10.1
 

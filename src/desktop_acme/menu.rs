@@ -94,7 +94,7 @@ fn entry_item(entry: &NewTabEntry) -> MenuItem {
 }
 
 /// `⋯` menu: new pane, AutoFocus, language, footer, About, then Quit in danger colour.
-fn overflow_rows(zh: bool, autofocus: &str) -> Vec<MenuRow> {
+fn overflow_rows(zh: bool, autofocus: &str, can_restart_hub: bool) -> Vec<MenuRow> {
     let af_label = format!("{}{autofocus}", pick(zh, "AutoFocus: ", "自動焦點："));
     let af = MenuItem {
         checked: autofocus != "off",
@@ -137,6 +137,13 @@ fn overflow_rows(zh: bool, autofocus: &str) -> Vec<MenuRow> {
         pick(zh, "About", "關於"),
         UiAction::OpenAbout,
     )));
+    rows.push(MenuRow::Item(MenuItem {
+        enabled: can_restart_hub,
+        ..plain_item(
+            pick(zh, "Restart CrewDesk Hub…", "重啟 CrewDesk Hub…"),
+            UiAction::OpenRestartHub,
+        )
+    }));
     rows.push(MenuRow::Item(quit));
     rows
 }
@@ -144,7 +151,7 @@ fn overflow_rows(zh: bool, autofocus: &str) -> Vec<MenuRow> {
 pub(super) fn menu_rows(kind: MenuKind, model: &ChromeModel) -> Vec<MenuRow> {
     match kind {
         MenuKind::NewTab => new_tab_rows(model.zh, &model.new_tab_menu),
-        MenuKind::Overflow => overflow_rows(model.zh, &model.autofocus),
+        MenuKind::Overflow => overflow_rows(model.zh, &model.autofocus, model.can_restart_hub),
         MenuKind::Context { target, .. } => {
             let zh = model.zh;
             let mut items = match target {

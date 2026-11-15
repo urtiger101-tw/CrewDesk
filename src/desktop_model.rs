@@ -38,6 +38,15 @@ pub enum SessionIndexState {
 }
 pub type HubId = String;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HubRestartStatus {
+    #[default]
+    Idle,
+    Restarting,
+    Completed,
+    Failed(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubInfo {
     pub id: HubId,
@@ -49,6 +58,7 @@ pub struct HubInfo {
 
 #[derive(Clone, Debug)]
 pub struct GuiState {
+    pub hub_restart: HubRestartStatus,
     pub hubs: Vec<HubInfo>,
     pub active_hub: HubId,
     pub frame: Option<Arc<GridFrame>>,
@@ -284,6 +294,7 @@ impl PendingPreviewAccumulator {
 impl Default for GuiState {
     fn default() -> Self {
         Self {
+            hub_restart: HubRestartStatus::Idle,
             hubs: Vec::new(),
             active_hub: "local".into(),
             frame: None,
@@ -314,6 +325,9 @@ pub struct AppClipboard {
 
 #[derive(Clone, Debug)]
 pub enum GuiAction {
+    RestartHub {
+        expected_epoch: String,
+    },
     TextCommit {
         target: GridTarget,
         text: String,

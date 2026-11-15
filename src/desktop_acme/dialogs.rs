@@ -56,6 +56,51 @@ pub(super) fn dialog_parts(zh: bool, dialog: &Dialog) -> Vec<DialogPart> {
             is_last,
         } => close_tab_parts(zh, *tab_id, title, *panes, *is_last),
         Dialog::Quit => quit_parts(zh),
+        Dialog::RestartHub { .. } => vec![
+            DialogPart::Line(
+                pick(zh, "Restart CrewDesk Hub?", "重啟 CrewDesk Hub？").into(),
+                Tone::Title,
+            ),
+            DialogPart::Line(
+                pick(
+                    zh,
+                    "All local pane processes will stop.",
+                    "所有本機窗格的執行程序都會停止。",
+                )
+                .into(),
+                Tone::Danger,
+            ),
+            DialogPart::Line(
+                pick(
+                    zh,
+                    "Unsaved terminal input will be lost.",
+                    "未儲存的終端輸入將會遺失。",
+                )
+                .into(),
+                Tone::Danger,
+            ),
+            DialogPart::Line(
+                pick(
+                    zh,
+                    "Layout is saved if persistence is enabled.",
+                    "啟用持久化時會儲存版面配置。",
+                )
+                .into(),
+                Tone::Body,
+            ),
+            DialogPart::Line(
+                pick(zh, "This window stays open.", "此視窗會保持開啟。").into(),
+                Tone::Body,
+            ),
+            DialogPart::Buttons(vec![
+                cancel_button(zh),
+                ChromeButton::new(
+                    pick(zh, "Restart", "重新啟動"),
+                    ButtonKind::Accent,
+                    UiAction::ConfirmRestartHub,
+                ),
+            ]),
+        ],
         Dialog::About => about_parts(zh),
         Dialog::Settings => vec![
             DialogPart::Line(pick(zh, "Settings", "設定").into(), Tone::Title),

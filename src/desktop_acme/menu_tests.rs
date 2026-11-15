@@ -52,6 +52,7 @@ fn pane_context_menu_stays_in_window_and_only_copies_its_own_selection() {
 fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {
     let model = ChromeModel {
         autofocus: "tabs".into(),
+        can_restart_hub: true,
         ..Default::default()
     };
     let items = menu_items(MenuKind::Overflow, &model);
@@ -67,6 +68,7 @@ fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {
             "Settings…",
             "Machines…",
             "About",
+            "Restart CrewDesk Hub…",
             "Quit all sessions"
         ]
     );
@@ -82,6 +84,7 @@ fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {
             UiAction::OpenSettings,
             UiAction::OpenMachines,
             UiAction::OpenAbout,
+            UiAction::OpenRestartHub,
             UiAction::OpenQuit,
         ]
     );
@@ -89,8 +92,8 @@ fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {
         items[1].checked && !items[0].checked,
         "check on AutoFocus when on"
     );
-    assert!(items[5].separator_before && items[8].separator_before);
-    assert!(items[8].danger && !items[7].danger);
+    assert!(items[5].separator_before && items[9].separator_before);
+    assert!(items[9].danger && !items[8].danger);
     assert!(items.iter().all(|i| i.enabled));
 
     let off = ChromeModel {
@@ -102,7 +105,9 @@ fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {
     assert_eq!(items[0].label, "新窗格");
     assert_eq!(items[1].label, "自動焦點：off");
     assert!(!items[1].checked, "off has no check mark");
-    assert_eq!(items[8].label, "結束全部工作階段");
+    assert_eq!(items[8].label, "重啟 CrewDesk Hub…");
+    assert!(!items[8].enabled);
+    assert_eq!(items[9].label, "結束全部工作階段");
 }
 
 #[test]

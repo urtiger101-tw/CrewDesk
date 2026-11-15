@@ -170,6 +170,8 @@ impl Host {
             | UiAction::OpenLan
             | UiAction::Lan(_)
             | UiAction::OpenQuit
+            | UiAction::OpenRestartHub
+            | UiAction::ConfirmRestartHub
             | UiAction::CloseDialog
             | UiAction::QuitAll
             | UiAction::ToggleSnap

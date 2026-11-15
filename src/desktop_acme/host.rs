@@ -34,7 +34,7 @@ use super::terminal;
 use super::theme;
 use super::tree;
 use super::view::{self, PaneView};
-use crate::desktop_model::GuiAction;
+use crate::desktop_model::{ConnectionState, GuiAction, HubRestartStatus};
 use crate::desktop_protocol::{GridTarget, PaneState, TerminalKey};
 use acme_core::Scene;
 use acme_platform::{
@@ -124,6 +124,7 @@ pub struct Host {
     pointer: Pointer,
     cursor: CursorIcon,
     shift: bool,
+    restart_enter_held: bool,
     hits: Vec<Hit>,
     /// Grid rects of the panes painted last frame, for pointer -> cell mapping.
     bodies: Vec<(u64, [f32; 4])>,
@@ -186,6 +187,7 @@ impl Host {
             pointer: Pointer::default(),
             cursor: CursorIcon::Default,
             shift: false,
+            restart_enter_held: false,
             hits: Vec::new(),
             bodies: Vec::new(),
             sidebar: None,
@@ -400,7 +402,15 @@ impl Application for Host {
                 ..
             } => {
                 self.shift = shift;
-                if self.menu.is_some() {
+                if key == PlatformKey::Enter && !repeat {
+                    self.restart_enter_held = false;
+                }
+                if key == PlatformKey::Enter
+                    && repeat
+                    && (self.restart_enter_held || matches!(self.dialog, Dialog::RestartHub { .. }))
+                {
+                    // A held Enter must neither confirm restart nor reach the terminal.
+                } else if self.menu.is_some() {
                     // An open menu takes every key, so none reaches the terminal or the dialog.
                     self.menu_key(key);
                 } else if key == PlatformKey::Escape && self.cancel_drag() {
@@ -414,6 +424,10 @@ impl Application for Host {
                 {
                     // Handled by the shell.
                 } else if self.modal() {
+                    if key == PlatformKey::Enter && matches!(self.dialog, Dialog::RestartHub { .. })
+                    {
+                        self.restart_enter_held = true;
+                    }
                     self.dialog_key(key, text.as_deref(), character.as_deref(), ctrl);
                 } else {
                     let had = self.app.selection.is_some();
@@ -428,7 +442,10 @@ impl Application for Host {
                 }
                 true
             }
-            PlatformEvent::Key { shift, .. } => {
+            PlatformEvent::Key { key, shift, .. } => {
+                if key == PlatformKey::Enter {
+                    self.restart_enter_held = false;
+                }
                 self.shift = shift;
                 false
             }
@@ -559,6 +576,13 @@ impl Application for Host {
     }
 }
 impl Host {
+    fn can_restart_hub(&self) -> bool {
+        self.app.state.active_hub == "local"
+            && self.app.state.connection == ConnectionState::Connected
+            && self.app.state.frame.is_some()
+            && self.app.state.hub_restart != HubRestartStatus::Restarting
+    }
+
     fn run_app_action(&mut self, action: UiAction) {
         match action {
             UiAction::ToggleSidebar => {
@@ -591,6 +615,41 @@ impl Host {
                     .start(&mut self.dialog, action, self.remote.clone(), self.app.zh);
             }
             UiAction::OpenQuit => self.set_dialog(Dialog::Quit),
+            UiAction::OpenRestartHub => {
+                if self.can_restart_hub() {
+                    let expected_epoch =
+                        self.app.state.frame.as_ref().unwrap().daemon_epoch.clone();
+                    self.set_dialog(Dialog::RestartHub { expected_epoch });
+                }
+            }
+            UiAction::ConfirmRestartHub => {
+                if let Dialog::RestartHub { expected_epoch } = &self.dialog {
+                    let expected_epoch = expected_epoch.clone();
+                    let valid = self.can_restart_hub()
+                        && self
+                            .app
+                            .state
+                            .frame
+                            .as_ref()
+                            .is_some_and(|frame| frame.daemon_epoch == expected_epoch);
+                    self.set_dialog(Dialog::None);
+                    if valid {
+                        self.app.send(GuiAction::RestartHub { expected_epoch });
+                        if self.app.local_notice.is_none() {
+                            self.app.poll();
+                        }
+                    } else {
+                        self.app.local_notice = Some(
+                            chrome::pick(
+                                self.app.zh,
+                                "Hub connection changed. Restart cancelled.",
+                                "Hub 連線已變更，已取消重新啟動。",
+                            )
+                            .into(),
+                        );
+                    }
+                }
+            }
             UiAction::CloseDialog => {
                 self.app.rename_tab = None;
                 self.set_dialog(Dialog::None);
