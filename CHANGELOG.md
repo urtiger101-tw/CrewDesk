@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Desktop: keep terminal subagent floats visible after a stop report until dismissed,
+  and show newly running agents on the first page of their pane.
+
 ## 0.11.0
 
 - Claude Code: opt in from a specific Windows pane to submit `/compact` once
