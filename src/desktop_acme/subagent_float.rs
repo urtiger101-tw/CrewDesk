@@ -126,6 +126,38 @@ impl Floats {
             excess -= usize::from(drop);
             !drop
         });
+        for child in snapshot
+            .children
+            .iter()
+            .filter(|child| !child.stop_reported && child.state == ChildState::Running)
+        {
+            if !old.iter().any(|view| {
+                view.hub == *hub && !view.orphaned && view.child.pane_id == child.pane_id
+            }) {
+                continue;
+            }
+            if !old.iter().any(|view| {
+                view.hub == *hub
+                    && !view.orphaned
+                    && view.matches(child)
+                    && !view.child.stop_reported
+                    && view.child.state == ChildState::Running
+            }) {
+                let start = snapshot
+                    .children
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.pane_id == child.pane_id
+                            && !candidate.stop_reported
+                            && candidate.state == ChildState::Running
+                    })
+                    .position(|candidate| {
+                        candidate.source == child.source && candidate.child == child.child
+                    })
+                    .expect("the running child is in the snapshot");
+                self.pages.insert((hub.clone(), child.pane_id), start);
+            }
+        }
         next.extend(snapshot.children.iter().map(|child| {
             let prior = old
                 .iter()
@@ -136,7 +168,7 @@ impl Floats {
                 child: child.clone(),
                 orphaned: false,
                 scroll: prior.map_or(0, |view| view.scroll),
-                hidden: child.stop_reported,
+                hidden: child.stop_reported && prior.is_some_and(|view| view.hidden),
                 position: prior.and_then(|view| view.position),
             }
         }));
@@ -641,7 +673,7 @@ fn paint_group(
     // Children that need attention come first, so they are seen without paging.
     let mut ordered = group.views.clone();
     ordered.sort_by_key(|view| {
-        !view.orphaned && !view.child.stop_reported && view.child.state == ChildState::Running
+        view.orphaned || view.child.stop_reported || view.child.state != ChildState::Running
     });
     let layout = stack(group.anchor, ordered.len());
     if let Some(rect) = layout.pill.filter(|_| !raised_pass) {

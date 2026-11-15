@@ -258,6 +258,71 @@ fn every_one_of_five_children_is_reachable_by_paging_in_a_split_pane() {
 }
 
 #[test]
+fn a_running_child_is_visible_before_an_inactive_child_when_paging() {
+    let mut inactive = child(1, "inactive");
+    inactive.state = ChildState::Unknown;
+    let state = gui("e1", 1, vec![inactive, child(1, "running")]);
+    let mut floats = Floats::default();
+    floats.sync(&state);
+    let shown = card_children(&painted(&floats, &state, &[(1, SPLIT)]));
+    assert_eq!(shown.first().map(String::as_str), Some("running"));
+}
+
+#[test]
+fn a_newly_running_child_returns_its_group_to_a_visible_page() {
+    let mut waiting = child(1, "waiting");
+    waiting.state = ChildState::Unknown;
+    let initial = gui(
+        "e1",
+        1,
+        [
+            vec![waiting.clone()],
+            (0..4).map(|i| child(1, &format!("c{i}"))).collect(),
+        ]
+        .concat(),
+    );
+    let mut floats = Floats::default();
+    floats.sync(&initial);
+    floats.set_page("local", 1, 3);
+
+    waiting.state = ChildState::Running;
+    let updated = gui(
+        "e1",
+        2,
+        [
+            vec![waiting],
+            (0..4).map(|i| child(1, &format!("c{i}"))).collect(),
+        ]
+        .concat(),
+    );
+    floats.sync(&updated);
+    let shown = card_children(&painted(&floats, &updated, &[(1, SPLIT)]));
+    assert!(
+        shown.contains(&"waiting".to_owned()),
+        "new activity must be on screen"
+    );
+}
+
+#[test]
+fn a_newly_running_child_after_other_running_children_is_visible() {
+    let mut waiting = child(1, "waiting");
+    waiting.state = ChildState::Unknown;
+    let mut children: Vec<_> = (0..4).map(|i| child(1, &format!("c{i}"))).collect();
+    children.push(waiting.clone());
+    let initial = gui("e1", 1, children);
+    let mut floats = Floats::default();
+    floats.sync(&initial);
+
+    waiting.state = ChildState::Running;
+    let mut children: Vec<_> = (0..4).map(|i| child(1, &format!("c{i}"))).collect();
+    children.push(waiting);
+    let updated = gui("e1", 2, children);
+    floats.sync(&updated);
+    let shown = card_children(&painted(&floats, &updated, &[(1, SPLIT)]));
+    assert!(shown.contains(&"waiting".to_owned()));
+}
+
+#[test]
 fn completing_a_paged_child_closes_only_it_and_keeps_the_page_valid() {
     let mut floats = Floats::default();
     floats.sync(&five());
@@ -389,7 +454,7 @@ fn long_ids_sharing_a_prefix_or_suffix_stay_apart() {
 }
 
 #[test]
-fn a_reported_stop_is_automatically_hidden_and_returns_on_new_activity() {
+fn a_reported_stop_remains_visible_until_dismissed_or_new_activity() {
     let mut floats = Floats::default();
     let mut stopped = child(1, "a");
     stopped.stop_reported = true;
@@ -397,15 +462,18 @@ fn a_reported_stop_is_automatically_hidden_and_returns_on_new_activity() {
     let state = gui("e1", 1, vec![stopped.clone()]);
     floats.sync(&state);
     let hits = painted(&floats, &state, &[(1, SPLIT)]);
+    assert_eq!(card_children(&hits), ["a"]);
     assert!(
-        hits.is_empty(),
-        "a stop report automatically folds the card"
+        hits.iter()
+            .any(|hit| matches!(hit.action, UiAction::DismissSubagent(_)))
     );
     assert_eq!(
         floats.views.len(),
         1,
         "the lifecycle remains available for resumed activity"
     );
+    let key = floats.views[0].key();
+    floats.dismiss("local", &key);
     assert!(card_children(&painted(&floats, &state, &[(1, SPLIT)])).is_empty());
 
     floats.sync(&gui("e1", 2, vec![stopped.clone()]));
