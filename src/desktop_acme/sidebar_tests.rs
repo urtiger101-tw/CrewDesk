@@ -436,6 +436,7 @@ fn state_groups_keep_blocked_and_unknown_agents_selectable_in_order() {
                 agent: Some("codex".into()),
                 project: "CrewDesk".into(),
                 observed_secs: 123,
+                subagents_running: 0,
             })
             .collect(),
         recent_collapsed: true,
@@ -732,6 +733,7 @@ fn compact_720x440_sidebar_populated_lists_scroll_and_clip_cleanly() {
             agent: Some("claude".into()),
             project: "CrewDesk".into(),
             observed_secs: 60,
+            subagents_running: 0,
         })
         .collect();
     let recent_groups = vec![
@@ -821,6 +823,7 @@ fn compact_720x440_sidebar_agent_capacity_and_four_row_limitation() {
                 agent: Some("codex".into()),
                 project: "CrewDesk".into(),
                 observed_secs: 30,
+                subagents_running: 0,
             })
             .collect(),
         recent_groups: vec![group("crew", vec![recent("r1", false)], true)],
@@ -863,4 +866,20 @@ fn compact_720x440_sidebar_agent_capacity_and_four_row_limitation() {
         tab_id: 10,
         pane_id: 3,
     }));
+}
+
+#[test]
+fn working_parent_with_running_subagents_reports_count() {
+    let agent = AgentModel {
+        state: PaneState::Working,
+        subagents_running: 1,
+        ..Default::default()
+    };
+    assert_eq!(state_text(false, &agent), "● Working · 1 sub");
+    assert_eq!(state_text(true, &agent), "● 工作中 · 1 子代理");
+    let plain = AgentModel {
+        state: PaneState::Working,
+        ..Default::default()
+    };
+    assert_eq!(state_text(false, &plain), "● Working");
 }
