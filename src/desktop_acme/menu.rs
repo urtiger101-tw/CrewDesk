@@ -240,7 +240,7 @@ pub(super) fn menu_rows(kind: MenuKind, model: &ChromeModel) -> Vec<MenuRow> {
                         ..plain_item(pick(zh, "AutoFocus", "自動焦點"), UiAction::ToggleAutofocus)
                     },
                     plain_item(
-                        pick(zh, "Collapse or expand sidebar", "收合／展開側欄"),
+                        pick(zh, "Collapse or expand sidebar", "收合／展開側邊欄"),
                         UiAction::ToggleSidebar,
                     ),
                 ],

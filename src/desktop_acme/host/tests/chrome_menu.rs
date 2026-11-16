@@ -925,3 +925,27 @@ fn rail_clicks_focus_the_agent_expand_and_open_settings() {
     click_hit(&mut host, &UiAction::SetSidebar(SidebarMode::Expanded));
     assert_eq!(host.sidebar_mode, SidebarMode::Expanded);
 }
+
+#[test]
+fn agent_model_focused_follows_the_active_pane() {
+    let (mut host, _) = host();
+    host.app.state.agents.push(AgentRow {
+        pane_id: 2,
+        tab_id: 1,
+        title: "second".into(),
+        state: PaneState::Idle,
+    });
+    let frame = Arc::make_mut(host.app.state.frame.as_mut().unwrap());
+    frame.active_pane = Some(2);
+    let model = host.chrome_model(false);
+    let focused: Vec<(u64, bool)> = model
+        .agents
+        .iter()
+        .map(|a| (a.pane_id, a.focused))
+        .collect();
+    assert!(focused.contains(&(2, true)), "{focused:?}");
+    assert!(
+        focused.iter().filter(|(_, f)| *f).count() == 1,
+        "{focused:?}"
+    );
+}

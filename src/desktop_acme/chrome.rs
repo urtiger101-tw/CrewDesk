@@ -58,9 +58,9 @@ const ATTENTION_PAD: f32 = 12.0;
 const ATTENTION_FILL: f32 = 0.2;
 const ATTENTION_HOVER_FILL: f32 = 0.3;
 const ATTENTION_SPEC: TextSpec = TextSpec::ui(UI_SIZE).bold();
-const TOOLTIP_H: f32 = 22.0;
-const TOOLTIP_PAD: f32 = 8.0;
-const TOOLTIP_GAP: f32 = 4.0;
+pub(super) const TOOLTIP_H: f32 = 22.0;
+pub(super) const TOOLTIP_PAD: f32 = 8.0;
+pub(super) const TOOLTIP_GAP: f32 = 4.0;
 const HINT_EN: &str = "Ctrl+Shift+A next agent · Alt+Shift+D split · Ctrl+= zoom";
 const HINT_ZH: &str = "Ctrl+Shift+A 下一位代理 · Alt+Shift+D 分割 · Ctrl+= 放大";
 

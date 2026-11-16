@@ -199,7 +199,7 @@ pub const HELP: &[(&str, &str, &str)] = &[
     (
         "Ctrl+Shift+B",
         "Collapse or expand the sidebar",
-        "收合或展開側欄",
+        "收合或展開側邊欄",
     ),
     ("Ctrl+Shift+L", "Switch language", "切換語言"),
 ];
