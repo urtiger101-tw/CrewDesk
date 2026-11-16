@@ -283,7 +283,12 @@ impl Host {
     pub(super) fn sync_cell(&mut self) -> (f32, f32) {
         let size = self.painter.mono_size;
         let m = self.painter.measure("MMMMMMMMMM", TextSpec::mono(size));
-        let cell = (m.width / 10.0, (m.height + 2.0).max(size + 2.0));
+        // The row height is rounded up to whole physical pixels so every row starts on a
+        // pixel boundary; the width stays the font's true advance so shaped runs keep
+        // matching the cell grid (edges are snapped when painted instead).
+        let scale = self.painter.scale;
+        let height = (((m.height + 2.0).max(size + 2.0)) * scale).ceil() / scale;
+        let cell = (m.width / 10.0, height);
         if self.app.cell != Some(cell) {
             self.app.cell_changed(cell.0, cell.1);
         }

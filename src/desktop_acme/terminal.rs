@@ -398,7 +398,10 @@ fn draw_run(canvas: &mut Canvas<'_>, grid: [f32; 4], run: &Run, cell: (f32, f32)
     let (x, y) = cell_origin(grid, cell, run.row, run.col);
     let width = f32::from(run.cols) * cell.0;
     if let Some(bg) = run.bg {
-        paint::quad(canvas.scene, [x, y, width, cell.1], theme::rgb(bg), 0.0);
+        // Snapped edges: neighbouring cell backgrounds share a pixel boundary exactly, so
+        // no background line shows between them at fractional cell sizes or DPI scales.
+        let rect = canvas.painter.snap_rect([x, y, width, cell.1]);
+        paint::quad(canvas.scene, rect, theme::rgb(bg), 0.0);
     }
     let spec = TextSpec {
         face: if run.symbol { Face::Symbol } else { Face::Mono },
@@ -406,15 +409,52 @@ fn draw_run(canvas: &mut Canvas<'_>, grid: [f32; 4], run: &Run, cell: (f32, f32)
         bold: run.bold,
         italic: run.italic,
     };
-    let height = canvas.painter.measure(&run.text, spec).height;
-    let text_y = y + (cell.1 - height) / 2.0;
+    let baseline = row_baseline(canvas, y, cell);
+    // A lone glyph (wide CJK, a symbol, a fallback punctuation mark) is centred in its
+    // cells rather than hugging their left edge. Joined runs keep their left edge, so a
+    // narrower fallback glyph inside one cannot shift the whole run off the column grid.
+    let mut chars = run.text.chars();
+    let lone = chars.next().is_some() && chars.next().is_none();
+    let dx = if lone {
+        let natural = canvas.painter.measure(&run.text, spec).width;
+        ((width - natural) / 2.0).max(0.0)
+    } else {
+        0.0
+    };
     let fg = theme::rgb(run.fg);
     canvas
         .painter
-        .text(canvas.scene, &run.text, spec, (x, text_y), fg);
+        .text_on_baseline(canvas.scene, &run.text, spec, (x + dx, baseline), fg);
     if run.underline {
-        paint::quad(canvas.scene, [x, y + cell.1 - 2.0, width, 1.0], fg, 0.0);
+        let rect = underline_rect(canvas, x, y, width, cell);
+        paint::quad(canvas.scene, rect, fg, 0.0);
     }
+}
+
+/// A horizontal or vertical stroke `logical` thick, rounded to a whole number of physical
+/// pixels (at least one), so it has the same thickness wherever it lands.
+fn stroke(canvas: &Canvas<'_>, logical: f32) -> f32 {
+    let scale = canvas.painter.scale;
+    (logical * scale).round().max(1.0) / scale
+}
+
+/// Underline at the bottom of a cell row: snapped origin and a constant 1px-equivalent
+/// thickness.
+fn underline_rect(canvas: &Canvas<'_>, x: f32, y: f32, width: f32, cell: (f32, f32)) -> [f32; 4] {
+    let [left, _, w, _] = canvas.painter.snap_rect([x, y, width, cell.1]);
+    let top = canvas.painter.snap(y + cell.1 - 2.0);
+    [left, top, w, stroke(canvas, 1.0)]
+}
+
+/// The baseline every run of a row shares: the regular mono face's own baseline, with
+/// its line box centred in the cell. Using one baseline per row (instead of centring each
+/// run by its own font's line height) keeps CJK and symbol fallbacks from bobbing up and
+/// down against Latin text on the same line.
+fn row_baseline(canvas: &mut Canvas<'_>, row_top: f32, cell: (f32, f32)) -> f32 {
+    let mono = canvas
+        .painter
+        .measure("M", TextSpec::mono(canvas.painter.mono_size));
+    row_top + (cell.1 - mono.height) / 2.0 + mono.baseline
 }
 
 /// Selection spans, drawn over the glyphs so they read on any cell background.
@@ -422,7 +462,10 @@ fn draw_selection(canvas: &mut Canvas<'_>, grid: [f32; 4], view: &PaneView, cell
     let fill = canvas.theme.colors.accent.with_alpha(SELECTION_ALPHA);
     for &(row, col, cols) in &view.selection {
         let (x, y) = cell_origin(grid, cell, row, col);
-        canvas.fill([x, y, f32::from(cols) * cell.0, cell.1], fill, 0.0);
+        let rect = canvas
+            .painter
+            .snap_rect([x, y, f32::from(cols) * cell.0, cell.1]);
+        canvas.fill(rect, fill, 0.0);
     }
 }
 
@@ -430,14 +473,15 @@ fn draw_selection(canvas: &mut Canvas<'_>, grid: [f32; 4], view: &PaneView, cell
 fn draw_caret(canvas: &mut Canvas<'_>, grid: [f32; 4], view: &PaneView, cell: (f32, f32)) {
     let colors = canvas.theme.colors;
     let (x, y) = cell_origin(grid, cell, view.caret_cell.row, view.caret_cell.col);
-    let bar = [x, y, BAR_W, cell.1];
+    let [left, top, _, height] = canvas.painter.snap_rect([x, y, BAR_W, cell.1]);
+    let bar = [left, top, stroke(canvas, BAR_W), height];
     match view.caret {
         Caret::Hidden => {}
         Caret::Solid => canvas.fill(bar, colors.accent, 0.0),
         Caret::Off => canvas.fill(bar, colors.accent.with_alpha(CARET_DIM_ALPHA), 0.0),
         Caret::Unfocused => {
             let edge = canvas.color(colors.accent.with_alpha(CARET_RING_ALPHA));
-            let cell_rect = [x, y, cell.0, cell.1];
+            let cell_rect = canvas.painter.snap_rect([x, y, cell.0, cell.1]);
             let clear = Color::rgba(0.0, 0.0, 0.0, 0.0);
             paint::framed(canvas.scene, cell_rect, clear, 0.0, (1.0, edge));
         }
@@ -458,16 +502,12 @@ fn draw_preedit(
     let metrics = canvas.painter.measure(text, spec);
     let ink = canvas.color(canvas.theme.colors.foreground);
     let accent = canvas.color(canvas.theme.colors.accent);
-    let text_y = y + (cell.1 - metrics.height) / 2.0;
+    let baseline = row_baseline(canvas, y, cell);
     canvas
         .painter
-        .text(canvas.scene, text, spec, (x, text_y), ink);
-    paint::quad(
-        canvas.scene,
-        [x, y + cell.1 - 2.0, metrics.width, 1.0],
-        accent,
-        0.0,
-    );
+        .text_on_baseline(canvas.scene, text, spec, (x, baseline), ink);
+    let rect = underline_rect(canvas, x, y, metrics.width, cell);
+    paint::quad(canvas.scene, rect, accent, 0.0);
 }
 
 /// Drag-to-move overlay over the whole frame: a source is dimmed with a ring edge, a target

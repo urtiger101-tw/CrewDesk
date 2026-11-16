@@ -135,10 +135,54 @@ struct Subscription {
     wake: mpsc::SyncSender<Wake>,
     closed: Arc<AtomicBool>,
     acknowledged: BTreeMap<usize, PaneVersion>,
-    scroll: HashMap<usize, u32>,
+    scroll: HashMap<usize, ScrollPin>,
     composition: Option<GridTarget>,
     input: InputSequence,
     focus: ClientFocus,
+}
+
+/// A viewer's scrollback offset for one pane, pinned to the content it showed.
+///
+/// The offset counts rows above the live screen, so each row that new output pushes into
+/// history would slide a scrolled-back view up by one. The pin remembers how many rows
+/// history held, and in which grid epoch, when the offset was last anchored; while the
+/// grid epoch is unchanged, the offset grows by the rows added since, so the view stays
+/// on the same content in the same frame that brings the new rows.
+///
+/// The grid epoch, not the history epoch, is the reference: the history epoch advances on
+/// every parser operation, while the grid epoch changes only on reset, resize or an
+/// alternate-screen switch, which is when the row count stops being comparable.
+/// Limitation: once the scrollback is full, the row count stops growing while the oldest
+/// rows are dropped, so the content still shifts then; the count cannot show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScrollPin {
+    offset: u32,
+    rows: usize,
+    grid: u64,
+}
+
+impl ScrollPin {
+    fn new(offset: u32, rows: usize, grid: u64) -> Self {
+        Self { offset, rows, grid }
+    }
+
+    /// The offset to show now, re-anchored at the current row count and grid epoch so
+    /// later growth is counted from here. Live (0) stays live; the result never exceeds
+    /// the rows history holds. After a grid epoch change the last offset is kept, capped.
+    fn follow(&mut self, rows: usize, grid: u64) -> u32 {
+        if self.offset != 0 {
+            let available = u32::try_from(rows).unwrap_or(u32::MAX);
+            let grown = if grid == self.grid {
+                u32::try_from(rows.saturating_sub(self.rows)).unwrap_or(u32::MAX)
+            } else {
+                0
+            };
+            self.offset = self.offset.saturating_add(grown).min(available);
+        }
+        self.rows = rows;
+        self.grid = grid;
+        self.offset
+    }
 }
 
 #[derive(Default)]
@@ -284,8 +328,8 @@ impl Hub {
                     last_input: client.focus.last_input,
                     last_jump: client.focus.last_jump,
                     guarded: client.composition.is_some()
-                        || client.scroll.iter().any(|(pane, offset)| {
-                            *offset != 0
+                        || client.scroll.iter().any(|(pane, pin)| {
+                            pin.offset != 0
                                 && if window.zoomed {
                                     *pane == window.active
                                 } else {

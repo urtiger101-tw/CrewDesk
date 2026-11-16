@@ -112,7 +112,12 @@ pub(super) fn capture(shared: &Shared, id: u64) -> Result<Capture, GridError> {
         captured.push(CapturedPane {
             id: pane,
             version,
-            scroll: client.scroll.get(&pane).copied().unwrap_or(0),
+            scroll: client.scroll.get_mut(&pane).map_or(0, |pin| {
+                pin.follow(
+                    source.parser.screen().retained_scrollback_rows(),
+                    version.grid,
+                )
+            }),
             screen: source.parser.screen().clone(),
         });
     }

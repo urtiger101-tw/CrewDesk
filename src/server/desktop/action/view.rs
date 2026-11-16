@@ -102,13 +102,24 @@ pub(super) fn set_scroll(
     if state.panes[&pane].parser.screen().alternate_screen() && offset_from_live_rows != 0 {
         return Err(GridError::InvalidRequest);
     }
+    // Anchor the offset at the history it was chosen against; capture keeps it on that
+    // content as output adds rows (see `ScrollPin`).
+    let rows = state.panes[&pane]
+        .parser
+        .screen()
+        .retained_scrollback_rows();
+    let grid = state
+        .desktop
+        .panes
+        .get(&pane)
+        .map_or(0, |version| version.grid);
     state
         .desktop
         .clients
         .get_mut(&id)
         .unwrap()
         .scroll
-        .insert(pane, offset_from_live_rows);
+        .insert(pane, ScrollPin::new(offset_from_live_rows, rows, grid));
     let target_pane = Some(pane as u64);
     Ok(target_pane)
 }
