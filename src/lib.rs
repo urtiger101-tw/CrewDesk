@@ -7,6 +7,7 @@ macro_rules! log {
 }
 
 mod agent_detection;
+mod agent_inject;
 mod api;
 pub mod automation;
 mod brand;
@@ -64,6 +65,9 @@ mod remote;
 mod render;
 mod semantic;
 mod server;
+// Shared with the crewdesk-shim binary; some helpers are used only there.
+#[allow(dead_code)]
+mod shim_core;
 mod subagent;
 mod subagent_launch;
 mod theme;

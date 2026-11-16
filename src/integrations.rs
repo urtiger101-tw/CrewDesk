@@ -33,7 +33,8 @@ const HELP: &str = "Crew explicit integration hooks
   crewdesk-hub integration subagent list [--pane pN]
   crewdesk-hub integration subagent launch [--pane pN] [--source ID] [--child ID]
                                   [--agent KIND] [--label TEXT] [--cwd DIR] -- PROGRAM [ARG...]
-  crewdesk-hub integration subagent-hook claude|codex    (hook JSON on stdin)
+  crewdesk-hub integration subagent-hook claude|codex|agy (hook JSON on stdin)
+  crewdesk-hub integration inject-prepare                (materialise CrewDesk's pane shims)
   crewdesk-hub integration image-preview --pane pN --file PATH
   crewdesk-hub mcp serve                                 (CrewDesk's own MCP server, stdio)
 
@@ -189,6 +190,21 @@ pub fn run(args: &[String]) -> Result<i32> {
     {
         return claude_compact::run(rest, current);
     }
+    if args.len() == 1 && args[0] == "inject-prepare" {
+        // Same materialisation the hub runs before spawning panes; writes only under home.
+        return match crate::agent_inject::prepare_now() {
+            Ok(injection) => print_json(json!({
+                "shim_dir": injection.shim_dir.to_string_lossy(),
+                "bundle": injection.bundle.to_string_lossy(),
+                "manifest": injection.manifest.to_string_lossy(),
+                "third_party_config_written": false
+            })),
+            Err(error) => {
+                eprintln!("crewdesk-hub integration inject-prepare: {error:#}");
+                Ok(1)
+            }
+        };
+    }
     let action = match parse(args, current) {
         Ok(action) => action,
         Err(message) => {
@@ -213,10 +229,10 @@ pub fn run(args: &[String]) -> Result<i32> {
             "events": {"start": "working", "working": "working", "blocked": "blocked", "idle": "idle", "done": "idle", "unknown": "unknown", "exit": "release"},
             "subagent_events": {
                 "explicit": ["start", "output", "state", "stop-reported", "complete"],
-                "hook_adapters": ["claude", "codex"],
+                "hook_adapters": ["claude", "codex", "agy"],
                 "owned_launch": "any noninteractive program, by explicit argv",
-                "hook_installation": "operator-configured; hook_status stays unverified",
-                "no_lifecycle_source": ["agy"]
+                "hook_installation": "injected per session by the CrewDesk pane shim; provider configuration is never written",
+                "agy_lifecycle_source": "invoke_subagent PreToolUse/PostToolUse"
             }
         })),
         Action::Doctor(agent) => {
@@ -229,8 +245,15 @@ pub fn run(args: &[String]) -> Result<i32> {
                     json!({"agent": d.id, "executable_found": !matches.is_empty(), "matches": matches,
                         "hook_status": "unverified", "evidence": "path-file-check-only", "agent_started": false})
                 }).collect();
-            // AGENT_INJECT_STATUS: plug agent_inject::status here
+            let agent_injection = match crate::brand::paths() {
+                Ok(paths) => serde_json::to_value(crate::agent_inject::status(&paths.home))
+                    .unwrap_or(Value::Null),
+                Err(error) => {
+                    json!({"enabled": false, "diagnostics": [error.message], "third_party_config_written": false})
+                }
+            };
             let crewdesk_injection = json!({
+                "status": agent_injection,
                 "third_party_config_written": false,
                 "mcp_serve_command": mcp_serve_command(),
                 "mcp_tools": ["crewdesk_pane_list", "crewdesk_pane_read", "crewdesk_subagent_list", "crewdesk_report_status"],

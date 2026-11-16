@@ -18,6 +18,8 @@ impl Drop for Scope {
 }
 
 pub(crate) fn prepare() -> Scope {
+    // Agent shims and the integration bundle are file I/O too: never under the state lock.
+    crate::agent_inject::prepare();
     #[cfg(test)]
     PREPARE_COUNT.with(|count| count.set(count.get() + 1));
     let paths = crate::plugins::pane_path_dirs().unwrap_or_else(|error| PanePluginPaths {

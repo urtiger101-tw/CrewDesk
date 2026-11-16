@@ -382,8 +382,31 @@ fn tree_from(
     Some(out)
 }
 
+/// A CrewDesk pane PATH shim (`<home>/shims/<sha>/claude.exe`) wrapping the real agent.
+#[cfg(any(windows, test))]
+fn is_crewdesk_shim(process: &Process) -> bool {
+    // The periodic snapshot carries basenames only; query the image of a candidate.
+    let image = match &process.identity {
+        Some(identity) => identity.image_path(),
+        None => match crate::process_tree::capture(process.pid) {
+            Some(identity) => identity.image_path(),
+            None => return false,
+        },
+    };
+    image.parent().is_some_and(crate::shim_core::is_shim_dir)
+}
+
 #[cfg(any(windows, test))]
 fn select_descendant(root: u32, processes: &[Process]) -> Option<Detection> {
+    select_descendant_with(root, processes, &is_crewdesk_shim)
+}
+
+#[cfg(any(windows, test))]
+fn select_descendant_with(
+    root: u32,
+    processes: &[Process],
+    is_shim: &dyn Fn(&Process) -> bool,
+) -> Option<Detection> {
     if processes.len() > 16_384 || !processes.iter().any(|p| p.pid == root) {
         return None;
     }
@@ -414,9 +437,16 @@ fn select_descendant(root: u32, processes: &[Process]) -> Option<Detection> {
         return None;
     }
     found.sort_by_key(|(_, depth, p)| (*depth, p.pid));
-    let (agent, _, process) = found.first()?;
+    let (agent, _, mut process) = *found.first()?;
+    // A shim and the real CLI share a name: report the real child, not the wrapper.
+    while is_shim(process) {
+        match found.iter().find(|(_, _, p)| p.parent == process.pid) {
+            Some((_, _, child)) => process = child,
+            None => break,
+        }
+    }
     Some(Detection {
-        agent: (*agent).into(),
+        agent: agent.into(),
         process_id: process.pid,
         executable: process.executable.clone(),
         evidence: "windows-descendant-process",
@@ -610,6 +640,44 @@ mod tests {
             process(58200, 58192, "codex.exe"),
         ];
         assert!(select_descendant(55868, &mixed).is_none());
+    }
+
+    #[test]
+    fn windows_detection_prefers_the_real_cli_under_a_crewdesk_shim() {
+        let process = |pid, parent, executable: &str| Process {
+            pid,
+            parent,
+            executable: executable.into(),
+            identity: Some(crate::process_tree::fixture(pid, pid as u64, executable)),
+        };
+        let tree = [
+            process(1, 0, "pwsh.exe"),
+            process(2, 1, "claude.exe"),
+            process(3, 2, "claude.exe"),
+            process(4, 3, "claude.exe"),
+        ];
+        let shim = |p: &Process| p.pid == 2;
+        assert_eq!(
+            select_descendant_with(1, &tree, &shim).unwrap().process_id,
+            3
+        );
+        // Without a shim the shallowest process still wins (a CLI over its own children).
+        assert_eq!(
+            select_descendant_with(1, &tree, &|_| false)
+                .unwrap()
+                .process_id,
+            2
+        );
+        // A shim whose real CLI is not a same-kind process (node.exe) is still a hint.
+        let npm = [
+            process(1, 0, "pwsh.exe"),
+            process(2, 1, "claude.exe"),
+            process(3, 2, "node.exe"),
+        ];
+        assert_eq!(
+            select_descendant_with(1, &npm, &shim).unwrap().process_id,
+            2
+        );
     }
 
     #[test]
