@@ -139,6 +139,8 @@ pub struct AgentModel {
     pub project: String,
     /// Seconds since this GUI first observed the current state, not task runtime.
     pub observed_secs: u64,
+    /// Running, not stop-reported subagents of this pane; lifts Done/Idle to Working.
+    pub subagents_running: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -319,4 +321,12 @@ pub struct ChromeModel {
     /// Snap (magnetic) pane mode is on.
     pub snap: bool,
     pub dialog: Dialog,
+}
+
+/// PTY activity says Done/Idle while a subagent still runs; the parent is then Working.
+pub fn effective_state(base: PaneState, subagents_running: usize) -> PaneState {
+    match base {
+        PaneState::Done | PaneState::Idle if subagents_running > 0 => PaneState::Working,
+        other => other,
+    }
 }

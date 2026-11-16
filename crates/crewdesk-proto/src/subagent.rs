@@ -73,6 +73,15 @@ impl Snapshot {
     }
 }
 
+/// Children of `pane_id` that are running and have not reported a stop attempt.
+pub fn running_children(snapshot: &Snapshot, pane_id: u64) -> usize {
+    snapshot
+        .children
+        .iter()
+        .filter(|c| c.pane_id == pane_id && c.state == ChildState::Running && !c.stop_reported)
+        .count()
+}
+
 /// `1..=80` ASCII letters, digits, colon, dot, underscore or hyphen.
 pub fn is_identifier(value: &str) -> bool {
     !value.is_empty()

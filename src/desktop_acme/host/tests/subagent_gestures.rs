@@ -127,3 +127,16 @@ fn subagent_drag_cancels_on_escape_and_cannot_move_a_different_hub() {
     assert!(host.press.is_none());
     assert!(sent.lock().unwrap().is_empty());
 }
+
+#[test]
+fn done_parent_with_running_child_is_modelled_as_working() {
+    let (mut host, _sent) = with_child();
+    host.app.state.agents[0].state = PaneState::Done;
+    let model = host.chrome_model(false);
+    assert_eq!(model.agents[0].state, PaneState::Working);
+    assert_eq!(model.agents[0].subagents_running, 1);
+    Arc::make_mut(host.app.state.subagents.as_mut().unwrap()).children[0].stop_reported = true;
+    let model = host.chrome_model(false);
+    assert_eq!(model.agents[0].state, PaneState::Done);
+    assert_eq!(model.agents[0].subagents_running, 0);
+}

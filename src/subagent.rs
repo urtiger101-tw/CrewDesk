@@ -8,7 +8,7 @@ use crate::api::{ApiError, ApiResult, Reply, lock, pane_id_str};
 use crate::server::{Shared, State};
 pub use crewdesk_proto::subagent::{
     ChildState, ChildView, MAX_CHILDREN, MAX_CONTENT_BYTES, MAX_LABEL_CHARS, MAX_MESSAGE_CHARS,
-    Snapshot, is_identifier,
+    Snapshot, is_identifier, running_children,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
