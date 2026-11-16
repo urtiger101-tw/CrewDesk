@@ -550,10 +550,14 @@ fn native_history_guard_tracks_visible_panes_and_ignores_closed_subscriptions() 
     let session = super::super::test_session("native", 80, 24, 1);
     let mut hub = Hub::default();
     let mut client = subscription(&["autofocus"]);
-    client.scroll.insert(99, 2);
+    client.scroll.insert(99, ScrollPin::new(2, 2, 1));
     hub.clients.insert(1, client);
     assert!(!hub.autofocus_viewers(std::slice::from_ref(&session))[0].guarded);
-    hub.clients.get_mut(&1).unwrap().scroll.insert(1, 2);
+    hub.clients
+        .get_mut(&1)
+        .unwrap()
+        .scroll
+        .insert(1, ScrollPin::new(2, 2, 1));
     assert!(hub.autofocus_viewers(std::slice::from_ref(&session))[0].guarded);
     hub.clients[&1].closed.store(true, Ordering::Release);
     assert!(hub.autofocus_viewers(&[session]).is_empty());
@@ -901,6 +905,99 @@ fn epochs_change_only_for_replacement_and_history_changes_on_output() {
     let alternate = hub.panes[&7].grid;
     hub.pane_changed(7, (24, 80), true, true);
     assert!(hub.panes[&7].grid > alternate);
+}
+
+/// Each visible row of pane 9 as this client's next frame would export it.
+fn exported_rows(shared: &Shared, client: u64) -> Vec<String> {
+    let captured = capture(shared, client).unwrap();
+    let pane = captured.panes.into_iter().find(|p| p.id == 9).unwrap();
+    export_pane(pane)
+        .unwrap()
+        .row_data
+        .iter()
+        .map(|row| row.cells.iter().map(|cell| cell.text.as_str()).collect())
+        .collect()
+}
+
+#[test]
+fn scrolled_back_view_stays_on_its_content_as_output_adds_history() {
+    let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+    let print = |state: &mut State, prefix: &str, count: usize| {
+        let pane = state.panes.get_mut(&9).unwrap();
+        for line in 0..count {
+            pane.parser
+                .process(format!("{prefix} {line}\r\n").as_bytes());
+        }
+        let size = pane.parser.screen().size();
+        state.desktop.pane_changed(9, size, false, false);
+    };
+    print(&mut state, "before", 60);
+    let rows_at_set = state.panes[&9].parser.screen().retained_scrollback_rows();
+    assert!(rows_at_set >= 20, "the fixture keeps enough history");
+    for id in [1, 2] {
+        let mut client = subscription(&["scroll"]);
+        client.acknowledged.insert(9, state.desktop.panes[&9]);
+        state.desktop.clients.insert(id, client);
+    }
+    let target = GridTarget {
+        daemon_epoch: state.events.epoch().to_owned(),
+        pane_id: 9,
+        grid_epoch: state.desktop.panes[&9].grid,
+    };
+    let shared = Arc::new(Mutex::new(state));
+    action(
+        &shared,
+        1,
+        GridClientMessage::SetScroll {
+            request_id: 1,
+            target,
+            offset_from_live_rows: 10,
+        },
+    )
+    .unwrap();
+    let scrolled = exported_rows(&shared, 1);
+    let live = exported_rows(&shared, 2);
+    assert_ne!(scrolled, live);
+
+    // Five new rows enter history: the history epoch advances, the grid epoch does not.
+    let history_epoch = shared.lock().unwrap().desktop.panes[&9].history;
+    print(&mut shared.lock().unwrap(), "after", 5);
+    {
+        let state = shared.lock().unwrap();
+        assert!(state.desktop.panes[&9].history > history_epoch);
+        assert_eq!(
+            state.panes[&9].parser.screen().retained_scrollback_rows(),
+            rows_at_set + 5
+        );
+    }
+    // The very first frame after the output already shows the same content...
+    assert_eq!(exported_rows(&shared, 1), scrolled);
+    // ...and re-capturing without new output does not move it again.
+    assert_eq!(exported_rows(&shared, 1), scrolled);
+    assert_eq!(
+        shared.lock().unwrap().desktop.clients[&1].scroll[&9].offset,
+        15
+    );
+
+    // Offset 0 stays live: the live viewer sees the new output.
+    let now_live = exported_rows(&shared, 2);
+    assert_ne!(now_live, live);
+    assert!(now_live.iter().any(|row| row.starts_with("after 4")));
+}
+
+#[test]
+fn scroll_pin_follows_growth_only_within_one_grid_epoch() {
+    let mut pin = ScrollPin::new(10, 100, 1);
+    assert_eq!(pin.follow(105, 1), 15);
+    assert_eq!(pin.follow(105, 1), 15);
+    // A new grid epoch (reset, resize, alternate switch) keeps the offset, capped.
+    assert_eq!(pin.follow(200, 2), 15);
+    assert_eq!(pin.follow(8, 3), 8);
+    // Rows that disappear without an epoch change are no growth.
+    assert_eq!(pin.follow(4, 3), 4);
+    assert_eq!(pin.follow(9, 3), 9);
+    let mut live = ScrollPin::new(0, 100, 1);
+    assert_eq!(live.follow(150, 1), 0);
 }
 
 #[test]

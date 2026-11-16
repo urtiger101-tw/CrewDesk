@@ -31,6 +31,9 @@ pub struct App {
     pub local_notice: Option<String>,
     viewport: Option<(u16, u16)>,
     history: HashMap<u64, u32>,
+    /// Last grid epoch and history row count seen per pane, so the local offset can follow
+    /// the rows the hub's scroll pin adds as new output pushes rows into history.
+    history_seen: HashMap<u64, (u64, u32)>,
     pub rename_tab: Option<u64>,
     pub rename_error: String,
     /// Measured size of one terminal cell in logical pixels, from the UI probe.
@@ -89,6 +92,7 @@ impl App {
             local_notice: None,
             viewport: None,
             history: HashMap::new(),
+            history_seen: HashMap::new(),
             rename_tab: None,
             rename_error: String::new(),
             cell: None,
@@ -125,6 +129,7 @@ impl App {
                 != state.frame.as_ref().map(|f| &f.daemon_epoch)
         {
             self.history.clear();
+            self.history_seen.clear();
             self.selection = None;
             self.local_drag = None;
             self.mouse_drag = None;
@@ -133,6 +138,7 @@ impl App {
         if let Some(frame) = &state.frame {
             let scope = (state.active_hub.clone(), frame.daemon_epoch.clone());
             self.app_clipboard_scope = Some(scope);
+            self.pin_history(frame);
             self.history.retain(|id, offset| {
                 let Some(pane) = frame.panes.iter().find(|p| p.pane_id == *id) else {
                     // Frames contain only visible panes; other tabs keep their scroll.
@@ -724,6 +730,49 @@ impl App {
         self.scroll_to(pane_id, next);
     }
 
+    /// The hub counts the history offset in rows above the live screen and pins it: while a
+    /// pane's grid epoch is unchanged, it grows the offset by the rows new output pushed
+    /// into history, in the same frame that brings them, so a scrolled-back view stays on
+    /// its content. Mirror that here so the scrollbar and wheel math use the offset the hub
+    /// shows. Nothing is sent: re-sending would re-anchor the hub's pin one frame late.
+    ///
+    /// A live view (offset 0) stays live. A new grid epoch (reset, resize or alternate
+    /// screen switch) is not growth, so only the cap applies, as on the hub. The history
+    /// epoch is not the reference: it advances with every output. Once the hub's scrollback
+    /// is full, `available_rows` stops growing while old rows are dropped, so the content
+    /// still shifts; neither side can see that from the row count.
+    fn pin_history(&mut self, frame: &crate::desktop_protocol::GridFrame) {
+        // Frames list only visible panes. A pane on a hidden tab (or zoomed away) that is
+        // scrolled back keeps its baseline, like its offset in `history` and its pin on the
+        // hub, so the growth while it was hidden is applied when it shows again.
+        let history = &self.history;
+        self.history_seen.retain(|id, _| {
+            history.contains_key(id)
+                || frame.panes.iter().any(|p| p.pane_id == *id)
+                || frame.layouts.iter().any(|r| r.pane_id == *id)
+                || frame.pane_metadata.iter().any(|m| m.pane_id == *id)
+        });
+        for pane in &frame.panes {
+            if pane.modes.alternate_screen {
+                self.history_seen.remove(&pane.pane_id);
+                continue;
+            }
+            let rows = pane.history.available_rows;
+            let before = self
+                .history_seen
+                .insert(pane.pane_id, (pane.grid_epoch, rows));
+            let Some((_, before)) = before.filter(|(grid, _)| *grid == pane.grid_epoch) else {
+                continue;
+            };
+            let grown = rows.saturating_sub(before);
+            if let Some(offset) = self.history.get_mut(&pane.pane_id)
+                && *offset != 0
+            {
+                *offset = offset.saturating_add(grown).min(rows);
+            }
+        }
+    }
+
     pub(super) fn history_offset(&self, pane_id: u64) -> u32 {
         self.pane(pane_id).map_or(0, |(_, pane)| {
             if pane.modes.alternate_screen {
@@ -885,6 +934,7 @@ pub fn next_viewport(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop_protocol::HistoryInfo;
     use std::sync::{Arc, Mutex};
 
     struct Fake {
@@ -985,6 +1035,100 @@ mod tests {
             sent.lock().unwrap().last(),
             Some(GuiAction::History { offset: 3, .. })
         ));
+    }
+
+    /// Feed one state to the app as the next backend frame.
+    fn feed(app: &mut App, sent: &Arc<Mutex<Vec<GuiAction>>>, state: GuiState) {
+        app.backend = Box::new(Fake {
+            sent: sent.clone(),
+            next: Some(state),
+        });
+        assert!(app.poll());
+    }
+
+    /// The current state with pane 1 in `grid_epoch` holding `available_rows` of history.
+    /// The history epoch advances with every frame, as it does with every hub output.
+    fn with_history(app: &App, grid_epoch: u64, available_rows: u32) -> GuiState {
+        let mut state = app.state.clone();
+        let pane = Arc::make_mut(state.frame.as_mut().unwrap())
+            .panes
+            .iter_mut()
+            .find(|p| p.pane_id == 1)
+            .unwrap();
+        pane.grid_epoch = grid_epoch;
+        pane.history = HistoryInfo {
+            epoch: pane.history.epoch + 1,
+            available_rows,
+        };
+        state
+    }
+
+    fn grow(app: &mut App, sent: &Arc<Mutex<Vec<GuiAction>>>, grid_epoch: u64, rows: u32) {
+        let state = with_history(app, grid_epoch, rows);
+        feed(app, sent, state);
+    }
+
+    fn history_sends(sent: &Arc<Mutex<Vec<GuiAction>>>) -> Vec<u32> {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|a| match a {
+                GuiAction::History { target, offset } if target.pane_id == 1 => Some(*offset),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scrolled_back_view_stays_on_its_content_as_history_grows() {
+        let (mut app, sent) = app();
+        let grid = app.pane(1).unwrap().1.grid_epoch;
+        let base = app.pane(1).unwrap().1.history.available_rows;
+        // The first frame sets the baseline; the user then scrolls back.
+        grow(&mut app, &sent, grid, base);
+        app.scroll_to(1, 10);
+        assert_eq!(history_sends(&sent), vec![10]);
+
+        // Five new history rows: the offset follows them, and nothing is sent, because
+        // the hub's pin already moved its own offset in this same frame.
+        let grown = with_history(&app, grid, base + 5);
+        feed(&mut app, &sent, grown.clone());
+        assert_eq!(app.history_offset(1), 15);
+        assert_eq!(history_sends(&sent), vec![10]);
+
+        // The same row count again changes nothing.
+        feed(&mut app, &sent, grown);
+        assert_eq!(app.history_offset(1), 15);
+        assert_eq!(history_sends(&sent), vec![10]);
+
+        // Growth past the end of history is capped at the available rows.
+        app.scroll_to(1, base + 5);
+        let full = base + 5;
+        grow(&mut app, &sent, grid, full + 3);
+        assert_eq!(app.history_offset(1), full + 3);
+
+        // A new grid epoch (reset, resize, alternate switch) is no growth: only the cap.
+        let sends = history_sends(&sent);
+        grow(&mut app, &sent, grid + 1, full + 50);
+        assert_eq!(app.history_offset(1), full + 3);
+        grow(&mut app, &sent, grid + 2, 4);
+        assert_eq!(app.history_offset(1), 4);
+        assert_eq!(history_sends(&sent), sends);
+    }
+
+    #[test]
+    fn live_view_stays_live_as_history_grows() {
+        let (mut app, sent) = app();
+        let grid = app.pane(1).unwrap().1.grid_epoch;
+        let base = app.pane(1).unwrap().1.history.available_rows;
+        grow(&mut app, &sent, grid, base + 5);
+        assert_eq!(app.history_offset(1), 0);
+        // Back to live after scrolling: still live when more rows arrive.
+        app.scroll_to(1, 10);
+        app.scroll_to(1, 0);
+        grow(&mut app, &sent, grid, base + 9);
+        assert_eq!(app.history_offset(1), 0);
+        assert_eq!(history_sends(&sent), vec![10, 0]);
     }
 
     #[test]

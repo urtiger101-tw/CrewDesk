@@ -524,6 +524,10 @@ impl Application for Host {
                 true
             }
             PlatformEvent::FocusChanged { .. } => {
+                // Coming back from a minimized, occluded or locked state: the renderer may
+                // have skipped frames for longer than glyph uploads are repeated, so upload
+                // every glyph afresh rather than risk stale atlas slots (garbled text).
+                self.painter.reset_atlas();
                 self.app.window_focused = true;
                 self.app.wake_caret();
                 true
@@ -572,7 +576,9 @@ impl Application for Host {
         }
         self.size = (context.logical_width, context.logical_height);
         self.painter.begin_frame(context.scale_factor);
-        self.paint(context.logical_width, context.logical_height)
+        let mut scene = self.paint(context.logical_width, context.logical_height);
+        self.painter.finish_frame(&mut scene);
+        scene
     }
 }
 impl Host {
