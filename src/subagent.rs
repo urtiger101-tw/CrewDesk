@@ -238,6 +238,11 @@ impl Store {
                 }
             }
             Event::StopReported => {
+                // A stop for a child that never started or produced output is a provider's
+                // internal helper agent (Claude fires SubagentStop for those); no view.
+                if self.position(key).is_none() {
+                    return Ok(Applied::Duplicate);
+                }
                 let (index, created) = self.ensure(key)?;
                 let child = &mut self.children[index];
                 if child.stop_reported {

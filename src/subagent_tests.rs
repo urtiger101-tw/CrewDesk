@@ -445,3 +445,16 @@ fn an_ended_parent_stops_its_unfinished_children_from_counting_as_running() {
         .unwrap();
     assert_eq!(running_children(&store.snapshot("e", 1024 * 1024), 1), 1);
 }
+
+#[test]
+fn a_stop_for_an_unseen_child_creates_no_view() {
+    let mut store = Store::default();
+    assert_eq!(
+        store.apply(&key(1, "helper"), Event::StopReported).unwrap(),
+        Applied::Duplicate
+    );
+    assert!(children(&store).is_empty());
+    store.apply(&key(1, "a"), start()).unwrap();
+    store.apply(&key(1, "a"), Event::StopReported).unwrap();
+    assert!(children(&store)[0].stop_reported);
+}
