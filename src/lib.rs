@@ -49,6 +49,7 @@ mod ipc;
 mod keys;
 mod layout;
 mod logging;
+mod mcp;
 mod metadata;
 pub mod net;
 #[cfg(windows)]
@@ -269,6 +270,10 @@ pub fn run() {
         "decision" => automation::decision_cli::run(&args[1..]),
         "workflow" => automation::workflow::run(&args[1..]),
         "integration" => match integrations::run(&args[1..]) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
+        "mcp" => match mcp::run(&args[1..]) {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),
         },
