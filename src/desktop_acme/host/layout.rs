@@ -114,23 +114,36 @@ impl Host {
             .agents
             .iter()
             .map(|a| {
+                let subagents_running = s
+                    .subagents
+                    .as_deref()
+                    .map_or(0, |snap| crate::subagent::running_children(snap, a.pane_id));
+                let agent = frame
+                    .and_then(|f| f.pane_metadata.iter().find(|p| p.pane_id == a.pane_id))
+                    .and_then(|p| p.agent.clone());
+                // Children lift the parent to Working only while the parent agent is still
+                // there; a shell left behind by an exited agent shows its own state.
+                let lifting = if agent.is_some() {
+                    subagents_running
+                } else {
+                    0
+                };
+                let state = super::super::model::effective_state(a.state, lifting);
                 let observation = self
                     .agent_observations
                     .1
                     .entry(a.pane_id)
-                    .or_insert((a.state, now));
-                if observation.0 != a.state {
-                    *observation = (a.state, now);
+                    .or_insert((state, now));
+                if observation.0 != state {
+                    *observation = (state, now);
                 }
                 let tab = frame.and_then(|f| f.tabs.iter().find(|t| t.tab_id == a.tab_id));
                 AgentModel {
                     pane_id: a.pane_id,
                     tab_id: a.tab_id,
                     title: a.title.clone(),
-                    state: a.state,
-                    agent: frame
-                        .and_then(|f| f.pane_metadata.iter().find(|p| p.pane_id == a.pane_id))
-                        .and_then(|p| p.agent.clone()),
+                    state,
+                    agent,
                     project: tab
                         .and_then(|t| {
                             frame?
@@ -140,6 +153,7 @@ impl Host {
                         })
                         .map_or_else(String::new, |w| w.name.clone()),
                     observed_secs: now.duration_since(observation.1).as_secs(),
+                    subagents_running,
                 }
             })
             .collect();
@@ -408,17 +422,19 @@ impl Host {
     pub(super) fn agent_timer_running(&self) -> bool {
         self.app.window_focused
             && !self.modal()
-            && (self
-                .app
-                .state
-                .agents
-                .iter()
-                .any(|a| a.state == PaneState::Working)
-                || self.app.state.frame.as_deref().is_some_and(|f| {
-                    f.tabs.iter().any(|t| {
-                        f.active_workspace.is_none_or(|w| t.workspace_id == w)
-                            && t.state == Some(crate::desktop_protocol::PaneState::Working)
-                    })
-                }))
+            && (self.app.state.agents.iter().any(|a| {
+                let running = self
+                    .app
+                    .state
+                    .subagents
+                    .as_deref()
+                    .map_or(0, |snap| crate::subagent::running_children(snap, a.pane_id));
+                super::super::model::effective_state(a.state, running) == PaneState::Working
+            }) || self.app.state.frame.as_deref().is_some_and(|f| {
+                f.tabs.iter().any(|t| {
+                    f.active_workspace.is_none_or(|w| t.workspace_id == w)
+                        && t.state == Some(crate::desktop_protocol::PaneState::Working)
+                })
+            }))
     }
 }

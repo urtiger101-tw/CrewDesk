@@ -1,18 +1,29 @@
 # Codex subagent floats
 
-Install the local Codex lifecycle hooks once from the CrewDesk source directory:
+You do not need to install anything. When you start Codex inside a CrewDesk pane (`codex`,
+`codex exec`, `codex resume`, `codex fork` or `codex review`), CrewDesk's pane shim adds
+CrewDesk's own SubagentStart, SubagentStop and PreToolUse hooks and the `crewdesk` MCP
+server to that session only, using `-c` session flags. CrewDesk does not write
+`~/.codex/hooks.json`, `~/.codex/config.toml` or any other Codex configuration. The hooks
+are trusted for that session only: CrewDesk passes their trust hashes in the same session
+flags, and Codex saves nothing. See [agent-injection.md](agent-injection.md).
 
-```powershell
-python -X utf8 -B scripts/install_codex_subagent_hook.py
-```
+Codex sessions started outside CrewDesk, or with `CREWDESK_NO_INJECT=1`, get nothing.
+Sessions that were already running before CrewDesk 0.12.0 must be restarted to pick up the
+hooks.
 
-The installer preserves other entries in `~/.codex/hooks.json`. Start a new
-Codex session in a CrewDesk pane and review the hook trust prompt. Existing
-Codex sessions must be restarted to load new hooks. Outside CrewDesk panes the
-hook exits without publishing events. The installed CrewDesk Hub must be at
-`%LOCALAPPDATA%\Programs\CrewDesk\crewdesk-hub.exe`.
+When a child stops, its float stays visible with an unconfirmed status so you can review its
+last activity. Close the card with ×; later activity from that child shows it again.
 
-When a child stops, its float remains visible with an unconfirmed status so its
-last activity can be reviewed. Close that card with ×; later child activity shows
-it again. If no float appears, check that Codex trusts the three installed hooks
-in `/hooks` and that the session was started after installation.
+If no float appears, run `crewdesk-hub integration doctor codex --json` inside the pane and
+check `crewdesk_injection.status`: `enabled` should be true, the pane should report the shim
+directory on PATH, and the codex entry should list the `-c hooks.*` arguments.
+`CREWDESK_SHIM_DRY_RUN=1 codex` prints the exact command the shim would run.
+
+## Upgrading from the installed hooks
+
+Earlier builds asked you to run `scripts/install_codex_subagent_hook.py`, which added entries
+to `~/.codex/hooks.json`. That script is retired and refuses to run. Entries left from it do
+no harm: inside CrewDesk the old adapter exits as soon as the per-session hooks are active.
+If you want to remove them, edit `~/.codex/hooks.json` yourself and delete the groups whose
+command ends in `codex_hook.cmd`.

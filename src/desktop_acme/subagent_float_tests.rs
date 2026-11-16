@@ -503,3 +503,51 @@ fn a_running_child_offers_no_way_to_close_it() {
             .any(|h| matches!(h.action, UiAction::DismissSubagent(_)))
     );
 }
+
+#[test]
+fn kind_badge_per_agent() {
+    assert_eq!(kind_badge(Some("claude")), "CL");
+    assert_eq!(kind_badge(Some("Codex")), "CX");
+    assert_eq!(kind_badge(Some("agy")), "AG");
+    assert_eq!(kind_badge(Some("antigravity")), "AG");
+    assert_eq!(kind_badge(Some("other")), "SA");
+    assert_eq!(kind_badge(None), "SA");
+}
+
+#[test]
+fn done_or_idle_parent_with_running_child_is_working() {
+    use crate::desktop_protocol::PaneState;
+    let snap = Snapshot {
+        daemon_epoch: "e".into(),
+        revision: 1,
+        children: vec![child(1, "a")],
+    };
+    let n = crate::subagent::running_children(&snap, 1);
+    assert_eq!(n, 1);
+    assert_eq!(crate::subagent::running_children(&snap, 2), 0);
+    for base in [PaneState::Done, PaneState::Idle] {
+        assert_eq!(
+            super::super::model::effective_state(base, n),
+            PaneState::Working
+        );
+        assert_eq!(super::super::model::effective_state(base, 0), base);
+    }
+    assert_eq!(
+        super::super::model::effective_state(PaneState::Blocked, n),
+        PaneState::Blocked
+    );
+}
+
+#[test]
+fn stop_reported_and_non_running_children_are_not_counted() {
+    let mut stopped = child(1, "a");
+    stopped.stop_reported = true;
+    let mut errored = child(1, "b");
+    errored.state = ChildState::Error;
+    let snap = Snapshot {
+        daemon_epoch: "e".into(),
+        revision: 1,
+        children: vec![stopped, errored, child(1, "c")],
+    };
+    assert_eq!(crate::subagent::running_children(&snap, 1), 1);
+}

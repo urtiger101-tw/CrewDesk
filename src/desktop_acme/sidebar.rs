@@ -589,13 +589,8 @@ fn agent_row(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], agent: &Agent
     } else {
         format!("{name} · {}", agent.project)
     };
-    let state = match agent.state {
-        PaneState::Done => canvas.t("✓ Done", "✓ 完成"),
-        PaneState::Working => canvas.t("● Working", "● 進行中"),
-        PaneState::Blocked => canvas.t("! Blocked", "! 需要你"),
-        PaneState::Idle => canvas.t("○ Idle", "○ 閒置"),
-        PaneState::Unknown => canvas.t("? Unknown", "? 未知"),
-    };
+    let state = state_text(canvas.zh, agent);
+    let state = state.as_str();
     let state_w = canvas
         .painter
         .measure(state, TextSpec::ui(TINY_SIZE + 1.0))
@@ -827,3 +822,23 @@ fn recent_row(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], item: &Recen
 #[cfg(test)]
 #[path = "sidebar_tests.rs"]
 mod tests;
+
+/// Row status text; a Working parent with running subagents reports their count.
+pub(super) fn state_text(zh: bool, agent: &AgentModel) -> String {
+    let pick = |en: &'static str, zh_text: &'static str| if zh { zh_text } else { en };
+    match agent.state {
+        PaneState::Working if agent.subagents_running > 0 => {
+            let n = agent.subagents_running;
+            if zh {
+                format!("● 工作中 · {n} 子代理")
+            } else {
+                format!("● Working · {n} sub")
+            }
+        }
+        PaneState::Done => pick("✓ Done", "✓ 完成").to_owned(),
+        PaneState::Working => pick("● Working", "● 進行中").to_owned(),
+        PaneState::Blocked => pick("! Blocked", "! 需要你").to_owned(),
+        PaneState::Idle => pick("○ Idle", "○ 閒置").to_owned(),
+        PaneState::Unknown => pick("? Unknown", "? 未知").to_owned(),
+    }
+}

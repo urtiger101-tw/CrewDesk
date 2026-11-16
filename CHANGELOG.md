@@ -1,7 +1,24 @@
 # Changelog
 
-## Unreleased
+## Unreleased (0.12.0)
 
+- Agents: CrewDesk now injects its own hooks, MCP server (`crewdesk-hub mcp serve`) and
+  skill per session into Claude Code, Codex and Antigravity (`agy`) started in a CrewDesk
+  pane. A new `crewdesk-shim.exe` sits first on pane PATH as `claude`/`codex`/`agy`, finds
+  the real CLI and adds session-only flags: Claude `--plugin-dir`, Codex `-c` overrides with
+  session-trusted hooks, agy `--add-dir`. CrewDesk never writes `~/.claude`, `~/.codex`,
+  `~/.gemini` or project agent configuration. Set `CREWDESK_NO_INJECT=1` to opt out. See
+  `docs/agent-injection.md`.
+- Agents: agy subagents (`invoke_subagent`) appear as subagent floats.
+- Codex: `scripts/install_codex_subagent_hook.py` is retired and refuses to run. Hooks it
+  installed earlier stay inert in CrewDesk panes, so events are not duplicated.
+- MCP: answer agy's `server/discover` probe with "method not found", and accept protocol
+  `2025-11-25`.
+- Desktop: a parent agent's unfinished children stop counting as running when the agent
+  is released or its process exits, so the parent no longer stays "Working · N sub". The
+  float pill shows the running count whenever a child is running.
+- Doctor: `integration doctor` reports the injection status (shim directory, bundle, the
+  flags for each agent); `integration inject-prepare` materialises it by hand.
 - Desktop: keep terminal subagent floats visible after a stop report until dismissed,
   and show newly running agents on the first page of their pane.
 

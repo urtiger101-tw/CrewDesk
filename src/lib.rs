@@ -7,6 +7,7 @@ macro_rules! log {
 }
 
 mod agent_detection;
+mod agent_inject;
 mod api;
 pub mod automation;
 mod brand;
@@ -49,6 +50,7 @@ mod ipc;
 mod keys;
 mod layout;
 mod logging;
+mod mcp;
 mod metadata;
 pub mod net;
 #[cfg(windows)]
@@ -63,6 +65,9 @@ mod remote;
 mod render;
 mod semantic;
 mod server;
+// Shared with the crewdesk-shim binary; some helpers are used only there.
+#[allow(dead_code)]
+mod shim_core;
 mod subagent;
 mod subagent_launch;
 mod theme;
@@ -269,6 +274,10 @@ pub fn run() {
         "decision" => automation::decision_cli::run(&args[1..]),
         "workflow" => automation::workflow::run(&args[1..]),
         "integration" => match integrations::run(&args[1..]) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
+        "mcp" => match mcp::run(&args[1..]) {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),
         },

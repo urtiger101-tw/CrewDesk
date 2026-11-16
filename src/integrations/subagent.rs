@@ -20,6 +20,8 @@ const SUMMARY_FIELDS: [&str; 4] = ["description", "file_path", "path", "pattern"
 pub(super) enum Provider {
     Claude,
     Codex,
+    /// Antigravity CLI: no subagent events; `invoke_subagent` tool hooks instead.
+    Agy,
 }
 
 impl Provider {
@@ -27,6 +29,7 @@ impl Provider {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Agy => "agy",
         }
     }
 }
@@ -261,7 +264,8 @@ pub(super) fn parse_hook(args: &[String]) -> Result<Provider, String> {
     match args {
         [provider] if provider == "claude" => Ok(Provider::Claude),
         [provider] if provider == "codex" => Ok(Provider::Codex),
-        _ => Err("usage: integration subagent-hook claude|codex (hook JSON on stdin)".into()),
+        [provider] if provider == "agy" => Ok(Provider::Agy),
+        _ => Err("usage: integration subagent-hook claude|codex|agy (hook JSON on stdin)".into()),
     }
 }
 
@@ -336,6 +340,55 @@ fn claude_agent_finished(
     Ok(Some(ApiRequest::Subagent(Request::Event { key, event })))
 }
 
+/// agy (1.5.9) hook JSON is camelCase and has no subagent events. A child is the
+/// `invoke_subagent` tool call: PreToolUse starts it, PostToolUse (the tool returned) ends it.
+fn map_agy_hook(input: &Value, pane: Option<usize>) -> Result<Option<ApiRequest>, String> {
+    let name = text(input, "hookEventName")?;
+    if !matches!(name, "PreToolUse" | "PostToolUse")
+        || input["toolCall"]["name"].as_str() != Some("invoke_subagent")
+    {
+        return Ok(None);
+    }
+    let Some(pane) = pane else {
+        return Ok(None);
+    };
+    let conversation = text(input, "conversationId")?;
+    let child = text(&input["toolCall"], "id")?;
+    let key = ChildKey {
+        pane,
+        source: checked(format!("agy:{conversation}"), "conversationId")?,
+        child: checked(child.to_owned(), "toolCall.id")?,
+    };
+    let event = if name == "PreToolUse" {
+        let args = &input["toolCall"]["args"];
+        let label = ["Role", "TypeName"]
+            .iter()
+            .find_map(|field| args[field].as_str())
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().take(MAX_SUMMARY_CHARS).collect());
+        Event::Start {
+            agent: Some(Provider::Agy.id().to_owned()),
+            label,
+        }
+    } else {
+        let failed = match &input["error"] {
+            Value::Null => false,
+            Value::String(text) => !text.is_empty(),
+            Value::Bool(flag) => *flag,
+            Value::Object(map) => !map.is_empty(),
+            _ => true,
+        };
+        Event::Complete {
+            outcome: if failed {
+                Outcome::Failed
+            } else {
+                Outcome::Completed
+            },
+        }
+    };
+    Ok(Some(ApiRequest::Subagent(Request::Event { key, event })))
+}
+
 /// One hook JSON object to at most one event. `Ok(None)` means it is not a child event or
 /// the hook is not running inside a Crew pane. Pure, for fixture tests.
 pub(super) fn map_hook(
@@ -343,6 +396,9 @@ pub(super) fn map_hook(
     input: &Value,
     pane: Option<usize>,
 ) -> Result<Option<ApiRequest>, String> {
+    if provider == Provider::Agy {
+        return map_agy_hook(input, pane);
+    }
     let name = text(input, "hook_event_name")?;
     if name == "PostToolUse" {
         return claude_agent_finished(provider, input, pane);

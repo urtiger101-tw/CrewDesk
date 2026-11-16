@@ -2,6 +2,7 @@
 //! only effect: moving/scrolling a card never sends input to its parent pane.
 use super::canvas::{ButtonKind, Canvas, SMALL_SIZE, TINY_SIZE, UiAction};
 use super::paint::{self, Face, TextSpec};
+use super::theme::agent_color;
 use crate::desktop_model::{ConnectionState, GuiState};
 use crate::subagent::{ChildState, ChildView};
 use std::collections::BTreeMap;
@@ -23,10 +24,11 @@ const TOP: f32 = 34.0;
 const MIN_W: f32 = 180.0;
 /// Header, identity row and one line of content.
 const MIN_H: f32 = 66.0;
-const PILL_W: f32 = 112.0;
+const PILL_W: f32 = 168.0;
 const PILL_H: f32 = 22.0;
 const LINE_H: f32 = 15.0;
 const CLOSE_W: f32 = 22.0;
+const BADGE_W: f32 = 24.0;
 const SCROLL_W: f32 = 12.0;
 /// Stale cards kept after daemon restarts; live children are bounded by the daemon.
 const MAX_ORPHANS: usize = 32;
@@ -550,8 +552,22 @@ fn card(
     }
     right -= chip_w;
     canvas.chip([right, y + 5.0, chip_w, 16.0], color, &word);
+    let badge = kind_badge(child.agent.as_deref());
+    let badge_color = agent_color(canvas.theme, child.agent.as_deref());
+    canvas.fill(
+        [x + 8.0, y + 4.0, BADGE_W, 18.0],
+        badge_color.with_alpha(0.14),
+        canvas.theme.radii.sm,
+    );
+    canvas.label_centered(
+        [x + 8.0, y + 4.0, BADGE_W, 18.0],
+        badge,
+        TextSpec::ui(TINY_SIZE).bold(),
+        badge_color,
+    );
+    let title_x = x + 8.0 + BADGE_W + 6.0;
     canvas.label(
-        [x + 8.0, y, (right - x - 12.0).max(0.0), CARD_HEADER],
+        [title_x, y, (right - title_x - 4.0).max(0.0), CARD_HEADER],
         card_title(child),
         TextSpec::ui(SMALL_SIZE).bold(),
         c.foreground,
@@ -643,14 +659,31 @@ fn card(
     paint::pop_clip(canvas.scene);
 }
 
-fn pill(canvas: &mut Canvas<'_>, rect: [f32; 4], count: usize, group: u64) {
+/// Short agent-kind tag for a card header; unknown or absent agents get a neutral mark.
+pub(super) fn kind_badge(agent: Option<&str>) -> &'static str {
+    match agent.map(str::to_ascii_lowercase).as_deref() {
+        Some("claude") => "CL",
+        Some("codex") => "CX",
+        Some("agy" | "antigravity") => "AG",
+        _ => "SA",
+    }
+}
+
+fn pill(canvas: &mut Canvas<'_>, rect: [f32; 4], count: usize, running: usize, group: u64) {
     let c = canvas.theme.colors;
     canvas.hit(rect, UiAction::SubagentExpand(group));
-    let text = if canvas.zh {
+    let mut text = if canvas.zh {
         format!("{count} 個子代理")
     } else {
         format!("{count} subagents")
     };
+    if running > 0 {
+        text.push_str(&if canvas.zh {
+            format!(" · {running} 執行中")
+        } else {
+            format!(" · {running} running")
+        });
+    }
     canvas.chip(rect, c.primary, &text);
 }
 
@@ -677,7 +710,13 @@ fn paint_group(
     });
     let layout = stack(group.anchor, ordered.len());
     if let Some(rect) = layout.pill.filter(|_| !raised_pass) {
-        pill(canvas, rect, layout.hidden, group.id);
+        let running = group
+            .views
+            .iter()
+            .filter(|view| !view.orphaned && !view.child.stop_reported)
+            .filter(|view| view.child.state == ChildState::Running)
+            .count();
+        pill(canvas, rect, layout.hidden, running, group.id);
     }
     let start = floats.page(hub, group.id).min(layout.hidden);
     let nav = (layout.hidden > 0 && !layout.cards.is_empty()).then_some(Nav {

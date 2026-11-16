@@ -81,7 +81,24 @@ impl State {
         for diagnostic in &plugin_paths.diagnostics {
             crate::log!("pane {id}: {diagnostic}");
         }
-        let child_path = crate::brand::child_path(cmd.get_env("PATH"))?;
+        let mut child_path = crate::brand::child_path(cmd.get_env("PATH"))?;
+        // CrewDesk's agent shims go in front of every inherited directory. A parent agent
+        // session's markers never leak into a new pane.
+        cmd.env_remove(crate::shim_core::INJECTED_ENV);
+        cmd.env_remove(crate::shim_core::MANIFEST_ENV);
+        cmd.env_remove(crate::agent_inject::CODEX_HOOKS_ACTIVE_ENV);
+        if let Some(injection) = crate::agent_inject::current() {
+            match crate::process_path::for_child(&injection.shim_dir).map(|dir| {
+                std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&child_path)))
+            }) {
+                Ok(Ok(path)) => {
+                    child_path = path;
+                    cmd.env(crate::shim_core::MANIFEST_ENV, &injection.manifest);
+                }
+                Ok(Err(error)) => crate::log!("pane {id}: agent shims not on PATH: {error}"),
+                Err(error) => crate::log!("pane {id}: agent shims not on PATH: {}", error.message),
+            }
+        }
         cmd.env("PATH", child_path);
         cmd.env("CREW_SOCKET", ipc::guard_base_name());
         cmd.env("CREWDESK", format!("{id}"));
