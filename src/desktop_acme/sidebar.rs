@@ -6,7 +6,8 @@ use super::chrome::{
     ROW_GAP, SECTION_GAP, SIDEBAR_PAD, WORKSPACE_H, fits, visible,
 };
 use super::model::{
-    AgentModel, ChromeModel, NodeKey, PaneNode, RecentGroup, RecentModel, TabNode, WorkspaceNode,
+    AgentModel, ChromeModel, NodeKey, PaneNode, RecentGroup, RecentModel, SidebarMode, TabNode,
+    WorkspaceNode,
 };
 use super::paint::{self, Face, TextSpec};
 use super::theme::{agent_color, state_color};
@@ -24,6 +25,8 @@ const CHEVRON_W: f32 = 16.0;
 const CHEVRON_PAD: f32 = 4.0;
 const TAB_ROW_H: f32 = 26.0;
 const DOT: f32 = 6.0;
+/// Collapse `«` button at the right end of the WORKSPACES header row.
+const COLLAPSE_W: f32 = 22.0;
 /// Pane close button, placed left of the state chip.
 const CLOSE_W: f32 = 22.0;
 const CLOSE_H: f32 = 20.0;
@@ -240,6 +243,16 @@ fn tree_section(
     let tree = &model.tree;
     let title = canvas.t("WORKSPACES", "工作區");
     let top = section_header(canvas, col, y, title);
+    // `«` sits at the right end of the header row and collapses the sidebar to the rail.
+    let collapse = [col.x + col.w - COLLAPSE_W, y, COLLAPSE_W, top - y];
+    if fits(collapse, col.clip) {
+        canvas.button(
+            collapse,
+            "«",
+            ButtonKind::Icon,
+            UiAction::SetSidebar(SidebarMode::Rail),
+        );
+    }
     let area = [col.x, top, col.w, (bottom - top).max(0.0)];
     let mut y = top - model.tree_scroll.max(0.0);
     let start = y;
@@ -510,16 +523,8 @@ fn agent_section(
     let mut y = top - model.agent_scroll.max(0.0);
     let start = y;
     paint::push_clip(canvas.scene, area);
-    for state in [PaneState::Done, PaneState::Working, PaneState::Idle] {
-        let agents: Vec<&AgentModel> = model
-            .agents
-            .iter()
-            .filter(|a| match state {
-                PaneState::Working => matches!(a.state, PaneState::Working | PaneState::Blocked),
-                PaneState::Idle => matches!(a.state, PaneState::Idle | PaneState::Unknown),
-                _ => a.state == state,
-            })
-            .collect();
+    for state in AGENT_GROUPS {
+        let agents = group_agents(model, state);
         let group = match state {
             PaneState::Done => canvas.t("Done", "完成"),
             PaneState::Working => canvas.t("Working", "進行中"),
@@ -545,6 +550,39 @@ fn agent_section(
     (end_section(top + content).min(bottom), area, content)
 }
 
+/// Agent groups in the order the sidebar (and the rail) lists them.
+const AGENT_GROUPS: [PaneState; 3] = [PaneState::Done, PaneState::Working, PaneState::Idle];
+
+/// Agents of one group: Working includes Blocked, Idle includes Unknown.
+fn group_agents(model: &ChromeModel, group: PaneState) -> Vec<&AgentModel> {
+    model
+        .agents
+        .iter()
+        .filter(|a| match group {
+            PaneState::Working => matches!(a.state, PaneState::Working | PaneState::Blocked),
+            PaneState::Idle => matches!(a.state, PaneState::Idle | PaneState::Unknown),
+            _ => a.state == group,
+        })
+        .collect()
+}
+
+/// Every agent row of the expanded sidebar, in its order.
+pub(super) fn ordered_agents(model: &ChromeModel) -> Vec<&AgentModel> {
+    AGENT_GROUPS
+        .into_iter()
+        .flat_map(|group| group_agents(model, group))
+        .collect()
+}
+
+/// Letter of the agent's name (upper-cased), or `◆` for a plain terminal.
+fn agent_glyph(agent: &AgentModel) -> String {
+    agent
+        .agent
+        .as_deref()
+        .and_then(|name| name.chars().next())
+        .map_or_else(|| "◆".into(), |letter| letter.to_uppercase().to_string())
+}
+
 fn agent_row(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], agent: &AgentModel) {
     let Some(vis) = visible(r, clip) else {
         return;
@@ -560,11 +598,7 @@ fn agent_row(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], agent: &Agent
             pane_id: agent.pane_id,
         },
     );
-    let glyph = agent
-        .agent
-        .as_deref()
-        .and_then(|name| name.chars().next())
-        .map_or_else(|| "◆".into(), |letter| letter.to_uppercase().to_string());
+    let glyph = agent_glyph(agent);
     let identity = agent_color(canvas.theme, agent.agent.as_deref());
     canvas.fill(
         [r[0], r[1] + 3.0, 20.0, 20.0],
@@ -817,6 +851,182 @@ fn recent_row(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], item: &Recen
         };
         canvas.hit(vis, action);
     }
+}
+
+/// Rail icon button edge: the rail's inner width (`RAIL_W - 2 * SIDEBAR_PAD`).
+pub(super) const RAIL_BTN: f32 = CONTROL_H;
+/// State dot on an agent icon.
+const RAIL_DOT: f32 = 7.0;
+
+/// What the rail draws in its agent column: the first `shown` agents, then (when `more > 0`)
+/// a `+more` chip in the last slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RailFit {
+    pub shown: usize,
+    pub more: usize,
+}
+
+/// Slots of `RAIL_BTN` + `ROW_GAP` that fit in `height`, shared between agents and the chip.
+pub(super) fn rail_fit(height: f32, agents: usize) -> RailFit {
+    let slots = if height >= RAIL_BTN {
+        ((height + ROW_GAP) / (RAIL_BTN + ROW_GAP)).floor() as usize
+    } else {
+        0
+    };
+    if agents <= slots {
+        RailFit {
+            shown: agents,
+            more: 0,
+        }
+    } else {
+        let shown = slots.saturating_sub(1);
+        RailFit {
+            shown,
+            more: agents - shown,
+        }
+    }
+}
+
+/// Icon rail: `»` on top, one icon per agent (sidebar order) and Settings at the bottom.
+/// Hover labels are drawn by `rail_tooltip` after the panes so they stay on top.
+pub fn rail(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) {
+    let c = canvas.theme.colors;
+    canvas.panel(rect, c.surface, c.border, canvas.theme.radii.md);
+    paint::push_clip(canvas.scene, rect);
+    let x = rect[0] + (rect[2] - RAIL_BTN) / 2.0;
+    let top = rect[1] + SIDEBAR_PAD;
+    let bottom = (rect[1] + rect[3] - SIDEBAR_PAD).max(top);
+    let expand = [x, top, RAIL_BTN, RAIL_BTN];
+    canvas.button(
+        expand,
+        "»",
+        ButtonKind::Icon,
+        UiAction::SetSidebar(SidebarMode::Expanded),
+    );
+    let settings = [x, (bottom - RAIL_BTN).max(top), RAIL_BTN, RAIL_BTN];
+    canvas.button(settings, "⚙", ButtonKind::Icon, UiAction::OpenSettings);
+    let list_top = expand[1] + RAIL_BTN + SECTION_GAP;
+    let list_bottom = settings[1] - SECTION_GAP;
+    let agents = ordered_agents(model);
+    let fit = rail_fit(list_bottom - list_top, agents.len());
+    let mut y = list_top;
+    for agent in agents.iter().take(fit.shown) {
+        rail_agent(canvas, [x, y, RAIL_BTN, RAIL_BTN], agent);
+        y += RAIL_BTN + ROW_GAP;
+    }
+    if fit.more > 0 {
+        canvas.button(
+            [x, y, RAIL_BTN, RAIL_BTN],
+            &format!("+{}", fit.more),
+            ButtonKind::Ghost,
+            UiAction::SetSidebar(SidebarMode::Expanded),
+        );
+    }
+    paint::pop_clip(canvas.scene);
+}
+
+fn rail_agent(canvas: &mut Canvas<'_>, r: [f32; 4], agent: &AgentModel) {
+    let c = canvas.theme.colors;
+    let radius = canvas.theme.radii.md;
+    let fill = if canvas.hovered(r) {
+        c.ghost_hover
+    } else if agent.focused {
+        c.secondary
+    } else {
+        c.muted
+    };
+    let edge = if agent.focused {
+        c.ring.with_alpha(0.6)
+    } else if agent.state == PaneState::Blocked {
+        c.warning.with_alpha(0.6)
+    } else {
+        c.border
+    };
+    canvas.panel(r, fill, edge, radius);
+    canvas.hit(
+        r,
+        UiAction::FocusAgent {
+            tab_id: agent.tab_id,
+            pane_id: agent.pane_id,
+        },
+    );
+    let identity = agent_color(canvas.theme, agent.agent.as_deref());
+    canvas.label_centered(
+        r,
+        &agent_glyph(agent),
+        TextSpec {
+            face: Face::Symbol,
+            ..TextSpec::ui(UI_SIZE)
+        },
+        identity,
+    );
+    let ring = RAIL_DOT + 2.0;
+    let dot = [
+        r[0] + r[2] - ring + 1.0,
+        r[1] + r[3] - ring + 1.0,
+        RAIL_DOT,
+        RAIL_DOT,
+    ];
+    canvas.fill(
+        [dot[0] - 1.0, dot[1] - 1.0, ring, ring],
+        c.surface,
+        ring / 2.0,
+    );
+    canvas.fill(dot, state_color(canvas.theme, agent.state), RAIL_DOT / 2.0);
+}
+
+/// Hover label for a rail control; `None` when the action has none.
+pub(super) fn rail_tooltip_text(
+    zh: bool,
+    action: &UiAction,
+    model: &ChromeModel,
+) -> Option<String> {
+    let t = |en: &'static str, zh_text: &'static str| if zh { zh_text } else { en };
+    match action {
+        UiAction::FocusAgent { pane_id, .. } => {
+            let agent = model.agents.iter().find(|a| a.pane_id == *pane_id)?;
+            let name = agent.agent.as_deref().unwrap_or(t("Terminal", "終端機"));
+            Some(format!("{name} · {}", state_text(zh, agent)))
+        }
+        UiAction::OpenSettings => Some(t("Settings", "設定").to_owned()),
+        UiAction::SetSidebar(SidebarMode::Expanded) => Some(format!(
+            "{}  Ctrl+Shift+B",
+            t("Expand sidebar", "展開側邊欄")
+        )),
+        _ => None,
+    }
+}
+
+/// Tooltip to the right of the rail control under the pointer, drawn above the panes.
+/// `hits` is the range of `canvas.hits` the rail registered.
+pub fn rail_tooltip(
+    canvas: &mut Canvas<'_>,
+    window: [f32; 4],
+    hits: std::ops::Range<usize>,
+    model: &ChromeModel,
+) {
+    let Some(pos) = canvas.pointer.pos else {
+        return;
+    };
+    if model.dialog != super::model::Dialog::None || model.menu.is_some() {
+        return;
+    }
+    let Some(hit) = super::canvas::hit_at(&canvas.hits[hits], pos) else {
+        return;
+    };
+    let (anchor, action) = (hit.rect, hit.action.clone());
+    let Some(text) = rail_tooltip_text(canvas.zh, &action, model) else {
+        return;
+    };
+    let spec = TextSpec::ui(SMALL_SIZE);
+    let w = canvas.painter.measure(&text, spec).width + 16.0;
+    let max_x = (window[0] + window[2] - w).max(window[0]);
+    let x = (anchor[0] + anchor[2] + 12.0 + 4.0).min(max_x);
+    let y = anchor[1] + (anchor[3] - 22.0) / 2.0;
+    let rect = [x, y, w, 22.0];
+    let c = canvas.theme.colors;
+    canvas.panel(rect, c.surface_overlay, c.border, canvas.theme.radii.sm);
+    canvas.label_centered(rect, &text, spec, c.foreground);
 }
 
 #[cfg(test)]

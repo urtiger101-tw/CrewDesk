@@ -22,7 +22,7 @@ use super::lan;
 use super::launch;
 use super::model::{
     AgentModel, ChromeModel, ContextTarget, Dialog, HostBadge, MenuKind, MenuState, NewTabMenu,
-    NodeKey, RecentGroup, RenameField, TabModel,
+    NodeKey, RecentGroup, RenameField, SidebarMode, TabModel,
 };
 use super::paint::{Fonts, Painter, TextSpec};
 use super::pane_resize::{ResizeDrag, ResizeState};
@@ -133,7 +133,7 @@ pub struct Host {
     press: Option<Press>,
     pane_resize: ResizeState,
     last_tab_click: Option<(u64, Instant)>,
-    sidebar_open: bool,
+    sidebar_mode: SidebarMode,
     dialog: Dialog,
     lan_jobs: lan::Jobs,
     preedit: String,
@@ -194,7 +194,7 @@ impl Host {
             press: None,
             pane_resize: ResizeState::default(),
             last_tab_click: None,
-            sidebar_open: true,
+            sidebar_mode: SidebarMode::Expanded,
             dialog: Dialog::None,
             lan_jobs: lan::Jobs::default(),
             preedit: String::new(),
@@ -586,7 +586,11 @@ impl Host {
     fn run_app_action(&mut self, action: UiAction) {
         match action {
             UiAction::ToggleSidebar => {
-                self.sidebar_open = !self.sidebar_open;
+                self.sidebar_mode = self.sidebar_mode.toggled();
+                self.save_prefs();
+            }
+            UiAction::SetSidebar(mode) => {
+                self.sidebar_mode = mode;
                 self.save_prefs();
             }
             UiAction::ToggleLanguage => {

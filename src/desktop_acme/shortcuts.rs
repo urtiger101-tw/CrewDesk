@@ -196,7 +196,11 @@ pub const HELP: &[(&str, &str, &str)] = &[
     ("Ctrl+=", "Zoom terminal text in", "放大終端機文字"),
     ("Ctrl+-", "Zoom terminal text out", "縮小終端機文字"),
     ("Ctrl+0", "Reset terminal text size", "重設終端機文字大小"),
-    ("Ctrl+Shift+B", "Show or hide the sidebar", "顯示或隱藏側欄"),
+    (
+        "Ctrl+Shift+B",
+        "Collapse or expand the sidebar",
+        "收合或展開側欄",
+    ),
     ("Ctrl+Shift+L", "Switch language", "切換語言"),
 ];
 

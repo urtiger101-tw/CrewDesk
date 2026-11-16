@@ -141,6 +141,8 @@ pub struct AgentModel {
     pub observed_secs: u64,
     /// Running, not stop-reported subagents of this pane; lifts Done/Idle to Working.
     pub subagents_running: usize,
+    /// This pane holds keyboard focus (the frame's active pane).
+    pub focused: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -274,10 +276,39 @@ impl RenameField {
     }
 }
 
+/// How much of the left sidebar is shown. `Rail` is a narrow icon strip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarMode {
+    #[default]
+    Expanded,
+    Rail,
+    Hidden,
+}
+
+impl SidebarMode {
+    /// Titlebar button / Ctrl+Shift+B: Expanded <-> Rail; Hidden opens the full sidebar.
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Expanded => Self::Rail,
+            Self::Rail | Self::Hidden => Self::Expanded,
+        }
+    }
+
+    /// Lenient parse of the persisted name; anything unknown is `Expanded`.
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "rail" => Self::Rail,
+            "hidden" => Self::Hidden,
+            _ => Self::Expanded,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChromeModel {
     pub zh: bool,
-    pub sidebar_open: bool,
+    pub sidebar_mode: SidebarMode,
     /// "connecting" | "connected" | "disconnected" | "unavailable"
     pub connection: &'static str,
     /// AutoFocus mode label; "off" when disabled.

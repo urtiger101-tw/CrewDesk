@@ -57,12 +57,12 @@ CrewDesk features a vertically split left sidebar that seamlessly integrates act
   - Includes a real-time search field to filter conversations by title, project path, or agent name.
   - Supports single-click resume into one new pane, or launching into a dedicated "New tab".
 
-### 2. Responsive Breakpoints & Modes
-The sidebar adapts dynamically to the available window width:
-- **Expanded Mode (Width >= 1100 DIPs)**: Permanently docked alongside the main terminal grid.
-- **Rail Mode (Width 800 DIPs – 1100 DIPs)**: Compact icon-strip view that maximizes terminal text space.
-- **Modal Overlay Mode (Width < 1100 DIPs with "Sidebar" button clicked)**: Slides out as a floating drawer without reflowing or compressing terminal columns.
-- **Hidden Mode (Width < 800 DIPs)**: Automatically concealed to guarantee readable terminal widths.
+### 2. Expanded, Rail and Hidden
+The sidebar has three modes, switched by hand and remembered in the preferences:
+- **Expanded**: the full 280 DIP sidebar.
+- **Rail (52 DIP)**: an icon strip. `»` at the top expands it; below it come the agents in the sidebar's order (agent letter in the agent colour plus a state dot; the focused pane is highlighted and hovering shows "agent name · state"). Click one to focus that pane. When they do not all fit a "+N" chip expands the sidebar. Settings sits at the bottom. Recent conversations and layout buttons are not shown in the rail.
+- **Hidden**: fully hidden, so the terminal grid uses the whole width.
+- Switching: the titlebar ◧ button or `Ctrl+Shift+B` (Expanded <-> Rail; Hidden returns to Expanded), the `«` at the top right of the sidebar (collapse to the rail), and "Hide sidebar" / "Show sidebar" in the `⋯` menu.
 
 ### 3. Vertical Section Divider
 - A draggable splitter separates the Agents and Recent conversations sections.

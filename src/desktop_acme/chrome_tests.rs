@@ -1,6 +1,6 @@
 //! Tests for `chrome.rs`.
 use super::super::canvas::{Hit, Pointer, contains};
-use super::super::model::{AgentModel, HostBadge, MenuKind, MenuState, NewTabMenu};
+use super::super::model::{AgentModel, HostBadge, MenuKind, MenuState, NewTabMenu, SidebarMode};
 use super::super::paint::{Fonts, Painter};
 use super::super::theme;
 use super::*;
@@ -73,7 +73,7 @@ fn tab(id: u64, title: &str, active: bool) -> TabModel {
 
 #[test]
 fn layout_keeps_panes_between_bars_and_never_negative() {
-    let l = layout(1200.0, 800.0, false);
+    let l = layout(1200.0, 800.0, SidebarMode::Hidden);
     assert_eq!(
         l.titlebar,
         [0.0, 0.0, 1200.0, 32.0],
@@ -83,21 +83,36 @@ fn layout_keeps_panes_between_bars_and_never_negative() {
     assert_eq!(l.statusbar, [10.0, 760.0, 1180.0, 30.0]);
     assert_eq!(l.panes, [10.0, 40.0, 1180.0, 712.0], "body gains the 24px");
 
-    let open = layout(1200.0, 800.0, true);
+    let open = layout(1200.0, 800.0, SidebarMode::Expanded);
     assert_eq!(open.sidebar, Some([10.0, 40.0, 280.0, 712.0]));
+    assert_eq!(open.rail, None);
     assert_eq!(open.panes[0], 298.0, "sidebar plus spacing");
     assert_eq!(open.panes[2], 892.0);
 
+    let rail = layout(1200.0, 800.0, SidebarMode::Rail);
+    assert_eq!(rail.sidebar, None);
+    assert_eq!(rail.rail, Some([10.0, 40.0, 52.0, 712.0]));
+    assert_eq!(rail.panes[0], 70.0, "rail plus spacing");
+    assert_eq!(rail.panes[2], 1120.0, "panes take the remaining width");
+    assert_eq!(rail.panes[1..2], open.panes[1..2]);
+    assert_eq!(rail.panes[3], open.panes[3]);
+    assert_eq!(l.panes[2], 1180.0);
+
     for (w, h, sidebar) in [
-        (200.0, 120.0, false),
-        (200.0, 120.0, true),
-        (0.0, 0.0, true),
-        (-5.0, -5.0, true),
+        (200.0, 120.0, SidebarMode::Hidden),
+        (200.0, 120.0, SidebarMode::Expanded),
+        (200.0, 120.0, SidebarMode::Rail),
+        (30.0, 120.0, SidebarMode::Rail),
+        (0.0, 0.0, SidebarMode::Expanded),
+        (0.0, 0.0, SidebarMode::Rail),
+        (-5.0, -5.0, SidebarMode::Expanded),
+        (-5.0, -5.0, SidebarMode::Rail),
     ] {
         let l = layout(w, h, sidebar);
         for r in [l.titlebar, l.panes, l.statusbar]
             .into_iter()
             .chain(l.sidebar)
+            .chain(l.rail)
         {
             assert!(
                 r[2] >= 0.0 && r[3] >= 0.0,
@@ -105,7 +120,7 @@ fn layout_keeps_panes_between_bars_and_never_negative() {
             );
         }
     }
-    let tiny = layout(200.0, 120.0, false);
+    let tiny = layout(200.0, 120.0, SidebarMode::Hidden);
     assert!(tiny.panes[1] >= tiny.titlebar[1] + tiny.titlebar[3]);
     assert!(tiny.panes[1] + tiny.panes[3] <= tiny.statusbar[1]);
 }
@@ -564,8 +579,8 @@ fn tooltip_text_names_each_control_with_its_shortcut() {
         ),
         (
             UiAction::ToggleSidebar,
-            "Toggle sidebar  Ctrl+Shift+B",
-            "切換側邊欄  Ctrl+Shift+B",
+            "Collapse sidebar  Ctrl+Shift+B",
+            "收合側邊欄  Ctrl+Shift+B",
         ),
         (
             UiAction::ToggleLanguage,
@@ -587,6 +602,20 @@ fn tooltip_text_names_each_control_with_its_shortcut() {
     }
     assert_eq!(tooltip_text(false, &UiAction::SwitchTab(1), &model), None);
     assert_eq!(tooltip_text(false, &UiAction::Swallow, &model), None);
+    for mode in [SidebarMode::Rail, SidebarMode::Hidden] {
+        let model = ChromeModel {
+            sidebar_mode: mode,
+            ..Default::default()
+        };
+        assert_eq!(
+            tooltip_text(false, &UiAction::ToggleSidebar, &model).as_deref(),
+            Some("Expand sidebar  Ctrl+Shift+B")
+        );
+        assert_eq!(
+            tooltip_text(true, &UiAction::ToggleSidebar, &model).as_deref(),
+            Some("展開側邊欄  Ctrl+Shift+B")
+        );
+    }
 }
 
 #[test]
@@ -659,7 +688,7 @@ fn tabs_still_fit_beside_the_attention_chip_at_800px() {
         attention: 3,
         ..Default::default()
     };
-    let bar = layout(800.0, 600.0, false).titlebar;
+    let bar = layout(800.0, 600.0, SidebarMode::Hidden).titlebar;
     let (scene, hits) = run(false, |c| titlebar(c, bar, &model));
     assert!(scene.validate().is_ok());
     let chip = rect_of(&hits, &UiAction::NextAttention);

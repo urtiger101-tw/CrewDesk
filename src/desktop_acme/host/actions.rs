@@ -163,6 +163,7 @@ impl Host {
             // Routed to run_app_action by run_action; never reaches this match. Listed
             // explicitly so that a new `UiAction` variant is a compile error here.
             UiAction::ToggleSidebar
+            | UiAction::SetSidebar(_)
             | UiAction::ToggleLanguage
             | UiAction::OpenAbout
             | UiAction::OpenSettings

@@ -657,7 +657,7 @@ fn agent_timer_requires_visible_working_agent_and_stops_for_idle_or_modal() {
     host.app.state.agents[0].state = PaneState::Idle;
     assert!(!host.agent_timer_running());
     host.app.state.agents[0].state = PaneState::Working;
-    host.sidebar_open = false;
+    host.sidebar_mode = SidebarMode::Hidden;
     assert!(
         host.agent_timer_running(),
         "header and tab animation remains visible without the sidebar"
@@ -668,7 +668,7 @@ fn agent_timer_requires_visible_working_agent_and_stops_for_idle_or_modal() {
         host.agent_timer_running(),
         "a working tab also animates when its idle pane is zoomed"
     );
-    host.sidebar_open = true;
+    host.sidebar_mode = SidebarMode::Expanded;
     host.app.window_focused = false;
     assert!(!host.agent_timer_running());
     host.app.window_focused = true;
@@ -848,4 +848,80 @@ fn held_enter_opening_restart_from_menu_does_not_confirm_it() {
         sent.lock().unwrap().as_slice(),
         [GuiAction::RestartHub { .. }]
     ));
+}
+
+fn click_hit(host: &mut Host, action: &UiAction) {
+    let rect = host
+        .hits
+        .iter()
+        .find(|hit| &hit.action == action)
+        .unwrap_or_else(|| panic!("no hit for {action:?}"))
+        .rect;
+    let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    host.pointer_button(true, point, 0);
+    host.pointer_button(false, point, 0);
+}
+
+#[test]
+fn toggle_sidebar_cycles_expanded_rail_and_reopens_from_hidden() {
+    let (mut host, _) = host();
+    assert_eq!(host.sidebar_mode, SidebarMode::Expanded);
+    host.run_action(UiAction::ToggleSidebar);
+    assert_eq!(host.sidebar_mode, SidebarMode::Rail);
+    host.run_action(UiAction::ToggleSidebar);
+    assert_eq!(host.sidebar_mode, SidebarMode::Expanded);
+    host.run_action(UiAction::SetSidebar(SidebarMode::Hidden));
+    assert_eq!(host.sidebar_mode, SidebarMode::Hidden);
+    host.run_action(UiAction::ToggleSidebar);
+    assert_eq!(host.sidebar_mode, SidebarMode::Expanded);
+    host.run_action(UiAction::SetSidebar(SidebarMode::Rail));
+    assert_eq!(host.sidebar_mode, SidebarMode::Rail);
+}
+
+#[test]
+fn sidebar_mode_is_saved_and_restored_through_prefs() {
+    let dir = std::env::temp_dir().join(format!("crewdesk-rail-{}", std::process::id()));
+    let path = dir.join("desktop-prefs.json");
+    let (host, _) = host();
+    let mut host = host.with_prefs(Some(path.clone()));
+    host.run_action(UiAction::ToggleSidebar);
+    assert_eq!(Prefs::load(&path).sidebar_mode, SidebarMode::Rail);
+    let (fresh, _) = self::host();
+    assert_eq!(
+        fresh.with_prefs(Some(path.clone())).sidebar_mode,
+        SidebarMode::Rail
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rail_clicks_focus_the_agent_expand_and_open_settings() {
+    let (mut host, sent) = host();
+    host.run_action(UiAction::SetSidebar(SidebarMode::Rail));
+    host.paint(1280.0, 800.0);
+    let layout = chrome::layout(1280.0, 800.0, SidebarMode::Rail);
+    assert_eq!(layout.rail.map(|r| r[2]), Some(52.0));
+    assert!(
+        host.hits
+            .iter()
+            .all(|hit| !matches!(hit.action, UiAction::Layout(_) | UiAction::OpenMachines))
+    );
+    sent.lock().unwrap().clear();
+    click_hit(
+        &mut host,
+        &UiAction::FocusAgent {
+            tab_id: 1,
+            pane_id: 1,
+        },
+    );
+    assert!(
+        !sent.lock().unwrap().is_empty(),
+        "clicking the rail icon focuses the pane like the sidebar row"
+    );
+    assert_eq!(host.sidebar_mode, SidebarMode::Rail);
+    click_hit(&mut host, &UiAction::OpenSettings);
+    assert_eq!(host.dialog, Dialog::Settings);
+    host.set_dialog(Dialog::None);
+    click_hit(&mut host, &UiAction::SetSidebar(SidebarMode::Expanded));
+    assert_eq!(host.sidebar_mode, SidebarMode::Expanded);
 }
