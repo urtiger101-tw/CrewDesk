@@ -278,3 +278,51 @@ fn launch_requires_a_program_and_a_known_pane() {
     assert!(parse_launch(&words(&["--child", "bad id", "--", "agy"]), Some(1)).is_err());
     assert!(parse_launch(&words(&["--nope", "x", "--", "agy"]), Some(1)).is_err());
 }
+
+#[test]
+fn agy_invoke_subagent_tool_hooks_start_and_complete_one_child() {
+    let pre = serde_json::json!({
+        "conversationId": "2fa7c920-20ac-4411-a7d1-6021881cd089",
+        "hookEventName": "PreToolUse",
+        "toolCall": {"id": "call_1", "name": "invoke_subagent",
+                     "args": {"Model": "m", "Prompt": "do it", "Role": "reviewer", "TypeName": "general"}}
+    });
+    let (key, event) = event_of(map_hook(Provider::Agy, &pre, Some(4)).unwrap().unwrap());
+    assert_eq!(key.pane, 4);
+    assert_eq!(key.source, "agy:2fa7c920-20ac-4411-a7d1-6021881cd089");
+    assert_eq!(key.child, "call_1");
+    assert_eq!(
+        event,
+        Event::Start {
+            agent: Some("agy".into()),
+            label: Some("reviewer".into())
+        }
+    );
+    let mut post = pre.clone();
+    post["hookEventName"] = "PostToolUse".into();
+    post["error"] = "".into();
+    let (done_key, done) = event_of(map_hook(Provider::Agy, &post, Some(4)).unwrap().unwrap());
+    assert_eq!(done_key, key);
+    assert_eq!(
+        done,
+        Event::Complete {
+            outcome: Outcome::Completed
+        }
+    );
+    post["error"] = "model refused".into();
+    let (_, failed) = event_of(map_hook(Provider::Agy, &post, Some(4)).unwrap().unwrap());
+    assert_eq!(
+        failed,
+        Event::Complete {
+            outcome: Outcome::Failed
+        }
+    );
+    // Other tools, other events and calls outside a pane are not child events.
+    let mut other = pre.clone();
+    other["toolCall"]["name"] = "run_command".into();
+    assert_eq!(map_hook(Provider::Agy, &other, Some(4)), Ok(None));
+    let session = serde_json::json!({"conversationId": "c", "hookEventName": "SessionStart"});
+    assert_eq!(map_hook(Provider::Agy, &session, Some(4)), Ok(None));
+    assert_eq!(map_hook(Provider::Agy, &pre, None), Ok(None));
+    assert_eq!(parse_hook(&words(&["agy"])), Ok(Provider::Agy));
+}

@@ -16,6 +16,14 @@ impl fmt::Debug for Identity {
     }
 }
 
+impl Identity {
+    /// Full image path, for local checks only (never exposed externally).
+    #[allow(dead_code)] // also compiled into integration tests that do not use it
+    pub(crate) fn image_path(&self) -> std::path::PathBuf {
+        std::path::PathBuf::from(String::from_utf16_lossy(&self.image))
+    }
+}
+
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn fixture(pid: u32, created: u64, image: &str) -> Identity {

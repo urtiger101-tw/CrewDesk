@@ -197,6 +197,25 @@ fn backend_error_is_tool_error_not_protocol_error() {
 }
 
 #[test]
+fn antigravity_discover_then_initialize_2025_11_25() {
+    let f = Fake::new();
+    // agy probes `server/discover` before initialize; any unknown request with an id
+    // must be answered with -32601 so the client falls back to initialize.
+    let discover = call(
+        &f,
+        r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{}}}"#,
+    );
+    assert_eq!(discover["id"], 1);
+    assert_eq!(discover["error"]["code"], -32601);
+    let init = call(
+        &f,
+        r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"clientInfo":{"name":"antigravity-client","version":"v1.0.0"},"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+    );
+    assert_eq!(init["id"], 2);
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+}
+
+#[test]
 fn unknown_method_notification_and_malformed() {
     let f = Fake::new();
     let r = call(&f, r#"{"jsonrpc":"2.0","id":3,"method":"nope"}"#);

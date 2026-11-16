@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
 pub(crate) const LATEST_PROTOCOL: &str = "2025-06-18";
-const KNOWN_PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+const KNOWN_PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const USAGE: &str = "usage: crewdesk-hub mcp serve";
 
 /// Transport to the hub. Tests substitute a fake.

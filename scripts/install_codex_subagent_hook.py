@@ -1,32 +1,30 @@
 #!/usr/bin/env python3
-"""Install CrewDesk's Codex child hooks without replacing other Codex hooks."""
-import argparse
-import json
-import os
-from pathlib import Path
+"""Retired: CrewDesk no longer writes Codex configuration.
+
+CrewDesk now injects its own hooks, MCP server and skill pointer per session, only for
+agents started inside CrewDesk panes (see docs/agent-injection.md). This script used to add
+entries to ~/.codex/hooks.json; it now refuses and changes nothing.
+"""
+import sys
+
+MESSAGE = """install_codex_subagent_hook.py is retired and changed nothing.
+
+CrewDesk no longer writes ~/.codex (hooks.json, config.toml or skills). Codex sessions
+started inside a CrewDesk pane receive CrewDesk's own hooks and MCP server per session
+through the pane PATH shim; see docs/agent-injection.md.
+
+Entries installed by older builds are harmless: scripts/adapters/codex_hook.cmd exits
+without publishing when the per-session hooks are active. To remove them anyway, edit
+~/.codex/hooks.json yourself and delete the SubagentStart, SubagentStop and PreToolUse
+groups whose command ends in codex_hook.cmd, and optionally the matching
+[hooks.state.'...hooks.json:<event>:N:0'] trust entries in ~/.codex/config.toml.
+"""
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--codex-home", type=Path, default=Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")))
-    args = parser.parse_args()
-    path = args.codex_home / "hooks.json"
-    config = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
-    if not isinstance(config, dict) or not isinstance(config.get("hooks", {}), dict):
-        parser.error("hooks.json must contain a hooks object")
-    command = f'cmd /d /c "{Path(__file__).resolve().parent / "adapters" / "codex_hook.cmd"}"'
-    hooks = config.setdefault("hooks", {})
-    for event in ("SubagentStart", "SubagentStop", "PreToolUse"):
-        groups = hooks.setdefault(event, [])
-        if not isinstance(groups, list):
-            parser.error(f"hooks.{event} must be a list")
-        if not any(command == hook.get("command") for group in groups if isinstance(group, dict)
-                   for hook in group.get("hooks", []) if isinstance(hook, dict)):
-            groups.append({"hooks": [{"type": "command", "command": command, "timeout": 5}]})
-    args.codex_home.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(path)
+def main() -> int:
+    sys.stderr.write(MESSAGE)
+    return 2
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
