@@ -8,7 +8,7 @@ use super::caption::CAPTION_W;
 pub(super) use super::caption::{caption_buttons, window_frame};
 pub(super) use super::dialogs::dialog;
 pub(super) use super::menu::{MenuItem, menu, menu_items};
-use super::model::{ChromeModel, Dialog, TabModel};
+use super::model::{ChromeModel, Dialog, SidebarMode, TabModel};
 use super::paint::{self, Face, TextSpec};
 use super::prefs::FONT_DEFAULT;
 use super::theme::state_color;
@@ -22,6 +22,8 @@ const TOGGLE_X: f32 = 4.0;
 const RIGHT_PAD: f32 = 4.0;
 const STATUSBAR_H: f32 = 30.0;
 const SIDEBAR_W: f32 = 280.0;
+/// Width of the collapsed icon rail (panel edge to edge); content keeps `SIDEBAR_PAD`.
+pub(super) const RAIL_W: f32 = 52.0;
 pub(super) const CONTROL_H: f32 = 28.0;
 pub(super) const BRAND_SIZE: f32 = 14.0;
 const BRAND_MIN_W: f32 = 900.0;
@@ -56,9 +58,9 @@ const ATTENTION_PAD: f32 = 12.0;
 const ATTENTION_FILL: f32 = 0.2;
 const ATTENTION_HOVER_FILL: f32 = 0.3;
 const ATTENTION_SPEC: TextSpec = TextSpec::ui(UI_SIZE).bold();
-const TOOLTIP_H: f32 = 22.0;
-const TOOLTIP_PAD: f32 = 8.0;
-const TOOLTIP_GAP: f32 = 4.0;
+pub(super) const TOOLTIP_H: f32 = 22.0;
+pub(super) const TOOLTIP_PAD: f32 = 8.0;
+pub(super) const TOOLTIP_GAP: f32 = 4.0;
 const HINT_EN: &str = "Ctrl+Shift+A next agent · Alt+Shift+D split · Ctrl+= zoom";
 const HINT_ZH: &str = "Ctrl+Shift+A 下一位代理 · Alt+Shift+D 分割 · Ctrl+= 放大";
 
@@ -67,15 +69,17 @@ const HINT_ZH: &str = "Ctrl+Shift+A 下一位代理 · Alt+Shift+D 分割 · Ctr
 pub struct ShellLayout {
     pub titlebar: [f32; 4],
     pub sidebar: Option<[f32; 4]>,
+    /// The collapsed icon rail (mutually exclusive with `sidebar`).
+    pub rail: Option<[f32; 4]>,
     /// Where pane frames go; `PaneView::frame` is relative to its origin.
     pub panes: [f32; 4],
     pub statusbar: [f32; 4],
 }
 
 /// Titlebar flush with the window top (32 tall, no padding); sidebar, panes and statusbar keep
-/// the window padding 10, spacing 8, statusbar 30, sidebar 280 (only when open). Sizes are
+/// the window padding 10, spacing 8, statusbar 30, sidebar 280 (expanded) or icon rail 52 (collapsed), none when hidden. Sizes are
 /// clamped so a tiny window never yields a negative rectangle.
-pub fn layout(width: f32, height: f32, sidebar_open: bool) -> ShellLayout {
+pub fn layout(width: f32, height: f32, mode: SidebarMode) -> ShellLayout {
     let inner_w = (width - 2.0 * PAD).max(0.0);
     let inner_h = (height - 2.0 * PAD).max(0.0);
     let statusbar_h = STATUSBAR_H.min(inner_h);
@@ -83,16 +87,22 @@ pub fn layout(width: f32, height: f32, sidebar_open: bool) -> ShellLayout {
     let body_top = (TITLEBAR_H + SPACING).min(status_y);
     let body_bottom = (status_y - SPACING).max(body_top);
     let body_h = body_bottom - body_top;
-    let (sidebar, pane_left) = if sidebar_open {
-        let w = SIDEBAR_W.min(inner_w);
-        (Some([PAD, body_top, w, body_h]), PAD + w + SPACING)
-    } else {
-        (None, PAD)
+    let (sidebar, rail, pane_left) = match mode {
+        SidebarMode::Expanded => {
+            let w = SIDEBAR_W.min(inner_w);
+            (Some([PAD, body_top, w, body_h]), None, PAD + w + SPACING)
+        }
+        SidebarMode::Rail => {
+            let w = RAIL_W.min(inner_w);
+            (None, Some([PAD, body_top, w, body_h]), PAD + w + SPACING)
+        }
+        SidebarMode::Hidden => (None, None, PAD),
     };
     let panes_w = (PAD + inner_w - pane_left).max(0.0);
     ShellLayout {
         titlebar: [0.0, 0.0, width.max(0.0), TITLEBAR_H.min(height.max(0.0))],
         sidebar,
+        rail,
         panes: [pane_left, body_top, panes_w, body_h],
         statusbar: [PAD, status_y, inner_w, statusbar_h],
     }
@@ -146,8 +156,12 @@ impl ChromeButton {
     }
 }
 
-fn sidebar_toggle(open: bool) -> ChromeButton {
-    let text = if open { "◧" } else { "☰" };
+fn sidebar_toggle(mode: SidebarMode) -> ChromeButton {
+    let text = if mode == SidebarMode::Expanded {
+        "◧"
+    } else {
+        "☰"
+    };
     ChromeButton::new(text, ButtonKind::Icon, UiAction::ToggleSidebar)
 }
 
@@ -173,7 +187,7 @@ pub(super) struct BarSlots {
 /// `custom_caption` is set; their 3×46 width is reserved here.
 pub(super) fn bar_slots(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) -> BarSlots {
     let y = rect[1] + (rect[3] - CONTROL_H) / 2.0;
-    let toggle_w = sidebar_toggle(model.sidebar_open).width(canvas);
+    let toggle_w = sidebar_toggle(model.sidebar_mode).width(canvas);
     let toggle = [rect[0] + TOGGLE_X, y, toggle_w, CONTROL_H];
     let mut x = toggle[0] + toggle_w + TAB_GAP;
     let brand = (rect[2] >= BRAND_MIN_W).then(|| {
@@ -245,7 +259,7 @@ pub fn titlebar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) {
     if let Some(brand) = slots.brand {
         canvas.label(brand, "CrewDesk", BRAND_SPEC, c.foreground);
     }
-    sidebar_toggle(model.sidebar_open).draw(canvas, slots.toggle);
+    sidebar_toggle(model.sidebar_mode).draw(canvas, slots.toggle);
     tab_strip(canvas, &slots, model);
     canvas.button(slots.new_tab, "+", ButtonKind::Ghost, UiAction::NewTab);
     canvas.button(
@@ -324,10 +338,13 @@ fn attention_chip(canvas: &mut Canvas<'_>, rect: [f32; 4], text: &str) {
 }
 
 /// Name and shortcut shown on hover for a titlebar control; `None` when it has no tooltip.
-fn tooltip_text(zh: bool, action: &UiAction, model: &ChromeModel) -> Option<String> {
+pub(super) fn tooltip_text(zh: bool, action: &UiAction, model: &ChromeModel) -> Option<String> {
     let (en, zh_name, keys) =
         match action {
-            UiAction::ToggleSidebar => ("Toggle sidebar", "切換側邊欄", "Ctrl+Shift+B"),
+            UiAction::ToggleSidebar if model.sidebar_mode == SidebarMode::Expanded => {
+                ("Collapse sidebar", "收合側邊欄", "Ctrl+Shift+B")
+            }
+            UiAction::ToggleSidebar => ("Expand sidebar", "展開側邊欄", "Ctrl+Shift+B"),
             UiAction::NewTab => ("New tab", "新分頁", "Ctrl+Shift+T"),
             UiAction::NewPane => ("New pane", "新窗格", "Alt+Shift+D"),
             UiAction::ToggleAutofocus => ("AutoFocus", "自動焦點", ""),

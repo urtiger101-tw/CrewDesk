@@ -63,6 +63,7 @@ fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {
             "New pane",
             "AutoFocus: tabs",
             "Switch language",
+            "Hide sidebar",
             "Launch subagent…",
             "Controller…",
             "Settings…",
@@ -79,6 +80,7 @@ fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {
             UiAction::NewPane,
             UiAction::ToggleAutofocus,
             UiAction::ToggleLanguage,
+            UiAction::SetSidebar(SidebarMode::Hidden),
             UiAction::OpenLaunch,
             UiAction::OpenController,
             UiAction::OpenSettings,
@@ -92,8 +94,8 @@ fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {
         items[1].checked && !items[0].checked,
         "check on AutoFocus when on"
     );
-    assert!(items[5].separator_before && items[9].separator_before);
-    assert!(items[9].danger && !items[8].danger);
+    assert!(items[6].separator_before && items[10].separator_before);
+    assert!(items[10].danger && !items[9].danger);
     assert!(items.iter().all(|i| i.enabled));
 
     let off = ChromeModel {
@@ -105,9 +107,9 @@ fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {
     assert_eq!(items[0].label, "新窗格");
     assert_eq!(items[1].label, "自動焦點：off");
     assert!(!items[1].checked, "off has no check mark");
-    assert_eq!(items[8].label, "重啟 CrewDesk Hub…");
-    assert!(!items[8].enabled);
-    assert_eq!(items[9].label, "結束全部工作階段");
+    assert_eq!(items[9].label, "重啟 CrewDesk Hub…");
+    assert!(!items[9].enabled);
+    assert_eq!(items[10].label, "結束全部工作階段");
 }
 
 #[test]
@@ -293,4 +295,42 @@ fn menu_rect_anchors_below_its_button_and_stays_inside_the_window() {
     run(false, |c| {
         assert!(menu_rect(c, window, &ChromeModel::default()).is_none())
     });
+}
+
+#[test]
+fn overflow_menu_offers_hide_or_show_sidebar() {
+    for (mode, action, en, zh) in [
+        (
+            SidebarMode::Expanded,
+            SidebarMode::Hidden,
+            "Hide sidebar",
+            "隱藏側邊欄",
+        ),
+        (
+            SidebarMode::Rail,
+            SidebarMode::Hidden,
+            "Hide sidebar",
+            "隱藏側邊欄",
+        ),
+        (
+            SidebarMode::Hidden,
+            SidebarMode::Expanded,
+            "Show sidebar",
+            "顯示側邊欄",
+        ),
+    ] {
+        for (is_zh, label) in [(false, en), (true, zh)] {
+            let model = ChromeModel {
+                zh: is_zh,
+                sidebar_mode: mode,
+                ..Default::default()
+            };
+            let items = menu_items(MenuKind::Overflow, &model);
+            let item = items
+                .iter()
+                .find(|item| item.action == UiAction::SetSidebar(action))
+                .unwrap_or_else(|| panic!("{mode:?} lacks {label}"));
+            assert_eq!(item.label, label);
+        }
+    }
 }

@@ -437,6 +437,7 @@ fn state_groups_keep_blocked_and_unknown_agents_selectable_in_order() {
                 project: "CrewDesk".into(),
                 observed_secs: 123,
                 subagents_running: 0,
+                focused: false,
             })
             .collect(),
         recent_collapsed: true,
@@ -734,6 +735,7 @@ fn compact_720x440_sidebar_populated_lists_scroll_and_clip_cleanly() {
             project: "CrewDesk".into(),
             observed_secs: 60,
             subagents_running: 0,
+            focused: false,
         })
         .collect();
     let recent_groups = vec![
@@ -824,6 +826,7 @@ fn compact_720x440_sidebar_agent_capacity_and_four_row_limitation() {
                 project: "CrewDesk".into(),
                 observed_secs: 30,
                 subagents_running: 0,
+                focused: false,
             })
             .collect(),
         recent_groups: vec![group("crew", vec![recent("r1", false)], true)],
@@ -882,4 +885,345 @@ fn working_parent_with_running_subagents_reports_count() {
         ..Default::default()
     };
     assert_eq!(state_text(false, &plain), "● Working");
+}
+
+fn rail_agent(pane: u64, name: Option<&str>, state: PaneState) -> AgentModel {
+    AgentModel {
+        pane_id: pane,
+        tab_id: 10 + pane,
+        agent: name.map(Into::into),
+        state,
+        ..Default::default()
+    }
+}
+
+const RAIL: [f32; 4] = [10.0, 40.0, 52.0, 600.0];
+
+fn rail_model() -> ChromeModel {
+    ChromeModel {
+        sidebar_mode: SidebarMode::Rail,
+        agents: vec![
+            rail_agent(1, Some("claude"), PaneState::Working),
+            rail_agent(2, Some("codex"), PaneState::Done),
+            rail_agent(3, None, PaneState::Idle),
+            rail_agent(4, Some("gemini"), PaneState::Blocked),
+        ],
+        ..Default::default()
+    }
+}
+
+fn focus(pane: u64) -> UiAction {
+    UiAction::FocusAgent {
+        tab_id: 10 + pane,
+        pane_id: pane,
+    }
+}
+
+fn contains_rect(outer: [f32; 4], inner: [f32; 4]) -> bool {
+    inner[0] >= outer[0]
+        && inner[1] >= outer[1]
+        && inner[0] + inner[2] <= outer[0] + outer[2]
+        && inner[1] + inner[3] <= outer[1] + outer[3]
+}
+
+#[test]
+fn rail_orders_agents_like_the_sidebar_and_hit_tests_each_icon() {
+    let model = rail_model();
+    let (scene, hits) = run(false, |c| rail(c, RAIL, &model));
+    assert!(scene.validate().is_ok());
+    // Done, then Working (incl. Blocked, in model order), then Idle.
+    let order: Vec<u64> = ordered_agents(&model).iter().map(|a| a.pane_id).collect();
+    assert_eq!(order, [2, 1, 4, 3]);
+    let focus_hits: Vec<&Hit> = hits
+        .iter()
+        .filter(|h| matches!(h.action, UiAction::FocusAgent { .. }))
+        .collect();
+    assert_eq!(focus_hits.len(), 4);
+    for (hit, pane) in focus_hits.iter().zip(order) {
+        assert_eq!(hit.action, focus(pane));
+        assert_eq!(hit.rect[2], RAIL_BTN);
+        assert_eq!(hit.rect[3], RAIL_BTN);
+        assert_eq!(
+            hit_at(&hits, center(hit.rect)).unwrap().action,
+            focus(pane),
+            "click lands on its own agent"
+        );
+        assert!(contains_rect(RAIL, hit.rect), "inside the rail panel");
+    }
+    let expand = rect_of(&hits, &UiAction::SetSidebar(SidebarMode::Expanded));
+    let settings = rect_of(&hits, &UiAction::OpenSettings);
+    assert_eq!(expand[1], RAIL[1] + SIDEBAR_PAD);
+    assert_eq!(settings[1] + settings[3], RAIL[1] + RAIL[3] - SIDEBAR_PAD);
+    assert_eq!(
+        hit_at(&hits, center(expand)).unwrap().action,
+        UiAction::SetSidebar(SidebarMode::Expanded)
+    );
+    assert_eq!(
+        hit_at(&hits, center(settings)).unwrap().action,
+        UiAction::OpenSettings
+    );
+    assert!(
+        !actions(&hits).iter().any(|a| matches!(
+            a,
+            UiAction::Layout(_) | UiAction::Resume(_) | UiAction::OpenMachines
+        )),
+        "no layouts, recent or machines in the rail"
+    );
+}
+
+#[test]
+fn rail_overflow_shows_what_fits_plus_a_more_chip() {
+    // Pure fit: slots of 28 + gap 6.
+    assert_eq!(rail_fit(0.0, 0), RailFit { shown: 0, more: 0 });
+    assert_eq!(
+        rail_fit(0.0, 2),
+        RailFit { shown: 0, more: 0 },
+        "no slot, no chip"
+    );
+    assert_eq!(rail_fit(28.0, 1), RailFit { shown: 1, more: 0 });
+    assert_eq!(rail_fit(28.0, 2), RailFit { shown: 0, more: 2 });
+    assert_eq!(rail_fit(34.0 * 3.0 - 6.0, 3), RailFit { shown: 3, more: 0 });
+    assert_eq!(rail_fit(34.0 * 3.0 - 6.0, 5), RailFit { shown: 2, more: 3 });
+
+    let mut model = rail_model();
+    model.agents = (1..=30)
+        .map(|i| rail_agent(i, Some("claude"), PaneState::Working))
+        .collect();
+    let (scene, hits) = run(false, |c| rail(c, [10.0, 40.0, 52.0, 300.0], &model));
+    assert!(scene.validate().is_ok());
+    let shown = actions(&hits)
+        .iter()
+        .filter(|a| matches!(a, UiAction::FocusAgent { .. }))
+        .count();
+    let list_h = 300.0 - 2.0 * SIDEBAR_PAD - 2.0 * (RAIL_BTN + SECTION_GAP);
+    let expected = rail_fit(list_h, 30);
+    assert_eq!(shown, expected.shown);
+    assert_eq!(shown + expected.more, 30);
+    assert!(expected.more > 0 && shown > 0);
+    // The chip is a ghost button that expands the sidebar; it sits below the last icon
+    // and above Settings.
+    let chips: Vec<&Hit> = hits
+        .iter()
+        .filter(|h| h.action == UiAction::SetSidebar(SidebarMode::Expanded))
+        .collect();
+    assert_eq!(chips.len(), 2, "» and +N");
+    let chip = chips[1].rect;
+    let settings = rect_of(&hits, &UiAction::OpenSettings);
+    assert!(chip[1] + chip[3] <= settings[1]);
+}
+
+#[test]
+fn rail_tooltip_text_names_agent_and_state() {
+    let mut model = rail_model();
+    model.agents[0].subagents_running = 2;
+    assert_eq!(
+        rail_tooltip_text(false, &focus(1), &model).as_deref(),
+        Some("claude · ● Working · 2 sub")
+    );
+    assert_eq!(
+        rail_tooltip_text(true, &focus(2), &model).as_deref(),
+        Some("codex · ✓ 完成")
+    );
+    assert_eq!(
+        rail_tooltip_text(false, &focus(3), &model).as_deref(),
+        Some("Terminal · ○ Idle")
+    );
+    assert_eq!(
+        rail_tooltip_text(true, &focus(3), &model).as_deref(),
+        Some("終端機 · ○ 閒置")
+    );
+    assert_eq!(
+        rail_tooltip_text(false, &UiAction::OpenSettings, &model).as_deref(),
+        Some("Settings")
+    );
+    assert_eq!(
+        rail_tooltip_text(true, &UiAction::SetSidebar(SidebarMode::Expanded), &model).as_deref(),
+        Some("展開側邊欄  Ctrl+Shift+B")
+    );
+    assert_eq!(rail_tooltip_text(false, &focus(99), &model), None);
+}
+
+#[test]
+fn rail_tooltip_draws_only_under_the_pointer_and_registers_no_hit() {
+    let model = rail_model();
+    let first = {
+        let (_, hits) = run(false, |c| rail(c, RAIL, &model));
+        rect_of(&hits, &focus(2))
+    };
+    let mut commands = Vec::new();
+    for pos in [None, Some(center(first))] {
+        let mut scene = Scene::new();
+        let mut painter = Painter::new(Fonts::platform(false));
+        painter.begin_frame(1.0);
+        let theme = theme::theme();
+        let mut canvas = Canvas {
+            scene: &mut scene,
+            painter: &mut painter,
+            theme: &theme,
+            pointer: Pointer {
+                pos,
+                pressed: false,
+            },
+            zh: false,
+            hits: Vec::new(),
+        };
+        rail(&mut canvas, RAIL, &model);
+        let hits = canvas.hits.len();
+        rail_tooltip(&mut canvas, [0.0, 0.0, 800.0, 600.0], 0..hits, &model);
+        assert_eq!(canvas.hits.len(), hits, "tooltip registers no hit");
+        commands.push(scene.commands().len());
+    }
+    assert!(commands[1] > commands[0], "tooltip painted on hover only");
+}
+
+#[test]
+fn expanded_sidebar_header_has_collapse_to_rail_button() {
+    let model = ChromeModel::default();
+    let (_, hits) = run(false, |c| {
+        sidebar(c, SIDEBAR, &model);
+    });
+    let r = rect_of(&hits, &UiAction::SetSidebar(SidebarMode::Rail));
+    assert!(r[0] + r[2] <= SIDEBAR[0] + SIDEBAR[2] - SIDEBAR_PAD + 0.01);
+    assert!(r[1] < SIDEBAR[1] + 2.0 * SIDEBAR_PAD, "in the header row");
+    assert_eq!(
+        hit_at(&hits, center(r)).unwrap().action,
+        UiAction::SetSidebar(SidebarMode::Rail)
+    );
+}
+
+fn color_dbg(color: acme_theme::ThemeColor) -> String {
+    format!("{:?}", theme::to_color(color))
+}
+
+fn rail_scene_hits(rect: [f32; 4], model: &ChromeModel) -> Vec<Hit> {
+    run(false, |c| rail(c, rect, model)).1
+}
+
+#[test]
+fn rail_hits_stay_disjoint_and_inside_at_every_height_and_width() {
+    let mut model = rail_model();
+    model
+        .agents
+        .extend((10..20).map(|i| rail_agent(i, Some("claude"), PaneState::Working)));
+    for w in [0.0, 10.0, 27.0, 40.0, 51.0, 52.0] {
+        let mut h = 0.0;
+        while h <= 160.0 {
+            let rect = [10.0, 40.0, w, h];
+            let hits = rail_scene_hits(rect, &model);
+            for (i, a) in hits.iter().enumerate() {
+                assert!(
+                    contains_rect(rect, a.rect),
+                    "{w}x{h}: {:?} outside",
+                    a.action
+                );
+                for b in &hits[i + 1..] {
+                    let overlap = a.rect[0] < b.rect[0] + b.rect[2]
+                        && b.rect[0] < a.rect[0] + a.rect[2]
+                        && a.rect[1] < b.rect[1] + b.rect[3]
+                        && b.rect[1] < a.rect[1] + a.rect[3];
+                    assert!(!overlap, "{w}x{h}: {:?} overlaps {:?}", a.action, b.action);
+                }
+            }
+            h += 1.0;
+        }
+    }
+}
+
+#[test]
+fn rail_chip_needs_a_slot_and_settings_needs_room() {
+    let model = rail_model();
+    // Settings needs ROW_GAP below the expand button; no slot also means no chip.
+    let hits = rail_scene_hits([10.0, 40.0, 52.0, 80.0], &model);
+    assert!(!actions(&hits).contains(&UiAction::OpenSettings));
+    assert_eq!(hits.len(), 1, "only the expand button");
+    let hits = rail_scene_hits([10.0, 40.0, 52.0, 86.0], &model);
+    assert!(actions(&hits).contains(&UiAction::OpenSettings));
+    let hits = rail_scene_hits([10.0, 40.0, 52.0, 24.0 + 28.0], &model);
+    assert_eq!(
+        actions(&hits),
+        [UiAction::SetSidebar(SidebarMode::Expanded)]
+    );
+}
+
+#[test]
+fn rail_overflow_promotes_focused_and_blocked_and_tints_chip() {
+    let mut model = rail_model();
+    model.agents = (1..=30)
+        .map(|i| rail_agent(i, Some("claude"), PaneState::Working))
+        .collect();
+    model.agents[27].state = PaneState::Blocked;
+    model.agents[28].focused = true;
+    let rect = [10.0, 40.0, 52.0, 300.0];
+    let (scene, hits) = run(false, |c| rail(c, rect, &model));
+    let panes: Vec<u64> = hits
+        .iter()
+        .filter_map(|h| match h.action {
+            UiAction::FocusAgent { pane_id, .. } => Some(pane_id),
+            _ => None,
+        })
+        .collect();
+    assert!(panes.contains(&29), "focused agent promoted: {panes:?}");
+    assert!(panes.contains(&28), "blocked agent promoted: {panes:?}");
+    assert_eq!(panes[0], 1, "otherwise sidebar order");
+    let tint = color_dbg(theme::theme().colors.warning.with_alpha(0.16));
+    assert!(
+        !format!("{:?}", scene.commands()).contains(&tint),
+        "no hidden blocked, no tint"
+    );
+    // Two blocked beyond the slots: the chip is tinted.
+    for i in 0..6 {
+        model.agents[20 + i].state = PaneState::Blocked;
+    }
+    let (scene, _) = run(false, |c| rail(c, rect, &model));
+    assert!(format!("{:?}", scene.commands()).contains(&tint));
+}
+
+#[test]
+fn rail_and_list_highlight_the_focused_agent() {
+    let mut model = rail_model();
+    let secondary = color_dbg(theme::theme().colors.secondary);
+    let (plain, _) = run(false, |c| rail(c, RAIL, &model));
+    assert!(!format!("{:?}", plain.commands()).contains(&secondary));
+    model.agents[0].focused = true;
+    let (lit, _) = run(false, |c| rail(c, RAIL, &model));
+    assert!(format!("{:?}", lit.commands()).contains(&secondary));
+    let agent = model.agents[0].clone();
+    let draw = |agent: &AgentModel| {
+        run(false, |c| {
+            agent_row(c, SIDEBAR, [20.0, 100.0, 250.0, AGENT_ROW_H], agent)
+        })
+        .0
+    };
+    assert!(format!("{:?}", draw(&agent).commands()).contains(&secondary));
+    let mut unfocused = agent;
+    unfocused.focused = false;
+    assert!(!format!("{:?}", draw(&unfocused).commands()).contains(&secondary));
+}
+
+#[test]
+fn rail_tooltips_disambiguate_shared_letters_and_chip() {
+    let mut model = rail_model();
+    model
+        .agents
+        .push(rail_agent(5, Some("codex"), PaneState::Idle));
+    model
+        .agents
+        .push(rail_agent(6, Some("cursor"), PaneState::Idle));
+    model.agents[1].title = "fix bug".into();
+    model.agents[4].project = "proj".into();
+    assert_eq!(
+        rail_tooltip_text(false, &focus(2), &model).as_deref(),
+        Some("codex · ✓ Done · fix bug")
+    );
+    assert_eq!(
+        rail_tooltip_text(false, &focus(5), &model).as_deref(),
+        Some("codex · ○ Idle · proj")
+    );
+    assert_eq!(
+        rail_tooltip_text(false, &focus(1), &model).as_deref(),
+        Some("claude · ● Working"),
+        "unique letter: unchanged"
+    );
+    assert_eq!(rail_more_tooltip_text(false, 3), "3 more agents");
+    assert_eq!(rail_more_tooltip_text(true, 3), "另外 3 個代理");
 }

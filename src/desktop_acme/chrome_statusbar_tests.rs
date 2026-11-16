@@ -37,7 +37,7 @@ fn version_is_rendered_without_colliding_at_minimum_window_width() {
                 ],
                 ..Default::default()
             };
-            let area = layout(720.0, 800.0, false).statusbar;
+            let area = layout(720.0, 800.0, SidebarMode::Hidden).statusbar;
             let (scene, hits) = run(zh, |c| statusbar(c, area, &model));
             let texts: Vec<_> = scene
                 .commands()

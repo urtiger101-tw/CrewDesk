@@ -9,7 +9,10 @@ use acme_theme::{Theme, ThemeColor};
 /// What a click on a chrome element asks the shell to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiAction {
+    /// Titlebar button / shortcut: Expanded <-> Rail, Hidden -> Expanded.
     ToggleSidebar,
+    /// Set an explicit sidebar mode (collapse `«`, expand `»`, menu Hide/Show).
+    SetSidebar(super::model::SidebarMode),
     NewTab,
     NewPane,
     NewPaneAt(u64),

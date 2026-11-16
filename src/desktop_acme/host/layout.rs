@@ -13,7 +13,7 @@ impl Host {
     pub fn with_prefs(mut self, path: Option<PathBuf>) -> Self {
         if let Some(path) = &path {
             let saved = Prefs::load(path);
-            self.sidebar_open = saved.sidebar_open;
+            self.sidebar_mode = saved.sidebar_mode;
             self.app.snap = saved.snap;
             self.app.paste_overrides = saved.paste_overrides;
             if let Some(zh) = saved.zh {
@@ -37,7 +37,8 @@ impl Host {
             return;
         };
         let current = Prefs {
-            sidebar_open: self.sidebar_open,
+            sidebar_open: self.sidebar_mode != SidebarMode::Hidden,
+            sidebar_mode: self.sidebar_mode,
             snap: self.app.snap,
             zh: self.zh_chosen.then_some(self.app.zh),
             font_size: self.painter.mono_size,
@@ -154,6 +155,7 @@ impl Host {
                         .map_or_else(String::new, |w| w.name.clone()),
                     observed_secs: now.duration_since(observation.1).as_secs(),
                     subagents_running,
+                    focused: frame.is_some_and(|f| f.active_pane == Some(a.pane_id)),
                 }
             })
             .collect();
@@ -207,7 +209,7 @@ impl Host {
             });
         ChromeModel {
             zh: self.app.zh,
-            sidebar_open: self.sidebar_open,
+            sidebar_mode: self.sidebar_mode,
             snap: self.app.snap,
             connection: view::connection_name(s.connection),
             autofocus: if s.autofocus.is_empty() {
@@ -297,7 +299,7 @@ impl Host {
 
     pub(super) fn paint(&mut self, width: f32, height: f32) -> Scene {
         let cell = self.sync_cell();
-        let layout = chrome::layout(width, height, self.sidebar_open);
+        let layout = chrome::layout(width, height, self.sidebar_mode);
         self.sync_area(layout.panes);
         // A stopped phase reads "on": idle and unfocused carets are steady, not dimmed.
         let on = self.app.blink.on();
@@ -329,6 +331,11 @@ impl Host {
         let metrics = layout
             .sidebar
             .map(|rect| sidebar::sidebar(&mut canvas, rect, &model));
+        let rail_from = canvas.hits.len();
+        if let Some(rect) = layout.rail {
+            sidebar::rail(&mut canvas, rect, &model);
+        }
+        let rail_hits = rail_from..canvas.hits.len();
         let origin = (layout.panes[0], layout.panes[1]);
         let mut bodies = Vec::with_capacity(panes.len());
         let mut ime = None;
@@ -365,6 +372,9 @@ impl Host {
             &frames,
             layout.panes,
         );
+        if layout.rail.is_some() {
+            sidebar::rail_tooltip(&mut canvas, [0.0, 0.0, width, height], rail_hits, &model);
+        }
         chrome::statusbar(&mut canvas, layout.statusbar, &model);
         // Drawn after the panes so its tooltips sit on top; its hits do not overlap theirs.
         let title_h = layout.titlebar[3];

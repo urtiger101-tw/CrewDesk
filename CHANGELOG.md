@@ -2,6 +2,11 @@
 
 ## Unreleased (0.12.0)
 
+- Desktop: the sidebar can collapse to a 52 DIP icon rail (agent icons with state dots,
+  "+N" overflow chip, Settings). The titlebar button and Ctrl+Shift+B toggle Expanded and
+  Rail; a `«` button in the sidebar header collapses it; the `⋯` menu adds Hide / Show
+  sidebar. Preferences gain `sidebar_mode` ("expanded" | "rail" | "hidden"); the old
+  `sidebar_open` is still written, and `sidebar_open: false` alone loads as Hidden.
 - Agents: CrewDesk now injects its own hooks, MCP server (`crewdesk-hub mcp serve`) and
   skill per session into Claude Code, Codex and Antigravity (`agy`) started in a CrewDesk
   pane. A new `crewdesk-shim.exe` sits first on pane PATH as `claude`/`codex`/`agy`, finds

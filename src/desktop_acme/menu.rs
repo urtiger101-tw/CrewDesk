@@ -2,7 +2,9 @@
 //! model, the anchor rectangle and the drawing; `chrome.rs` re-exports the entry points.
 use super::canvas::{Canvas, SMALL_SIZE, TINY_SIZE, UI_SIZE, UiAction};
 use super::chrome::{HEADER_SIZE, TITLEBAR_H, bar_slots, pick};
-use super::model::{ChromeModel, ContextTarget, Dialog, MenuKind, NewTabEntry, NewTabMenu};
+use super::model::{
+    ChromeModel, ContextTarget, Dialog, MenuKind, NewTabEntry, NewTabMenu, SidebarMode,
+};
 use super::paint::{Face, TextSpec};
 
 pub(super) const MENU_W: f32 = 260.0;
@@ -94,7 +96,12 @@ fn entry_item(entry: &NewTabEntry) -> MenuItem {
 }
 
 /// `⋯` menu: new pane, AutoFocus, language, footer, About, then Quit in danger colour.
-fn overflow_rows(zh: bool, autofocus: &str, can_restart_hub: bool) -> Vec<MenuRow> {
+fn overflow_rows(
+    zh: bool,
+    autofocus: &str,
+    can_restart_hub: bool,
+    sidebar: SidebarMode,
+) -> Vec<MenuRow> {
     let af_label = format!("{}{autofocus}", pick(zh, "AutoFocus: ", "自動焦點："));
     let af = MenuItem {
         checked: autofocus != "off",
@@ -119,10 +126,22 @@ fn overflow_rows(zh: bool, autofocus: &str, can_restart_hub: bool) -> Vec<MenuRo
             UiAction::OpenQuit,
         )
     };
+    let sidebar_row = if sidebar == SidebarMode::Hidden {
+        plain_item(
+            pick(zh, "Show sidebar", "顯示側邊欄"),
+            UiAction::SetSidebar(SidebarMode::Expanded),
+        )
+    } else {
+        plain_item(
+            pick(zh, "Hide sidebar", "隱藏側邊欄"),
+            UiAction::SetSidebar(SidebarMode::Hidden),
+        )
+    };
     let mut rows = vec![
         MenuRow::Item(new_pane),
         MenuRow::Item(af),
         MenuRow::Item(language),
+        MenuRow::Item(sidebar_row),
         MenuRow::Item(plain_item(
             pick(zh, "Launch subagent…", "啟動子代理…"),
             UiAction::OpenLaunch,
@@ -151,7 +170,12 @@ fn overflow_rows(zh: bool, autofocus: &str, can_restart_hub: bool) -> Vec<MenuRo
 pub(super) fn menu_rows(kind: MenuKind, model: &ChromeModel) -> Vec<MenuRow> {
     match kind {
         MenuKind::NewTab => new_tab_rows(model.zh, &model.new_tab_menu),
-        MenuKind::Overflow => overflow_rows(model.zh, &model.autofocus, model.can_restart_hub),
+        MenuKind::Overflow => overflow_rows(
+            model.zh,
+            &model.autofocus,
+            model.can_restart_hub,
+            model.sidebar_mode,
+        ),
         MenuKind::Context { target, .. } => {
             let zh = model.zh;
             let mut items = match target {
@@ -216,7 +240,7 @@ pub(super) fn menu_rows(kind: MenuKind, model: &ChromeModel) -> Vec<MenuRow> {
                         ..plain_item(pick(zh, "AutoFocus", "自動焦點"), UiAction::ToggleAutofocus)
                     },
                     plain_item(
-                        pick(zh, "Toggle sidebar", "顯示／隱藏側欄"),
+                        pick(zh, "Collapse or expand sidebar", "收合／展開側邊欄"),
                         UiAction::ToggleSidebar,
                     ),
                 ],

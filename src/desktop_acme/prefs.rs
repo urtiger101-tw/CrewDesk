@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use super::model::SidebarMode;
 use super::paste::PasteOverride;
 
 pub const FONT_DEFAULT: f32 = 14.0;
@@ -16,7 +17,11 @@ const FILE_NAME: &str = "desktop-prefs.json";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    /// Legacy flag, still written (`false` only for `Hidden`) so an older build can read the
+    /// file. On load it only matters when `sidebar_mode` is absent.
     pub sidebar_open: bool,
+    #[serde(deserialize_with = "mode_from_json")]
+    pub sidebar_mode: SidebarMode,
     /// Snap (magnetic) pane mode; on unless the user turned it off.
     pub snap: bool,
     /// `None` keeps the launch default (system language).
@@ -33,6 +38,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             sidebar_open: true,
+            sidebar_mode: SidebarMode::Expanded,
             snap: true,
             zh: None,
             font_size: FONT_DEFAULT,
@@ -50,6 +56,14 @@ fn font_from_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::
     Ok(value.as_f64().map_or(FONT_DEFAULT, |size| size as f32))
 }
 
+/// Any JSON value is accepted; an unknown name or type means `Expanded`.
+fn mode_from_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SidebarMode, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_str()
+        .map_or(SidebarMode::Expanded, SidebarMode::from_name))
+}
+
 /// Clamp a font size into `[FONT_MIN, FONT_MAX]`; a non-finite size becomes the default.
 fn clamp_font(size: f32) -> f32 {
     if size.is_finite() {
@@ -65,9 +79,17 @@ impl Prefs {
         let Ok(bytes) = std::fs::read(path) else {
             return Self::default();
         };
-        serde_json::from_slice::<Self>(&bytes)
-            .map(Self::sanitized)
-            .unwrap_or_default()
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return Self::default();
+        };
+        let has_mode = value.get("sidebar_mode").is_some();
+        let Ok(mut prefs) = serde_json::from_value::<Self>(value) else {
+            return Self::default();
+        };
+        if !has_mode && !prefs.sidebar_open {
+            prefs.sidebar_mode = SidebarMode::Hidden;
+        }
+        prefs.sanitized()
     }
 
     /// Write atomically (temp file + rename) so a crash never leaves a torn file.
@@ -89,6 +111,7 @@ impl Prefs {
     /// Enforce the value limits on data read from disk or about to be written.
     fn sanitized(mut self) -> Self {
         self.font_size = clamp_font(self.font_size);
+        self.sidebar_open = self.sidebar_mode != SidebarMode::Hidden;
         self
     }
 }
@@ -163,7 +186,8 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.file("nested/deeper/desktop-prefs.json");
         let saved = Prefs {
-            sidebar_open: false,
+            sidebar_open: true,
+            sidebar_mode: SidebarMode::Rail,
             snap: false,
             zh: Some(true),
             font_size: 17.0,
@@ -202,6 +226,7 @@ mod tests {
         );
         let changed = Prefs {
             sidebar_open: false,
+            sidebar_mode: SidebarMode::Hidden,
             snap: false,
             zh: Some(true),
             font_size: 20.0,
@@ -292,8 +317,60 @@ mod tests {
             r#"{"sidebar_open": false, "future_flag": [1, 2], "theme": {"x": 1}, "font_size": 15}"#,
         );
         let loaded = Prefs::load(&path);
-        assert!(!loaded.sidebar_open);
+        assert_eq!(loaded.sidebar_mode, SidebarMode::Hidden);
         assert_eq!(loaded.font_size, 15.0);
+    }
+
+    #[test]
+    fn sidebar_mode_back_compat_and_unknown_values() {
+        let dir = TempDir::new();
+        let path = dir.file("desktop-prefs.json");
+        for (text, want) in [
+            (r#"{"sidebar_open": false}"#, SidebarMode::Hidden),
+            (r#"{"sidebar_open": true}"#, SidebarMode::Expanded),
+            (r#"{}"#, SidebarMode::Expanded),
+            (r#"{"sidebar_mode": "rail"}"#, SidebarMode::Rail),
+            (
+                r#"{"sidebar_mode": "hidden", "sidebar_open": true}"#,
+                SidebarMode::Hidden,
+            ),
+            (
+                r#"{"sidebar_mode": "rail", "sidebar_open": false}"#,
+                SidebarMode::Rail,
+            ),
+            (r#"{"sidebar_mode": "wide"}"#, SidebarMode::Expanded),
+            (
+                r#"{"sidebar_mode": 3, "sidebar_open": false}"#,
+                SidebarMode::Expanded,
+            ),
+            (r#"{"sidebar_mode": null}"#, SidebarMode::Expanded),
+        ] {
+            write(&path, text);
+            assert_eq!(Prefs::load(&path).sidebar_mode, want, "input {text}");
+        }
+    }
+
+    #[test]
+    fn save_writes_mode_and_legacy_flag() {
+        let dir = TempDir::new();
+        let path = dir.file("desktop-prefs.json");
+        for (mode, name, open) in [
+            (SidebarMode::Expanded, "expanded", true),
+            (SidebarMode::Rail, "rail", true),
+            (SidebarMode::Hidden, "hidden", false),
+        ] {
+            Prefs {
+                sidebar_mode: mode,
+                ..Prefs::default()
+            }
+            .save(&path)
+            .unwrap();
+            let json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(json["sidebar_mode"], name);
+            assert_eq!(json["sidebar_open"], open);
+            assert_eq!(Prefs::load(&path).sidebar_mode, mode);
+        }
     }
 
     #[test]
