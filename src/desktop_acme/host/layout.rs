@@ -118,7 +118,17 @@ impl Host {
                     .subagents
                     .as_deref()
                     .map_or(0, |snap| crate::subagent::running_children(snap, a.pane_id));
-                let state = super::super::model::effective_state(a.state, subagents_running);
+                let agent = frame
+                    .and_then(|f| f.pane_metadata.iter().find(|p| p.pane_id == a.pane_id))
+                    .and_then(|p| p.agent.clone());
+                // Children lift the parent to Working only while the parent agent is still
+                // there; a shell left behind by an exited agent shows its own state.
+                let lifting = if agent.is_some() {
+                    subagents_running
+                } else {
+                    0
+                };
+                let state = super::super::model::effective_state(a.state, lifting);
                 let observation = self
                     .agent_observations
                     .1
@@ -133,9 +143,7 @@ impl Host {
                     tab_id: a.tab_id,
                     title: a.title.clone(),
                     state,
-                    agent: frame
-                        .and_then(|f| f.pane_metadata.iter().find(|p| p.pane_id == a.pane_id))
-                        .and_then(|p| p.agent.clone()),
+                    agent,
                     project: tab
                         .and_then(|t| {
                             frame?

@@ -33,6 +33,8 @@ const SHIM_SOURCE: &str = if cfg!(windows) {
 /// Set for codex children whose CrewDesk hooks are injected and trusted for the session.
 /// The legacy `scripts/adapters/codex_hook.cmd` exits early when it sees this.
 pub(crate) const CODEX_HOOKS_ACTIVE_ENV: &str = "CREWDESK_CODEX_HOOKS_ACTIVE";
+/// Hub-side opt-out for the codex hooks and their session trust entries.
+const CODEX_HOOK_TRUST_ENV: &str = "CREWDESK_CODEX_HOOK_TRUST";
 const HOOK_TIMEOUT: u64 = 10;
 const CODEX_HOOK_EVENTS: [(&str, &str); 3] = [
     ("SubagentStart", "subagent_start"),
@@ -40,8 +42,9 @@ const CODEX_HOOK_EVENTS: [(&str, &str); 3] = [
     ("PreToolUse", "pre_tool_use"),
 ];
 /// Environment the CrewDesk MCP server needs; codex filters MCP server environments.
-const MCP_ENV_VARS: [&str; 5] = [
+const MCP_ENV_VARS: [&str; 6] = [
     "CREWDESK_PANE_ID",
+    "CREWDESK_INJECT_MANIFEST",
     "CREWDESK_SOCKET",
     "CREWDESK_HOME",
     "CREWDESK",
@@ -60,8 +63,9 @@ pub(crate) struct Injection {
 pub(crate) struct Options {
     /// `%SystemDrive%`; codex keys session-flag hooks as `<drive>\<session-flags>\config.toml`.
     pub system_drive: String,
-    /// The user's codex config defines `developer_instructions`, which `-c` would replace.
-    pub codex_has_developer_instructions: bool,
+    /// Inject codex hooks together with their session-only trust entries. Off with
+    /// `CREWDESK_CODEX_HOOK_TRUST=off` (then codex gets MCP only).
+    pub codex_hook_trust: bool,
 }
 
 impl Options {
@@ -70,24 +74,17 @@ impl Options {
             .ok()
             .filter(|d| d.len() == 2 && d.ends_with(':'))
             .unwrap_or_else(|| "C:".into());
+        let codex_hook_trust = !std::env::var(CODEX_HOOK_TRUST_ENV).is_ok_and(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "off" | "0" | "false" | "no"
+            )
+        });
         Options {
             system_drive,
-            codex_has_developer_instructions: codex_user_has_developer_instructions(),
+            codex_hook_trust,
         }
     }
-}
-
-/// Read-only check of the user's codex config. Unreadable means "not defined".
-fn codex_user_has_developer_instructions() -> bool {
-    let home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".codex")));
-    let Some(text) = home.and_then(|h| std::fs::read_to_string(h.join("config.toml")).ok()) else {
-        return false;
-    };
-    text.parse::<toml::Table>()
-        .map(|table| table.contains_key("developer_instructions"))
-        .unwrap_or(false)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -251,7 +248,7 @@ fn codex_session_key(drive: &str, event_snake: &str) -> String {
     format!("{drive}\\<session-flags>\\config.toml:{event_snake}:0:0")
 }
 
-pub(crate) fn codex_args(hub: &Path, bundle: &Path, options: &Options) -> Vec<String> {
+pub(crate) fn codex_args(hub: &Path, options: &Options) -> Vec<String> {
     let hub_text = hub.to_string_lossy();
     let mut args = Vec::new();
     let mut c = |value: String| {
@@ -270,6 +267,9 @@ pub(crate) fn codex_args(hub: &Path, bundle: &Path, options: &Options) -> Vec<St
         "mcp_servers.crewdesk.env_vars={}",
         toml_array(&MCP_ENV_VARS)
     ));
+    if !options.codex_hook_trust {
+        return args;
+    }
     let command = codex_hook_command(hub);
     for (event, _) in CODEX_HOOK_EVENTS {
         c(format!(
@@ -294,23 +294,20 @@ pub(crate) fn codex_args(hub: &Path, bundle: &Path, options: &Options) -> Vec<St
         }
     }
     c(format!("hooks.state={{{}}}", entries.join(",")));
-    if !options.codex_has_developer_instructions {
-        let skill = bundle.join("skills").join("crewdesk").join("SKILL.md");
-        c(format!(
-            "developer_instructions={}",
-            toml_str(&format!(
-                "You are running inside a CrewDesk pane. CrewDesk's own MCP server `crewdesk` offers pane tools. For CrewDesk pane orchestration, read the skill file {} before acting.",
-                slash(&skill)
-            ))
-        ));
-    }
+    // No `developer_instructions`: it would replace the user's profile/project value. The
+    // skill pointer travels in the CrewDesk MCP server's initialize instructions instead.
     args
 }
 
-fn codex_rule(hub: &Path, bundle: &Path, options: &Options) -> AgentRule {
+fn codex_rule(hub: &Path, options: &Options) -> AgentRule {
     AgentRule {
-        prepend_args: codex_args(hub, bundle, options),
-        env: BTreeMap::from([(CODEX_HOOKS_ACTIVE_ENV.to_string(), "1".to_string())]),
+        prepend_args: codex_args(hub, options),
+        // Only when trusted hooks are injected does the legacy adapter stand down.
+        env: if options.codex_hook_trust {
+            BTreeMap::from([(CODEX_HOOKS_ACTIVE_ENV.to_string(), "1".to_string())])
+        } else {
+            BTreeMap::new()
+        },
         // Everything except no subcommand, exec|e, resume, fork and review.
         passthrough_subcommands: words(&[
             "agents",
@@ -452,7 +449,7 @@ pub(crate) fn manifest(hub: &Path, bundle: &Path, options: &Options) -> Manifest
         version: MANIFEST_VERSION,
         agents: BTreeMap::from([
             ("claude".to_string(), claude_rule(bundle)),
-            ("codex".to_string(), codex_rule(hub, bundle, options)),
+            ("codex".to_string(), codex_rule(hub, options)),
             ("agy".to_string(), agy_rule(bundle)),
         ]),
     }
@@ -460,13 +457,12 @@ pub(crate) fn manifest(hub: &Path, bundle: &Path, options: &Options) -> Manifest
 
 fn notes(options: &Options) -> BTreeMap<String, Vec<String>> {
     let mut codex = vec![
-        "MCP via -c mcp_servers.crewdesk".to_string(),
-        "hooks via -c hooks.<Event>, trusted for this session only via -c hooks.state (codex 0.169 hash format; a changed format leaves them untrusted, not running)".to_string(),
+        "MCP via -c mcp_servers.crewdesk; skill pointer in the MCP server instructions".to_string(),
     ];
-    if options.codex_has_developer_instructions {
-        codex.push("skill pointer skipped: the user's codex config defines developer_instructions, which -c would replace".into());
+    if options.codex_hook_trust {
+        codex.push("hook_trust: session-flags (hooks via -c hooks.<Event>, trusted for this session only via -c hooks.state, codex 0.169 hash format; a changed format leaves them untrusted, not running)".into());
     } else {
-        codex.push("skill pointer via -c developer_instructions".into());
+        codex.push("hook_trust: off (CREWDESK_CODEX_HOOK_TRUST=off): no codex hooks injected; legacy ~/.codex hooks, if any, keep working".into());
     }
     BTreeMap::from([
         (
@@ -508,6 +504,7 @@ fn bundle_files(hub: &Path) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Write the files read-only: agents read the bundle, nobody should edit it in place.
 fn write_tree(root: &Path, files: &[(&str, String)]) -> Result<()> {
     for (relative, contents) in files {
         let path = root.join(relative);
@@ -515,8 +512,42 @@ fn write_tree(root: &Path, files: &[(&str, String)]) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&path, contents).with_context(|| format!("write {}", path.display()))?;
+        let mut permissions = std::fs::metadata(&path)?.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions)?;
     }
     Ok(())
+}
+
+/// Every expected file exists with exactly the expected bytes.
+fn tree_matches(root: &Path, files: &[(&str, String)]) -> bool {
+    files.iter().all(|(relative, contents)| {
+        std::fs::read(root.join(relative)).is_ok_and(|bytes| bytes == contents.as_bytes())
+    })
+}
+
+/// Clear read-only attributes, then delete. Errors (files in use) are ignored.
+fn remove_tree(root: &Path) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(metadata) = entry.metadata() {
+                let mut permissions = metadata.permissions();
+                if permissions.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    permissions.set_readonly(false);
+                    let _ = std::fs::set_permissions(&path, permissions);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(root);
 }
 
 fn ensure_bundle(home: &Path, hub: &Path, options: &Options) -> Result<PathBuf> {
@@ -528,7 +559,7 @@ fn ensure_bundle(home: &Path, hub: &Path, options: &Options) -> Result<PathBuf> 
         env!("CARGO_PKG_VERSION"),
         hub.display(),
         options.system_drive,
-        options.codex_has_developer_instructions
+        options.codex_hook_trust
     );
     for (name, contents) in &files {
         identity.push_str(name);
@@ -536,7 +567,10 @@ fn ensure_bundle(home: &Path, hub: &Path, options: &Options) -> Result<PathBuf> 
         identity.push_str(contents);
     }
     let bundle = integrations.join(sha16(identity.as_bytes()));
-    if bundle.join("inject.json").is_file() {
+    let manifest_text = serde_json::to_string_pretty(&manifest(hub, &bundle, options))?;
+    let mut expected = files.clone();
+    expected.push(("inject.json", manifest_text.clone()));
+    if tree_matches(&bundle, &expected) {
         return Ok(bundle);
     }
     let staging = integrations.join(format!(
@@ -545,13 +579,23 @@ fn ensure_bundle(home: &Path, hub: &Path, options: &Options) -> Result<PathBuf> 
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&staging);
-    write_tree(&staging, &files)?;
     // The manifest names final paths, so it is built against the final bundle directory.
-    let manifest = serde_json::to_string_pretty(&manifest(hub, &bundle, options))?;
-    std::fs::write(staging.join("inject.json"), manifest)?;
+    write_tree(&staging, &expected)?;
+    // A same-named directory with different content (edited or half-written) is set aside
+    // first; running shims keep reading their manifest until the swap.
+    if bundle.exists() {
+        let aside = integrations.join(format!(
+            ".tmp-stale-{}-{}",
+            bundle.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id()
+        ));
+        if std::fs::rename(&bundle, &aside).is_ok() {
+            remove_tree(&aside);
+        }
+    }
     match std::fs::rename(&staging, &bundle) {
         Ok(()) => Ok(bundle),
-        Err(_) if bundle.join("inject.json").is_file() => {
+        Err(_) if tree_matches(&bundle, &expected) => {
             let _ = std::fs::remove_dir_all(&staging);
             Ok(bundle)
         }
@@ -586,7 +630,13 @@ fn ensure_shims(home: &Path, shim_src: &Path) -> Result<PathBuf> {
     let shims = home.join("shims");
     std::fs::create_dir_all(&shims)?;
     let dir = shims.join(sha16(&bytes));
-    if shim_dir_complete(&dir) {
+    let intact = |dir: &Path| {
+        shim_dir_complete(dir)
+            && shim_names()
+                .iter()
+                .all(|n| std::fs::read(dir.join(n)).is_ok_and(|b| b == bytes))
+    };
+    if intact(&dir) {
         return Ok(dir);
     }
     let staging = shims.join(format!(
@@ -609,15 +659,38 @@ fn ensure_shims(home: &Path, shim_src: &Path) -> Result<PathBuf> {
         staging.join(shim_core::MARKER),
         "CrewDesk pane PATH shims. Safe to delete when CrewDesk is not running.\n",
     )?;
-    match std::fs::rename(&staging, &dir) {
-        Ok(()) => Ok(dir),
-        Err(_) if shim_dir_complete(&dir) => {
+    // A damaged same-named dir is set aside first. If it cannot move (a shim in it is
+    // running), publish under a pid-suffixed name instead; GC removes the old one later.
+    let mut target = dir.clone();
+    if dir.exists() {
+        let aside = shims.join(format!(
+            ".tmp-stale-{}-{}",
+            dir.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id()
+        ));
+        if std::fs::rename(&dir, &aside).is_ok() {
+            remove_tree(&aside);
+        } else {
+            target = shims.join(format!(
+                "{}-{}",
+                dir.file_name().unwrap_or_default().to_string_lossy(),
+                std::process::id()
+            ));
+            if intact(&target) {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Ok(target);
+            }
+        }
+    }
+    match std::fs::rename(&staging, &target) {
+        Ok(()) => Ok(target),
+        Err(_) if intact(&target) => {
             let _ = std::fs::remove_dir_all(&staging);
-            Ok(dir)
+            Ok(target)
         }
         Err(error) => {
             let _ = std::fs::remove_dir_all(&staging);
-            Err(error).with_context(|| format!("publish {}", dir.display()))
+            Err(error).with_context(|| format!("publish {}", target.display()))
         }
     }
 }
@@ -676,8 +749,12 @@ pub(crate) fn gc(home: &Path, keep: &Injection) {
             if !path.is_dir() || shim_core::same_dir(&path, keep) || !owned(&path) {
                 continue;
             }
-            // Executables first, marker last: a half-deleted dir is never mistaken for a
-            // complete one, and locked (running) shims are left alone.
+            if !shim_core::is_shim_dir(&path) {
+                remove_tree(&path);
+                continue;
+            }
+            // Executables first; the marker goes only once nothing else is left, so a dir
+            // holding a locked (running) shim keeps being skipped by shim resolution.
             if let Ok(files) = std::fs::read_dir(&path) {
                 for file in files.flatten() {
                     if file.file_name() != shim_core::MARKER {
@@ -685,7 +762,13 @@ pub(crate) fn gc(home: &Path, keep: &Injection) {
                     }
                 }
             }
-            let _ = std::fs::remove_dir_all(&path);
+            let only_marker = std::fs::read_dir(&path)
+                .map(|rest| rest.flatten().all(|e| e.file_name() == shim_core::MARKER))
+                .unwrap_or(false);
+            if only_marker {
+                let _ = std::fs::remove_file(path.join(shim_core::MARKER));
+                let _ = std::fs::remove_dir(&path);
+            }
         }
     };
     let is_tmp = |p: &Path| {
@@ -765,6 +848,9 @@ fn locate() -> Result<(PathBuf, PathBuf, PathBuf)> {
 pub(crate) struct AgentStatus {
     pub agent: String,
     pub injected: bool,
+    /// codex only: whether CrewDesk hooks with session trust entries are injected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_trust: Option<&'static str>,
     pub prepend_args: Vec<String>,
     pub notes: Vec<String>,
 }
@@ -839,6 +925,13 @@ pub(crate) fn status(home: &Path) -> InjectionStatus {
             agents.push(AgentStatus {
                 agent: agent.into(),
                 injected: rule.is_some_and(|r| !r.prepend_args.is_empty()),
+                hook_trust: (agent == "codex").then(|| {
+                    if rule.is_some_and(|r| r.env.contains_key(CODEX_HOOKS_ACTIVE_ENV)) {
+                        "session-flags"
+                    } else {
+                        "off"
+                    }
+                }),
                 prepend_args: rule.map(|r| r.prepend_args.clone()).unwrap_or_default(),
                 notes: active.notes.get(agent).cloned().unwrap_or_default(),
             });

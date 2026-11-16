@@ -90,8 +90,13 @@ pub fn refresh(shared: &Shared) {
                     None
                 };
                 if pane.detected_agent != result {
+                    // The detected agent process is gone (not merely replaced).
+                    let ended = pane.detected_agent.is_some() && result.is_none();
                     pane.detected_agent = result;
                     changed.push(id);
+                    if ended && st.subagents.parent_ended(id) {
+                        st.desktop.invalidate();
+                    }
                 }
             }
         }

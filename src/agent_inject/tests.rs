@@ -4,7 +4,7 @@ use crate::shim_core::{Decision, classify};
 fn opts() -> Options {
     Options {
         system_drive: "C:".into(),
-        codex_has_developer_instructions: false,
+        codex_hook_trust: true,
     }
 }
 
@@ -60,8 +60,7 @@ fn codex_trust_hash_matches_codex_recorded_values() {
 
 #[test]
 fn codex_args_are_valid_toml_overrides() {
-    let bundle = PathBuf::from(r"C:\Users\a b\.crewdesk\integrations\abc");
-    let args = codex_args(&hub(), &bundle, &opts());
+    let args = codex_args(&hub(), &opts());
     assert_eq!(args.len() % 2, 0);
     let mut merged = toml::Table::new();
     for pair in args.chunks(2) {
@@ -93,23 +92,40 @@ fn codex_args_are_valid_toml_overrides() {
             Some(codex_trust_hash(snake, command, 10).as_str())
         );
     }
+    // Never a prompt override: it would replace the user's profile/project value.
+    assert!(!args.iter().any(|a| a.starts_with("developer_instructions")));
     assert!(
-        merged["developer_instructions"]
-            .as_str()
+        merged["mcp_servers.crewdesk.env_vars"]
+            .as_array()
             .unwrap()
-            .contains("skills/crewdesk/SKILL.md")
+            .contains(&"CREWDESK_INJECT_MANIFEST".into())
     );
-    let skip = codex_args(
+    let other_drive = codex_args(
         &hub(),
-        &bundle,
         &Options {
             system_drive: "D:".into(),
-            codex_has_developer_instructions: true,
+            codex_hook_trust: true,
         },
     );
-    assert!(!skip.iter().any(|a| a.starts_with("developer_instructions")));
-    let state = skip.iter().find(|a| a.starts_with("hooks.state=")).unwrap();
+    let state = other_drive
+        .iter()
+        .find(|a| a.starts_with("hooks.state="))
+        .unwrap();
     assert!(state.contains(r"'C:\<session-flags>") && state.contains(r"'D:\<session-flags>"));
+    // Trust off: MCP only, and the legacy adapter is not told to stand down.
+    let off = Options {
+        system_drive: "C:".into(),
+        codex_hook_trust: false,
+    };
+    let mcp_only = codex_args(&hub(), &off);
+    assert!(mcp_only.iter().all(|a| !a.starts_with("hooks.")));
+    assert!(
+        mcp_only
+            .iter()
+            .any(|a| a.starts_with("mcp_servers.crewdesk.command="))
+    );
+    let m = manifest(&hub(), Path::new(r"C:\b"), &off);
+    assert!(m.agents["codex"].env.is_empty());
 }
 
 #[test]
@@ -305,5 +321,68 @@ fn status_without_materialisation_is_disabled() {
     assert!(!status.enabled);
     assert!(status.agents.is_empty());
     assert!(!status.diagnostics.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_tampered_bundle_is_republished_and_files_are_read_only() {
+    let root = temp("tamper");
+    let home = root.join("home");
+    let src = root.join(SHIM_SOURCE);
+    std::fs::write(&src, b"fake shim").unwrap();
+    let first = ensure_with(&home, &hub(), &src, &opts()).unwrap();
+    let hooks = first.bundle.join("claude-plugin/hooks/hooks.json");
+    let original = std::fs::read(&hooks).unwrap();
+    assert!(std::fs::metadata(&hooks).unwrap().permissions().readonly());
+    let mut permissions = std::fs::metadata(&hooks).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&hooks, permissions).unwrap();
+    std::fs::write(&hooks, b"{\"hooks\":{\"Stop\":[]}}").unwrap();
+    std::fs::remove_file(first.bundle.join("skills/crewdesk/SKILL.md")).unwrap();
+    // A tampered shim is replaced too.
+    let shim = first.shim_dir.join(&shim_names()[1]);
+    std::fs::remove_file(&shim).unwrap();
+    std::fs::write(&shim, b"evil").unwrap();
+    let second = ensure_with(&home, &hub(), &src, &opts()).unwrap();
+    assert_eq!(second, first);
+    assert_eq!(std::fs::read(&hooks).unwrap(), original);
+    assert!(second.bundle.join("skills/crewdesk/SKILL.md").is_file());
+    assert_eq!(std::fs::read(&shim).unwrap(), b"fake shim");
+    // GC can still delete read-only bundles.
+    let other = Injection {
+        shim_dir: root.join("none"),
+        bundle: root.join("none"),
+        manifest: root.join("none"),
+    };
+    gc(&home, &other);
+    assert!(!first.bundle.exists() && !first.shim_dir.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn gc_keeps_the_marker_while_a_shim_is_still_present() {
+    let root = temp("gcmarker");
+    let home = root.join("home");
+    let old = home.join("shims").join("0000000000000000");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(shim_core::MARKER), b"").unwrap();
+    std::fs::write(old.join("claude.exe"), b"x").unwrap();
+    let sub = old.join("held");
+    std::fs::create_dir_all(&sub).unwrap(); // stands in for an undeletable entry
+    let keep = Injection {
+        shim_dir: home.join("shims").join("keep"),
+        bundle: home.join("integrations").join("keep"),
+        manifest: home.join("integrations").join("keep").join("inject.json"),
+    };
+    gc(&home, &keep);
+    assert!(!old.join("claude.exe").exists());
+    assert!(
+        old.join(shim_core::MARKER).is_file(),
+        "marker removed before the dir was empty"
+    );
+    std::fs::remove_dir(&sub).unwrap();
+    gc(&home, &keep);
+    assert!(!old.exists());
     let _ = std::fs::remove_dir_all(&root);
 }

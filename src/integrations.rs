@@ -246,8 +246,11 @@ pub fn run(args: &[String]) -> Result<i32> {
                         "hook_status": "unverified", "evidence": "path-file-check-only", "agent_started": false})
                 }).collect();
             let agent_injection = match crate::brand::paths() {
-                Ok(paths) => serde_json::to_value(crate::agent_inject::status(&paths.home))
-                    .unwrap_or(Value::Null),
+                Ok(paths) => serde_json::to_value(crate::agent_inject::status(
+                    &crate::process_path::for_child(&paths.home)
+                        .unwrap_or_else(|_| paths.home.clone()),
+                ))
+                .unwrap_or(Value::Null),
                 Err(error) => {
                     json!({"enabled": false, "diagnostics": [error.message], "third_party_config_written": false})
                 }

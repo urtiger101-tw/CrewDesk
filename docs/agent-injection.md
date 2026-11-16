@@ -29,9 +29,13 @@ project `.claude`, `.codex` or `.agents` directory.
    agent CLIs.) `CREWDESK_INJECT_MANIFEST` points at `inject.json`.
 3. When you type `claude`, `codex` or `agy` in a pane, the shim finds the real CLI further
    down PATH x PATHEXT. It skips its own directory and every directory that contains
-   `.crewdesk-shims`. It then runs the real CLI with inherited stdio, ignores Ctrl+C itself
-   (the CLI handles it), keeps the child in a kill-on-close job, and returns the child's
-   exit code unchanged. If it cannot find the real CLI, it exits with 127.
+   `.crewdesk-shims`. It then runs the real CLI with inherited stdio and returns the
+   child's exit code unchanged. If it cannot find the real CLI, it exits with 127.
+   The shim ignores Ctrl+C and Ctrl+Break itself, because the CLI handles them. When the
+   console closes, it waits briefly for the CLI to exit. While the CLI runs, the shim and
+   the CLI's process tree share a kill-on-close job, so killing the shim kills the tree.
+   After a normal exit, the shim lifts that limit, so processes the CLI left running (dev
+   servers, daemons) survive just as they would without the shim.
 4. The shim adds the manifest's flags only when all of these hold:
    - `CREWDESK_PANE_ID` is set (inside a CrewDesk pane);
    - `CREWDESK_NO_INJECT` is not set (set it to opt out);
@@ -40,8 +44,9 @@ project `.claude`, `.codex` or `.agents` directory.
    - the invocation is an agent session, not a management subcommand or flag (see below).
 
    An injected child gets `CREWDESK_INJECTED=1`.
-5. npm `.cmd` wrappers are read and run as `node <script>`, so the flags reach the CLI. A
-   wrapper the shim does not recognise runs unchanged, without injection.
+5. npm `.cmd` wrappers are read and always run as `node <script>`, injected or not. This
+   way the flags reach the CLI, and no argument goes through cmd.exe quoting. A batch file
+   the shim does not recognise runs through cmd.exe unchanged, without injection.
 
 `CREWDESK_SHIM_DRY_RUN=1` makes the shim print the final argv, the extra environment and
 its decision as JSON instead of starting the CLI.
@@ -51,7 +56,7 @@ its decision as JSON instead of starting the CLI.
 | CLI | Session flags | Hooks | MCP | Skill | Not injected for |
 | --- | --- | --- | --- | --- | --- |
 | Claude Code | `--plugin-dir <bundle>/claude-plugin` | SubagentStart, SubagentStop, PreToolUse, PostToolUse (Agent/Task) | `crewdesk` | `crewdesk:crewdesk` | `mcp plugin plugins config update doctor install setup-token auth agents`, `--version -v --help -h` |
-| Codex | `-c mcp_servers.crewdesk.*`, `-c hooks.<Event>`, `-c hooks.state`, `-c developer_instructions` | SubagentStart, SubagentStop, PreToolUse | `crewdesk` | pointer to the bundle's SKILL.md | every subcommand except `exec`/`e`, `resume`, `fork`, `review`; `--version --help` |
+| Codex | `-c mcp_servers.crewdesk.*`, `-c hooks.<Event>`, `-c hooks.state` | SubagentStart, SubagentStop, PreToolUse | `crewdesk` | pointer in the MCP server instructions | every subcommand except `exec`/`e`, `resume`, `fork`, `review`; `--version --help` |
 | agy | `--add-dir <bundle>/agy-root` | PreToolUse/PostToolUse (`invoke_subagent`) | `crewdesk` | `crewdesk` | `acp agent agents changelog help install mcp mic-serve models plugin plugins remote-control update` |
 
 Notes:
@@ -65,16 +70,26 @@ Notes:
   codex 0.169. That table merges with your own `hooks.state`, so your trust records are
   kept, and nothing is saved. If a future codex changes the hash format, the CrewDesk hooks
   show as modified and do not run; MCP and the skill pointer still work. CrewDesk never
-  passes `--dangerously-bypass-hook-trust`. Codex filters MCP server environments, so
-  `env_vars` forwards the CrewDesk pane variables. The developer-instructions pointer is
-  skipped when your codex `config.toml` already sets `developer_instructions`, because a
-  `-c` value would replace it. Codex children with injected hooks get
-  `CREWDESK_CODEX_HOOKS_ACTIVE=1`.
+  passes `--dangerously-bypass-hook-trust`. If the hub runs with
+  `CREWDESK_CODEX_HOOK_TRUST=off`, codex gets MCP only. Codex filters MCP server
+  environments, so `env_vars` forwards the CrewDesk pane variables. CrewDesk sets no
+  `developer_instructions`, because a `-c` value would replace your profile or project
+  value. Only when the trusted hooks are injected does the codex child get
+  `CREWDESK_CODEX_HOOKS_ACTIVE=1`. The doctor reports this as `hook_trust`.
 - **agy** `--settings` rejects hook and MCP keys, so CrewDesk adds a plugin root with
-  `--add-dir`. That root also appears in the session's workspace paths. agy has no
+  `--add-dir`. That root also appears in the session's workspace paths. agy writes no
+  settings, trust or workspace registry entry for it. The root does show up in agy's own
+  history of that conversation (its `workspace_uris`) and in agy's log. agy has no
   subagent lifecycle events: `integration subagent-hook agy` treats an `invoke_subagent`
   PreToolUse as the child's start and its PostToolUse as completion (failed when `error`
   is set).
+
+The skill pointer for all three CLIs also travels in the `instructions` that the
+`crewdesk` MCP server returns at initialize: the path of the bundle's
+`skills/crewdesk/SKILL.md`. The MCP tool `crewdesk_report_status` updates the pane's
+existing agent record in place, keeping its label, name and resume command, and it never
+reports `blocked`, so it cannot raise a notification. A record the tool created itself is
+released when the MCP client disconnects.
 
 ## Hooks installed by older builds
 

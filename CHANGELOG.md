@@ -14,6 +14,9 @@
   installed earlier stay inert in CrewDesk panes, so events are not duplicated.
 - MCP: answer agy's `server/discover` probe with "method not found", and accept protocol
   `2025-11-25`.
+- Desktop: a parent agent's unfinished children stop counting as running when the agent
+  is released or its process exits, so the parent no longer stays "Working · N sub". The
+  float pill shows the running count whenever a child is running.
 - Doctor: `integration doctor` reports the injection status (shim directory, bundle, the
   flags for each agent); `integration inject-prepare` materialises it by hand.
 - Desktop: keep terminal subagent floats visible after a stop report until dismissed,

@@ -367,6 +367,9 @@ fn release_agent(
     p.agent = None;
     p.done_since = None;
     st.events.record("agent.released", Some(pid), event);
+    if st.subagents.parent_ended(pid) {
+        st.desktop.invalidate();
+    }
     st.relayout_pane(pid);
     st.autofocus_update(Instant::now());
     Ok(json!({"released": true}))

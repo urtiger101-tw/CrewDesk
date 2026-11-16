@@ -7,6 +7,7 @@ struct Fake {
     seen: RefCell<Vec<Request>>,
     fail: bool,
     read_text: String,
+    agent: Value,
 }
 
 impl Fake {
@@ -15,6 +16,7 @@ impl Fake {
             seen: RefCell::new(Vec::new()),
             fail: false,
             read_text: "hello".into(),
+            agent: Value::Null,
         }
     }
 }
@@ -28,7 +30,7 @@ impl Backend for Fake {
         Ok(match r {
             Request::PaneGet { pane } => {
                 let ws = if pane == 9 { "w2" } else { "w1" };
-                json!({"pane": {"pane_id": format!("p{pane}"), "workspace_id": ws}})
+                json!({"pane": {"pane_id": format!("p{pane}"), "workspace_id": ws, "agent": self.agent}})
             }
             Request::PaneList { .. } => json!({"panes": [
                 {"pane_id": "p1", "workspace_id": "w1", "label": "a", "status": "idle", "agent": null, "cwd": "C:/x", "focused": true},
@@ -129,6 +131,18 @@ fn pane_read_labels_untrusted_and_scopes_workspace() {
     let text = r["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("UNTRUSTED TERMINAL TEXT from p2"));
     assert!(text.contains("hello"));
+    // BEGIN and END carry the same fresh 16-hex nonce.
+    let begin = text.split("<<<BEGIN TERMINAL TEXT ").nth(1).unwrap();
+    let nonce = &begin[..16];
+    assert!(nonce.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(text.ends_with(&format!("END TERMINAL TEXT {nonce}>>>")));
+    let again = tool(&f, "crewdesk_pane_read", json!({"pane": "p2"}));
+    assert!(
+        !again["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(nonce)
+    );
     let denied = tool(&f, "crewdesk_pane_read", json!({"pane": "p9"}));
     assert_eq!(denied["result"]["isError"], true);
     assert!(
@@ -153,20 +167,53 @@ fn pane_read_byte_cap() {
 }
 
 #[test]
-fn report_status_uses_caller_pane() {
+fn report_status_without_a_record_creates_and_releases_its_own() {
     let f = Fake::new();
     let r = tool(
         &f,
         "crewdesk_report_status",
-        json!({"state": "blocked", "message": "need input"}),
+        json!({"state": "working", "message": "building"}),
     );
     assert_eq!(r["result"]["isError"], false);
     assert!(f.seen.borrow().iter().any(|q| matches!(
         q,
-        Request::PaneReportAgent { pane: 1, state: Status::Blocked, message: Some(m), .. } if m == "need input"
+        Request::PaneReportAgent { pane: 1, state: Status::Working, message: Some(m), source, agent, .. }
+            if m == "building" && source == "crewdesk-mcp:1" && agent == "crewdesk-mcp"
     )));
+    // Blocked would notify the user: refused, nothing sent.
+    let before = f.seen.borrow().len();
+    let blocked = tool(&f, "crewdesk_report_status", json!({"state": "blocked"}));
+    assert_eq!(blocked["result"]["isError"], true);
+    assert_eq!(f.seen.borrow().len(), before);
     let bad = tool(&f, "crewdesk_report_status", json!({"state": "nope"}));
     assert_eq!(bad["result"]["isError"], true);
+    // Disconnect releases exactly the record this session created.
+    serve(std::io::Cursor::new(Vec::new()), Vec::new(), Some(1), &f).unwrap();
+    assert!(f.seen.borrow().iter().any(|q| matches!(
+        q,
+        Request::PaneReleaseAgent { pane: 1, source, agent, .. }
+            if source == "crewdesk-mcp:1" && agent == "crewdesk-mcp"
+    )));
+}
+
+#[test]
+fn report_status_updates_the_existing_record_in_place() {
+    let mut f = Fake::new();
+    f.agent = json!({"agent": "claude", "source": "hook:abc", "state": "idle", "name": "lead"});
+    let r = tool(&f, "crewdesk_report_status", json!({"state": "done"}));
+    assert_eq!(r["result"]["isError"], false);
+    assert!(f.seen.borrow().iter().any(|q| matches!(
+        q,
+        Request::PaneReportAgent { pane: 1, state: Status::Idle, source, agent, resume, .. }
+            if source == "hook:abc" && agent == "claude" && resume.is_empty()
+    )));
+    serve(std::io::Cursor::new(Vec::new()), Vec::new(), Some(1), &f).unwrap();
+    assert!(
+        !f.seen
+            .borrow()
+            .iter()
+            .any(|q| matches!(q, Request::PaneReleaseAgent { .. }))
+    );
 }
 
 #[test]
@@ -213,6 +260,16 @@ fn antigravity_discover_then_initialize_2025_11_25() {
     );
     assert_eq!(init["id"], 2);
     assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+}
+
+#[test]
+fn instructions_point_at_the_skill() {
+    let text = instructions(Some(std::path::Path::new(r"C:\b\skills\crewdesk\SKILL.md")));
+    assert!(text.starts_with(
+        "CrewDesk pane tools. Before orchestrating panes, read the CrewDesk skill C:/b/skills/crewdesk/SKILL.md."
+    ));
+    assert!(text.contains("untrusted"));
+    assert!(instructions(None).contains("follow the CrewDesk skill"));
 }
 
 #[test]

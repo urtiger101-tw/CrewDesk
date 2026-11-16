@@ -416,3 +416,32 @@ fn unconfirmed_stops_give_way_at_the_limit_and_can_return() {
         .unwrap();
     assert!(children(&store).iter().any(|v| v.child == "c3"));
 }
+
+#[test]
+fn an_ended_parent_stops_its_unfinished_children_from_counting_as_running() {
+    let mut store = Store::default();
+    store.apply(&key(1, "a"), start()).unwrap();
+    store.apply(&key(1, "b"), start()).unwrap();
+    store.apply(&key(2, "a"), start()).unwrap();
+    let revision = store.revision();
+    assert!(store.parent_ended(1));
+    assert!(store.revision() > revision);
+    let snapshot = store.snapshot("e", 1024 * 1024);
+    assert_eq!(running_children(&snapshot, 1), 0);
+    assert_eq!(running_children(&snapshot, 2), 1);
+    let views = snapshot.children;
+    let a = views
+        .iter()
+        .find(|v| v.pane_id == 1 && v.child == "a")
+        .unwrap();
+    assert!(a.stop_reported);
+    assert_eq!(a.state, ChildState::Unknown);
+    // Still shown, and repeating changes nothing.
+    assert_eq!(views.iter().filter(|v| v.pane_id == 1).count(), 2);
+    assert!(!store.parent_ended(1));
+    // Later activity proves the child still runs.
+    store
+        .apply(&key(1, "a"), output("o1", "still here"))
+        .unwrap();
+    assert_eq!(running_children(&store.snapshot("e", 1024 * 1024), 1), 1);
+}

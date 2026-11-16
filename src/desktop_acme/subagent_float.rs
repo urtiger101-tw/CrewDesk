@@ -677,7 +677,7 @@ fn pill(canvas: &mut Canvas<'_>, rect: [f32; 4], count: usize, running: usize, g
     } else {
         format!("{count} subagents")
     };
-    if running > 1 {
+    if running > 0 {
         text.push_str(&if canvas.zh {
             format!(" · {running} 執行中")
         } else {

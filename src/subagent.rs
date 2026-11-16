@@ -28,6 +28,7 @@ const SNAPSHOT_METADATA_BYTES: usize = 96 * 1024;
 pub const MIN_FRAME_BYTES: u32 = 128 * 1024;
 /// Shown when a provider reports a stop that another hook may still have overruled.
 const STOP_REPORTED_MESSAGE: &str = "Stop reported; completion is not confirmed";
+const PARENT_ENDED_MESSAGE: &str = "parent agent ended before this child reported completion";
 
 /// One child: its parent pane, the reporter's source id and the reporter's child id.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
@@ -268,6 +269,27 @@ impl Store {
         } else {
             Ok(Applied::Duplicate)
         }
+    }
+
+    /// The parent agent of `pane` was released or its process ended. Children that never
+    /// reported completion stop counting as running: they become stop-reported/unknown and
+    /// stay visible. Later activity from a child marks it running again. True if any changed.
+    pub fn parent_ended(&mut self, pane: usize) -> bool {
+        let mut changed = false;
+        for child in self
+            .children
+            .iter_mut()
+            .filter(|child| child.key.pane == pane && !child.stop_reported)
+        {
+            child.stop_reported = true;
+            child.state = ChildState::Unknown;
+            child.message = Some(PARENT_ENDED_MESSAGE.to_owned());
+            changed = true;
+        }
+        if changed {
+            self.bump();
+        }
+        changed
     }
 
     /// The parent terminal is gone, so its children have nowhere to be shown.
