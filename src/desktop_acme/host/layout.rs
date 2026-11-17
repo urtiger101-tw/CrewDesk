@@ -73,6 +73,7 @@ impl Host {
             self.app.composition(false);
         }
         self.preedit.clear();
+        self.preedit_cursor = None;
         if let Some(field) = lan::editable_field(&mut self.dialog) {
             field.preedit.clear();
         }
@@ -322,6 +323,7 @@ impl Host {
         }
         let model = self.chrome_model(panes.is_empty());
         self.floats.sync(&self.app.state);
+        self.floats.auto_hide(std::time::Instant::now());
         self.image_floats.sync(&self.app.state);
         self.floats.set_cancellable(self.launches.keys());
         let mut scene = Scene::with_clear(theme::to_color(self.theme.colors.background));
@@ -345,13 +347,15 @@ impl Host {
         let mut bodies = Vec::with_capacity(panes.len());
         let mut ime = None;
         for pane in &panes {
-            let preedit =
-                (pane.focused && !self.preedit.is_empty()).then_some(self.preedit.as_str());
+            let preedit = (pane.focused && !self.preedit.is_empty()).then_some(terminal::Preedit {
+                text: self.preedit.as_str(),
+                cursor: self.preedit_cursor,
+            });
             terminal::pane(&mut canvas, origin, pane, cell, preedit);
             let frame = offset(pane.frame, origin);
             let body = terminal::body_rect(frame, pane, cell);
             if pane.focused {
-                ime = Some(terminal::caret_rect(body, pane, cell));
+                ime = Some(terminal::ime_rect(&mut canvas, body, pane, cell, preedit));
             }
             bodies.push((pane.pane_id, body));
         }

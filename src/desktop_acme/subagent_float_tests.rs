@@ -492,6 +492,42 @@ fn a_reported_stop_remains_visible_until_dismissed_or_new_activity() {
 }
 
 #[test]
+fn a_reported_stop_folds_itself_away_and_activity_brings_it_back() {
+    let mut floats = Floats::default();
+    let stopped = |rev| {
+        let mut c = child(1, "a");
+        c.stop_reported = true;
+        c.state = ChildState::Unknown;
+        gui("e1", rev, vec![c, child(1, "b")])
+    };
+    floats.sync(&gui("e1", 1, vec![child(1, "a"), child(1, "b")]));
+    assert!(!floats.auto_hide_pending(), "running children never fold");
+    floats.sync(&stopped(2));
+    assert!(floats.auto_hide_pending());
+    let start = Instant::now();
+    assert!(
+        !floats.auto_hide(start),
+        "still readable right after the stop"
+    );
+    // Another snapshot (b's output) must not restart a's countdown.
+    floats.sync(&stopped(3));
+    assert!(floats.auto_hide(start + AUTO_HIDE_AFTER + Duration::from_millis(10)));
+    let shown: Vec<_> = floats
+        .views
+        .iter()
+        .filter(|v| !v.hidden)
+        .map(|v| v.child.child.as_str())
+        .collect();
+    assert_eq!(shown, ["b"], "only the stopped card folds");
+    assert!(!floats.auto_hide_pending());
+
+    // New activity from the child proves it continued: the card returns, live again.
+    floats.sync(&gui("e1", 4, vec![child(1, "a"), child(1, "b")]));
+    assert!(floats.views.iter().all(|v| !v.hidden));
+    assert!(!floats.auto_hide_pending());
+}
+
+#[test]
 fn a_running_child_offers_no_way_to_close_it() {
     let mut floats = Floats::default();
     let state = gui("e1", 1, vec![child(1, "a")]);

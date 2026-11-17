@@ -83,7 +83,7 @@ pub fn pane(
     origin: (f32, f32),
     view: &PaneView,
     cell: (f32, f32),
-    preedit: Option<&str>,
+    preedit: Option<Preedit<'_>>,
 ) {
     let frame = window_rect(view.frame, origin);
     canvas.hit(frame, UiAction::FocusPane(view.pane_id));
@@ -101,8 +101,8 @@ pub fn pane(
     draw_runs(canvas, grid, view, cell);
     draw_selection(canvas, grid, view, cell);
     draw_caret(canvas, grid, view, cell);
-    if let Some(text) = preedit.filter(|text| view.focused && !text.is_empty()) {
-        draw_preedit(canvas, grid, view, cell, text);
+    if let Some(p) = preedit.filter(|p| view.focused && !p.text.is_empty()) {
+        draw_preedit(canvas, grid, view, cell, p);
     }
     paint::pop_clip(canvas.scene);
     let track = [frame[0] + frame[2] - 8.0, grid[1], 7.0, grid[3]];
@@ -488,26 +488,97 @@ fn draw_caret(canvas: &mut Canvas<'_>, grid: [f32; 4], view: &PaneView, cell: (f
     }
 }
 
-/// IME composition at the caret cell, underlined in the accent colour. Only the focused
-/// pane receives composition.
+/// IME composition for the focused pane: its text and the IME's cursor inside it, as a
+/// byte range (`start == end` is an insertion point; a range is the segment being
+/// converted, e.g. the Zhuyin character whose candidates are open).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preedit<'a> {
+    pub text: &'a str,
+    pub cursor: Option<(usize, usize)>,
+}
+
+impl Preedit<'_> {
+    /// The cursor clamped to the text and to char boundaries, or `None`.
+    fn cursor(&self) -> Option<(usize, usize)> {
+        let (start, end) = self.cursor?;
+        let fit = |i: usize| {
+            let mut i = i.min(self.text.len());
+            while !self.text.is_char_boundary(i) {
+                i -= 1;
+            }
+            i
+        };
+        let (start, end) = (fit(start), fit(end));
+        Some((start.min(end), start.max(end)))
+    }
+}
+
+/// Width of `text[..end]` in the terminal font.
+fn prefix_width(canvas: &mut Canvas<'_>, text: &str, end: usize) -> f32 {
+    if end == 0 {
+        return 0.0;
+    }
+    let spec = TextSpec::mono(canvas.painter.mono_size);
+    canvas.painter.measure(&text[..end], spec).width
+}
+
+/// IME candidate rect: under the character the IME is converting (its cursor), so the
+/// candidate list opens next to what is being chosen instead of at the start of the
+/// composition. Without a cursor it is the caret cell.
+pub fn ime_rect(
+    canvas: &mut Canvas<'_>,
+    body: [f32; 4],
+    view: &PaneView,
+    cell: (f32, f32),
+    preedit: Option<Preedit<'_>>,
+) -> [f32; 4] {
+    let mut rect = caret_rect(body, view, cell);
+    if let Some(p) = preedit.filter(|p| !p.text.is_empty()) {
+        let at = p.cursor().map_or(0, |(start, _)| start);
+        rect[0] += prefix_width(canvas, p.text, at);
+    }
+    rect
+}
+
+/// IME composition at the caret cell, on its own backdrop so terminal text under it does
+/// not mix with it, underlined in the accent colour. The IME's cursor is shown: the
+/// segment being converted is highlighted, an insertion point gets a caret bar. Only the
+/// focused pane receives composition.
 fn draw_preedit(
     canvas: &mut Canvas<'_>,
     grid: [f32; 4],
     view: &PaneView,
     cell: (f32, f32),
-    text: &str,
+    preedit: Preedit<'_>,
 ) {
+    let text = preedit.text;
     let spec = TextSpec::mono(canvas.painter.mono_size);
     let (x, y) = cell_origin(grid, cell, view.caret_cell.row, view.caret_cell.col);
     let metrics = canvas.painter.measure(text, spec);
-    let ink = canvas.color(canvas.theme.colors.foreground);
-    let accent = canvas.color(canvas.theme.colors.accent);
+    let colors = canvas.theme.colors;
+    let backdrop = canvas.painter.snap_rect([x, y, metrics.width, cell.1]);
+    canvas.fill(backdrop, theme::terminal_bg(canvas.theme), 0.0);
+    let cursor = preedit.cursor();
+    if let Some((start, end)) = cursor.filter(|(start, end)| start < end) {
+        let left = x + prefix_width(canvas, text, start);
+        let right = x + prefix_width(canvas, text, end);
+        let rect = canvas.painter.snap_rect([left, y, right - left, cell.1]);
+        canvas.fill(rect, colors.accent.with_alpha(SELECTION_ALPHA), 0.0);
+    }
+    let ink = canvas.color(colors.foreground);
+    let accent = canvas.color(colors.accent);
     let baseline = row_baseline(canvas, y, cell);
     canvas
         .painter
         .text_on_baseline(canvas.scene, text, spec, (x, baseline), ink);
     let rect = underline_rect(canvas, x, y, metrics.width, cell);
     paint::quad(canvas.scene, rect, accent, 0.0);
+    if let Some((at, _)) = cursor.filter(|(start, end)| start == end) {
+        let left = x + prefix_width(canvas, text, at);
+        let [left, top, _, height] = canvas.painter.snap_rect([left, y, BAR_W, cell.1]);
+        let bar = [left, top, stroke(canvas, BAR_W), height];
+        canvas.fill(bar, colors.accent, 0.0);
+    }
 }
 
 /// Drag-to-move overlay over the whole frame: a source is dimmed with a ring edge, a target
@@ -571,6 +642,25 @@ mod tests {
         painted_with(view, origin, preedit, Pointer::default())
     }
 
+    fn painted_ime(view: &PaneView, preedit: Preedit<'_>) -> (Scene, [f32; 4]) {
+        let mut scene = Scene::new();
+        let mut painter = Painter::new(Fonts::platform(false));
+        painter.begin_frame(1.0);
+        let theme = theme::theme();
+        let mut canvas = Canvas {
+            scene: &mut scene,
+            painter: &mut painter,
+            theme: &theme,
+            pointer: Pointer::default(),
+            zh: true,
+            hits: Vec::new(),
+        };
+        pane(&mut canvas, ORIGIN, view, CELL, Some(preedit));
+        let body = body_rect(frame_of(view), view, CELL);
+        let rect = ime_rect(&mut canvas, body, view, CELL, Some(preedit));
+        (scene, rect)
+    }
+
     fn painted_with(
         view: &PaneView,
         origin: (f32, f32),
@@ -590,6 +680,7 @@ mod tests {
                 zh: false,
                 hits: Vec::new(),
             };
+            let preedit = preedit.map(|text| Preedit { text, cursor: None });
             pane(&mut canvas, origin, view, CELL, preedit);
             canvas.hits
         };
@@ -933,8 +1024,8 @@ mod tests {
         );
         assert_eq!(
             composing.commands().len(),
-            none.commands().len() + 2,
-            "text and underline"
+            none.commands().len() + 3,
+            "backdrop, text and underline"
         );
         assert_eq!(
             other.commands().len(),
@@ -942,5 +1033,37 @@ mod tests {
             "unfocused panes ignore IME"
         );
         assert!(composing.validate().is_ok());
+    }
+
+    #[test]
+    fn the_ime_cursor_is_shown_and_candidates_follow_it() {
+        let view = focused_view();
+        let text = "ㄋㄧˇ好";
+        let body = body_rect(frame_of(&view), &view, CELL);
+        let caret = caret_rect(body, &view, CELL);
+        let plain = Preedit { text, cursor: None };
+        let (plain_scene, plain_rect) = painted_ime(&view, plain);
+        assert_eq!(plain_rect, caret, "no cursor: candidates at the caret cell");
+
+        // Converting the last character (好): it is highlighted and candidates open under it.
+        let start = text.len() - "好".len();
+        let converting = Preedit {
+            text,
+            cursor: Some((start, text.len())),
+        };
+        let (scene, rect) = painted_ime(&view, converting);
+        assert_eq!(scene.commands().len(), plain_scene.commands().len() + 1);
+        assert!(rect[0] > caret[0] + 1.0, "{rect:?} follows the cursor");
+        assert_eq!((rect[1], rect[2], rect[3]), (caret[1], caret[2], caret[3]));
+
+        // An insertion point gets a caret bar; a cursor in the middle of a char is clamped.
+        let inside = Preedit {
+            text,
+            cursor: Some((start + 1, start + 1)),
+        };
+        let (bar_scene, bar_rect) = painted_ime(&view, inside);
+        assert_eq!(bar_scene.commands().len(), plain_scene.commands().len() + 1);
+        assert_eq!(bar_rect[0], rect[0], "clamped to the start of 好");
+        assert!(bar_scene.validate().is_ok());
     }
 }
