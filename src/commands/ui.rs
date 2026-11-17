@@ -166,7 +166,7 @@ pub fn headless_attention(st: &mut State, backward: bool) -> Result<String, Stri
     let items = attention_items(st);
     let (pid, status) =
         pick_attention(&items, Some(origin), backward).ok_or("no other pane needs attention")?;
-    st.focus_pane(pid);
+    st.focus_pane_following(pid);
     Ok(format!("{} {}", pane_id_str(pid), status.as_str()))
 }
 

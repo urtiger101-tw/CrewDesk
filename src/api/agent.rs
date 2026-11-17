@@ -416,7 +416,7 @@ fn send_keys_to(shared: &Shared, target: &Target, keys: &[String]) -> Result<Val
 fn focus_agent(shared: &Shared, target: &Target) -> Result<Value, ApiError> {
     let mut st = lock(shared);
     let pid = resolve_target(&st, target)?;
-    if !st.focus_pane(pid) {
+    if !st.focus_pane_following(pid) {
         return Err(ApiError::pane_not_found(pid));
     }
     st.mark_dirty();
