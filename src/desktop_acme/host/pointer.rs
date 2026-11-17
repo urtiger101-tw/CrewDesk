@@ -121,6 +121,15 @@ impl Host {
     }
 
     pub(super) fn press_at(&mut self, point: (f32, f32), button: u16, name: &'static str) {
+        // A second button pressed over a pane would overwrite the first button's press and
+        // lose its release, so release the first one now.
+        if let Some(Press::Pane(pane_id, held)) = self.press
+            && held != name
+            && let Some((row, col)) = self.cell_at(pane_id, point)
+        {
+            self.app
+                .pointer(pane_id, row, col, held, "release", self.shift, 1);
+        }
         // A second button during a pane drag cancels it instead of starting
         // something new under the pointer.
         if matches!(
@@ -505,6 +514,21 @@ impl Host {
         self.hits.iter().rposition(|h| canvas::contains(h.rect, p))
     }
 
+    /// Whole terminal lines for a wheel delta in logical pixels. A 32 px notch is 3 lines;
+    /// smaller deltas (precision touchpads) accumulate in `wheel_carry` until a whole line.
+    pub(super) fn wheel_lines(&mut self, delta_y: f32) -> i32 {
+        if !delta_y.is_finite() {
+            return 0;
+        }
+        if self.wheel_carry != 0.0 && (self.wheel_carry < 0.0) != (delta_y < 0.0) {
+            self.wheel_carry = 0.0;
+        }
+        let exact = self.wheel_carry + delta_y / 32.0 * 3.0;
+        let lines = exact.trunc();
+        self.wheel_carry = exact - lines;
+        lines as i32
+    }
+
     /// `delta_y` is in logical pixels for both line and pixel wheels (a line is 32 px).
     pub(super) fn scroll(&mut self, point: (f32, f32), delta_y: f32) -> bool {
         if delta_y == 0.0 {
@@ -520,16 +544,19 @@ impl Host {
         }
         match canvas::hit_at(&self.hits, point).map(|h| h.action.clone()) {
             Some(UiAction::PaneBody(pane_id)) => {
-                self.app.scroll(pane_id, if delta_y > 0.0 { 3 } else { -3 });
+                let lines = self.wheel_lines(delta_y);
+                if lines != 0 {
+                    self.app.scroll(pane_id, lines);
+                }
                 return false;
             }
             Some(UiAction::PaneScrollbar(pane_id)) => {
+                let lines = self.wheel_lines(delta_y);
+                if lines == 0 {
+                    return false;
+                }
                 let current = self.app.history_offset(pane_id);
-                let next = if delta_y > 0.0 {
-                    current.saturating_add(3)
-                } else {
-                    current.saturating_sub(3)
-                };
+                let next = current.saturating_add_signed(lines);
                 self.app.scroll_to(pane_id, next);
                 return true;
             }
@@ -537,7 +564,10 @@ impl Host {
             | Some(UiAction::SubagentScrollbar {
                 key, rows, columns, ..
             }) => {
-                let delta = if delta_y > 0.0 { 3 } else { -3 };
+                let delta = self.wheel_lines(delta_y);
+                if delta == 0 {
+                    return false;
+                }
                 return self.floats.scroll_content(
                     &self.app.state.active_hub,
                     &key,

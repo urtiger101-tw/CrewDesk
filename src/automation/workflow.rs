@@ -136,6 +136,7 @@ fn save(path: &Path, state: &State) -> Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let result = (|| -> Result<()> {
         file.write_all(&serde_json::to_vec_pretty(state)?)?;
+        file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path).with_context(|| format!("replace state file {}", path.display()))?;
         Ok(())

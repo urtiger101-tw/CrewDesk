@@ -101,9 +101,12 @@ enum Wake {
     Dirty,
     Message(Box<GridClientMessage>),
     Closed,
-    /// An app's OSC 52 copy, written by the client's own worker outside the state lock.
-    Clipboard(Box<GridClipboard>),
 }
+
+/// The latest undelivered OSC 52 copy for one desktop client. The hub stores into it and
+/// then rings the capacity-one wake; the client's worker takes it at the top of every loop
+/// iteration, so a wake slot already holding `Wake::Dirty` cannot drop the copy.
+type ClipboardMailbox = Arc<Mutex<Option<GridClipboard>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PaneVersion {
@@ -132,6 +135,7 @@ struct Subscription {
     limits: GridLimits,
     capabilities: Vec<String>,
     dirty: Arc<AtomicBool>,
+    clipboard: ClipboardMailbox,
     wake: mpsc::SyncSender<Wake>,
     closed: Arc<AtomicBool>,
     acknowledged: BTreeMap<usize, PaneVersion>,
@@ -268,7 +272,9 @@ impl Hub {
     /// the `clipboard` capability. No I/O here: each client's worker writes it outside the
     /// state lock, and the client itself decides (window focus, pane on screen). A copy
     /// that does not fit the client's frame limit, measured exactly as it will be written,
-    /// or a full wake queue drops it; the client stays connected. Returns how many got it.
+    /// is dropped; the client stays connected. A fitting copy is stored in the client's
+    /// mailbox (a newer copy replaces an undelivered one) before the wake is rung, so a
+    /// full wake queue no longer drops it. Returns how many mailboxes were set.
     pub(crate) fn app_clipboard(&self, workspace: usize, pane: usize, text: &str) -> usize {
         let copy = GridClipboard {
             pane_id: pane as u64,
@@ -284,11 +290,11 @@ impl Hub {
                     && client.capabilities.iter().any(|c| c == "clipboard")
                     && grid::fits_frame(&wire, client.limits.frame_bytes)
             })
-            .filter(|client| {
-                client
-                    .wake
-                    .try_send(Wake::Clipboard(Box::new(copy.clone())))
-                    .is_ok()
+            .map(|client| {
+                *client.clipboard.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy.clone());
+                // A full slot means a wake is already pending; the worker drains the
+                // mailbox after every receive.
+                let _ = client.wake.try_send(Wake::Dirty);
             })
             .count()
     }

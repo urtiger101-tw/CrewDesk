@@ -3,6 +3,7 @@
 use super::state::CollabState;
 use crate::api::ApiError;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -38,7 +39,14 @@ pub fn save(path: &Path, state: &CollabState) -> Result<(), ApiError> {
     fs::create_dir_all(parent).map_err(internal)?;
     let staging = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let bytes = serde_json::to_vec_pretty(state).map_err(internal)?;
-    fs::write(&staging, bytes).map_err(internal)?;
+    let mut file = fs::File::create(&staging).map_err(internal)?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| {
+            let _ = fs::remove_file(&staging);
+            internal(e)
+        })?;
+    drop(file);
     fs::rename(&staging, path).map_err(|e| {
         let _ = fs::remove_file(&staging);
         internal(e)

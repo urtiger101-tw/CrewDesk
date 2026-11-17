@@ -78,6 +78,22 @@ pub fn read_database(
         out.diagnostics.push(Diagnostic::Unsupported);
         return out;
     }
+    // Opening a WAL-mode database creates -wal/-shm beside it, even read-only.
+    // Check the header first so the unsupported contract has no side effect.
+    let mut header = [0u8; 20];
+    if std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+        .is_err()
+    {
+        out.completeness = Completeness::Partial;
+        out.diagnostics.push(Diagnostic::Io);
+        return out;
+    }
+    if header[18] == 2 || header[19] == 2 {
+        out.completeness = Completeness::Partial;
+        out.diagnostics.push(Diagnostic::Unsupported);
+        return out;
+    }
     let mut db = match Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

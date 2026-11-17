@@ -123,7 +123,10 @@ impl Selection {
                 if cell.width == 0 {
                     continue;
                 }
-                if col >= c0 && col <= c1 {
+                // A wide cell covers two columns; a selection that starts or ends on either
+                // half includes it.
+                let last = col.saturating_add(u16::from(cell.width.min(2)).max(1) - 1);
+                if last >= c0 && col <= c1 {
                     line.push_str(if cell.text.is_empty() {
                         " "
                     } else {
@@ -264,6 +267,14 @@ mod tests {
         let p = pane(vec![row(0, "注音ab", false)]);
         // 注 occupies cols 0-1, 音 cols 2-3, a col 4.
         assert_eq!(sel((0, 2), (0, 4)).text(&p), "音a");
+    }
+
+    #[test]
+    fn selection_starting_inside_a_wide_cell_keeps_the_character() {
+        let p = pane(vec![row(0, "注音ab", false)]);
+        // Starting on the right half of 注 (col 1) still copies it.
+        assert_eq!(sel((0, 1), (0, 3)).text(&p), "注音");
+        assert_eq!(sel((0, 3), (0, 4)).text(&p), "音a");
     }
 
     #[test]

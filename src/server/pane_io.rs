@@ -2,6 +2,18 @@
 
 use crate::server::*;
 
+/// Normalise line endings and, when the pane asked for bracketed paste, wrap the text with
+/// any embedded end marker removed so the payload cannot leave the bracket.
+pub(super) fn frame_paste(text: &str, bracketed: bool) -> String {
+    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    if bracketed {
+        let text = crate::desktop_protocol::strip_paste_end(&text);
+        format!("\x1b[200~{text}\x1b[201~")
+    } else {
+        text
+    }
+}
+
 impl State {
     pub(crate) fn write_pane(&mut self, pid: usize, bytes: &[u8]) {
         if let Some(p) = self.panes.get_mut(&pid) {
@@ -23,12 +35,7 @@ impl State {
             .panes
             .get(&pid)
             .is_some_and(|p| p.parser.screen().bracketed_paste());
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        if bp {
-            format!("\x1b[200~{text}\x1b[201~")
-        } else {
-            text
-        }
+        frame_paste(text, bp)
     }
 
     pub(crate) fn paste(&mut self, pid: usize, text: &str) {

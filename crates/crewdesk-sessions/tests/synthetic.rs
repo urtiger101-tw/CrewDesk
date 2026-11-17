@@ -483,3 +483,39 @@ fn five_hundred_candidates_continue_across_a_256_item_buffer() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+const TORN_ID: &str = "00000000-0000-4000-8000-0000000000aa";
+
+#[test]
+fn torn_final_record_keeps_the_session_as_partial() {
+    let data = format!(
+        "{{\"type\":\"user\",\"sessionId\":\"{TORN_ID}\",\"cwd\":\"C:\\\\fixture\\\\torn\",\"timestamp\":\"2026-01-01T12:10:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"Torn tail still resumable\"}}}}\n{{\"type\":\"assi"
+    );
+    let result = parse_jsonl(
+        Cursor::new(data.into_bytes()),
+        Agent::Claude,
+        TORN_ID,
+        b"synthetic-store",
+        &mut budget(),
+        false,
+    );
+    assert_eq!(result.completeness, Completeness::Partial);
+    assert!(result.diagnostics.contains(&Diagnostic::Malformed));
+    let entry = result.entry.expect("session kept despite torn tail");
+    assert_eq!(entry.title, "Torn tail still resumable");
+}
+
+#[test]
+fn torn_only_record_still_yields_no_entry() {
+    let result = parse_jsonl(
+        Cursor::new(b"{\"type\":\"assi".to_vec()),
+        Agent::Claude,
+        TORN_ID,
+        b"synthetic-store",
+        &mut budget(),
+        false,
+    );
+    assert!(result.entry.is_none());
+    assert_eq!(result.completeness, Completeness::Partial);
+    assert!(result.diagnostics.contains(&Diagnostic::Malformed));
+}

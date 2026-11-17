@@ -96,6 +96,16 @@ fn local_mode_does_not_launch_a_configured_command() {
 }
 
 #[test]
+fn secret_sk_marker_needs_key_shape() {
+    use super::local::secret;
+    for ok in ["task-store", "disk-usage", "risk-based", "sk-short"] {
+        assert!(!secret(ok), "{ok}");
+    }
+    assert!(secret("key sk-proj-abcdefghijklmnopqrstuvwx"));
+    assert!(secret("SK-ANT-abcdefghijklmnopqrstuvwx"));
+}
+
+#[test]
 fn local_memory_and_compression_preserve_control() {
     let secret = local(
         Kind::MemoryWrite,

@@ -6,6 +6,15 @@ use std::fmt::Display;
 use unicode_width::UnicodeWidthStr;
 
 #[test]
+fn normalize_key_never_panics_on_non_ascii() {
+    // The two-byte prefix scan used to slice inside a multi-byte character and panic.
+    assert!(normalize_key("日本").is_err());
+    assert_eq!(normalize_key("C-あ").unwrap(), "C-あ");
+    assert_eq!(normalize_key("é").unwrap(), "é");
+    assert!(normalize_key("^é").is_err());
+}
+
+#[test]
 fn named_layout_commands_validate_their_usage() {
     for preset in crate::layout::Preset::ALL {
         assert_eq!(

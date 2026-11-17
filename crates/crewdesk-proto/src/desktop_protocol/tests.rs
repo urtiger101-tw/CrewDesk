@@ -507,6 +507,30 @@ fn selection_expands_wide_pairs_preserves_combining_and_uses_vt_wrap() {
 }
 
 #[test]
+fn paste_bytes_strips_embedded_end_marker() {
+    let limits = GridLimits::default();
+    let plain = paste_bytes("a\x1b[201~; rm -rf x", true, &limits).unwrap();
+    assert_eq!(plain, b"\x1b[200~a; rm -rf x\x1b[201~");
+    // removing one marker splices another out of the surrounding bytes
+    let spliced = paste_bytes("a\x1b[20\x1b[201~1~b", true, &limits).unwrap();
+    assert_eq!(spliced, b"\x1b[200~ab\x1b[201~");
+    for out in [plain, spliced] {
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(s.matches("\x1b[201~").count(), 1);
+        assert!(s.ends_with("\x1b[201~"));
+    }
+}
+
+#[test]
+fn unbracketed_paste_is_not_rewritten() {
+    let limits = GridLimits::default();
+    assert_eq!(
+        paste_bytes("a\x1b[201~b\n", false, &limits).unwrap(),
+        b"a\x1b[201~b\r"
+    );
+}
+
+#[test]
 fn exact_commit_paste_key_and_input_sequence_semantics() {
     let limits = GridLimits::default();
     let committed = "注音中e\u{301}\n";
@@ -920,4 +944,17 @@ fn fits_frame_measures_json_escaping_exactly() {
     assert!(!fits_frame(&escaped, 1 << 20));
     let mut out = Vec::new();
     assert!(write_frame(&mut out, &escaped, 1 << 20).is_err());
+}
+
+#[test]
+fn strip_paste_end_is_linear_on_nested_markers() {
+    let input = "\x1b[20".repeat(200_000) + &"1~".repeat(200_000);
+    let start = std::time::Instant::now();
+    let out = strip_paste_end(&input);
+    assert!(out.is_empty());
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "strip_paste_end took {:?}",
+        start.elapsed()
+    );
 }

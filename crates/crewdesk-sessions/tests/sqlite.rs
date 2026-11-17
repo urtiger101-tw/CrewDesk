@@ -144,3 +144,41 @@ fn row_cap_and_active_wal_are_explicitly_partial() {
     assert!(blocked.diagnostics.contains(&Diagnostic::Unsupported));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn wal_mode_database_is_unsupported_and_left_untouched() {
+    let (dir, path) = fixture("session_v1_19_3.sql");
+    {
+        let db = Connection::open(&path).unwrap();
+        let mode: String = db
+            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+    let side = |suffix: &str| {
+        let mut p = path.as_os_str().to_os_string();
+        p.push(suffix);
+        PathBuf::from(p)
+    };
+    // Closing the last connection checkpoints and removes the side files.
+    assert!(!side("-wal").exists());
+    assert!(!side("-shm").exists());
+    let result = read_database(
+        &dir,
+        &path,
+        Profile::OpenCode1193,
+        b"wal-fixture",
+        &mut budget(),
+        false,
+        10,
+        Arc::new(|| false),
+    );
+    let wal_created = side("-wal").exists();
+    let shm_created = side("-shm").exists();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(result.entries.is_empty());
+    assert_eq!(result.completeness, Completeness::Partial);
+    assert!(result.diagnostics.contains(&Diagnostic::Unsupported));
+    assert!(!wal_created, "reader created a -wal file");
+    assert!(!shm_created, "reader created a -shm file");
+}

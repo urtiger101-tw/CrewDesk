@@ -333,6 +333,60 @@ fn decode_rejects_truncated_json_bytes() {
 }
 
 #[test]
+fn second_quarantine_keeps_the_first_bad_file() {
+    let dir = scratch_dir("quarantine-twice");
+    let path = dir.join("state.json");
+    fs::write(&path, b"first").unwrap();
+    quarantine(&path, "parse: bad");
+    fs::write(&path, b"second").unwrap();
+    let msg = quarantine(&path, "parse: bad");
+    assert_eq!(fs::read(with_suffix(&path, ".bad")).unwrap(), b"first");
+    assert_eq!(fs::read(with_suffix(&path, ".bad.1")).unwrap(), b"second");
+    assert!(msg.contains(".bad.1"), "{msg}");
+    // All 99 numbered slots taken: fall back to the plain name rather than failing.
+    let bad = with_suffix(&path, ".bad");
+    for n in 1..=99 {
+        fs::write(with_suffix(&bad, &format!(".{n}")), b"x").unwrap();
+    }
+    assert_eq!(free_bad_path(bad.clone()), bad);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quarantine_copies_when_the_file_cannot_be_moved() {
+    let dir = scratch_dir("quarantine-copy");
+    let path = dir.join("state.json");
+    fs::write(&path, b"precious").unwrap();
+    let msg = quarantine_via(&path, "parse: bad", |_, _| {
+        Err(io::Error::new(ErrorKind::PermissionDenied, "locked"))
+    });
+    assert_eq!(fs::read(with_suffix(&path, ".bad")).unwrap(), b"precious");
+    assert!(path.exists(), "the original is left in place");
+    assert!(msg.contains("copied to"), "{msg}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_state_removal_does_not_advance_last() {
+    let dir = scratch_dir("remove-fails");
+    // A non-empty directory cannot be deleted with remove_file.
+    let path = dir.join("state.json");
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("inner"), b"x").unwrap();
+    assert!(!remove_state_file(&path));
+    let plan = AutosavePlan {
+        generation: current_generation(&state_gate(), &path),
+        path: path.clone(),
+        action: AutosaveAction::Remove,
+    };
+    let mut last = Some("old".to_string());
+    commit_autosave(Some(plan), &mut last);
+    assert_eq!(last.as_deref(), Some("old"));
+    assert!(remove_state_file(&dir.join("missing.json")));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn quarantine_moves_file_to_bad_suffix() {
     let dir = scratch_dir("quarantine");
     let path = dir.join("state.json");

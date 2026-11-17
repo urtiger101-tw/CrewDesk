@@ -104,7 +104,7 @@ fn subagent_scrollbar_drag_and_wheel_reach_history_without_terminal_input() {
     host.pointer_button(false, bottom, 0);
     host.paint(1800.0, 1200.0);
     assert_eq!(scrollbar(&host).thumb, bar.thumb);
-    host.scroll(bottom, 3.0);
+    host.scroll(bottom, 32.0);
     host.paint(1800.0, 1200.0);
     assert!(scrollbar(&host).thumb[1] < bar.thumb[1]);
     assert!(sent.lock().unwrap().is_empty());

@@ -35,22 +35,19 @@ pub fn ensure_identity_at(dir: &Path, listen: SocketAddr) -> Result<Identity> {
             }
             (None, None, None) => {
                 let hub_id = random_hex::<16>()?;
-                let output = std::process::Command::new("hostname")
+                // Peers pin the certificate fingerprint and ignore SAN names, so an
+                // unusable hostname falls back to a generic name instead of failing.
+                let hostname = std::process::Command::new("hostname")
                     .output()
-                    .context("read hub hostname")?;
-                if !output.status.success() {
-                    bail!("read hub hostname failed");
+                    .ok()
+                    .filter(|output| output.status.success())
+                    .and_then(|output| cert_hostname(&output.stdout));
+                let mut names = vec!["localhost".to_owned()];
+                if let Some(hostname) = &hostname {
+                    names.push(hostname.clone());
                 }
-                let hostname = String::from_utf8(output.stdout).context("hostname is not UTF-8")?;
-                let hostname = hostname.trim();
-                if hostname.is_empty() {
-                    bail!("hub hostname is empty");
-                }
-                let mut params = CertificateParams::new(vec![
-                    "localhost".into(),
-                    hostname.into(),
-                    listen.ip().to_string(),
-                ])?;
+                names.push(listen.ip().to_string());
+                let mut params = CertificateParams::new(names)?;
                 let elapsed = SystemTime::now().duration_since(UNIX_EPOCH)?;
                 let now = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(elapsed.as_secs());
                 params.not_before = now;
@@ -58,7 +55,10 @@ pub fn ensure_identity_at(dir: &Path, listen: SocketAddr) -> Result<Identity> {
                     Ok(later) => later,
                     Err(_) => now.replace_day(28)?.replace_year(now.year() + 10)?,
                 };
-                params.distinguished_name.push(DnType::CommonName, hostname);
+                params.distinguished_name.push(
+                    DnType::CommonName,
+                    hostname.as_deref().unwrap_or("crewdesk-hub"),
+                );
                 let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
                 let cert = params.self_signed(&key)?.pem().into_bytes();
                 let key = key.serialize_pem().into_bytes();
@@ -89,11 +89,37 @@ pub fn ensure_identity_at(dir: &Path, listen: SocketAddr) -> Result<Identity> {
     })
 }
 
+/// A hostname usable as a certificate DNS name, or `None`.
+fn cert_hostname(raw: &[u8]) -> Option<String> {
+    let name = std::str::from_utf8(raw).ok()?.trim();
+    (!name.is_empty()
+        && name.len() <= 253
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+    .then(|| name.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::net::devices::TestDir;
     use std::fs;
+
+    #[test]
+    fn cert_hostname_rejects_non_dns_names() {
+        assert_eq!(
+            cert_hostname(b" host-1.lan\r\n").as_deref(),
+            Some("host-1.lan")
+        );
+        assert_eq!(cert_hostname(b""), None);
+        assert_eq!(cert_hostname(b"  \n"), None);
+        assert_eq!(cert_hostname(&[0xff, 0xfe]), None);
+        assert_eq!(cert_hostname("主機".as_bytes()), None);
+        assert_eq!(cert_hostname(b"my host"), None);
+        assert_eq!(cert_hostname("a".repeat(254).as_bytes()), None);
+        assert!(cert_hostname("a".repeat(253).as_bytes()).is_some());
+    }
 
     #[test]
     fn identity_is_stable_with_expected_fingerprint_and_alpn() {

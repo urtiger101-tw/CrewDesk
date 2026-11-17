@@ -233,6 +233,21 @@ fn write_runtime(dir: &Path, connected: usize) -> Result<()> {
     })
 }
 
+/// Expires a stale pairing code without ever failing the reload: a malformed
+/// `pairing.json` must not tear the listener down. Logs only when the error changes.
+fn expire_pairing(dir: &Path, now: u64, last_error: &mut Option<String>) {
+    match pairing::expire_at(dir, now) {
+        Ok(()) => *last_error = None,
+        Err(error) => {
+            let text = format!("{error:#}");
+            if last_error.as_deref() != Some(text.as_str()) {
+                crate::log!("LAN pairing expiry skipped: {text}");
+                *last_error = Some(text);
+            }
+        }
+    }
+}
+
 fn watch(dir: PathBuf, local_base: String, stop: Arc<AtomicBool>) {
     let limits = Arc::new(Mutex::new(Limits::new(32)));
     let mut active = Vec::<Active>::new();
@@ -241,6 +256,7 @@ fn watch(dir: PathBuf, local_base: String, stop: Arc<AtomicBool>) {
     let mut current: Option<ValidatedConfig> = None;
     let mut config_stamp = None;
     let mut runtime_connected = None;
+    let mut pairing_error: Option<String> = None;
     let mut reload_at = Instant::now();
     while !stop.load(Ordering::Acquire) {
         if Instant::now() >= reload_at {
@@ -270,7 +286,7 @@ fn watch(dir: PathBuf, local_base: String, stop: Arc<AtomicBool>) {
                 config_stamp = stamp;
                 let devices = if config.config.enabled {
                     let devices = devices::list_at(&dir)?;
-                    pairing::expire_at(&dir, now())?;
+                    expire_pairing(&dir, now(), &mut pairing_error);
                     devices
                 } else {
                     Vec::new()
@@ -723,4 +739,24 @@ fn pump(mut source: impl Read, mut destination: impl Write, kill: &AtomicBool) -
         destination.write_all(&bytes[..count])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pairing_reload_tests {
+    use super::*;
+    use crate::net::devices::TestDir;
+
+    #[test]
+    fn malformed_pairing_file_does_not_fail_the_reload() {
+        let dir = TestDir::new();
+        let path = dir.0.join("pairing.json");
+        std::fs::write(&path, b"not-json").unwrap();
+        let mut last = None;
+        expire_pairing(&dir.0, 1_000, &mut last);
+        let first = last.clone();
+        assert!(first.is_some());
+        expire_pairing(&dir.0, 1_001, &mut last);
+        assert_eq!(last, first);
+        assert_eq!(std::fs::read(&path).unwrap(), b"not-json");
+    }
 }

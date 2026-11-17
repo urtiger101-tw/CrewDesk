@@ -325,6 +325,7 @@ fn attach_target(
 
     let mut out = std::io::stdout();
     terminal::enable_raw_mode()?;
+    let guard = TerminalGuard;
     execute!(
         out,
         terminal::EnterAlternateScreen,
@@ -415,16 +416,26 @@ fn attach_target(
         }
     };
 
-    execute!(
-        out,
-        event::DisableBracketedPaste,
-        event::DisableMouseCapture,
-        crossterm::cursor::Show,
-        terminal::LeaveAlternateScreen
-    )?;
-    terminal::disable_raw_mode()?;
+    drop(guard);
     println!("[{}]", exit_text(lang, &reason));
     Ok(())
+}
+
+/// Restores the terminal (raw mode, alternate screen, mouse/paste modes) on drop, so an
+/// error return or panic after `enable_raw_mode` cannot leave the terminal broken.
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = execute!(
+            std::io::stdout(),
+            event::DisableBracketedPaste,
+            event::DisableMouseCapture,
+            crossterm::cursor::Show,
+            terminal::LeaveAlternateScreen
+        );
+        let _ = terminal::disable_raw_mode();
+    }
 }
 
 /// herdr-style API command: prints `{"result": ...}` JSON (or raw text) on stdout and

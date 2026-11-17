@@ -325,6 +325,13 @@ struct SourceScan {
     uncacheable: bool,
     done: bool,
     partial: bool,
+    /// The walk did not see the whole source (unapproved root, discovery failure or
+    /// a partial page), so an unseen row may still exist. A per-file diagnostic
+    /// marks the source `partial` but never `incomplete`.
+    incomplete: bool,
+    /// Paths already requeued once after crossing the tick deadline; a second
+    /// over-deadline result is accepted so the generation can complete.
+    retried: HashSet<PathBuf>,
     reason: Option<SafeReason>,
 }
 impl SourceScan {
@@ -339,6 +346,8 @@ impl SourceScan {
             uncacheable: false,
             done: false,
             partial: false,
+            incomplete: false,
+            retried: HashSet::new(),
             reason: None,
         }
     }
@@ -419,6 +428,9 @@ pub struct SessionService {
     owners: HashMap<SessionKey, Owner>,
     files: HashMap<(usize, PathBuf), CachedFile>,
     listings: HashMap<usize, CachedListing>,
+    /// Sources whose visit in this generation failed transiently (cancelled, stale,
+    /// unreadable or out of budget); their unseen rows are retained.
+    transient: HashSet<(usize, PathBuf)>,
     generation: u64,
     next_source: usize,
     last_tick: Option<u64>,
@@ -445,6 +457,7 @@ impl SessionService {
             owners: HashMap::new(),
             files: HashMap::new(),
             listings: HashMap::new(),
+            transient: HashSet::new(),
             generation: 0,
             next_source: 0,
             last_tick: None,
@@ -564,9 +577,17 @@ impl SessionService {
                 self.codex_titles.clear();
                 if let Some(path) = self.config.codex_titles_path.as_ref()
                     && discovery::approved_local(path)
-                    && let Ok(bytes) = bounded_file(path, MAX_BYTES)
+                    && let Ok(bytes) = bounded_tail(path, MAX_BYTES)
                 {
-                    for line in bytes.split(|b| *b == b'\n').take(MAX_RECORDS) {
+                    // The index is append-only: read its newest lines first and keep
+                    // the first name seen per id, so the latest rename wins even when
+                    // the deadline stops the loop early.
+                    let lines = bytes
+                        .split(|b| *b == b'\n')
+                        .rev()
+                        .filter(|line| !line.is_empty())
+                        .take(MAX_RECORDS);
+                    for line in lines {
                         if cancel.cancelled() || clock.now_ms() >= now.saturating_add(TICK_MS) {
                             break;
                         }
@@ -574,10 +595,9 @@ impl SessionService {
                             && let Ok(record) = serde_json::from_slice::<CodexTitleRecord>(line)
                             && core::valid_id(Agent::Codex, &record.id)
                         {
-                            self.codex_titles.insert(
-                                record.id,
-                                core::safe_title(Some(&record.thread_name), false),
-                            );
+                            self.codex_titles.entry(record.id).or_insert_with(|| {
+                                core::safe_title(Some(&record.thread_name), false)
+                            });
                         }
                     }
                 }
@@ -585,6 +605,7 @@ impl SessionService {
                 self.partial = false;
                 self.diagnostics.clear();
                 self.scans.clear();
+                self.transient.clear();
                 for (i, root) in self.config.roots.iter().enumerate() {
                     // A walk that starts from a cached listing owns it until completion.
                     let cached = self.listings.remove(&i).filter(|l| !l.dirs.is_empty());
@@ -592,6 +613,7 @@ impl SessionService {
                         self.scans.push(SourceScan {
                             done: true,
                             partial: true,
+                            incomplete: true,
                             reason: Some(if root.path.exists() {
                                 SafeReason::Denied
                             } else {
@@ -670,6 +692,7 @@ impl SessionService {
                         // Quantum exhaustion is normal continuation, not a source failure.
                         if reason != Diagnostic::Budget || !page.has_more {
                             self.scans[index].partial = true;
+                            self.scans[index].incomplete = true;
                             self.scans[index].uncacheable = true;
                             self.scans[index].reason = Some(reason.into());
                             self.record(reason.into());
@@ -678,6 +701,7 @@ impl SessionService {
                     if page.completeness == Completeness::Partial && !page.has_more {
                         self.partial = true;
                         self.scans[index].partial = true;
+                        self.scans[index].incomplete = true;
                         self.scans[index].uncacheable = true;
                     }
                     let candidate_paths: Vec<PathBuf> = page
@@ -717,7 +741,12 @@ impl SessionService {
                     let key = (index, path.clone());
                     if self.visit(index, path.clone(), &mut file_budget, clock) {
                         parses += 1;
-                        if clock.now_ms() >= tick_deadline && !self.files.contains_key(&key) {
+                        // Retry a deadline-cut parse once with a fresh tick; a file
+                        // that always outlasts a tick must not stall the generation.
+                        if clock.now_ms() >= tick_deadline
+                            && !self.files.contains_key(&key)
+                            && self.scans[index].retried.insert(path.clone())
+                        {
                             self.scans[index].pending.push_front(path);
                         }
                     }
@@ -727,14 +756,16 @@ impl SessionService {
                     scan.cursor.is_none() && scan.pending.is_empty() && scan.checking.is_none();
             }
             if self.scans.iter().all(|s| s.done) {
-                // Only a complete walk may remove unseen entries. A partial walk
-                // retains them with stale=true, and activation rechecks the source.
+                // Only a complete walk may remove unseen entries. An incomplete walk,
+                // or a transient failure of the owning file, retains them with
+                // stale=true, and activation rechecks the source. A per-file
+                // diagnostic elsewhere in the source does not block pruning.
                 self.entries.retain(|e| {
                     self.seen.get(&e.key) == Some(&self.generation)
-                        || self
-                            .owners
-                            .get(&e.key)
-                            .is_none_or(|o| self.scans[o.source].partial)
+                        || self.owners.get(&e.key).is_none_or(|o| {
+                            self.scans[o.source].incomplete
+                                || self.transient.contains(&(o.source, o.path.clone()))
+                        })
                 });
                 self.prune();
                 // Cache only paths that the last complete generation still reached.
@@ -856,6 +887,9 @@ impl SessionService {
         for reason in &parsed.errors {
             self.report(index, *reason);
         }
+        if parsed.errors.iter().any(transient_failure) {
+            self.transient.insert(key.clone());
+        }
         if let Some((len, modified)) = identity
             && parsed.reusable
             && cacheable(&parsed.errors, len, full_tick)
@@ -886,6 +920,9 @@ impl SessionService {
             }
             (cached.entries.clone(), cached.diagnostics.clone())
         };
+        if diagnostics.iter().any(transient_failure) {
+            self.transient.insert(key.clone());
+        }
         for reason in diagnostics {
             self.report(key.0, reason);
         }
@@ -1212,6 +1249,14 @@ fn cacheable(diagnostics: &[Diagnostic], len: u64, full_tick: bool) -> bool {
     })
 }
 
+/// A failure that says nothing about whether the file's session still exists.
+fn transient_failure(reason: &Diagnostic) -> bool {
+    matches!(
+        reason,
+        Diagnostic::Cancelled | Diagnostic::Stale | Diagnostic::Io | Diagnostic::Budget
+    )
+}
+
 /// A row whose project directory is missing or unapproved cannot be resumed.
 fn availability_for(entry: &Entry) -> Option<SafeReason> {
     let cwd_ok = entry
@@ -1481,6 +1526,34 @@ fn bounded_file(path: &Path, limit: usize) -> Result<Vec<u8>, SafeReason> {
         .map_err(|_| SafeReason::Unavailable)?;
     if bytes.len() > limit {
         return Err(SafeReason::Budget);
+    }
+    Ok(bytes)
+}
+/// Reads at most the last `limit` bytes of a regular file, starting at a line
+/// boundary: when the file is longer, the cut first line is discarded.
+fn bounded_tail(path: &Path, limit: usize) -> Result<Vec<u8>, SafeReason> {
+    let mut file = File::open(path).map_err(|_| SafeReason::Unavailable)?;
+    let len = file
+        .metadata()
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .ok_or(SafeReason::Budget)?
+        .len();
+    let skip = len.saturating_sub(limit as u64);
+    // Start one byte early so a cut that lands exactly on a line start keeps that line.
+    let start = skip.saturating_sub(1);
+    file.seek(SeekFrom::Start(start))
+        .map_err(|_| SafeReason::Unavailable)?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + u64::from(skip > 0))
+        .read_to_end(&mut bytes)
+        .map_err(|_| SafeReason::Unavailable)?;
+    if skip > 0 {
+        let first = bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |n| n + 1);
+        bytes.drain(..first);
     }
     Ok(bytes)
 }
@@ -3173,5 +3246,256 @@ mod tests {
             idle_parses,
             idle.rows.len()
         );
+    }
+
+    /// Finding SESS-1: a per-file diagnostic on a sibling (here an oversized
+    /// record) must not keep a deleted session's row alive forever.
+    #[test]
+    fn deleted_session_is_pruned_when_a_sibling_file_is_oversized() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        let deleted = jsonl(Agent::Claude, &store, &cwd, &synthetic_id(1), "Deleted");
+        jsonl(Agent::Claude, &store, &cwd, &synthetic_id(2), "Kept");
+        let big = jsonl(Agent::Claude, &store, &cwd, &synthetic_id(3), "Big");
+        let huge = serde_json::json!({
+            "type": "assistant", "sessionId": synthetic_id(3),
+            "message": {"role": "assistant", "content": "x".repeat(LINE_LIMIT + 1024)},
+        });
+        let mut bytes = fs::read(&big).unwrap();
+        bytes.extend_from_slice(format!("{huge}\n").as_bytes());
+        fs::write(&big, bytes).unwrap();
+        set_mtime(&store, 1_000);
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store.clone())], &f);
+        let first = finish(&mut service, &clock);
+        assert!(
+            first.partial,
+            "the oversized record makes the source partial"
+        );
+        assert!(
+            first
+                .diagnostics
+                .iter()
+                .any(|d| d.reason == SafeReason::Budget)
+        );
+        let before = first.rows.len();
+        assert!(before >= 2);
+
+        fs::remove_file(&deleted).unwrap();
+        set_mtime(&store, 2_000);
+        clock.0.set(POLL_MS);
+        let second = finish(&mut service, &clock);
+        assert!(second.partial, "the sibling still reports its diagnostic");
+        assert_eq!(second.rows.len(), before - 1, "the deleted row is pruned");
+        assert_eq!(second.removed_ids.len(), 1);
+        assert!(second.rows.iter().all(|r| !r.stale));
+    }
+
+    /// A file that cannot be read this generation keeps its row as stale, while
+    /// a deleted file in the same source is still pruned.
+    #[test]
+    fn transiently_unreadable_session_keeps_its_row() {
+        struct CancelOnce {
+            after: usize,
+            fired: Cell<bool>,
+        }
+        impl Cancel for CancelOnce {
+            fn cancelled(&self) -> bool {
+                // Fires once, inside the first parse of the generation under test.
+                if !self.fired.get() && parses() > self.after {
+                    self.fired.set(true);
+                    return true;
+                }
+                false
+            }
+        }
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        let busy = jsonl(Agent::Claude, &store, &cwd, &synthetic_id(1), "Busy");
+        let deleted = jsonl(Agent::Claude, &store, &cwd, &synthetic_id(2), "Deleted");
+        set_mtime(&store, 1_000);
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store.clone())], &f);
+        assert_eq!(finish(&mut service, &clock).rows.len(), 2);
+
+        fs::remove_file(&deleted).unwrap();
+        set_mtime(&busy, 5_000);
+        set_mtime(&store, 2_000);
+        clock.0.set(POLL_MS);
+        let cancel = CancelOnce {
+            after: parses(),
+            fired: Cell::new(false),
+        };
+        let mut snapshot = None;
+        for _ in 0..16 {
+            let next = service.refresh(
+                RefreshRequest {
+                    force: true,
+                    privacy: false,
+                },
+                &clock,
+                &cancel,
+            );
+            if !next.scanning {
+                snapshot = Some(next);
+                break;
+            }
+        }
+        let second = snapshot.expect("generation completes");
+        assert!(cancel.fired.get(), "the busy file's parse was cancelled");
+        assert_eq!(second.rows.len(), 1, "the deleted row is pruned");
+        assert!(second.rows[0].stale, "the unreadable row is kept as stale");
+        assert_eq!(second.removed_ids.len(), 1);
+    }
+
+    /// A walk that cannot see the source at all retains its unseen rows.
+    #[test]
+    fn incomplete_walk_still_retains_unseen_rows() {
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        jsonl(Agent::Claude, &store, &cwd, &synthetic_id(1), "Topic");
+        let clock = Fixed(Cell::new(0));
+        let mut service = service(vec![root(Agent::Claude, store.clone())], &f);
+        assert_eq!(finish(&mut service, &clock).rows.len(), 1);
+        fs::rename(&store, f.0.join("moved")).unwrap();
+        clock.0.set(POLL_MS);
+        let second = finish(&mut service, &clock);
+        assert!(second.partial);
+        assert_eq!(second.rows.len(), 1, "an unavailable root prunes nothing");
+        assert!(second.rows[0].stale);
+    }
+
+    /// Finding SESS-4: a parse that always outlasts the tick is retried once,
+    /// then accepted, so the generation completes.
+    #[test]
+    fn slow_file_is_retried_once_then_generation_completes() {
+        struct ParseClock;
+        impl Clock for ParseClock {
+            fn now_ms(&self) -> u64 {
+                // Every parse moves the clock a whole second past the tick deadline.
+                parses() as u64 * 1_000
+            }
+        }
+        let f = Fixture::new();
+        let store = f.dir("claude");
+        let cwd = f.dir("project");
+        jsonl(Agent::Claude, &store, &cwd, &synthetic_id(1), "Slow");
+        let mut service = service(vec![root(Agent::Claude, store)], &f);
+        let before = parses();
+        let mut completed = false;
+        for _ in 0..8 {
+            let snapshot = service.refresh(
+                RefreshRequest {
+                    force: true,
+                    privacy: false,
+                },
+                &ParseClock,
+                &NeverCancel,
+            );
+            if !snapshot.scanning {
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed, "the generation must complete");
+        assert_eq!(parses() - before, 2, "one parse plus exactly one retry");
+    }
+
+    fn codex_title_fixture(f: &Fixture) -> (SessionService, String) {
+        let store = f.dir("sessions");
+        let cwd = f.dir("project");
+        let id = "00000000-0000-4000-8000-000000000101".to_owned();
+        jsonl(Agent::Codex, &store, &cwd, &id, "First real request");
+        let service = service(vec![root(Agent::Codex, store)], f);
+        (service, id)
+    }
+
+    /// Finding SESS-8: when the deadline stops the index loop after one line, the
+    /// line read is the newest rename.
+    #[test]
+    fn codex_titles_prefer_the_newest_rename() {
+        struct Steps(Cell<u64>);
+        impl Clock for Steps {
+            fn now_ms(&self) -> u64 {
+                // 0 for the tick start, 200 for the first index line, then 400 for
+                // good: the second index line is past the 250 ms deadline.
+                let calls = self.0.get();
+                self.0.set(calls + 1);
+                calls.min(2) * 200
+            }
+        }
+        let f = Fixture::new();
+        let (mut service, id) = codex_title_fixture(&f);
+        let index = f.0.join("session_index.jsonl");
+        fs::write(
+            &index,
+            format!(
+                "{{\"id\":\"{id}\",\"thread_name\":\"Old name\"}}\n{{\"id\":\"{id}\",\"thread_name\":\"New name\"}}\n"
+            ),
+        )
+        .unwrap();
+        service.config.codex_titles_path = Some(index);
+        let clock = Steps(Cell::new(0));
+        let mut last = None;
+        for _ in 0..16 {
+            let snapshot = service.refresh(
+                RefreshRequest {
+                    force: true,
+                    privacy: false,
+                },
+                &clock,
+                &NeverCancel,
+            );
+            if !snapshot.scanning {
+                last = Some(snapshot);
+                break;
+            }
+        }
+        let snapshot = last.expect("generation completes");
+        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.rows[0].title, "New name");
+    }
+
+    /// Finding SESS-8: an index larger than the byte budget is read from its tail
+    /// instead of being ignored.
+    #[test]
+    fn oversized_codex_title_index_uses_its_tail() {
+        let f = Fixture::new();
+        let (mut service, id) = codex_title_fixture(&f);
+        let index = f.0.join("session_index.jsonl");
+        let mut bytes = format!("{{\"id\":\"{id}\",\"thread_name\":\"Too old\"}}\n").into_bytes();
+        let filler = format!(
+            "{{\"id\":\"00000000-0000-4000-8000-000000000999\",\"thread_name\":\"{}\"}}\n",
+            "f".repeat(1_000)
+        );
+        while bytes.len() <= MAX_BYTES + 64 * 1024 {
+            bytes.extend_from_slice(filler.as_bytes());
+        }
+        bytes.extend_from_slice(
+            format!("{{\"id\":\"{id}\",\"thread_name\":\"Tail name\"}}\n").as_bytes(),
+        );
+        fs::write(&index, bytes).unwrap();
+        service.config.codex_titles_path = Some(index);
+        let snapshot = finish(&mut service, &Fixed(Cell::new(0)));
+        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.rows[0].title, "Tail name");
+    }
+
+    #[test]
+    fn bounded_tail_starts_at_a_line_boundary() {
+        let f = Fixture::new();
+        let path = f.0.join("tail.jsonl");
+        fs::write(&path, b"aaaa\nbbbb\ncccc\n").unwrap();
+        assert_eq!(bounded_tail(&path, 64).unwrap(), b"aaaa\nbbbb\ncccc\n");
+        assert_eq!(bounded_tail(&path, 15).unwrap(), b"aaaa\nbbbb\ncccc\n");
+        // A cut exactly on a line start keeps that line.
+        assert_eq!(bounded_tail(&path, 10).unwrap(), b"bbbb\ncccc\n");
+        // A cut inside a line drops the cut line.
+        assert_eq!(bounded_tail(&path, 7).unwrap(), b"cccc\n");
+        assert_eq!(bounded_tail(&path, 3).unwrap(), b"");
+        assert!(bounded_tail(&f.0, 64).is_err(), "a directory is not read");
     }
 }

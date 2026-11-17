@@ -153,6 +153,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
     let (wake, receiver) = mpsc::sync_channel(1);
     let closed = Arc::new(AtomicBool::new(false));
     let dirty = Arc::new(AtomicBool::new(true));
+    let clipboard: ClipboardMailbox = Arc::new(Mutex::new(None));
     let connection = Arc::new(Connection {
         stream,
         closed: closed.clone(),
@@ -162,7 +163,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
     });
     let watchdog = connection.clone();
     let watchdog_thread = std::thread::spawn(move || watch_deadline(watchdog));
-    let registration = register(&shared, &hello, &wake, &closed, &dirty, local);
+    let registration = register(&shared, &hello, &wake, &closed, &dirty, &clipboard, local);
     let welcome = match registration {
         Ok(welcome) => welcome,
         Err(error) => {
@@ -218,6 +219,16 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
     let mut published_image_previews = None;
     'connection: loop {
         if closed.load(Ordering::Acquire) {
+            break;
+        }
+        // Drained before every receive, so every `continue` path delivers it too. The hub
+        // stores before it rings the wake, so no copy waits for an unrelated event.
+        let copy = clipboard.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(copy) = copy
+            && connection
+                .write(GridServerMessage::Clipboard(copy), limits.frame_bytes)
+                .is_err()
+        {
             break;
         }
         if wants_subagents
@@ -346,14 +357,6 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
         match event {
             Wake::Closed => break,
             Wake::Dirty => {}
-            Wake::Clipboard(copy) => {
-                if connection
-                    .write(GridServerMessage::Clipboard(*copy), limits.frame_bytes)
-                    .is_err()
-                {
-                    break;
-                }
-            }
             Wake::Message(message) => {
                 let request = request_id(&message);
                 let quit = matches!(*message, GridClientMessage::QuitAll { .. });
@@ -437,6 +440,7 @@ fn register(
     wake: &mpsc::SyncSender<Wake>,
     closed: &Arc<AtomicBool>,
     dirty: &Arc<AtomicBool>,
+    clipboard: &ClipboardMailbox,
     local: bool,
 ) -> Result<GridWelcome, GridError> {
     let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -474,6 +478,7 @@ fn register(
                             limits: welcome.limits.clone(),
                             capabilities: welcome.enabled_capabilities.clone(),
                             dirty: dirty.clone(),
+                            clipboard: clipboard.clone(),
                             wake: wake.clone(),
                             closed: closed.clone(),
                             acknowledged: BTreeMap::new(),

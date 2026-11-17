@@ -70,8 +70,20 @@ pub enum ServerMsg {
     Api(crate::api::ApiResult),
 }
 
+/// Largest frame either direction accepts.
+const MAX_MSG: usize = 64 * 1024 * 1024;
+
 pub fn write_msg<T: Serialize>(w: &mut dyn Write, msg: &T) -> io::Result<()> {
+    write_limited(w, msg, MAX_MSG)
+}
+
+/// Refuses an oversized message before any byte is written, so the peer's
+/// `read_msg` limit is never hit mid-stream and the length cast cannot truncate.
+fn write_limited<T: Serialize>(w: &mut dyn Write, msg: &T, limit: usize) -> io::Result<()> {
     let data = serde_json::to_vec(msg).map_err(io::Error::other)?;
+    if data.len() > limit {
+        return Err(io::Error::other("message too large"));
+    }
     let mut buf = Vec::with_capacity(data.len() + 4);
     buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
     buf.extend_from_slice(&data);
@@ -83,7 +95,7 @@ pub fn read_msg<T: DeserializeOwned>(r: &mut dyn Read) -> io::Result<T> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
-    if len > 64 * 1024 * 1024 {
+    if len > MAX_MSG {
         return Err(io::Error::other("message too large"));
     }
     let mut buf = vec![0u8; len];
@@ -100,5 +112,17 @@ mod tests {
         write_msg(&mut v, &ServerMsg::Text("hi".into())).unwrap();
         let m: ServerMsg = read_msg(&mut &v[..]).unwrap();
         assert!(matches!(m, ServerMsg::Text(s) if s == "hi"));
+    }
+
+    #[test]
+    fn oversized_message_is_refused_before_any_byte_is_written() {
+        let msg = ServerMsg::Text("x".repeat(100));
+        let mut v = Vec::new();
+        let err = write_limited(&mut v, &msg, 50).unwrap_err();
+        assert_eq!(err.to_string(), "message too large");
+        assert!(v.is_empty());
+        write_limited(&mut v, &msg, 1000).unwrap();
+        let m: ServerMsg = read_msg(&mut &v[..]).unwrap();
+        assert!(matches!(m, ServerMsg::Text(s) if s.len() == 100));
     }
 }

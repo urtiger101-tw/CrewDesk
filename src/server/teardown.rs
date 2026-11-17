@@ -5,22 +5,7 @@ use crate::server::*;
 impl State {
     /// Remove a pane (after its process exited or it was killed) and clean up empty windows/sessions.
     pub fn pane_exited(&mut self, pid: usize) {
-        if let Some(mut p) = self.panes.remove(&pid) {
-            self.subagents.pane_removed(pid);
-            self.image_previews.pane_removed(pid);
-            self.desktop.pane_removed(pid);
-            self.events
-                .record("pane.closed", Some(pid), serde_json::json!({}));
-            if let Err(error) = host::kill_tree(&p) {
-                crate::log!("pane {pid}: cleanup refused: {error}");
-                self.events.record(
-                    "pane.cleanup_failed",
-                    Some(pid),
-                    serde_json::json!({"error": error}),
-                );
-            }
-            let _ = p.child.kill();
-        }
+        self.remove_pane(pid);
         let Some((si, wi)) = self.locate(pid) else {
             return;
         };
@@ -57,6 +42,31 @@ impl State {
             self.relayout(si);
         }
         self.mark_dirty();
+    }
+
+    /// Take a pane out of the server and clean up everything it left behind: the
+    /// per-pane stores, the `pane.closed` event, surviving processes under its host
+    /// (a refused cleanup is recorded as `pane.cleanup_failed`) and the root child.
+    /// Layout is untouched. Returns whether the pane existed.
+    fn remove_pane(&mut self, pid: usize) -> bool {
+        let Some(mut p) = self.panes.remove(&pid) else {
+            return false;
+        };
+        self.subagents.pane_removed(pid);
+        self.image_previews.pane_removed(pid);
+        self.desktop.pane_removed(pid);
+        self.events
+            .record("pane.closed", Some(pid), serde_json::json!({}));
+        if let Err(error) = host::kill_tree(&p) {
+            crate::log!("pane {pid}: cleanup refused: {error}");
+            self.events.record(
+                "pane.cleanup_failed",
+                Some(pid),
+                serde_json::json!({"error": error}),
+            );
+        }
+        let _ = p.child.kill();
+        true
     }
 
     pub(super) fn drop_clients_of(&mut self, session: &str, reason: &str) {
@@ -111,14 +121,7 @@ impl State {
                 }),
             );
             for pid in w.panes() {
-                if let Some(mut p) = self.panes.remove(&pid) {
-                    self.subagents.pane_removed(pid);
-                    self.image_previews.pane_removed(pid);
-                    self.desktop.pane_removed(pid);
-                    self.events
-                        .record("pane.closed", Some(pid), serde_json::json!({}));
-                    let _ = p.child.kill();
-                }
+                self.remove_pane(pid);
             }
         }
         self.events.record(

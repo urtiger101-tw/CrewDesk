@@ -130,10 +130,13 @@ fn save(path: &Path, state: &State) -> Result<()> {
         .create_new(true)
         .write(true)
         .open(&temp)?;
-    let result = file.write_all(&bytes).and_then(|()| {
-        drop(file);
-        std::fs::rename(&temp, path)
-    });
+    let result = file
+        .write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            drop(file);
+            std::fs::rename(&temp, path)
+        });
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }

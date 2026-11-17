@@ -1,0 +1,19 @@
+I couldn't write `docs/team/odin-audit-20261117/findings-gui.md`. The harness rejected the write ("Subagents should return findings as text, not write report files"), so the findings are below instead. No repo file was edited and I ran no tests. Nothing was run, so every item below is marked inferred (code reading) or verified-by-reading, not reproduced.
+
+Odin: `get_diagnostics_for_file` on `src/desktop_acme/host/pointer.rs` came back clean. `find_referencing_symbols` on `app.rs` returned BACKEND_ERROR "found 0" for every name_path I tried (`App/begin_rename`, `App/poll`, `App/scroll`, `begin_rename`, `scroll`). Caller tracing was done with ripgrep and code reading, not Odin.
+
+- **GUI-1 (P1)** `src/desktop_acme/app.rs:160-171`: `poll` settles the rename prompt from `rename_outcome` matched only by tab id. The backend clears the outcome only when a new rename is sent (`desktop_backend.rs:650`) and `begin_rename` doesn't clear it. Reopening a tab's rename dialog after a successful rename gets closed on the next frame by the stale Applied outcome (or shows the old error). The match also ignores `attempt.target`, so a workspace rename with the same id can settle a tab prompt. Inferred.
+- **GUI-2 (P1)** `host/pointer.rs:523,528,540`: every wheel event scrolls a fixed 3 lines whatever `delta_y` is, with no remainder accumulator. Precision touchpads and high-resolution wheels scroll far too fast. Verified by reading.
+- **GUI-3 (P2, security)** `app.rs:482-487`: pasted file paths are wrapped in `"..."`. PowerShell also treats U+201C/U+201D (and the curly single quotes) as quotes, and Windows file names may contain them. A crafted file name can end the string and run text after it once the user presses Enter. Inferred.
+- **GUI-4 (P2)** `host/clipboard.rs:19` and `host/keyboard.rs:67`: `get_text()` runs on the UI thread for text paste and dialog Ctrl+V, while the other paste kinds were moved to worker threads. A hung or delayed-rendering clipboard owner freezes the whole window. Inferred.
+- **GUI-5 (P2, security)** `app.rs:186-204`: OSC 52 output from any visible pane overwrites the system clipboard with no size cap and no notice. Verified by reading. Whether the daemon bounds the payload is unchecked.
+- **GUI-6 (P2)** `selection.rs:126`: a selection that starts on the right half of a wide CJK cell drops that character from the copy, because the loop tests only the cell's left column against `c0`. Dragging the other way copies it. Inferred.
+- **GUI-7 (P2)** `host/pointer.rs:222-290,41-47`: pressing a second mouse button during a pane press overwrites `Press::Pane`. The first button's release is then reported as the second button's release, and the second button's own release sends nothing. A mouse-aware TUI sees the first button stuck down. Inferred.
+- **GUI-8 (P3)** `desktop_main.rs:14-28`: the std handles are read before `AttachConsole`, and the loop re-sets only the handles that were already valid. Nothing opens `CONOUT$`, so CLI output from the GUI exe may be lost when run from a plain terminal. Not run; the actual OS behaviour is unverified.
+- **GUI-9 (P3)** `host.rs:248-267`: Backspace, Delete and arrows move by Unicode scalar, not grapheme cluster. A flag or ZWJ emoji takes several presses and can leave a stray joiner. Inferred.
+- **GUI-10 (P3, perf)** `host/layout.rs:163,238,264`: `chrome_model()` rebuilds the tab, agent, tree and recent-session lists every frame and again on every menu key or hover. Worth caching. No profile taken.
+- **GUI-11 (P3)** `host/layout.rs:398-400`: under non-text dialogs (About, Quit, ClosePane) the IME candidate rect stays on the pane caret while the preedit text is swallowed. Inferred.
+
+I also noted a refactor item: `App::send` overwrites `local_notice` on every call, so a successful send clears an unrelated notice, and callers use `local_notice.is_none()` as a success flag.
+
+Verdict I would have ended the report with: APPROVE WITH FIXES.

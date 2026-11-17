@@ -394,6 +394,11 @@ pub fn parse_jsonl<R: Read>(
             Err(_) => {
                 result.completeness = Completeness::Partial;
                 result.diagnostics.push(Diagnostic::Malformed);
+                if ended {
+                    // Torn final record (no trailing newline): keep what was
+                    // bound so far; the identity/cwd guard below still applies.
+                    break;
+                }
                 return result;
             }
         };

@@ -40,7 +40,6 @@ pub(super) fn secret(text: &str) -> bool {
     let lower = text.to_lowercase();
     [
         "-----begin",
-        "sk-",
         "github_pat_",
         "ghp_",
         "bearer ",
@@ -55,6 +54,7 @@ pub(super) fn secret(text: &str) -> bool {
     ]
     .iter()
     .any(|s| lower.contains(s))
+        || crate::collab::policy::sk_key_like(&lower)
 }
 
 pub(super) fn result(input: &Input) -> (Value, Vec<String>) {
