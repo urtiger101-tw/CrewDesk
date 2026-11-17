@@ -3011,3 +3011,186 @@ fn a_newer_app_copy_replaces_an_undelivered_one() {
     assert_eq!((copy.pane_id, copy.text.as_str()), (2, "second"));
     assert!(mailbox.lock().unwrap().is_none());
 }
+
+/// Two workspaces (ids 1 and 2, panes 9+3 and 7), no TUI client. Workspace 1 is the shared
+/// one; client 1 follows it, client 2 has an IME composition and is independent.
+fn follow_state() -> Shared {
+    let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+    state.sessions[0].windows[0].layout =
+        crate::layout::Preset::EvenVertical.build(&[9, 3]).unwrap();
+    let mut other = crate::server::test_session("other", 40, 11, 7);
+    other.id = 2;
+    other.last_used = Instant::now() - Duration::from_secs(10);
+    state.sessions.push(other);
+    state.desktop.clients.insert(1, subscription(&["controls"]));
+    let mut independent = subscription(&["controls"]);
+    independent.composition = Some(GridTarget {
+        daemon_epoch: state.events.epoch().to_owned(),
+        pane_id: 9,
+        grid_epoch: 1,
+    });
+    state.desktop.clients.insert(2, independent);
+    // As attach does for the first native viewer.
+    state.native_viewer_attached(1);
+    Arc::new(Mutex::new(state))
+}
+
+/// Moves pane 3 out of workspace 1 into a third workspace (id 3, named `name`), last used
+/// `age` ago. The mock only has live panes 9, 3 and 7.
+fn push_third_workspace(shared: &Shared, name: &str, age: Duration) {
+    let mut state = shared.lock().unwrap();
+    let window = &mut state.sessions[0].windows[0];
+    window.layout = crate::layout::Node::Leaf(9);
+    window.active = 9;
+    let mut third = crate::server::test_session(name, 40, 11, 3);
+    third.id = 3;
+    third.last_used = Instant::now() - age;
+    state.sessions.push(third);
+}
+
+fn workspaces(shared: &Shared) -> (usize, usize) {
+    let state = shared.lock().unwrap();
+    (
+        state.desktop.clients[&1].workspace,
+        state.desktop.clients[&2].workspace,
+    )
+}
+
+#[test]
+fn explicit_pane_focus_in_another_workspace_moves_following_native_viewers_only() {
+    use crate::api::Request;
+    let shared = follow_state();
+    crate::api::handle(&shared, Request::PaneFocus { pane: 7 }).unwrap();
+    assert_eq!(workspaces(&shared), (2, 1), "composition viewer stays");
+    // Same-workspace focus changes nothing; focusing back follows again.
+    crate::api::handle(&shared, Request::PaneFocus { pane: 7 }).unwrap();
+    assert_eq!(workspaces(&shared), (2, 1));
+    crate::api::handle(&shared, Request::PaneFocus { pane: 3 }).unwrap();
+    assert_eq!(workspaces(&shared), (1, 1));
+}
+
+#[test]
+fn workspace_focus_without_a_tui_client_moves_the_following_native_viewer() {
+    use crate::api::Request;
+    let shared = follow_state();
+    assert!(shared.lock().unwrap().clients.is_empty());
+    crate::api::handle(
+        &shared,
+        Request::Workspace(crate::workspace::Request::WorkspaceFocus {
+            workspace: "other".into(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(workspaces(&shared), (2, 1));
+}
+
+#[test]
+fn plain_focus_pane_and_focus_inside_the_followed_workspace_never_move_native_viewers() {
+    // Split, new tab and workspace creation spawn real panes (they need the packaged hub
+    // binary), so they cannot run here. Their no-focus paths never call follow_workspace;
+    // this pins the building blocks: plain focus_pane (used by background and autofocus
+    // paths) and a focus that stays in the shared workspace.
+    let shared = follow_state();
+    let mut state = shared.lock().unwrap();
+    state.focus_pane(7);
+    assert_eq!(state.desktop.clients[&1].workspace, 1);
+    state.sessions[0].last_used = Instant::now();
+    assert!(state.focus_pane_following(3));
+    assert_eq!(state.desktop.clients[&1].workspace, 1);
+    assert_eq!(state.desktop.clients[&2].workspace, 1);
+}
+
+#[test]
+fn a_detached_new_workspace_becoming_most_recent_does_not_stop_viewers_following() {
+    use crate::api::Request;
+    let shared = follow_state();
+    // `new -d` creates the workspace with a fresh `last_used`: it is now the MRU one,
+    // yet no viewer moved to it.
+    push_third_workspace(&shared, "detached", Duration::ZERO);
+    {
+        let state = shared.lock().unwrap();
+        let mru = state.target_session(None).unwrap();
+        assert_eq!(state.sessions[mru].id, 3);
+        assert_eq!(state.shared_workspace_id(), Some(1));
+    }
+    crate::api::handle(&shared, Request::PaneFocus { pane: 7 }).unwrap();
+    assert_eq!(
+        workspaces(&shared),
+        (2, 1),
+        "follower moved from the followed workspace"
+    );
+    crate::api::handle(&shared, Request::PaneFocus { pane: 3 }).unwrap();
+    assert_eq!(workspaces(&shared), (3, 1));
+}
+
+#[test]
+fn closing_the_followed_workspace_falls_back_and_following_resumes() {
+    use crate::api::Request;
+    let shared = follow_state();
+    push_third_workspace(&shared, "third", Duration::from_secs(20));
+    crate::api::handle(&shared, Request::PaneFocus { pane: 7 }).unwrap();
+    assert_eq!(workspaces(&shared), (2, 1));
+    {
+        let mut state = shared.lock().unwrap();
+        let si = state.sessions.iter().position(|s| s.id == 2).unwrap();
+        state.kill_session(si);
+        // The viewer's own close handling re-points it at the most recent workspace.
+        super::target::retarget_after_close(&mut state, 1, 2).unwrap();
+        assert_eq!(
+            state.followed_workspace_id(),
+            None,
+            "closed workspace is stale"
+        );
+        assert_eq!(state.shared_workspace_id(), Some(1));
+    }
+    assert_eq!(workspaces(&shared), (1, 1));
+    crate::api::handle(&shared, Request::PaneFocus { pane: 3 }).unwrap();
+    assert_eq!(workspaces(&shared), (3, 1));
+    crate::api::handle(&shared, Request::PaneFocus { pane: 9 }).unwrap();
+    assert_eq!(workspaces(&shared), (1, 1));
+}
+
+#[test]
+fn a_viewer_that_moved_itself_still_follows_the_next_explicit_focus() {
+    use crate::api::Request;
+    let shared = follow_state();
+    push_third_workspace(&shared, "third", Duration::from_secs(20));
+    // Autofocus, select_tab, last-pane and switch-client set the workspace directly,
+    // leaving the tracked followed workspace (1) behind.
+    shared
+        .lock()
+        .unwrap()
+        .desktop
+        .clients
+        .get_mut(&1)
+        .unwrap()
+        .workspace = 3;
+    crate::api::handle(&shared, Request::PaneFocus { pane: 7 }).unwrap();
+    assert_eq!(workspaces(&shared), (2, 1), "composition viewer stays");
+    crate::api::handle(&shared, Request::PaneFocus { pane: 3 }).unwrap();
+    assert_eq!(workspaces(&shared), (3, 1));
+}
+
+#[test]
+fn a_viewer_reattaching_on_another_workspace_keeps_following() {
+    use crate::api::Request;
+    let shared = follow_state();
+    push_third_workspace(&shared, "third", Duration::from_secs(20));
+    {
+        let mut state = shared.lock().unwrap();
+        state.desktop.clients.remove(&1);
+        let mut again = subscription(&["controls"]);
+        again.workspace = 3;
+        state.desktop.clients.insert(3, again);
+        // As attach does with `hello.workspace_id = 3`.
+        state.native_viewer_attached(3);
+        assert_eq!(state.followed_workspace_id(), Some(3));
+    }
+    crate::api::handle(&shared, Request::PaneFocus { pane: 7 }).unwrap();
+    let state = shared.lock().unwrap();
+    assert_eq!(state.desktop.clients[&3].workspace, 2);
+    assert_eq!(
+        state.desktop.clients[&2].workspace, 1,
+        "composition viewer stays"
+    );
+}

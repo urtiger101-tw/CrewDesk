@@ -465,6 +465,17 @@ fn recent_name(st: &State) -> Option<String> {
 
 /// Only clients viewing the previous current workspace move. Independent sessions stay put.
 fn focus_workspace(st: &mut State, si: usize, previous: Option<String>) {
+    // The tracked followed workspace, else the most recent one a follower shows, else the
+    // caller's pre-creation MRU name.
+    let previous_id = st
+        .followed_workspace_id()
+        .or_else(|| st.shown_workspace_id())
+        .or_else(|| {
+            previous
+                .as_deref()
+                .and_then(|name| st.sidx(name))
+                .map(|pi| st.sessions[pi].id)
+        });
     let clients: Vec<usize> = st
         .clients
         .iter()
@@ -473,6 +484,8 @@ fn focus_workspace(st: &mut State, si: usize, previous: Option<String>) {
     for cid in clients {
         st.switch_session(cid, si);
     }
+    // Desktop-only hubs have no TUI client to run switch_session; native viewers follow here.
+    st.follow_workspace(previous_id, si);
     st.sessions[si].last_used = Instant::now();
     st.mark_dirty();
     st.events.record(

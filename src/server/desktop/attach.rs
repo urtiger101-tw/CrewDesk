@@ -488,6 +488,7 @@ fn register(
                             focus: ClientFocus::default(),
                         },
                     );
+                    state.native_viewer_attached(workspace);
                     Ok(welcome)
                 },
             )

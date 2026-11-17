@@ -162,6 +162,7 @@ fn split(shared: &Shared, request: SplitRequest) -> ApiResult {
         }
         let shell = crate::workspace::startup_shell(&st, command.as_deref())?;
         let native_startup = shell.is_some();
+        let previous = st.shared_workspace_id();
         let new_id = st
             .split_pane(
                 shared,
@@ -178,6 +179,9 @@ fn split(shared: &Shared, request: SplitRequest) -> ApiResult {
                 },
             )
             .map_err(|e| ApiError::new("spawn_failed", format!("{e:#}")))?;
+        if focus && let Some((si, _)) = st.locate(new_id) {
+            st.follow_workspace(previous, si);
+        }
         st.mark_dirty();
         (pane_reply(&st, new_id)?, new_id, native_startup)
     };
@@ -190,7 +194,7 @@ fn split(shared: &Shared, request: SplitRequest) -> ApiResult {
 fn focus(shared: &Shared, pane: usize) -> ApiResult {
     let mut st = lock(shared);
     let pid = resolve_pane(&st, Some(pane))?;
-    st.focus_pane(pid);
+    st.focus_pane_following(pid);
     st.mark_dirty();
     pane_reply(&st, pid)
 }
@@ -222,7 +226,7 @@ fn focus_direction(shared: &Shared, pane: Option<usize>, direction: Direction) -
     let mut st = lock(shared);
     let pid = resolve_pane(&st, pane)?;
     let target = neighbor_pane(&st, pid, move_of(direction))?;
-    st.focus_pane(target);
+    st.focus_pane_following(target);
     st.mark_dirty();
     pane_reply(&st, target)
 }

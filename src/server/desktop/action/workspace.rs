@@ -25,6 +25,7 @@ pub(super) fn select_workspace(
             .find(|session| session.id == previous)
             .map(|session| session.name.clone())
     });
+    let followed = state.shared_workspace_id();
     let selected_name = state.sessions[si].name.clone();
     // Match workspace focus policy without switch_session's implicit resize.
     for client in state.clients.values_mut() {
@@ -40,9 +41,7 @@ pub(super) fn select_workspace(
         .get_mut(&id)
         .ok_or(GridError::StaleTarget)?
         .workspace = workspace;
-    if let Some(previous) = previous {
-        state.desktop.shared_workspace_changed(previous, workspace);
-    }
+    state.follow_workspace(followed, si);
     Ok(si)
 }
 

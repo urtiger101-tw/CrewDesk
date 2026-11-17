@@ -198,6 +198,10 @@ pub(crate) struct Hub {
     native: HashMap<usize, Viewport>,
     // Never evict a nonce during this daemon epoch: eviction could replay a spawn.
     resume_receipts: HashMap<u64, ResumeReceipt>,
+    /// Workspace id the following native viewers (those without a composition) show.
+    /// May go stale (closed, or every follower moved itself); `State::followed_workspace_id`
+    /// checks it is live and still followed.
+    followed: Option<usize>,
 }
 
 impl Hub {
@@ -303,6 +307,21 @@ impl Hub {
         self.native.remove(&workspace);
     }
 
+    pub(crate) fn followed(&self) -> Option<usize> {
+        self.followed
+    }
+
+    pub(crate) fn set_followed(&mut self, workspace: usize) {
+        self.followed = Some(workspace);
+    }
+
+    /// Whether a native viewer without a composition (a follower) shows `workspace`.
+    pub(crate) fn has_follower(&self, workspace: usize) -> bool {
+        self.clients
+            .values()
+            .any(|c| c.workspace == workspace && c.composition.is_none())
+    }
+
     /// Workspace focus follows the existing policy: followers of the old shared
     /// workspace move together; independently attached workspaces remain attached.
     pub(crate) fn shared_workspace_changed(&mut self, previous: usize, selected: usize) {
@@ -310,6 +329,9 @@ impl Hub {
             if client.workspace == previous && client.composition.is_none() {
                 client.workspace = selected;
             }
+        }
+        if self.followed.is_none_or(|followed| followed == previous) {
+            self.followed = Some(selected);
         }
         self.invalidate();
     }
