@@ -1,0 +1,14 @@
+# rust-analyzer project config (read by any LSP client, including Claude Code's
+# rust-analyzer-lsp plugin). CrewDesk's build.rs requires a Windows MSVC target, so the
+# default GNU host toolchain fails its build script; analyse with MSVC instead.
+
+[cargo]
+target = "x86_64-pc-windows-msvc"
+# Run cargo/rustc (metadata, build scripts, sysroot discovery) on the MSVC toolchain.
+extraEnv = { RUSTUP_TOOLCHAIN = "1.96.1-x86_64-pc-windows-msvc" }
+# Own target dir (target/rust-analyzer) so it never blocks or invalidates normal builds.
+targetDir = true
+
+[check]
+command = "clippy"
+extraEnv = { RUSTUP_TOOLCHAIN = "1.96.1-x86_64-pc-windows-msvc" }
