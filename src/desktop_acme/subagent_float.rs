@@ -6,6 +6,7 @@ use super::theme::agent_color;
 use crate::desktop_model::{ConnectionState, GuiState};
 use crate::subagent::{ChildState, ChildView};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 const CARD_W: f32 = 360.0;
 /// Identity row under the title; the paging controls share it.
@@ -32,6 +33,10 @@ const BADGE_W: f32 = 24.0;
 const SCROLL_W: f32 = 12.0;
 /// Stale cards kept after daemon restarts; live children are bounded by the daemon.
 const MAX_ORPHANS: usize = 32;
+/// A card whose stop was reported (or whose parent ended) folds itself away after this long,
+/// as if × had been pressed: long enough to read its last lines, short enough that finished
+/// subagents do not pile up. Later activity from the child brings the card back.
+pub const AUTO_HIDE_AFTER: Duration = Duration::from_secs(8);
 
 /// Identity of one card within a hub.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +59,8 @@ struct FloatView {
     hidden: bool,
     /// User placement in the pane area, retained across activity updates.
     position: Option<(f32, f32)>,
+    /// When this card was first seen with its stop reported; drives the automatic fold.
+    stopped_at: Option<Instant>,
 }
 
 impl FloatView {
@@ -172,6 +179,12 @@ impl Floats {
                 scroll: prior.map_or(0, |view| view.scroll),
                 hidden: child.stop_reported && prior.is_some_and(|view| view.hidden),
                 position: prior.and_then(|view| view.position),
+                stopped_at: child.stop_reported.then(|| {
+                    prior
+                        .filter(|view| view.child.stop_reported)
+                        .and_then(|view| view.stopped_at)
+                        .unwrap_or_else(Instant::now)
+                }),
             }
         }));
         self.views = next;
@@ -198,6 +211,30 @@ impl Floats {
                 view.hidden = true;
             }
         }
+    }
+
+    /// Fold away every stop-reported card shown for at least [`AUTO_HIDE_AFTER`] (the same
+    /// fold as ×; activity brings it back). Orphans and live children are untouched. True
+    /// if any card was folded.
+    pub fn auto_hide(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for view in &mut self.views {
+            let due = view
+                .stopped_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= AUTO_HIDE_AFTER);
+            if due && !view.hidden && !view.orphaned && view.child.stop_reported {
+                view.hidden = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// A shown card is waiting to fold itself away, so the window must keep ticking.
+    pub fn auto_hide_pending(&self) -> bool {
+        self.views
+            .iter()
+            .any(|view| view.stopped_at.is_some() && !view.hidden && !view.orphaned)
     }
 
     pub fn set_cancellable(&mut self, keys: Vec<FloatKey>) {

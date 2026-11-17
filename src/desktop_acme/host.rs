@@ -137,6 +137,8 @@ pub struct Host {
     dialog: Dialog,
     lan_jobs: lan::Jobs,
     preedit: String,
+    /// The IME's cursor inside `preedit` (byte range), for the focused pane.
+    preedit_cursor: Option<(usize, usize)>,
     ime_rect: Option<[f32; 4]>,
     recent_scroll: f32,
     tree_scroll: f32,
@@ -198,6 +200,7 @@ impl Host {
             dialog: Dialog::None,
             lan_jobs: lan::Jobs::default(),
             preedit: String::new(),
+            preedit_cursor: None,
             ime_rect: None,
             recent_scroll: 0.0,
             tree_scroll: 0.0,
@@ -451,7 +454,7 @@ impl Application for Host {
             }
             // While a menu is open no composition starts and no committed text is typed; the
             // guards fall through to `_ => false`, so there is no redraw either.
-            PlatformEvent::ImePreedit { text, .. } if self.menu.is_none() => {
+            PlatformEvent::ImePreedit { text, cursor, .. } if self.menu.is_none() => {
                 match &mut self.dialog {
                     Dialog::Rename(field) => field.preedit = text,
                     Dialog::Machines(state) if !state.busy => state.field.preedit = text,
@@ -467,6 +470,7 @@ impl Application for Host {
                             self.app.composition(composing);
                         }
                         self.preedit = text;
+                        self.preedit_cursor = cursor;
                     }
                     _ => {}
                 }
@@ -496,6 +500,7 @@ impl Application for Host {
                             self.app.composition(false);
                         }
                         self.preedit.clear();
+                        self.preedit_cursor = None;
                         self.app.text(&text);
                     }
                     _ => {}
@@ -552,7 +557,8 @@ impl Application for Host {
         } else if matches!(self.dialog, Dialog::Lan(_)) {
             Some(Duration::from_secs(1))
         } else {
-            self.agent_timer_running().then_some(Duration::from_secs(1))
+            (self.agent_timer_running() || self.floats.auto_hide_pending())
+                .then_some(Duration::from_secs(1))
         }
     }
 
@@ -566,7 +572,8 @@ impl Application for Host {
         let lan_changed = self
             .lan_jobs
             .tick(&mut self.dialog, self.remote.clone(), self.app.zh);
-        caret || agents || lan_changed
+        let folded = self.floats.auto_hide(Instant::now());
+        caret || agents || lan_changed || folded
     }
 
     fn frame(&mut self, context: FrameContext) -> Scene {
