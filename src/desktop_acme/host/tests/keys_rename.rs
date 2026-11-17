@@ -386,7 +386,7 @@ fn a_subagent_card_keeps_focus_and_pointer_input_away_from_the_terminal() {
     sent.lock().unwrap().clear();
     host.pointer_button(true, point, 0);
     host.pointer_button(false, point, 0);
-    host.scroll(point, 3.0);
+    host.scroll(point, 32.0);
     assert!(
         sent.lock().unwrap().is_empty(),
         "the card sent input or focus to a pane: {:?}",
@@ -439,7 +439,7 @@ fn an_image_preview_card_keeps_focus_and_pointer_input_away_from_the_terminal() 
     sent.lock().unwrap().clear();
     host.pointer_button(true, point, 0);
     host.pointer_button(false, point, 0);
-    host.scroll(point, 3.0);
+    host.scroll(point, 32.0);
     assert!(
         sent.lock().unwrap().is_empty(),
         "the card sent input or focus to a pane: {:?}",
@@ -535,7 +535,7 @@ fn paging_to_the_last_subagent_never_touches_the_terminal() {
         .find_map(|h| matches!(h.action, UiAction::SubagentCard { .. }).then_some(h.rect))
         .map(centre)
         .unwrap();
-    assert!(host.scroll(point, 3.0), "the wheel moves the card's text");
+    assert!(host.scroll(point, 32.0), "the wheel moves the card's text");
     assert!(
         sent.lock().unwrap().is_empty(),
         "paging sent input to a pane: {:?}",

@@ -5,7 +5,11 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Distinguishes temp files written by threads of one process within the same millisecond.
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -119,7 +123,12 @@ pub fn lock(root: &Path) -> Result<File> {
 pub fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let parent = path.parent().context("file needs a parent directory")?;
     fs::create_dir_all(parent)?;
-    let temp = parent.join(format!(".crew-write-{}-{}", std::process::id(), stamp()));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(
+        ".crew-write-{}-{}-{seq}",
+        std::process::id(),
+        stamp()
+    ));
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -195,6 +204,29 @@ mod tests {
         assert!(lock(&dir).is_err());
         drop(held);
         assert!(lock(&dir).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_json_temp_names_do_not_collide() {
+        let dir = std::env::temp_dir().join(format!(
+            "crew-atomic-json-{}-{}",
+            std::process::id(),
+            stamp()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        std::thread::scope(|s| {
+            for t in 0..8u32 {
+                let dir = &dir;
+                s.spawn(move || {
+                    for i in 0..50u32 {
+                        let path = dir.join(format!("f-{t}-{i}.json"));
+                        atomic_json(&path, &serde_json::json!({ "t": t, "i": i }))
+                            .unwrap_or_else(|e| panic!("write {t}-{i} failed: {e:#}"));
+                    }
+                });
+            }
+        });
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -142,6 +142,8 @@ pub struct Host {
     ime_rect: Option<[f32; 4]>,
     recent_scroll: f32,
     tree_scroll: f32,
+    /// Fractional wheel lines not yet scrolled (a notch is 32 px = 3 lines).
+    wheel_carry: f32,
     agent_scroll: f32,
     recent_collapsed: bool,
     /// Workspaces start collapsed; tabs/recent groups retain their existing defaults.
@@ -204,6 +206,7 @@ impl Host {
             ime_rect: None,
             recent_scroll: 0.0,
             tree_scroll: 0.0,
+            wheel_carry: 0.0,
             agent_scroll: 0.0,
             recent_collapsed: false,
             expanded_workspaces: BTreeSet::new(),

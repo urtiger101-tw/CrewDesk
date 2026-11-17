@@ -37,6 +37,40 @@ fn aurora_runtime_theme_updates_only_default_bindings() {
 }
 
 #[test]
+fn tui_resize_is_clamped_to_grid_limits() {
+    use crossterm::event::Event;
+    let mut st = super::test_state();
+    st.sessions.push(super::test_session("t", 120, 30, 7));
+    st.clients.insert(1, super::test_client("t"));
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(st));
+    {
+        let mut st = shared.lock().unwrap();
+        st.handle_event(&shared, 1, Event::Resize(u16::MAX, u16::MAX));
+        assert_eq!((st.sessions[0].cols, st.sessions[0].rows), (512, 256));
+        st.handle_event(&shared, 1, Event::Resize(0, 0));
+        assert_eq!((st.sessions[0].cols, st.sessions[0].rows), (10, 3));
+    }
+}
+
+#[test]
+fn bracketed_paste_cannot_be_ended_by_its_payload() {
+    let mut parser =
+        super::PaneParser::new_with_callbacks(4, 80, 0, super::PaneCallbacks::default());
+    assert!(!parser.screen().bracketed_paste());
+    parser.process(b"\x1b[?2004h");
+    let bracketed = parser.screen().bracketed_paste();
+    assert!(bracketed);
+    let data = super::pane_io::frame_paste("a\x1b[201~\nrm -rf x\x1b[20\x1b[201~1~", bracketed);
+    assert_eq!(data, "\x1b[200~a\rrm -rf x\x1b[201~");
+    assert_eq!(data.matches("\x1b[201~").count(), 1);
+    // an unbracketed pane gets the text unchanged apart from line endings
+    assert_eq!(
+        super::pane_io::frame_paste("a\x1b[201~\n", false),
+        "a\x1b[201~\r"
+    );
+}
+
+#[test]
 fn ordinary_input_and_key_release_do_not_prepare_plugin_paths() {
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,

@@ -345,6 +345,13 @@ impl Config {
         let num = |v: &str| {
             v.parse::<f64>()
                 .map_err(|_| format!("expected number, got {v}"))
+                .and_then(|n| {
+                    if n.is_finite() {
+                        Ok(n)
+                    } else {
+                        Err(format!("expected a finite number, got {v}"))
+                    }
+                })
         };
         match key.replace('_', "-").as_str() {
             "auto-focus" => {
@@ -665,6 +672,19 @@ sidebar_pane_segments = ["$workspace", {template="$task", fg="#abc", bold=false,
         assert_eq!(c2.scrollback, 500);
         assert!(c2.set("prefix", "C-").is_err() || c2.prefix == "C-");
         assert!(c2.set("bogus", "1").is_err());
+    }
+
+    #[test]
+    fn set_rejects_non_finite_numbers() {
+        for raw in ["NaN", "nan", "inf", "-inf", "infinity", "1e400"] {
+            let mut c = Config::default();
+            let before = (c.scrollback, c.busy_secs, c.sidebar_width);
+            for key in ["scrollback", "busy-secs", "sidebar-width"] {
+                let err = c.set(key, raw).unwrap_err();
+                assert!(err.contains("finite"), "{key}={raw}: {err}");
+            }
+            assert_eq!((c.scrollback, c.busy_secs, c.sidebar_width), before);
+        }
     }
 
     #[test]

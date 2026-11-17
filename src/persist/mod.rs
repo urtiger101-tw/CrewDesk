@@ -384,8 +384,9 @@ pub fn commit_autosave(plan: Option<AutosavePlan>, last: &mut Option<String>) {
     }
     match action {
         AutosaveAction::Remove => {
-            remove_state_file(&path);
-            *last = Some(String::new());
+            if remove_state_file(&path) {
+                *last = Some(String::new());
+            }
         }
         AutosaveAction::Write(json) => match write_atomic(&path, &json) {
             Ok(()) => *last = Some(json),
@@ -496,7 +497,7 @@ fn is_partial(attempted: usize, restored: usize) -> bool {
 /// Copy the original state file to `<file>.partial.bad` before the next autosave overwrites it.
 /// If the copy fails, the original is moved to `<file>.bad` instead, so it is not lost.
 fn keep_partial_copy(path: &Path) {
-    let bad = with_suffix(path, ".partial.bad");
+    let bad = free_bad_path(with_suffix(path, ".partial.bad"));
     match fs::copy(path, &bad) {
         Ok(_) => crate::log!(
             "restore: partial restore; original kept at {}",
@@ -692,24 +693,62 @@ fn write_atomic(path: &Path, data: &str) -> io::Result<()> {
 
 /// Move an invalid snapshot to `<path>.bad`. Returns the error message to report.
 fn quarantine(path: &Path, reason: &str) -> String {
-    let bad = with_suffix(path, ".bad");
-    match fs::rename(path, &bad) {
+    quarantine_via(path, reason, |from, to| fs::rename(from, to))
+}
+
+/// `quarantine` with the move injected, so the copy fallback can be tested.
+fn quarantine_via(
+    path: &Path,
+    reason: &str,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> String {
+    let bad = free_bad_path(with_suffix(path, ".bad"));
+    match rename(path, &bad) {
         Ok(()) => {
             crate::log!("restore: {reason}; moved to {}", bad.display());
             format!("{reason}; moved to {}", bad.display())
         }
-        Err(e) => {
-            crate::log!("restore: {reason}; move to {} failed: {e}", bad.display());
-            format!("{reason}; could not move to {}: {e}", bad.display())
-        }
+        Err(e) => match fs::copy(path, &bad) {
+            // The original stays in place, but a copy exists before the next autosave overwrites it.
+            Ok(_) => {
+                crate::log!(
+                    "restore: {reason}; move to {} failed: {e}; copied instead",
+                    bad.display()
+                );
+                format!("{reason}; copied to {}", bad.display())
+            }
+            Err(copy_err) => {
+                crate::log!(
+                    "restore: {reason}; move to {} failed: {e}; copy failed: {copy_err}",
+                    bad.display()
+                );
+                format!("{reason}; could not move to {}: {e}", bad.display())
+            }
+        },
     }
 }
 
-fn remove_state_file(path: &Path) {
+/// `bad` if nothing is there, else the first free `<bad>.N` for N in 1..=99, so an earlier
+/// quarantine is never overwritten. Falls back to `bad` when all are taken.
+fn free_bad_path(bad: PathBuf) -> PathBuf {
+    if !bad.exists() {
+        return bad;
+    }
+    (1..=99)
+        .map(|n| with_suffix(&bad, &format!(".{n}")))
+        .find(|p| !p.exists())
+        .unwrap_or(bad)
+}
+
+/// Delete the state file. True when it is gone (deleted or already absent).
+fn remove_state_file(path: &Path) -> bool {
     match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => crate::log!("remove {} failed: {e}", path.display()),
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => true,
+        Err(e) => {
+            crate::log!("remove {} failed: {e}", path.display());
+            false
+        }
     }
 }
 

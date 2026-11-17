@@ -61,19 +61,18 @@ pub fn scopes_conflict(a: &[String], b: &[String]) -> bool {
 fn scope_overlap(a: &str, b: &str) -> bool {
     let a = scope_root(a);
     let b = scope_root(b);
-    a.is_empty() || b.is_empty() || prefix_of(a, b) || prefix_of(b, a)
+    a.is_empty() || b.is_empty() || a.starts_with(&b) || b.starts_with(&a)
 }
 
-fn scope_root(scope: &str) -> &str {
-    let cut = scope.find(['*', '?', '[']).unwrap_or(scope.len());
-    scope[..cut].trim_end_matches('/')
-}
-
-fn prefix_of(short: &str, long: &str) -> bool {
-    long == short
-        || long
-            .strip_prefix(short)
-            .is_some_and(|rest| rest.starts_with('/'))
+/// Whole path segments before the first wildcard segment, normalised: empty and `.`
+/// segments dropped, ASCII-lowercased. `src/foo*` has the root `["src"]`.
+fn scope_root(scope: &str) -> Vec<String> {
+    scope
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .take_while(|s| !s.contains(['*', '?', '[']))
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
 }
 
 /// A write scope must be a relative `/` path without `..`.
@@ -88,7 +87,6 @@ pub fn valid_scope(scope: &str) -> bool {
 /// Reject text that looks like a credential so it never reaches the store or events.
 pub fn looks_secret(text: &str) -> bool {
     const MARKERS: &[&str] = &[
-        "sk-",
         "ghp_",
         "gho_",
         "github_pat_",
@@ -97,7 +95,22 @@ pub fn looks_secret(text: &str) -> bool {
         "AKIA",
         "-----BEGIN",
     ];
-    MARKERS.iter().any(|m| text.contains(m))
+    sk_key_like(text) || MARKERS.iter().any(|m| text.contains(m))
+}
+
+/// True when `sk-` starts a token (start of text, or after a non-alphanumeric char) and is
+/// followed by at least 20 chars of `[A-Za-z0-9_-]`. Plain words like `task-store` or
+/// `disk-usage` do not match.
+pub(crate) fn sk_key_like(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.match_indices("sk-").any(|(i, _)| {
+        (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && bytes[i + 3..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || **b == b'-')
+                .count()
+                >= 20
+    })
 }
 
 /// The active task set that `task` must not overlap.
@@ -127,6 +140,27 @@ mod tests {
         assert!(!scopes_conflict(&s(&["docs/**"]), &s(&["src/**"])));
         assert!(!scopes_conflict(&s(&["src/a"]), &s(&["src/ab"])));
         assert!(scopes_conflict(&s(&["**"]), &s(&["anything"])));
+    }
+
+    #[test]
+    fn scope_conflicts_normalise_and_respect_partial_segments() {
+        assert!(scopes_conflict(&s(&["src/foo*"]), &s(&["src/foobar.rs"])));
+        assert!(scopes_conflict(&s(&["./src/**"]), &s(&["src/a.rs"])));
+        assert!(scopes_conflict(&s(&["src//a"]), &s(&["src/a"])));
+        assert!(scopes_conflict(&s(&["SRC/a"]), &s(&["src/a"])));
+        assert!(!scopes_conflict(&s(&["src/a"]), &s(&["src/ab"])));
+    }
+
+    #[test]
+    fn sk_marker_needs_key_shape() {
+        for ok in ["task-store", "disk-usage", "risk-based", "sk-short"] {
+            assert!(!looks_secret(ok), "{ok}");
+        }
+        let long = "a".repeat(24);
+        assert!(looks_secret(&format!("sk-proj-{long}")));
+        assert!(looks_secret(&format!("key=sk-ant-{long}")));
+        // `-` is a token boundary, so an embedded key-shaped token is flagged (safe choice).
+        assert!(looks_secret(&format!("task-sk-{long}")));
     }
 
     #[test]

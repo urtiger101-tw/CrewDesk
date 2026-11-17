@@ -104,6 +104,7 @@ fn subscription(capabilities: &[&str]) -> Subscription {
         limits: GridLimits::default(),
         capabilities: capabilities.iter().map(|value| (*value).into()).collect(),
         dirty: Arc::new(AtomicBool::new(false)),
+        clipboard: Arc::new(Mutex::new(None)),
         closed: Arc::new(AtomicBool::new(false)),
         wake,
         acknowledged: BTreeMap::new(),
@@ -1041,6 +1042,7 @@ fn notifications_coalesce_without_blocking_and_closed_subscriptions_are_removed(
             limits: GridLimits::default(),
             capabilities: vec!["full".into()],
             dirty: dirty.clone(),
+            clipboard: Arc::new(Mutex::new(None)),
             closed: closed.clone(),
             wake,
             acknowledged: BTreeMap::new(),
@@ -2942,28 +2944,70 @@ fn app_clipboard_measures_the_wrapped_frame_and_drops_an_oversized_copy() {
     assert_eq!(out.len(), 4 + 1_048_572);
 
     let mut hub = Hub::default();
-    let (wake, receiver) = mpsc::sync_channel(4);
+    let (wake, receiver) = mpsc::sync_channel(1);
     let mut client = subscription(&["clipboard"]);
     client.wake = wake;
     hub.clients.insert(1, client);
     let closed = hub.clients[&1].closed.clone();
-    // Oversized once wrapped: dropped, nothing queued, the viewer stays connected.
+    let mailbox = hub.clients[&1].clipboard.clone();
+    // Oversized once wrapped: dropped, nothing stored or rung, the viewer stays connected.
     assert_eq!(hub.app_clipboard(1, 1, &"\u{1}".repeat(174_754)), 0);
+    assert!(mailbox.lock().unwrap().is_none());
     assert!(receiver.try_recv().is_err());
     assert!(!closed.load(Ordering::Acquire));
     assert!(hub.clients.contains_key(&1));
-    // Just fitting: queued for the worker, which writes it with the same cap.
+    // Just fitting: stored for the worker, which writes it with the same cap.
     assert_eq!(hub.app_clipboard(1, 1, &"\u{1}".repeat(174_752)), 1);
-    let Ok(Wake::Clipboard(copy)) = receiver.try_recv() else {
-        panic!("expected a queued clipboard copy");
+    assert!(matches!(receiver.try_recv(), Ok(Wake::Dirty)));
+    let Some(copy) = mailbox.lock().unwrap().take() else {
+        panic!("expected a stored clipboard copy");
     };
     let mut out = Vec::new();
     grid::write_frame(
         &mut out,
-        &ServerMsg::Grid(Box::new(GridServerMessage::Clipboard(*copy))),
+        &ServerMsg::Grid(Box::new(GridServerMessage::Clipboard(copy))),
         limit,
     )
     .unwrap();
     // A later small copy still reaches the same viewer.
     assert_eq!(hub.app_clipboard(1, 1, "ok"), 1);
+    assert_eq!(
+        mailbox.lock().unwrap().as_ref().map(|c| c.text.as_str()),
+        Some("ok")
+    );
+}
+
+/// SRV-1: the pane reader's `pane_changed` fills the capacity-one wake slot with
+/// `Wake::Dirty` just before the OSC 52 copy is handed over. The copy must survive.
+#[test]
+fn app_clipboard_survives_a_full_wake_slot() {
+    let mut hub = Hub::default();
+    let (wake, receiver) = mpsc::sync_channel(1);
+    wake.try_send(Wake::Dirty).unwrap();
+    let mut client = subscription(&["clipboard"]);
+    client.wake = wake;
+    hub.clients.insert(1, client);
+    let mailbox = hub.clients[&1].clipboard.clone();
+    assert_eq!(hub.app_clipboard(1, 7, "copied"), 1);
+    let copy = mailbox.lock().unwrap().take().expect("the copy is kept");
+    assert_eq!(copy.pane_id, 7);
+    assert_eq!(copy.text, "copied");
+    // The one pending wake is enough for the worker to drain the mailbox.
+    assert!(matches!(receiver.try_recv(), Ok(Wake::Dirty)));
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn a_newer_app_copy_replaces_an_undelivered_one() {
+    let mut hub = Hub::default();
+    let (wake, _receiver) = mpsc::sync_channel(1);
+    let mut client = subscription(&["clipboard"]);
+    client.wake = wake;
+    hub.clients.insert(1, client);
+    let mailbox = hub.clients[&1].clipboard.clone();
+    assert_eq!(hub.app_clipboard(1, 1, "first"), 1);
+    assert_eq!(hub.app_clipboard(1, 2, "second"), 1);
+    let copy = mailbox.lock().unwrap().take().unwrap();
+    assert_eq!((copy.pane_id, copy.text.as_str()), (2, "second"));
+    assert!(mailbox.lock().unwrap().is_none());
 }

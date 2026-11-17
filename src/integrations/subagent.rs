@@ -6,7 +6,7 @@ use crate::subagent::{ChildKey, ChildState, Event, Outcome, Request, is_identifi
 use crate::subagent_launch::{IpcSink, Sink, Spec, child_id};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -234,7 +234,8 @@ impl Sink for EchoSink {
             ..
         } = &request
         {
-            println!("{text}");
+            // A closed stdout must not panic: that would orphan the child.
+            let _ = writeln!(std::io::stdout().lock(), "{text}");
         }
         IpcSink.send(request)
     }

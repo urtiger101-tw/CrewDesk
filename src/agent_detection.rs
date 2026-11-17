@@ -438,14 +438,48 @@ fn select_descendant_with(
         }
     }
     let kinds: BTreeSet<_> = found.iter().map(|(kind, _, _)| *kind).collect();
-    if kinds.len() != 1 {
-        return None;
-    }
     found.sort_by_key(|(_, depth, p)| (*depth, p.pid));
-    let (agent, _, mut process) = *found.first()?;
+    let (agent, top_depth, mut process) = *found.first()?;
+    if kinds.len() != 1 {
+        // Mixed kinds: the unique shallowest agent owns the pane, but only when every
+        // agent of another kind runs underneath it (e.g. sigma launching codex).
+        if found
+            .iter()
+            .any(|(other, depth, _)| *depth == top_depth && *other != agent)
+        {
+            return None;
+        }
+        let top_pid = process.pid;
+        let under_top = |start: &Process| {
+            let mut current = start.parent;
+            let mut visited = BTreeSet::new();
+            for _ in 0..64 {
+                if current == top_pid {
+                    return true;
+                }
+                if !visited.insert(current) {
+                    return false;
+                }
+                current = match by_id.get(&current) {
+                    Some(p) => p.parent,
+                    None => return false,
+                };
+            }
+            false
+        };
+        if !found
+            .iter()
+            .all(|(other, _, p)| *other == agent || under_top(p))
+        {
+            return None;
+        }
+    }
     // A shim and the real CLI share a name: report the real child, not the wrapper.
     while is_shim(process) {
-        match found.iter().find(|(_, _, p)| p.parent == process.pid) {
+        match found
+            .iter()
+            .find(|(kind, _, p)| *kind == agent && p.parent == process.pid)
+        {
             Some((_, _, child)) => process = child,
             None => break,
         }
@@ -638,13 +672,52 @@ mod tests {
         assert_eq!(detected.executable, "SIGMA.EXE");
         assert_eq!(detected.evidence, "windows-descendant-process");
         assert!(select_descendant(66516, &tree).is_none());
-        // Mixed kinds keep the existing ambiguity rule: no hint rather than a guess.
+        // A nested agent of another kind (sigma launching codex): the outer agent owns the pane.
         let mixed = [
             process(55868, 66516, "crew.exe"),
             process(58192, 55868, "sigma.exe"),
             process(58200, 58192, "codex.exe"),
         ];
-        assert!(select_descendant(55868, &mixed).is_none());
+        let detected = select_descendant(55868, &mixed).unwrap();
+        assert_eq!(detected.agent, "sigma");
+        assert_eq!(detected.process_id, 58192);
+    }
+
+    #[test]
+    fn nested_agent_of_another_kind_does_not_hide_the_outer_agent() {
+        let process = |pid, parent, executable: &str| Process {
+            pid,
+            parent,
+            executable: executable.into(),
+            identity: Some(crate::process_tree::fixture(pid, pid as u64, executable)),
+        };
+        // claude -> cmd -> codex: the outer claude wins.
+        let nested = [
+            process(1, 0, "pwsh.exe"),
+            process(2, 1, "claude.exe"),
+            process(3, 2, "cmd.exe"),
+            process(4, 3, "codex.exe"),
+        ];
+        let detected = select_descendant(1, &nested).unwrap();
+        assert_eq!(
+            (detected.agent.as_str(), detected.process_id),
+            ("claude", 2)
+        );
+        // Same-depth siblings of different kinds stay ambiguous.
+        let siblings = [
+            process(1, 0, "pwsh.exe"),
+            process(2, 1, "claude.exe"),
+            process(3, 1, "codex.exe"),
+        ];
+        assert!(select_descendant(1, &siblings).is_none());
+        // A shallower agent that does not own the deeper one stays ambiguous.
+        let apart = [
+            process(1, 0, "pwsh.exe"),
+            process(2, 1, "claude.exe"),
+            process(3, 1, "cmd.exe"),
+            process(4, 3, "codex.exe"),
+        ];
+        assert!(select_descendant(1, &apart).is_none());
     }
 
     #[test]

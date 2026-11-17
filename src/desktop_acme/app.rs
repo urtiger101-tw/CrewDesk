@@ -9,7 +9,9 @@ use super::selection::Selection;
 /// every half second is not worth it while nobody is typing.
 const BLINK_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 use crate::desktop_model::{DesktopBackend, GuiAction, GuiState, HubRestartStatus, RenameReply};
-use crate::desktop_protocol::{GridTarget, MouseProtocol, PaneGrid, PointerButton, PointerKind};
+use crate::desktop_protocol::{
+    GridTarget, MouseProtocol, PaneGrid, PointerButton, PointerKind, RenameTarget,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
@@ -36,6 +38,10 @@ pub struct App {
     history_seen: HashMap<u64, (u64, u32)>,
     pub rename_tab: Option<u64>,
     pub rename_error: String,
+    /// The open rename prompt has sent its request, so a backend outcome can answer it. The
+    /// backend keeps the last outcome until the next send, so an earlier one must not settle
+    /// a prompt that was just reopened.
+    rename_sent: bool,
     /// Measured size of one terminal cell in logical pixels, from the UI probe.
     pub cell: Option<(f32, f32)>,
     /// Pixel area available to the panes, i.e. the window minus the shell chrome.
@@ -95,6 +101,7 @@ impl App {
             history_seen: HashMap::new(),
             rename_tab: None,
             rename_error: String::new(),
+            rename_sent: false,
             cell: None,
             area: None,
             blink: Blink::default(),
@@ -158,11 +165,14 @@ impl App {
             );
         self.state = state;
         if let (Some(outcome), Some(tab)) = (&self.state.rename_outcome, self.rename_tab)
+            && self.rename_sent
+            && outcome.attempt.target == RenameTarget::Window
             && outcome.attempt.id == tab
         {
             match &outcome.reply {
                 RenameReply::Applied => {
                     self.rename_tab = None;
+                    self.rename_sent = false;
                     self.rename_error.clear();
                 }
                 RenameReply::Rejected(e) => self.rename_error = format!("{e:?}"),
@@ -478,12 +488,7 @@ impl App {
                     .iter()
                     .map(|path| {
                         let path = path.to_string_lossy();
-                        let path = crate::api::display_cwd(&path).replace('\\', "/");
-                        if path.contains(['$', '`']) {
-                            format!("'{}'", path.replace('\'', "''"))
-                        } else {
-                            format!("\"{path}\"")
-                        }
+                        quote_path(&crate::api::display_cwd(&path).replace('\\', "/"))
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
@@ -870,6 +875,7 @@ impl App {
         let frame = self.state.frame.as_ref()?;
         let tab = frame.tabs.iter().find(|t| t.tab_id == tab_id)?;
         self.rename_tab = Some(tab_id);
+        self.rename_sent = false;
         self.rename_error.clear();
         Some(tab.title.clone())
     }
@@ -891,6 +897,29 @@ impl App {
             tab_id,
             name: name.into(),
         });
+        self.rename_sent = self.local_notice.is_none();
+    }
+}
+
+/// Quote one pasted path for PowerShell. PowerShell also treats U+201C/201D/201E as double
+/// quotes, so a path containing them (or `$` / a backtick) uses the literal single-quote
+/// form, where `'` and its typographic look-alikes are doubled.
+fn quote_path(path: &str) -> String {
+    const DOUBLE_LOOKALIKES: [char; 3] = ['\u{201C}', '\u{201D}', '\u{201E}'];
+    const SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+    if path.contains(['$', '`']) || path.contains(DOUBLE_LOOKALIKES) {
+        let mut out = String::with_capacity(path.len() + 2);
+        out.push('\'');
+        for c in path.chars() {
+            out.push(c);
+            if SINGLE_QUOTES.contains(&c) {
+                out.push(c);
+            }
+        }
+        out.push('\'');
+        out
+    } else {
+        format!("\"{path}\"")
     }
 }
 
@@ -1650,6 +1679,90 @@ mod tests {
         );
         assert!(matches!(&sent.lock().unwrap()[0],
             GuiAction::Paste { text, .. } if text == "'C:/copied files/$price`one''s.png' "));
+    }
+
+    #[test]
+    fn pasted_paths_with_smart_quotes_cannot_leave_their_quotes() {
+        // Follows PowerShell's tokenizer rules; not run against a live shell.
+        assert_eq!(quote_path("C:/a b/c.png"), "\"C:/a b/c.png\"");
+        assert_eq!(
+            quote_path("C:/x\u{201D};calc;\u{201C}.png"),
+            "'C:/x\u{201D};calc;\u{201C}.png'"
+        );
+        assert_eq!(quote_path("C:/\u{201E}a"), "'C:/\u{201E}a'");
+        assert_eq!(
+            quote_path("C:/$a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}f"),
+            "'C:/$a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f'"
+        );
+    }
+
+    fn rename_state(id: u64, target: RenameTarget, reply: RenameReply) -> GuiState {
+        GuiState {
+            rename_outcome: Some(crate::desktop_model::RenameOutcome {
+                attempt: crate::desktop_model::RenameAttempt {
+                    target,
+                    id,
+                    name: "n".into(),
+                },
+                reply,
+            }),
+            ..sample_state()
+        }
+    }
+
+    fn deliver(app: &mut App, state: GuiState) {
+        app.backend = Box::new(Fake {
+            sent: Arc::new(Mutex::new(Vec::new())),
+            next: Some(state),
+        });
+        assert!(app.poll());
+    }
+
+    fn first_tab(app: &App) -> u64 {
+        app.state.frame.as_ref().unwrap().tabs[0].tab_id
+    }
+
+    #[test]
+    fn stale_rename_outcome_does_not_close_a_reopened_prompt() {
+        let (mut app, _sent) = app();
+        let tab = first_tab(&app);
+        deliver(
+            &mut app,
+            rename_state(tab, RenameTarget::Window, RenameReply::Applied),
+        );
+        // The backend still holds the old outcome when the prompt is reopened.
+        app.begin_rename(tab).unwrap();
+        deliver(
+            &mut app,
+            rename_state(tab, RenameTarget::Window, RenameReply::Applied),
+        );
+        assert_eq!(app.rename_tab, Some(tab));
+    }
+
+    #[test]
+    fn rename_outcome_for_a_workspace_does_not_settle_a_tab_prompt() {
+        let (mut app, _sent) = app();
+        let tab = first_tab(&app);
+        app.begin_rename(tab).unwrap();
+        app.submit_rename("new");
+        deliver(
+            &mut app,
+            rename_state(tab, RenameTarget::Session, RenameReply::Applied),
+        );
+        assert_eq!(app.rename_tab, Some(tab));
+    }
+
+    #[test]
+    fn rename_reply_after_submit_still_settles() {
+        let (mut app, _sent) = app();
+        let tab = first_tab(&app);
+        app.begin_rename(tab).unwrap();
+        app.submit_rename("new");
+        deliver(
+            &mut app,
+            rename_state(tab, RenameTarget::Window, RenameReply::Applied),
+        );
+        assert_eq!(app.rename_tab, None);
     }
 
     #[test]

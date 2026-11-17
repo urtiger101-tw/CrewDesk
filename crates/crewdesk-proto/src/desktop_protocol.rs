@@ -2123,6 +2123,23 @@ pub fn committed_text_bytes(text: &str, limits: &GridLimits) -> Result<Vec<u8>, 
     Ok(text.as_bytes().to_vec())
 }
 
+/// Removes every bracketed-paste end marker (`ESC [ 201 ~`) from `text` in a
+/// single pass. Each output character is checked as it is pushed, so a marker that
+/// a deletion splices together from the surrounding bytes is removed too. Without
+/// it a payload could end the bracket early and have the rest executed as typed
+/// input.
+pub fn strip_paste_end(text: &str) -> String {
+    const END: &str = "\x1b[201~";
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        out.push(c);
+        if c == '~' && out.ends_with(END) {
+            out.truncate(out.len() - END.len());
+        }
+    }
+    out
+}
+
 pub fn paste_bytes(
     text: &str,
     bracketed_paste: bool,
@@ -2133,6 +2150,7 @@ pub fn paste_bytes(
     }
     let text = text.replace("\r\n", "\r").replace('\n', "\r");
     Ok(if bracketed_paste {
+        let text = strip_paste_end(&text);
         format!("\x1b[200~{text}\x1b[201~").into_bytes()
     } else {
         text.into_bytes()

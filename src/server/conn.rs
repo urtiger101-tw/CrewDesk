@@ -17,6 +17,27 @@ pub(super) fn workspace_attach_name(st: &State, id: usize, epoch: Option<&str>) 
         .ok_or_else(|| anyhow!("can't find workspace: w{id}"))
 }
 
+/// Bounds a client-reported terminal size to the grid limits the desktop protocol
+/// already enforces, so one hostile or buggy attach cannot size every pane layout
+/// and render buffer to `u16::MAX`. The lower bounds keep layout arithmetic sane.
+pub(crate) fn clamp_client_size(cols: u16, rows: u16) -> (u16, u16) {
+    let limits = crate::desktop_protocol::GridLimits::default();
+    (
+        cols.clamp(10, limits.max_cols),
+        rows.clamp(3, limits.max_rows),
+    )
+}
+
+impl State {
+    /// Record a client's reported size on session `si` (clamped).
+    pub(crate) fn set_client_size(&mut self, si: usize, cols: u16, rows: u16) {
+        let (cols, rows) = clamp_client_size(cols, rows);
+        let s = &mut self.sessions[si];
+        s.cols = cols;
+        s.rows = rows;
+    }
+}
+
 pub(super) fn event_may_spawn(st: &State, cid: usize, event: &crossterm::event::Event) -> bool {
     use crossterm::event::{Event, KeyEventKind, MouseButton, MouseEventKind};
 
@@ -200,10 +221,8 @@ pub(super) fn handle_conn(shared: Shared, cid: usize, stream: interprocess::loca
                 return;
             }
             {
-                let s = &mut st.sessions[si];
-                s.cols = cols.max(10);
-                s.rows = rows.max(3);
-                s.last_used = Instant::now();
+                st.set_client_size(si, cols, rows);
+                st.sessions[si].last_used = Instant::now();
             }
             st.relayout(si);
             st.clients.insert(
@@ -408,6 +427,15 @@ fn pump_client_messages(shared: &Shared, cid: usize, mut r: impl Read) {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn clamp_client_size_bounds_both_axes() {
+        assert_eq!(clamp_client_size(0, 0), (10, 3));
+        assert_eq!(clamp_client_size(120, 30), (120, 30));
+        assert_eq!(clamp_client_size(u16::MAX, u16::MAX), (512, 256));
+        assert_eq!(clamp_client_size(u16::MAX, 1), (512, 3));
+        assert_eq!(clamp_client_size(5, u16::MAX), (10, 256));
+    }
 
     /// Stands in for the CLI socket. Each write records whether the hub lock was held, which
     /// is the window in which the render tick can still be blocked from exiting the daemon.

@@ -25,6 +25,10 @@ struct Pending {
     last_enqueue: Option<Instant>,
     last_enter: Option<u64>,
     last_enter_ms: Option<u64>,
+    /// The active job whose write a completion timeout is cancelling. Only that job's
+    /// failure is recoverable; the worker clears it before it can pop the next job.
+    cancelling: Option<u64>,
+    /// Permanently dead: the last handle was dropped or a write really failed.
     closed: bool,
 }
 
@@ -50,6 +54,20 @@ pub(crate) struct Receipt {
 
 fn unavailable() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "pane input unavailable")
+}
+
+/// Whether a write error is the cancellation a completion timeout requested.
+#[cfg(windows)]
+fn cancellation_error(error: &io::Error) -> bool {
+    // ERROR_OPERATION_ABORTED, returned by a write that CancelSynchronousIo interrupted.
+    error.raw_os_error() == Some(995)
+}
+
+/// Whether a write error is the cancellation a completion timeout requested.
+#[cfg(not(windows))]
+fn cancellation_error(_error: &io::Error) -> bool {
+    // No cancellation is issued here, so any error while cancelling ends only that write.
+    true
 }
 
 impl QueuedWriter {
@@ -99,18 +117,31 @@ impl QueuedWriter {
                     pending.active = Some(job.id);
                     drop(pending);
                     let result = raw.write_all(&job.bytes).and_then(|()| raw.flush());
+                    let mut pending = worker.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    // Cleared under the lock before the next pop, so a cancel aimed at this
+                    // job can never hit a later job's write (see `Shared::cancel`).
+                    let cancelled = pending.cancelling == Some(job.id);
+                    if cancelled {
+                        pending.cancelling = None;
+                    }
                     if let Err(error) = &result {
                         crate::log!("PTY input writer failed: {:?}", error.kind());
                     }
-                    let mut pending = worker.pending.lock().unwrap_or_else(|e| e.into_inner());
                     pending.active = None;
                     pending.last_enqueue = Some(Instant::now());
                     pending.bytes -= job.bytes.len();
                     pending.messages -= 1;
-                    let failed = result.is_err() || pending.closed;
-                    let _ = job
-                        .result
-                        .send(if failed { Err(unavailable()) } else { Ok(()) });
+                    let recoverable = cancelled
+                        && match &result {
+                            Ok(()) => true,
+                            Err(error) => cancellation_error(error),
+                        };
+                    let failed = pending.closed || (result.is_err() && !recoverable);
+                    let _ = job.result.send(if failed || result.is_err() {
+                        Err(unavailable())
+                    } else {
+                        Ok(())
+                    });
                     if failed {
                         pending.closed = true;
                         for job in pending.queue.drain(..) {
@@ -236,7 +267,7 @@ impl Drop for QueuedWriter {
             let active = pending.active.is_some();
             drop(pending);
             if active {
-                self.shared.cancel();
+                self.shared.cancel(None);
             }
         }
     }
@@ -265,12 +296,20 @@ impl Receipt {
                         pending.bytes -= job.bytes.len();
                         pending.messages -= 1;
                     } else if pending.active == Some(self.id) {
-                        pending.closed = true;
+                        // The write is uncertain: fail everything queued behind it, but keep
+                        // the writer usable once the write returns or is cancelled.
+                        pending.cancelling = Some(self.id);
+                        let mut bytes = 0;
+                        let mut messages = 0;
                         for job in pending.queue.drain(..) {
+                            bytes += job.bytes.len();
+                            messages += 1;
                             let _ = job.result.send(Err(unavailable()));
                         }
+                        pending.bytes -= bytes;
+                        pending.messages -= messages;
                         drop(pending);
-                        shared.cancel();
+                        shared.cancel(Some(self.id));
                     }
                 }
                 Err(io::Error::new(
@@ -283,27 +322,38 @@ impl Receipt {
 }
 
 impl Shared {
+    /// Cancel the worker's blocked write. `None` (last handle dropped) repeats until the
+    /// worker exits; `Some(id)` repeats only while job `id` is still being cancelled.
     #[cfg(not(windows))]
-    fn cancel(&self) {}
+    fn cancel(self: &Arc<Self>, _target: Option<u64>) {}
 
     #[cfg(windows)]
-    fn cancel(&self) {
+    fn cancel(self: &Arc<Self>, target: Option<u64>) {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::IO::CancelSynchronousIo;
         let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
         let Some(thread) = thread.as_ref().and_then(|handle| handle.try_clone().ok()) else {
             return;
         };
-        let exited = Arc::clone(&self.exited);
-        // Repeat until exit: cancellation can race the instant before WriteFile starts.
+        let shared = Arc::clone(self);
+        // Repeat: cancellation can race the instant before WriteFile starts.
         let _ = std::thread::Builder::new()
             .name("pane-input-cancel".into())
             .spawn(move || {
-                while !exited.load(Ordering::Acquire) {
+                loop {
+                    // Held across the cancel: the worker clears `cancelling` under this lock
+                    // before it pops the next job, so only the target write can be cancelled.
+                    let pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if shared.exited.load(Ordering::Acquire)
+                        || target.is_some_and(|id| pending.cancelling != Some(id))
+                    {
+                        break;
+                    }
                     // SAFETY: this is an owned duplicate of exactly the pane writer thread handle.
                     unsafe {
                         CancelSynchronousIo(thread.as_raw_handle() as _);
                     }
+                    drop(pending);
                     std::thread::sleep(Duration::from_millis(5));
                 }
             });
@@ -412,8 +462,44 @@ mod tests {
         assert!(!bytes.windows(7).any(|window| window == b"expired"));
     }
 
+    /// Blocks its first write until released, then fails it with `error`.
+    struct FailingWriter {
+        started: mpsc::Sender<()>,
+        release: Option<mpsc::Receiver<()>>,
+        error: Option<fn() -> io::Error>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if let Some(error) = self.error.take() {
+                if let Some(release) = self.release.take() {
+                    self.started.send(()).unwrap();
+                    release.recv().unwrap();
+                }
+                return Err(error());
+            }
+            self.output.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn aborted() -> io::Error {
+        #[cfg(windows)]
+        {
+            io::Error::from_raw_os_error(995)
+        }
+        #[cfg(not(windows))]
+        {
+            io::Error::other("write cancelled")
+        }
+    }
+
     #[test]
-    fn active_timeout_closes_queue_and_shutdown_does_not_replay() {
+    fn active_timeout_fails_queued_input_but_keeps_the_writer_usable() {
         let (writer, started, release, output) = fixture();
         let active = writer.submit(b"first".to_vec()).unwrap();
         started.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -432,19 +518,96 @@ mod tests {
                 .kind(),
             io::ErrorKind::BrokenPipe
         );
-        assert_eq!(
-            writer.submit(b"third".to_vec()).err().unwrap().kind(),
-            io::ErrorKind::BrokenPipe
-        );
+        let third = writer.submit(b"third".to_vec()).unwrap();
+        release.send(()).unwrap();
+        third.wait_timeout(Duration::from_secs(1)).unwrap();
+        // Input queued behind the uncertain write is never delivered; later input is.
+        assert_eq!(&*output.lock().unwrap(), b"firstthird");
+        assert_eq!(writer.idle_activity().map(|(next, _)| next), Some(3));
+    }
+
+    #[test]
+    fn dropping_the_last_handle_stops_the_worker_without_replay() {
+        let (writer, started, release, output) = fixture();
+        let _active = writer.submit(b"first".to_vec()).unwrap();
+        started.recv_timeout(Duration::from_secs(1)).unwrap();
+        let queued = writer.submit(b"second".to_vec()).unwrap();
         let exited = Arc::clone(&writer.shared.exited);
         drop(writer);
+        assert_eq!(
+            queued
+                .wait_timeout(Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
         release.send(()).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         while !exited.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
             std::thread::yield_now();
         }
         assert!(exited.load(Ordering::Acquire));
-        // An in-flight write can complete after its timeout; queued writes cannot.
+        // An in-flight write can complete after its handle is gone; queued writes cannot.
         assert_eq!(&*output.lock().unwrap(), b"first");
+    }
+
+    #[test]
+    fn cancelled_write_error_does_not_close_the_queue() {
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = QueuedWriter::new(Box::new(FailingWriter {
+            started: started_tx,
+            release: Some(release_rx),
+            error: Some(aborted),
+            output: Arc::clone(&output),
+        }))
+        .unwrap();
+        let active = writer.submit(b"first".to_vec()).unwrap();
+        started.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            active
+                .wait_timeout(Duration::from_millis(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        release.send(()).unwrap();
+        // Wait until the worker has handled the cancelled write before submitting.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while writer.idle_activity().is_none() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(writer.idle_activity().is_some());
+        let later = writer.submit(b"later".to_vec()).unwrap();
+        later.wait_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(&*output.lock().unwrap(), b"later");
+        assert!(!writer.shared.exited.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn uncancelled_write_error_still_closes_the_queue() {
+        let (started_tx, _started) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = QueuedWriter::new(Box::new(FailingWriter {
+            started: started_tx,
+            release: None,
+            error: Some(aborted),
+            output: Arc::clone(&output),
+        }))
+        .unwrap();
+        let first = writer.submit(b"first".to_vec()).unwrap();
+        assert_eq!(
+            first
+                .wait_timeout(Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            writer.submit(b"next".to_vec()).err().unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(output.lock().unwrap().is_empty());
     }
 }

@@ -7,7 +7,7 @@ pub(crate) mod cli;
 mod daemon;
 mod human;
 mod lease;
-mod policy;
+pub(crate) mod policy;
 mod registry;
 mod router;
 mod scheduler;

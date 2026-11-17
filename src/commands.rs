@@ -671,7 +671,8 @@ pub fn normalize_key(spec: &str) -> Result<String, String> {
     let (mut c, mut m, mut s) = (false, false, false);
     loop {
         if rest.len() > 2 {
-            let p = &rest[..2];
+            // `get` (not indexing): a multi-byte character can straddle byte 2.
+            let Some(p) = rest.get(..2) else { break };
             match p {
                 "C-" | "c-" => c = true,
                 "M-" | "m-" => m = true,
