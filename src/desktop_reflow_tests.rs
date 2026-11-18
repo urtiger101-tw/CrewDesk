@@ -288,16 +288,18 @@ fn saved_cursor_above_reflow_viewport_restores_at_visible_top_boundary() {
     let mut parser = vt100::Parser::new(3, 4, 8);
     parser.process(b"abcd\r\nEFGH\r\nijkl\x1b[1;1H\x1b7\x1b[3;1H");
     parser.screen_mut().set_size(3, 2);
-    assert_eq!(parser.screen().contents(), "GH\nijkl");
-    assert_eq!(parser.screen().cursor_position(), (1, 0));
+    // ConPTY keeps the old top at the top and moves down only until the
+    // cursor sits on the last row; "kl" below the cursor is cropped.
+    assert_eq!(parser.screen().contents(), "EFGH\nij");
+    assert_eq!(parser.screen().cursor_position(), (2, 0));
     parser.process(b"\x1b8");
     assert_eq!(parser.screen().cursor_position(), (0, 0));
     parser.process(b"X");
     assert_eq!(parser.screen().cursor_position(), (0, 1));
-    assert_eq!(parser.screen().contents(), "XH\nijkl");
+    assert_eq!(parser.screen().contents(), "XFGH\nij");
     assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "X");
-    assert_eq!(parser.screen().cell(0, 1).unwrap().contents(), "H");
-    assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "i");
+    assert_eq!(parser.screen().cell(0, 1).unwrap().contents(), "F");
+    assert_eq!(parser.screen().cell(2, 0).unwrap().contents(), "i");
 }
 
 #[test]
@@ -315,4 +317,64 @@ fn saved_cursor_below_cropped_reflow_viewport_restores_at_bottom_boundary() {
     assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "a");
     assert_eq!(parser.screen().cell(2, 0).unwrap().contents(), "X");
     assert_eq!(parser.screen().cell(2, 1).unwrap().contents(), "F");
+}
+
+/// Widening after a narrow pane: ConPTY keeps the old top line at the top and
+/// leaves blank rows below the cursor. A bottom-anchored viewport made its
+/// repaint overwrite the rows at the history seam ("row 3"/"row 4" vanished).
+#[test]
+fn widening_keeps_the_old_top_line_like_conpty() {
+    let mut parser = vt100::Parser::new(4, 4, 100);
+    parser.process(b"aaaaaa\r\nbbbbbb\r\n> ");
+    // 4 cols: aaaa|aa|bbbb|bb|> ; the screen starts at "aa".
+    assert_eq!(parser.screen().contents(), "aa\nbbbbbb\n> ");
+    parser.screen_mut().set_size(4, 8);
+    // Old top was the first cell of "aa" (column 4 of "aaaaaa"), which now
+    // lives on the "aaaaaa" row: that row is the top, the cursor stays inside.
+    assert_eq!(parser.screen().contents(), "aaaaaa\nbbbbbb\n> ");
+    assert_eq!(parser.screen().cursor_position(), (2, 2));
+    parser.screen_mut().set_scrollback(usize::MAX);
+    assert_eq!(parser.screen().scrollback(), 0);
+}
+
+/// Narrowing pushes rows into history only as far as the cursor needs.
+#[test]
+fn narrowing_scrolls_only_until_the_cursor_is_on_the_last_row() {
+    let mut parser = vt100::Parser::new(4, 8, 100);
+    parser.process(b"one\r\ntwotwotwo\r\n> ");
+    parser.screen_mut().set_size(4, 4);
+    // one|twot|wotw|o|>  -> cursor row 4 must be the last row (index 3).
+    assert_eq!(parser.screen().cursor_position(), (3, 2));
+    assert_eq!(parser.screen().contents(), "twotwotwo\n> ");
+    parser.screen_mut().set_scrollback(1);
+    assert_eq!(parser.screen().contents(), "one\ntwotwotwo");
+}
+
+/// A height reduction with the cursor near the bottom scrolls the top rows
+/// into history, as ConPTY does, instead of cutting the rows the cursor is on.
+#[test]
+fn height_shrink_scrolls_top_rows_into_history_like_conpty() {
+    let mut parser = vt100::Parser::new(6, 10, 100);
+    parser.process(b"l1\r\nl2\r\nl3\r\nl4\r\nl5\r\n> ");
+    parser.screen_mut().set_size(3, 10);
+    assert_eq!(parser.screen().contents(), "l4\nl5\n> ");
+    assert_eq!(parser.screen().cursor_position(), (2, 2));
+    parser.screen_mut().set_scrollback(3);
+    assert_eq!(parser.screen().contents(), "l1\nl2\nl3");
+    parser.screen_mut().set_scrollback(0);
+    // With room below the cursor, a shrink only drops the empty bottom rows.
+    let mut parser = vt100::Parser::new(6, 10, 100);
+    parser.process(b"l1\r\n> ");
+    parser.screen_mut().set_size(3, 10);
+    assert_eq!(parser.screen().contents(), "l1\n> ");
+    assert_eq!(parser.screen().cursor_position(), (1, 2));
+}
+
+/// The alternate screen keeps physical clipping on a height reduction.
+#[test]
+fn alternate_screen_height_shrink_still_clips() {
+    let mut parser = vt100::Parser::new(4, 10, 100);
+    parser.process(b"\x1b[?1049ha\r\nb\r\nc\r\nd");
+    parser.screen_mut().set_size(2, 10);
+    assert_eq!(parser.screen().contents(), "a\nb");
 }

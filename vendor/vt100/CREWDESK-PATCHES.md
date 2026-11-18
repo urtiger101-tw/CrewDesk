@@ -43,6 +43,14 @@ Behaviour:
   the columns changed, and the new width is above 1, the new `Grid::reflow` runs. In that case the
   per-row column resize, column clamp and saved-cursor column clamp are skipped. With
   `reflow == false` the behaviour matches upstream.
+- Main-grid height reduction (`reflow == true`, columns unchanged) runs the new
+  `Grid::shrink_rows_into_history`: when the cursor would fall below the new last row, the rows
+  above it scroll into history (as ConPTY does) instead of the rows under the cursor being cut.
+- After a width reflow the viewport follows ConPTY/OpenConsole: the old top row's first cell stays
+  on the top row, and the viewport moves down only until the active cursor is on the last row.
+  ConPTY repaints its own viewport right after every resize, so any other choice makes that repaint
+  overwrite rows at the history seam (lost lines) and later absolute cursor moves land on the
+  wrong row.
 - New private `Grid::reflow(&mut self, size: Size)` (starts at `src/grid.rs:120`). It treats the
   retained scrollback and the screen as one sequence, so a soft wrap may cross the history
   boundary. It re-wraps the logical lines to the new width and moves the existing cell values, so
