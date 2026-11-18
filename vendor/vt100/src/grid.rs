@@ -87,6 +87,8 @@ impl Grid {
         let reflowed = reflow && cols_changed && size.cols > 1;
         if reflowed {
             self.reflow(size);
+        } else if reflow && size.rows < self.size.rows {
+            self.shrink_rows_into_history(size.rows);
         }
         self.size = size;
         if !reflowed {
@@ -129,6 +131,7 @@ impl Grid {
                 self.saved_pos.col,
             ),
             (history_len - self.scrollback_offset, 0),
+            (history_len, 0),
         ];
         let mut source_rows: Vec<_> = self
             .scrollback
@@ -149,8 +152,8 @@ impl Grid {
 
         let mut rows = Vec::new();
         let mut line = Vec::new();
-        let mut line_positions = [None; 3];
-        let mut positions = [(0usize, 0u16); 3];
+        let mut line_positions = [None; 4];
+        let mut positions = [(0usize, 0u16); 4];
         for (row_index, source) in source_rows.iter().enumerate() {
             let mut len = if source.wrapped() {
                 source.cells().len()
@@ -226,17 +229,24 @@ impl Grid {
             }
             rows.push(row);
             line.clear();
-            line_positions = [None; 3];
+            line_positions = [None; 4];
         }
 
-        // Keep the active cursor on its logical cell. If content below it
-        // grows past the new height, crop that lower content as a physical
-        // height reduction does; never move the active cell into history and
-        // redirect the next write onto an unrelated visible row.
-        let screen_start = rows
-            .len()
-            .saturating_sub(usize::from(size.rows))
-            .min(positions[0].0);
+        // Match ConPTY (OpenConsole), which repaints its own reflowed viewport
+        // right after a resize: the old top row's logical cell stays at the
+        // top, and the viewport only moves down far enough to keep the active
+        // cursor on its last row. Choosing any other top makes that repaint
+        // overwrite rows the two buffers disagree on, losing lines at the
+        // history boundary and sending later absolute moves to the wrong row.
+        // Content below the cursor that no longer fits is cropped, as a
+        // physical height reduction does.
+        let rows_len = usize::from(size.rows);
+        let screen_start = if source_rows.len() > history_len {
+            positions[3].0.max((positions[0].0 + 1).saturating_sub(rows_len))
+        } else {
+            rows.len().saturating_sub(rows_len)
+        }
+        .min(positions[0].0);
         self.rows = rows.split_off(screen_start);
         if self.rows.len() > usize::from(size.rows) {
             self.rows.truncate(usize::from(size.rows));
@@ -267,6 +277,29 @@ impl Grid {
             .unwrap(),
             col: positions[1].1,
         };
+    }
+
+    /// Height reduction of the main screen, as ConPTY performs it: when the
+    /// cursor would fall below the new last row, the rows above it scroll
+    /// into history instead of the rows below it being cut away.
+    fn shrink_rows_into_history(&mut self, rows: u16) {
+        let Some(excess) = (self.pos.row + 1).checked_sub(rows).filter(|&n| n > 0) else {
+            return;
+        };
+        for row in self.rows.drain(..usize::from(excess)) {
+            if self.scrollback_len > 0 {
+                self.scrollback.push_back(row);
+            }
+        }
+        while self.scrollback.len() > self.scrollback_len {
+            self.scrollback.pop_front();
+        }
+        if self.scrollback_offset > 0 {
+            self.scrollback_offset = (self.scrollback_offset + usize::from(excess))
+                .min(self.scrollback.len());
+        }
+        self.pos.row -= excess;
+        self.saved_pos.row = self.saved_pos.row.saturating_sub(excess);
     }
 
     pub fn pos(&self) -> Pos {
