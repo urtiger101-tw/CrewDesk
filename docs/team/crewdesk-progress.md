@@ -70,6 +70,21 @@
 - [ ] 舊 CrewDesk worktree（`git worktree list` 共 64 筆）
 - [ ] 主人的 `scripts/cleanup-d-drive-20261108.ps1` 仍未納入版控（未動）
 
+## v0.13.0 / v0.14.0（Human first, agent friendly 各輪）
+
+- [x] 0.13.0：CLI 結束碼契約（0 成功 / 1 執行期 / 2 用法錯誤）
+- [x] 0.13.0：文件單一事實來源（docs/crewdesk-cli.md）、prune、proto 拆分、release workflow，已透過 tag workflow 發佈
+- [x] 0.14.0：`status` 指令、events `--kind`/`--pane` 過濾與合併（coalescing）、`--dry-run`
+- [x] 0.14.0：LAN 裝置對話框分頁、desktop_sessions 拆分、release 測試閘門
+- [ ] R3 子代理窗格
+- [ ] R4 GUI 設定檔編輯器
+- [ ] kill switch
+- [ ] 危險指令防護 / 最大交接次數
+- [ ] GUI 總覽卡片 / 核准列
+- [ ] JSON Schema
+- [ ] 結構化事件轉接器
+- [ ] LAN 分頁的實機 GUI 驗證
+
 ## 變更歷史
 
 | 版本 | 日期 | 內容 | 影響範圍 |
