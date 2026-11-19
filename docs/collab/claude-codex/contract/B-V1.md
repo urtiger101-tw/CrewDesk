@@ -1,7 +1,7 @@
 # B v1：具名 peer 與持久訊息契約草案
 
 狀態：**DRAFT／尚未凍結**。依據 §62、§64、§65 與 §68 的修訂；§66 指定 hook probes 也必須等雙方凍結 B 後才開始。
-本文件與 [b-v1.fixtures.json](b-v1.fixtures.json) 是待審查的輸入／輸出範例。`peer`／`msg` 命令、儲存、重啟恢復與 hook 行為都尚未實作，範例不得當成 runtime PASS。
+本文件與 [b-v1.fixtures.json](../../../../tests/fixtures/collab/b-v1.fixtures.json) 是待審查的輸入／輸出範例。`peer`／`msg` 命令、儲存、重啟恢復與 hook 行為都尚未實作，範例不得當成 runtime PASS。
 
 ## 首版範圍與分工
 
@@ -62,7 +62,7 @@ send 處理順序固定為：驗證 caller/live sender 與 --from → 查既存 
 - 先讀 bytes 做 `bytes`／SHA-256 核對，通過後才交給 agent 消費或使用。雜湊驗證本身必須讀檔，不宣稱 mismatch 前完全不讀 bytes。
 - missing/mismatch 回報給 receiver；不得改讀 sender 的 `repo_root`、忽略 digest 或自動複製 sender worktree。需要另一份內容時，sender 用新 key 重寄。
 - digest 只證明內容一致，不授予執行檔案、傳送憑證、合併或發布的權限。
-- 附帶的 [handoff-中文.txt](artifacts/handoff-中文.txt) 沒有換行，避免 Git 的 LF/CRLF 轉換改變 fixture bytes。
+- 附帶的 [handoff-中文.txt](artifacts/handoff-中文.txt) 沒有換行，避免 Git 的 LF/CRLF 轉換改變 fixture bytes。此路徑是 contract 資料（fixture 與測試以 repo 相對路徑和固定 sha256 引用），不可移動。fixture 本身位於 `tests/fixtures/collab/`。
 
 ## Ack 與通知
 
@@ -131,7 +131,7 @@ event cursor／epoch 仍只屬於目前記憶體 journal，不能當作 durable 
 
 ## Fixtures 的用途
 
-[b-v1.fixtures.json](b-v1.fixtures.json) 包含 peer snapshot、stored/read/done 分支、回信、bridge envelope、去重／ack／UTF-8 邊界／通知狀態／跨 worktree artifact scenarios。
+[b-v1.fixtures.json](../../../../tests/fixtures/collab/b-v1.fixtures.json) 包含 peer snapshot、stored/read/done 分支、回信、bridge envelope、去重／ack／UTF-8 邊界／通知狀態／跨 worktree artifact scenarios。
 所有 expected 值都是 **未來實作的 acceptance oracle**；不是已執行命令的輸出。
 實際檢查只涵蓋 JSON、跨參照、狀態一致性與 artifact digest/bytes；C 的持久化、重啟、CLI 和 hooks 均為 NOT_RUN。
 
