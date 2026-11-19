@@ -306,7 +306,7 @@ mod tests {
     fn frozen_artifact_manifest_is_hashed_by_frontend() {
         let fixture: Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/docs/collab/claude-codex/contract/b-v1.fixtures.json"
+            "/tests/fixtures/collab/b-v1.fixtures.json"
         )))
         .unwrap();
         let expected = &fixture["messages"]["stored"]["artifacts"][0];
@@ -342,7 +342,7 @@ mod tests {
     fn parser_preserves_boundary_values_for_daemon_validation() {
         let fixture: Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/docs/collab/claude-codex/contract/b-v1.fixtures.json"
+            "/tests/fixtures/collab/b-v1.fixtures.json"
         )))
         .unwrap();
         for boundary in fixture["summary_boundaries"].as_array().unwrap() {

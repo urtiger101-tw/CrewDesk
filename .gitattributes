@@ -1,1 +1,2 @@
 docs/collab/claude-codex/contract/** -text
+tests/fixtures/collab/** -text
