@@ -1,0 +1,613 @@
+use super::*;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug)]
+pub struct DisplayTransaction {
+    pub stream_id: u64,
+    pub seq: u64,
+    pub messages: Vec<GridServerMessage>,
+    pub wire_bytes: usize,
+}
+
+pub fn full_transaction(
+    frame: &GridFrame,
+    stream_id: u64,
+    seq: u64,
+    limits: &GridLimits,
+) -> Result<DisplayTransaction, GridError> {
+    if seq != 1 || stream_id == 0 {
+        return Err(GridError::WrongSequence);
+    }
+    frame.validate(limits)?;
+    let spans = frame
+        .panes
+        .iter()
+        .flat_map(|pane| {
+            pane.row_data.iter().map(move |row| GridSpan {
+                pane_id: pane.pane_id,
+                row: row.row,
+                col: 0,
+                wrapped: row.wrapped,
+                cells: row.cells.clone(),
+            })
+        })
+        .collect();
+    transaction_messages(
+        SnapshotBegin {
+            stream_id,
+            seq,
+            base_seq: None,
+            daemon_epoch: frame.daemon_epoch.clone(),
+            view_revision: frame.view_revision,
+            kind: TransactionKind::Full,
+            frame: frame.header(),
+            replaced_panes: frame.panes.iter().map(|p| p.pane_id).collect(),
+            removed_panes: Vec::new(),
+        },
+        spans,
+        None,
+        limits,
+    )
+}
+
+/// Diff only against the acknowledged baseline; a changed epoch/size is a full pane replacement.
+pub fn patch_transaction(
+    previous: &GridFrame,
+    next: &GridFrame,
+    stream_id: u64,
+    seq: u64,
+    base_seq: u64,
+    limits: &GridLimits,
+) -> Result<DisplayTransaction, GridError> {
+    previous.validate(limits)?;
+    next.validate(limits)?;
+    if stream_id == 0 || base_seq.checked_add(1) != Some(seq) {
+        return Err(GridError::WrongSequence);
+    }
+    if previous.daemon_epoch != next.daemon_epoch {
+        return Err(GridError::WrongEpoch);
+    }
+    if next.view_revision < previous.view_revision {
+        return Err(GridError::WrongSequence);
+    }
+    let mut spans = Vec::new();
+    let mut replaced_panes = Vec::new();
+    for pane in &next.panes {
+        let old = previous
+            .panes
+            .iter()
+            .find(|old| old.pane_id == pane.pane_id);
+        let replacement = old.is_none_or(|old| {
+            old.grid_epoch != pane.grid_epoch || old.rows != pane.rows || old.cols != pane.cols
+        });
+        if replacement {
+            replaced_panes.push(pane.pane_id);
+        }
+        if let Some(old) = old
+            && (pane.revision < old.revision
+                || ((old.rows != pane.rows
+                    || old.cols != pane.cols
+                    || old.modes.alternate_screen != pane.modes.alternate_screen)
+                    && old.grid_epoch == pane.grid_epoch))
+        {
+            return Err(GridError::WrongEpoch);
+        }
+        for row in &pane.row_data {
+            if replacement {
+                spans.push(GridSpan {
+                    pane_id: pane.pane_id,
+                    row: row.row,
+                    col: 0,
+                    wrapped: row.wrapped,
+                    cells: row.cells.clone(),
+                });
+                continue;
+            }
+            let old_row = &old.ok_or(GridError::InvalidRequest)?.row_data[usize::from(row.row)];
+            let first = row
+                .cells
+                .iter()
+                .zip(&old_row.cells)
+                .position(|(a, b)| a != b);
+            if let Some(mut start) = first {
+                let mut end = row
+                    .cells
+                    .iter()
+                    .zip(&old_row.cells)
+                    .rposition(|(a, b)| a != b)
+                    .unwrap_or(start)
+                    + 1;
+                if row.cells[start].width == 0 || old_row.cells[start].width == 0 {
+                    start -= 1;
+                }
+                if row.cells[end - 1].width == 2 || old_row.cells[end - 1].width == 2 {
+                    end += 1;
+                }
+                spans.push(GridSpan {
+                    pane_id: pane.pane_id,
+                    row: row.row,
+                    col: start as u16,
+                    wrapped: row.wrapped,
+                    cells: row.cells[start..end].to_vec(),
+                });
+            } else if row.wrapped != old_row.wrapped {
+                spans.push(GridSpan {
+                    pane_id: pane.pane_id,
+                    row: row.row,
+                    col: 0,
+                    wrapped: row.wrapped,
+                    cells: Vec::new(),
+                });
+            }
+        }
+    }
+    let removed_panes = previous
+        .panes
+        .iter()
+        .filter(|old| !next.panes.iter().any(|p| p.pane_id == old.pane_id))
+        .map(|p| p.pane_id)
+        .collect();
+    transaction_messages(
+        SnapshotBegin {
+            stream_id,
+            seq,
+            base_seq: Some(base_seq),
+            daemon_epoch: next.daemon_epoch.clone(),
+            view_revision: next.view_revision,
+            kind: TransactionKind::Patch,
+            frame: next.header(),
+            replaced_panes,
+            removed_panes,
+        },
+        spans,
+        Some(previous),
+        limits,
+    )
+}
+
+fn transaction_messages(
+    begin: SnapshotBegin,
+    spans: Vec<GridSpan>,
+    previous: Option<&GridFrame>,
+    limits: &GridLimits,
+) -> Result<DisplayTransaction, GridError> {
+    let budget = limits.frame_bytes as usize - ENVELOPE_RESERVE;
+    let mut messages = vec![GridServerMessage::SnapshotBegin(begin.clone())];
+    let mut wire_bytes = encoded_size(&messages[0], budget)? + ENVELOPE_RESERVE + 4;
+    let mut chunk = SnapshotChunk {
+        stream_id: begin.stream_id,
+        seq: begin.seq,
+        index: 0,
+        spans: Vec::new(),
+    };
+    let mut cells = 0u64;
+    // Split a large row at whole-wide-pair boundaries; never assume it fits a frame.
+    let mut pending: std::collections::VecDeque<GridSpan> = spans.into();
+    while let Some(span) = pending.pop_front() {
+        chunk.spans.push(span);
+        if encoded_size(&GridServerMessage::SnapshotChunk(chunk.clone()), budget).is_err() {
+            let mut span = chunk.spans.pop().ok_or(GridError::InvalidRequest)?;
+            if !chunk.spans.is_empty() {
+                wire_bytes +=
+                    encoded_size(&GridServerMessage::SnapshotChunk(chunk.clone()), budget)?
+                        + ENVELOPE_RESERVE
+                        + 4;
+                messages.push(GridServerMessage::SnapshotChunk(chunk.clone()));
+                chunk.index = chunk.index.checked_add(1).ok_or(GridError::LimitExceeded)?;
+                chunk.spans.clear();
+                pending.push_front(span);
+            } else {
+                let mut middle = span.cells.len() / 2;
+                let old_row = previous
+                    .and_then(|frame| frame.panes.iter().find(|p| p.pane_id == span.pane_id))
+                    .filter(|_| !begin.replaced_panes.contains(&span.pane_id))
+                    .map(|p| &p.row_data[usize::from(span.row)]);
+                while middle > 0
+                    && (span.cells[middle].width == 0
+                        || old_row.is_some_and(|row| {
+                            row.cells[usize::from(span.col) + middle].width == 0
+                        }))
+                {
+                    middle -= 1;
+                }
+                if middle == 0 {
+                    return Err(GridError::LimitExceeded);
+                }
+                let right = span.cells.split_off(middle);
+                let tail = GridSpan {
+                    pane_id: span.pane_id,
+                    row: span.row,
+                    col: span.col + middle as u16,
+                    wrapped: span.wrapped,
+                    cells: right,
+                };
+                pending.push_front(tail);
+                pending.push_front(span);
+            }
+        } else {
+            cells += chunk
+                .spans
+                .last()
+                .ok_or(GridError::InvalidRequest)?
+                .cells
+                .len() as u64;
+        }
+        if wire_bytes > limits.pending_bytes as usize || wire_bytes > limits.staging_bytes as usize
+        {
+            return Err(GridError::LimitExceeded);
+        }
+    }
+    if !chunk.spans.is_empty() {
+        wire_bytes += encoded_size(&GridServerMessage::SnapshotChunk(chunk.clone()), budget)?
+            + ENVELOPE_RESERVE
+            + 4;
+        messages.push(GridServerMessage::SnapshotChunk(chunk));
+    }
+    let chunks = u32::try_from(messages.len() - 1).map_err(|_| GridError::LimitExceeded)?;
+    let end = GridServerMessage::SnapshotEnd(SnapshotEnd {
+        stream_id: begin.stream_id,
+        seq: begin.seq,
+        chunks,
+        panes: begin.frame.panes.len() as u16,
+        cells,
+    });
+    wire_bytes += encoded_size(&end, budget)? + ENVELOPE_RESERVE + 4;
+    if wire_bytes > limits.pending_bytes as usize || wire_bytes > limits.staging_bytes as usize {
+        return Err(GridError::LimitExceeded);
+    }
+    messages.push(end);
+    Ok(DisplayTransaction {
+        stream_id: begin.stream_id,
+        seq: begin.seq,
+        messages,
+        wire_bytes,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppliedFrame {
+    pub stream_id: u64,
+    pub seq: u64,
+    pub frame: GridFrame,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppliedTransaction {
+    pub stream_id: u64,
+    pub seq: u64,
+}
+
+struct StagedPane {
+    seen: Vec<bool>,
+    wraps: Vec<Option<bool>>,
+    replacement: bool,
+}
+struct StagedTransaction {
+    begin: SnapshotBegin,
+    frame: GridFrame,
+    coverage: Vec<StagedPane>,
+    next_chunk: u32,
+    cells: u64,
+    bytes: usize,
+}
+
+pub struct TransactionAssembler {
+    daemon_epoch: String,
+    pub(super) limits: GridLimits,
+    current: Option<AppliedFrame>,
+    staged: Option<StagedTransaction>,
+    stale: bool,
+}
+
+impl TransactionAssembler {
+    pub fn new(daemon_epoch: String, limits: GridLimits) -> Result<Self, GridError> {
+        bounded_string(&daemon_epoch)?;
+        limits.validate()?;
+        Ok(Self {
+            daemon_epoch,
+            limits,
+            current: None,
+            staged: None,
+            stale: true,
+        })
+    }
+    pub fn current(&self) -> Option<&AppliedFrame> {
+        self.current.as_ref()
+    }
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+    pub fn finish_eof(&mut self) -> Result<(), GridError> {
+        self.staged = None;
+        self.stale = true;
+        Err(GridError::IncompleteTransaction)
+    }
+    pub fn resync_request(&self, request_id: u64, reason: GridError) -> GridClientMessage {
+        GridClientMessage::Resync {
+            request_id,
+            last_applied_seq: self.current.as_ref().map(|f| f.seq),
+            reason,
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        message: GridServerMessage,
+    ) -> Result<Option<AppliedTransaction>, GridError> {
+        let result = self.push_inner(message);
+        if result.is_err() {
+            self.staged = None;
+            self.stale = true;
+        }
+        result
+    }
+
+    fn push_inner(
+        &mut self,
+        message: GridServerMessage,
+    ) -> Result<Option<AppliedTransaction>, GridError> {
+        let incoming_bytes = encoded_size(
+            &message,
+            self.limits.frame_bytes as usize - ENVELOPE_RESERVE,
+        )?;
+        match message {
+            GridServerMessage::SnapshotBegin(begin) => {
+                if self.staged.is_some() {
+                    return Err(GridError::IncompleteTransaction);
+                }
+                if begin.daemon_epoch != self.daemon_epoch {
+                    return Err(GridError::WrongEpoch);
+                }
+                validate_header(&begin.frame, &self.limits)?;
+                let replacement: BTreeSet<_> = begin.replaced_panes.iter().copied().collect();
+                let removed: BTreeSet<_> = begin.removed_panes.iter().copied().collect();
+                let pane_ids: BTreeSet<_> = begin.frame.panes.iter().map(|p| p.pane_id).collect();
+                if replacement.len() != begin.replaced_panes.len()
+                    || removed.len() != begin.removed_panes.len()
+                    || !replacement.is_subset(&pane_ids)
+                    || !removed.is_disjoint(&pane_ids)
+                {
+                    return Err(GridError::InvalidRequest);
+                }
+                match begin.kind {
+                    TransactionKind::Full => {
+                        if begin.base_seq.is_some()
+                            || begin.seq != 1
+                            || begin.stream_id == 0
+                            || replacement != pane_ids
+                            || !removed.is_empty()
+                            || self
+                                .current
+                                .as_ref()
+                                .is_some_and(|f| f.stream_id == begin.stream_id)
+                        {
+                            return Err(GridError::WrongSequence);
+                        }
+                    }
+                    TransactionKind::Patch => {
+                        let old = self
+                            .current
+                            .as_ref()
+                            .filter(|_| !self.stale)
+                            .ok_or(GridError::WrongBase)?;
+                        if begin.stream_id != old.stream_id || begin.base_seq != Some(old.seq) {
+                            return Err(GridError::WrongBase);
+                        }
+                        if old.seq.checked_add(1) != Some(begin.seq)
+                            || begin.view_revision < old.frame.view_revision
+                        {
+                            return Err(GridError::WrongSequence);
+                        }
+                        let expected_removed: BTreeSet<_> = old
+                            .frame
+                            .panes
+                            .iter()
+                            .filter(|p| !pane_ids.contains(&p.pane_id))
+                            .map(|p| p.pane_id)
+                            .collect();
+                        if expected_removed != removed {
+                            return Err(GridError::InvalidRequest);
+                        }
+                    }
+                }
+                let memory = frame_memory(&begin.frame)?;
+                let old_wire = if begin.kind == TransactionKind::Patch {
+                    self.current
+                        .as_ref()
+                        .map(|f| encoded_size(&f.frame, self.limits.staging_bytes as usize))
+                        .transpose()?
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let bytes = memory
+                    .checked_add(old_wire)
+                    .and_then(|n| n.checked_add(incoming_bytes))
+                    .filter(|n| *n <= self.limits.staging_bytes as usize)
+                    .ok_or(GridError::LimitExceeded)?;
+                let mut panes = Vec::with_capacity(begin.frame.panes.len());
+                let mut coverage = Vec::with_capacity(begin.frame.panes.len());
+                for header in &begin.frame.panes {
+                    let old = self
+                        .current
+                        .as_ref()
+                        .and_then(|f| f.frame.panes.iter().find(|p| p.pane_id == header.pane_id));
+                    let replacing = replacement.contains(&header.pane_id);
+                    if begin.kind == TransactionKind::Patch {
+                        if let Some(old) = old {
+                            if header.revision < old.revision
+                                || ((!replacing || old.grid_epoch == header.grid_epoch)
+                                    && (old.rows != header.rows || old.cols != header.cols))
+                                || (!replacing && old.grid_epoch != header.grid_epoch)
+                                || (old.grid_epoch == header.grid_epoch
+                                    && old.modes.alternate_screen != header.modes.alternate_screen)
+                            {
+                                return Err(GridError::WrongEpoch);
+                            }
+                        } else if !replacing {
+                            return Err(GridError::WrongEpoch);
+                        }
+                    }
+                    let row_data = if replacing {
+                        (0..header.rows)
+                            .map(|row| GridRow {
+                                row,
+                                wrapped: false,
+                                cells: vec![GridCell::default(); usize::from(header.cols)],
+                            })
+                            .collect()
+                    } else {
+                        old.ok_or(GridError::WrongBase)?.row_data.clone()
+                    };
+                    panes.push(PaneGrid {
+                        pane_id: header.pane_id,
+                        grid_epoch: header.grid_epoch,
+                        revision: header.revision,
+                        rows: header.rows,
+                        cols: header.cols,
+                        cursor: header.cursor,
+                        modes: header.modes,
+                        history: header.history,
+                        row_data,
+                    });
+                    coverage.push(StagedPane {
+                        seen: vec![false; usize::from(header.rows) * usize::from(header.cols)],
+                        wraps: vec![None; usize::from(header.rows)],
+                        replacement: replacing,
+                    });
+                }
+                let header = &begin.frame;
+                let frame = GridFrame {
+                    daemon_epoch: begin.daemon_epoch.clone(),
+                    view_revision: begin.view_revision,
+                    viewport: header.viewport,
+                    workspaces: header.workspaces.clone(),
+                    tabs: header.tabs.clone(),
+                    pane_metadata: header.pane_metadata.clone(),
+                    active_workspace: header.active_workspace,
+                    active_tab: header.active_tab,
+                    active_pane: header.active_pane,
+                    focus: header.focus,
+                    layouts: header.layouts.clone(),
+                    panes,
+                };
+                self.staged = Some(StagedTransaction {
+                    begin,
+                    frame,
+                    coverage,
+                    next_chunk: 0,
+                    cells: 0,
+                    bytes,
+                });
+                Ok(None)
+            }
+            GridServerMessage::SnapshotChunk(chunk) => {
+                let stage = self.staged.as_mut().ok_or(GridError::UnexpectedMessage)?;
+                if chunk.stream_id != stage.begin.stream_id || chunk.seq != stage.begin.seq {
+                    return Err(GridError::WrongSequence);
+                }
+                if chunk.index != stage.next_chunk || chunk.spans.is_empty() {
+                    return Err(GridError::MissingChunk);
+                }
+                stage.bytes = stage
+                    .bytes
+                    .checked_add(incoming_bytes)
+                    .filter(|n| *n <= self.limits.staging_bytes as usize)
+                    .ok_or(GridError::LimitExceeded)?;
+                for span in chunk.spans {
+                    let pane_index = stage
+                        .frame
+                        .panes
+                        .iter()
+                        .position(|p| p.pane_id == span.pane_id)
+                        .ok_or(GridError::StaleTarget)?;
+                    let pane = &mut stage.frame.panes[pane_index];
+                    let coverage = &mut stage.coverage[pane_index];
+                    let start = usize::from(span.col);
+                    let end = start
+                        .checked_add(span.cells.len())
+                        .ok_or(GridError::InvalidGeometry)?;
+                    if span.row >= pane.rows
+                        || start >= usize::from(pane.cols)
+                        || end > usize::from(pane.cols)
+                        || (span.cells.is_empty() && (span.col != 0 || coverage.replacement))
+                    {
+                        return Err(GridError::InvalidGeometry);
+                    }
+                    validate_cells(&span.cells, &self.limits)?;
+                    let row = &mut pane.row_data[usize::from(span.row)];
+                    let row_base = usize::from(span.row) * usize::from(pane.cols);
+                    if coverage.seen[row_base + start..row_base + end]
+                        .iter()
+                        .any(|seen| *seen)
+                    {
+                        return Err(GridError::OverlappingSpan);
+                    }
+                    if !coverage.replacement
+                        && !span.cells.is_empty()
+                        && (row.cells[start].width == 0 || row.cells[end - 1].width == 2)
+                    {
+                        return Err(GridError::InvalidWidePair);
+                    }
+                    let wrap = &mut coverage.wraps[usize::from(span.row)];
+                    if wrap.is_some_and(|value| value != span.wrapped) {
+                        return Err(GridError::OverlappingSpan);
+                    }
+                    *wrap = Some(span.wrapped);
+                    row.wrapped = span.wrapped;
+                    stage.cells += span.cells.len() as u64;
+                    row.cells[start..end].clone_from_slice(&span.cells);
+                    coverage.seen[row_base + start..row_base + end].fill(true);
+                }
+                stage.next_chunk = stage
+                    .next_chunk
+                    .checked_add(1)
+                    .ok_or(GridError::LimitExceeded)?;
+                Ok(None)
+            }
+            GridServerMessage::SnapshotEnd(end) => {
+                let stage = self.staged.take().ok_or(GridError::UnexpectedMessage)?;
+                if stage
+                    .bytes
+                    .checked_add(incoming_bytes)
+                    .is_none_or(|bytes| bytes > self.limits.staging_bytes as usize)
+                {
+                    return Err(GridError::LimitExceeded);
+                }
+                if end.stream_id != stage.begin.stream_id || end.seq != stage.begin.seq {
+                    return Err(GridError::WrongSequence);
+                }
+                if end.chunks != stage.next_chunk
+                    || end.cells != stage.cells
+                    || usize::from(end.panes) != stage.frame.panes.len()
+                {
+                    return Err(GridError::MissingChunk);
+                }
+                for coverage in &stage.coverage {
+                    if coverage.replacement
+                        && (coverage.seen.iter().any(|seen| !seen)
+                            || coverage.wraps.iter().any(Option::is_none))
+                    {
+                        return Err(GridError::MissingChunk);
+                    }
+                }
+                for pane in &stage.frame.panes {
+                    validate_pane(pane, &self.limits)?;
+                }
+                let applied = AppliedTransaction {
+                    stream_id: end.stream_id,
+                    seq: end.seq,
+                };
+                self.current = Some(AppliedFrame {
+                    stream_id: end.stream_id,
+                    seq: end.seq,
+                    frame: stage.frame,
+                });
+                self.stale = false;
+                Ok(Some(applied))
+            }
+            GridServerMessage::ResyncRequired(reason) => Err(reason),
+            _ => Err(GridError::UnexpectedMessage),
+        }
+    }
+}
