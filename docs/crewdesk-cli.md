@@ -145,8 +145,8 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 - `wait` returns only on a matching event or at `--timeout`, so unrelated pane output does not wake it: `crewdesk-hub events wait --kind agent.status --pane p1 --timeout 30000`.
 - Coalescing: `pane.output` is kept once per pane (newest only). Lifecycle events (`agent.*`, `pane.closed`, `task.*`, ...) are never dropped for it.
 - `events_lost` is `true` only when the 512-entry journal dropped an event newer than your `--after` cursor. A merged `pane.output` gap is not a loss.
-- Replies include `"filter_applied": true`. If it is missing, the daemon is older and ignored the filter; filter client-side.
-- Bad filters (`--kind ""`, `--pane x`) exit 2 with an example.
+- Replies include `"filter_applied": true`. The CLI checks it: when a filtered read (`--kind` or `--pane`) comes back without it, the running hub predates event filters, and the CLI exits 1 with `unsupported_by_daemon` instead of printing unfiltered events. Restart the hub with the new build.
+- Bad filters (`--kind ""`, `--pane x`, more than 32 kinds, a kind over 64 bytes) exit 2 with an example. The daemon refuses the same lists with `invalid_argument`.
 
 ### 4.4 Workspaces, tabs, worktrees
 
@@ -208,6 +208,7 @@ crewdesk-hub pane close p3 --dry-run
 
 - `worktree remove --dry-run` runs every removal check and reports `{"remove":{path,branch}}`; refusals keep their codes (`worktree_dirty`, `worktree_in_use`, ...).
 - `server stop --dry-run` reports the sessions, panes and agents it would end.
+- Every plan has `"stops_server"`: `true` when the hub would exit afterwards (`server stop`, or a close that ends the last workspace), `false` otherwise.
 - A missing target exits 1 with the usual code. `--dry-run` on any other command, given twice, with a value, or after `--` is a usage error (exit 2).
 - It is a separate request variant: an older daemon rejects it (unknown variant) instead of executing, so the real action never runs by mistake.
 

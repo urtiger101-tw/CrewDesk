@@ -503,7 +503,9 @@ pub fn request(req: crate::api::Request) -> crate::api::ApiResult {
         _ => false,
     };
     let s = connect(start, Lang::En).map_err(api_connect_error)?;
-    request_over(s, req)
+    // An events read with --kind/--pane must come back filtered (see events::check_filter_applied).
+    let filtered = crate::events::requests_filter(&req);
+    crate::events::check_filter_applied(filtered, request_over(s, req))
 }
 
 /// Send one API request over an already connected stream and read its reply.
