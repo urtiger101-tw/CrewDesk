@@ -265,7 +265,7 @@ impl Config {
         let path = config_path()?;
         Ok(if path.exists() {
             Config::load_from(&path).unwrap_or_else(|e| {
-                eprintln!("crew: {e}");
+                eprintln!("crewdesk-hub: {e}");
                 Config::default()
             })
         } else {
