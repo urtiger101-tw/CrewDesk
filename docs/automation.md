@@ -192,7 +192,7 @@ crewdesk-hub events wait --after 42 --epoch SERVER_EPOCH --timeout 30000
 ```
 
 Carry forward the returned `cursor`, not `latest_cursor`, while paginating. Each server run
-has a new `epoch`. `events_lost: true` means the 512-entry journal overran the caller; obtain
+has a new `epoch`. `--kind K` (repeatable; exact like `agent.status` or a prefix ending in `.`) and `--pane pN` filter both `list` and `wait`; replies carry `filter_applied: true` (absent means an older daemon ignored the filter). `pane.output` is coalesced to the newest per pane; lifecycle events are never dropped for it. `events_lost: true` means the 512-entry journal dropped an event newer than your `--after` cursor (merged `pane.output` gaps are not losses); obtain
 a fresh `api snapshot` and resume from the current event position. `server_restarted` requires
 a fresh snapshot and epoch. Events are in memory and do not survive restart. `pane.output`
 contains a byte count, not terminal text. Workspace/tab/pane lifecycle and accepted agent

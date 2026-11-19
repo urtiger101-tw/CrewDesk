@@ -93,6 +93,12 @@ In particular, `stage=pasted` requires checking the text left awaiting a decisio
 means a resend can submit twice. Do not paste the same prompt or press Enter again
 until the current pane content and the human's authorization justify that action.
 
+## 5b. Triage and preview
+
+- Who needs me: `crewdesk-hub status --attention --json` (`result.agents`, `result.counts`).
+- Wait for a change instead of polling: `crewdesk-hub events wait --kind agent.status --pane pN --timeout 30000`. Check `filter_applied: true`; if absent, the filter was ignored.
+- Preview before closing: `crewdesk-hub pane close pN --dry-run` (also `tab|workspace close`, `worktree remove`). Nothing changes; exit 2 means a syntax error.
+
 ## 6. Read output
 
 - `--source visible`: the current screen.
