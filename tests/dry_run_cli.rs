@@ -243,6 +243,7 @@ fn close_and_stop_dry_runs_report_plans_and_change_nothing() {
     assert!(would["close"][0].get("agent").is_some(), "{plan}");
     assert_eq!(would["closes_tab"], false);
     assert_eq!(would["closes_workspace"], false);
+    assert_eq!(would["stops_server"], false);
     let got = fixture.result(&["pane", "get", &left]);
     assert_eq!(got["pane"]["pane_id"], left.as_str());
 
@@ -268,8 +269,11 @@ fn close_and_stop_dry_runs_report_plans_and_change_nothing() {
         "{plan}"
     );
     assert_eq!(plan["would"]["closes_workspace"], true);
+    // The fixture's only workspace: closing it would end the hub too.
+    assert_eq!(plan["would"]["stops_server"], true, "{plan}");
 
     let plan = fixture.result(&["server", "stop", "--dry-run"]);
+    assert_eq!(plan["would"]["stops_server"], true, "{plan}");
     assert_eq!(plan["dry_run"], true, "{plan}");
     assert_eq!(plan["would"]["sessions"], 1, "{plan}");
     assert_eq!(plan["would"]["panes"], 3, "{plan}");

@@ -5,6 +5,7 @@ use crate::cli_error::{usage, usage_bail};
 use crate::semantic;
 use anyhow::Result;
 use serde_json::{Value, json};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const HELP: &str = "crewdesk-hub status [--attention] [--state S]... [--json]  Show which agents need you (blocked, done first)";
 
@@ -71,8 +72,21 @@ struct Row {
     cwd: String,
 }
 
+/// Table text from daemon data: line breaks and tabs become spaces and every other control
+/// character (ESC included) is dropped, so a label or message cannot move the cursor, recolour
+/// the terminal or break the row. `--json` prints the daemon's values unchanged.
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
 fn row_of(v: &Value) -> Option<Row> {
-    let s = |x: &Value| x.as_str().unwrap_or("").to_string();
+    let s = |x: &Value| clean(x.as_str().unwrap_or(""));
     let agent = &v["agent"];
     let who = [
         &agent["name"],
@@ -91,11 +105,11 @@ fn row_of(v: &Value) -> Option<Row> {
         .find(|t| !t.is_empty())
         .unwrap_or_default();
     Some(Row {
-        pane: v["pane_id"].as_str()?.to_string(),
+        pane: clean(v["pane_id"].as_str()?),
         place: format!("{ws}/{tab}"),
         who,
         status: Status::parse(v["status"].as_str().unwrap_or("unknown")).unwrap_or(Status::Unknown),
-        message: s(&agent["message"]).replace(['\r', '\n'], " "),
+        message: s(&agent["message"]),
         cwd: s(&v["cwd"]),
     })
 }
@@ -116,12 +130,22 @@ fn sort_key(r: &Row) -> (usize, usize) {
     (rank(r.status), pane_num(&r.pane))
 }
 
+/// Fit `text` into `max` terminal columns (wide CJK characters count as two).
 fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    if text.width() <= max {
         return text.to_string();
     }
     let keep = max.saturating_sub(3);
-    format!("{}...", text.chars().take(keep).collect::<String>())
+    let mut used = 0;
+    let mut out: String = text
+        .chars()
+        .take_while(|c| {
+            used += c.width().unwrap_or(0);
+            used <= keep
+        })
+        .collect();
+    out.push_str("...");
+    out
 }
 
 fn counts(rows: &[Row]) -> [usize; 5] {
@@ -140,8 +164,9 @@ fn summary(rows: &[Row]) -> String {
     parts.join(", ")
 }
 
+/// Pad to `width` terminal columns, so rows with wide characters still line up.
 fn pad(text: &str, width: usize) -> String {
-    let n = text.chars().count();
+    let n = text.width();
     format!("{text}{}", " ".repeat(width.saturating_sub(n)))
 }
 
@@ -153,7 +178,7 @@ fn render(rows: &[Row], width: usize) -> String {
     }
     let cell = |f: &dyn Fn(&Row) -> String, head: &str| {
         rows.iter()
-            .map(|r| f(r).chars().count())
+            .map(|r| f(r).width())
             .chain([head.len()])
             .max()
             .unwrap_or(0)
@@ -318,6 +343,53 @@ mod tests {
         assert!(out.contains("..."));
         assert!(out.lines().all(|l| l.chars().count() < 200));
         assert!(render(&[], 80).starts_with("No agents"));
+    }
+
+    #[test]
+    fn control_characters_never_reach_the_table() {
+        let v = json!({
+            "pane_id": "p1\u{1b}[2J",
+            "workspace_id": "w1\u{7}",
+            "window_name": "main\u{1b}]0;title\u{7}",
+            "label": "lab\u{0}el",
+            "cwd": "C:/x\u{1b}[31m\ty",
+            "status": "blocked",
+            "agent": {"name": "cl\u{9b}aude", "message": "line1\r\nline2\u{1b}[0m\u{8}"},
+        });
+        let row = row_of(&v).unwrap();
+        assert_eq!(row.pane, "p1[2J");
+        assert_eq!(row.place, "w1/main]0;title");
+        assert_eq!(row.who, "claude");
+        assert_eq!(row.message, "line1  line2[0m");
+        assert_eq!(row.cwd, "C:/x[31m y");
+        let out = render(&[row], 120);
+        assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+        assert_eq!(out.lines().count(), 4, "{out}");
+        // --json prints the daemon's value, so the raw text is still there for agents.
+        assert_eq!(v["agent"]["message"], "line1\r\nline2\u{1b}[0m\u{8}");
+    }
+
+    #[test]
+    fn wide_characters_are_padded_and_truncated_by_display_width() {
+        assert_eq!(pad("代理", 6), "代理  ");
+        assert_eq!(pad("ab", 4), "ab  ");
+        assert_eq!(truncate("工作階段名稱", 8), "工作...");
+        assert_eq!(truncate("工作", 4), "工作");
+        let mut cjk = row("p1", Status::Blocked, "需要核准");
+        cjk.place = "w1/主分頁".into();
+        cjk.who = "克勞德".into();
+        let rows = [cjk, row("p2", Status::Done, "ok")];
+        let out = render(&rows, 120);
+        let lines: Vec<&str> = out.lines().collect();
+        // The columns after a wide cell start at the same terminal column on every line.
+        let col = |line: &str, needle: &str| line[..line.find(needle).unwrap()].width();
+        assert_eq!(col(lines[0], "AGENT"), col(lines[1], "克勞德"), "{out}");
+        assert_eq!(col(lines[0], "AGENT"), col(lines[2], "claude"), "{out}");
+        let blocked = semantic::status_descriptor(Status::Blocked);
+        let blocked = format!("{} {}", blocked.ascii_glyph, blocked.word);
+        assert_eq!(col(lines[0], "STATE"), col(lines[1], &blocked), "{out}");
+        assert_eq!(col(lines[0], "MESSAGE"), col(lines[1], "需要核准"), "{out}");
+        assert_eq!(col(lines[0], "MESSAGE"), col(lines[2], "ok"), "{out}");
     }
 
     #[test]

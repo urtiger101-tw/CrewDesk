@@ -9,6 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const CAPACITY: usize = 512;
 const OUTPUT: &str = "pane.output";
 const MAX_WAIT_MS: u64 = 600_000;
+/// Bounds of one read's filter, checked by the CLI (usage error) and the daemon.
+const MAX_KINDS: usize = 32;
+const MAX_KIND_BYTES: usize = 64;
 const USAGE: &str = "usage: crewdesk-hub events list|wait [--after N] [--epoch E] [--limit N] [--kind K]... [--pane pN] [--timeout MS]\nexample: crewdesk-hub events wait --kind agent.status --pane p1 --timeout 30000";
 
 #[derive(Debug, Clone, Serialize)]
@@ -191,6 +194,46 @@ fn kind_matches(pattern: &str, kind: &str) -> bool {
     }
 }
 
+/// Why a filter list is out of bounds, or None when it is acceptable.
+fn kinds_error(kinds: &[String]) -> Option<String> {
+    if kinds.len() > MAX_KINDS {
+        return Some(format!(
+            "at most {MAX_KINDS} event kinds per read (got {}); use a prefix such as agent. to cover a family",
+            kinds.len()
+        ));
+    }
+    kinds.iter().find(|k| k.len() > MAX_KIND_BYTES).map(|k| {
+        format!(
+            "event kinds are at most {MAX_KIND_BYTES} bytes (got {})",
+            k.len()
+        )
+    })
+}
+
+/// Whether `req` is an events read with a kind or pane filter.
+pub fn requests_filter(req: &ApiRequest) -> bool {
+    matches!(req, ApiRequest::Events(Request::Read { kinds, pane, .. }) if !kinds.is_empty() || pane.is_some())
+}
+
+/// Client side of a filtered read: a daemon that predates event filters ignores `kinds` and
+/// `pane` and replies with every event, without `"filter_applied": true`. Turn that reply
+/// into an error instead of handing unfiltered events to a caller that asked for a filter.
+pub fn check_filter_applied(filtered: bool, reply: ApiResult) -> ApiResult {
+    match reply {
+        Ok(Reply::Json(v)) if filtered && v["filter_applied"] != true => Err(ApiError::new(
+            "unsupported_by_daemon",
+            "the running hub predates event filters (--kind/--pane) and returned unfiltered events; \
+             restart the hub with the new build, or drop --kind/--pane and filter client-side, \
+             e.g. crewdesk-hub events wait --timeout 30000",
+        )),
+        Ok(Reply::Text(_)) if filtered => Err(ApiError::new(
+            "unsupported_by_daemon",
+            "the running hub replied to a filtered events read without JSON; restart the hub with the new build",
+        )),
+        other => other,
+    }
+}
+
 fn usage(message: impl std::fmt::Display) -> String {
     format!("{message}\n{USAGE}")
 }
@@ -261,6 +304,9 @@ pub fn parse(sub: &str, args: &[String]) -> Result<ApiRequest, String> {
                 if !kinds.iter().any(|k| k == value) {
                     kinds.push(value.to_string());
                 }
+                if let Some(error) = kinds_error(&kinds) {
+                    return Err(usage(format!("--kind: {error}")));
+                }
             }
             "--pane" => pane = Some(crate::api::parse_pane_id(value).ok_or_else(|| {
                 usage(format!(
@@ -302,6 +348,9 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
         return Err(ApiError::invalid(
             "event kinds must be nonempty, e.g. agent.status or agent.",
         ));
+    }
+    if let Some(error) = kinds_error(&kinds) {
+        return Err(ApiError::invalid(error));
     }
     let filter = Filter::new(kinds, pane);
     let end = Instant::now() + Duration::from_millis(timeout_ms);
@@ -504,6 +553,72 @@ mod tests {
                 .unwrap_err()
                 .starts_with("unknown events command 'tail'")
         );
+    }
+
+    #[test]
+    fn kind_lists_are_bounded_on_the_cli_and_the_daemon() {
+        let many: Vec<String> = (0..=MAX_KINDS)
+            .flat_map(|i| ["--kind".to_string(), format!("k{i}.")])
+            .collect();
+        let error = parse("list", &many).unwrap_err();
+        assert!(error.contains("at most 32 event kinds"), "{error}");
+        assert!(error.contains("example: crewdesk-hub events"), "{error}");
+        assert!(parse("list", &many[..2 * MAX_KINDS]).is_ok());
+        let long = format!("--kind={}", "a".repeat(MAX_KIND_BYTES + 1));
+        let error = parse("wait", &[long]).unwrap_err();
+        assert!(error.contains("at most 64 bytes"), "{error}");
+        assert!(parse("wait", &[format!("--kind={}", "a".repeat(MAX_KIND_BYTES))]).is_ok());
+
+        let shared: Shared =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::server::test_state()));
+        let read = |kinds: Vec<String>| {
+            handle(
+                &shared,
+                Request::Read {
+                    after: 0,
+                    limit: 1,
+                    epoch: None,
+                    timeout_ms: 0,
+                    kinds,
+                    pane: None,
+                },
+            )
+        };
+        let too_many = (0..=MAX_KINDS).map(|i| format!("k{i}.")).collect();
+        assert_eq!(read(too_many).unwrap_err().code, "invalid_argument");
+        let too_long = vec!["a".repeat(MAX_KIND_BYTES + 1)];
+        assert_eq!(read(too_long).unwrap_err().code, "invalid_argument");
+        assert!(read(vec!["a".repeat(MAX_KIND_BYTES)]).is_ok());
+    }
+
+    #[test]
+    fn filtered_reads_require_the_daemon_to_confirm_the_filter() {
+        let filtered = |args_: &str| requests_filter(&parse("list", &args(args_)).unwrap());
+        assert!(filtered("--kind agent."));
+        assert!(filtered("--pane p1"));
+        assert!(!filtered("--after 3"));
+        let old = || Ok(Reply::Json(json!({"events": [], "cursor": 0})));
+        let new = || Ok(Reply::Json(json!({"events": [], "filter_applied": true})));
+        let error = check_filter_applied(true, old()).unwrap_err();
+        assert_eq!(error.code, "unsupported_by_daemon");
+        assert!(
+            error.message.contains("predates event filters"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("crewdesk-hub events"),
+            "{}",
+            error.message
+        );
+        assert!(check_filter_applied(true, new()).is_ok());
+        assert!(check_filter_applied(false, old()).is_ok());
+        let wrong = Ok(Reply::Json(json!({"events": [], "filter_applied": "yes"})));
+        assert!(check_filter_applied(true, wrong).is_err());
+        assert!(check_filter_applied(true, Ok(Reply::Text(String::new()))).is_err());
+        // Daemon errors pass through unchanged.
+        let refused = check_filter_applied(true, Err(ApiError::invalid("bad")));
+        assert_eq!(refused.unwrap_err().code, "invalid_argument");
     }
 
     #[test]

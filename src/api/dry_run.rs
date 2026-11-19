@@ -5,7 +5,9 @@
 //! Reply: `{"dry_run": true, "would": {...}}`. Pane, tab and workspace close report
 //! `{"close": [pane...], "closes_tab", "closes_workspace"}` (each pane with its agent and
 //! state), worktree remove `{"remove": {path, branch, branch_deleted}}` and server stop the
-//! counts it would end. Any other request is `invalid_argument`.
+//! counts it would end. Every plan also reports `stops_server`: true when the hub would exit
+//! afterwards (server stop, or a close that ends the last workspace). Any other request is
+//! `invalid_argument`.
 use super::{ApiError, ApiResult, Reply, Request, lock, pane_id_str};
 use crate::server::{Shared, State};
 use crate::workspace::{Request as WorkspaceRequest, tab_id_str, workspace_id_str};
@@ -15,7 +17,7 @@ const SUPPORTED: &str =
     "--dry-run supports pane close, tab close, workspace close, worktree remove and server stop";
 
 pub fn plan(shared: &Shared, inner: Request) -> ApiResult {
-    let would = match inner {
+    let mut would = match inner {
         Request::PaneClose { pane } => {
             let st = lock(shared);
             // The lookup of `pane close`.
@@ -31,6 +33,7 @@ pub fn plan(shared: &Shared, inner: Request) -> ApiResult {
                 "close": panes(&st, [pid]),
                 "closes_tab": closes_tab,
                 "closes_workspace": closes_workspace,
+                "stops_server": closes_workspace && last_workspace(&st),
             })
         }
         Request::Workspace(WorkspaceRequest::TabClose {
@@ -65,6 +68,7 @@ pub fn plan(shared: &Shared, inner: Request) -> ApiResult {
                 "close": panes(&st, s.windows[wi].panes()),
                 "closes_tab": true,
                 "closes_workspace": s.windows.len() == 1,
+                "stops_server": s.windows.len() == 1 && last_workspace(&st),
             })
         }
         Request::Workspace(WorkspaceRequest::WorkspaceClose { workspace }) => {
@@ -75,6 +79,7 @@ pub fn plan(shared: &Shared, inner: Request) -> ApiResult {
                 "close": panes(&st, s.windows.iter().flat_map(|w| w.panes())),
                 "closes_tab": !s.windows.is_empty(),
                 "closes_workspace": true,
+                "stops_server": last_workspace(&st),
             })
         }
         Request::Worktree(req @ crate::worktree::Request::Remove { .. }) => {
@@ -92,11 +97,22 @@ pub fn plan(shared: &Shared, inner: Request) -> ApiResult {
                     .count(),
                 "clients": st.clients.len(),
                 "saves_snapshot": st.cfg.persist,
+                "stops_server": true,
             })
         }
         _ => return Err(ApiError::invalid(SUPPORTED)),
     };
+    // Worktree removal never closes a workspace.
+    if let Some(would) = would.as_object_mut() {
+        would.entry("stops_server").or_insert(false.into());
+    }
     Ok(Reply::Json(json!({"dry_run": true, "would": would})))
+}
+
+/// Whether the workspace being closed is the hub's only one: once no session is left, the
+/// render tick exits the daemon (`server.rs`).
+fn last_workspace(st: &State) -> bool {
+    st.sessions.len() == 1
 }
 
 /// The panes a close would end, each with its agent and state. Orphan leaves are skipped.
@@ -256,6 +272,28 @@ mod tests {
     }
 
     #[test]
+    fn closing_the_last_workspace_reports_that_the_server_stops() {
+        let shared = hub(&["only"]);
+        let dry = |inner| match plan(&shared, inner) {
+            Ok(Reply::Json(v)) => v["would"].clone(),
+            other => panic!("{other:?}"),
+        };
+        let workspace = dry(Request::Workspace(WorkspaceRequest::WorkspaceClose {
+            workspace: "w1".into(),
+        }));
+        assert_eq!(workspace["stops_server"], true, "{workspace}");
+        let tab = dry(Request::Workspace(WorkspaceRequest::TabClose {
+            tab: "t1".into(),
+            workspace: Some("only".into()),
+            current: None,
+        }));
+        assert_eq!(tab["closes_workspace"], true, "{tab}");
+        assert_eq!(tab["stops_server"], true, "{tab}");
+        assert_eq!(dry(Request::ServerStop)["stops_server"], true);
+        assert_eq!(lock(&shared).sessions.len(), 1);
+    }
+
+    #[test]
     fn plans_change_nothing_and_record_no_event() {
         let shared = hub(&["first", "second"]);
         let before = latest_cursor(&shared);
@@ -268,12 +306,13 @@ mod tests {
         assert_eq!(stop["would"]["sessions"], 2);
         assert_eq!(stop["would"]["panes"], 0);
         assert_eq!(stop["would"]["agents"], 0);
+        assert_eq!(stop["would"]["stops_server"], true);
         let closed = dry(Request::Workspace(WorkspaceRequest::WorkspaceClose {
             workspace: "w2".into(),
         }));
         assert_eq!(
             closed["would"],
-            json!({"close": [], "closes_tab": true, "closes_workspace": true})
+            json!({"close": [], "closes_tab": true, "closes_workspace": true, "stops_server": false})
         );
         let tab = dry(Request::Workspace(WorkspaceRequest::TabClose {
             tab: "t1".into(),
@@ -282,6 +321,10 @@ mod tests {
         }));
         assert_eq!(tab["would"]["closes_tab"], true);
         assert_eq!(tab["would"]["closes_workspace"], true);
+        assert_eq!(
+            tab["would"]["stops_server"], false,
+            "another workspace remains"
+        );
         assert_eq!(latest_cursor(&shared), before);
         let st = lock(&shared);
         assert_eq!(st.sessions.len(), 2);
