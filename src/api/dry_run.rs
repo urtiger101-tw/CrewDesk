@@ -184,6 +184,8 @@ mod tests {
             limit: 512,
             epoch: None,
             timeout_ms: 0,
+            kinds: Vec::new(),
+            pane: None,
         };
         let Reply::Json(v) = crate::events::handle(shared, read).unwrap() else {
             panic!("expected JSON events");
