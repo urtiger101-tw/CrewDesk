@@ -8,6 +8,8 @@ name: CrewDesk release
 on:
   push:
     tags: ['v*']
+  # Manual runs only exercise the verify gate; packaging and publishing need a v* tag.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,7 +25,7 @@ env:
 jobs:
   metadata:
     name: Check tag and version
-    if: ${{ github.repository == 'urtiger101-tw/CrewDesk' }}
+    if: ${{ github.repository == 'urtiger101-tw/CrewDesk' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -53,7 +55,7 @@ jobs:
 
   verify:
     name: Gate (fmt, clippy, tests on Linux)
-    needs: metadata
+    if: ${{ github.repository == 'urtiger101-tw/CrewDesk' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -87,7 +89,7 @@ jobs:
           package_bin="$target/debug"
           user="${USER:-${USERNAME:-default}}"
           guard_user="$(printf '%s' "$user" | LC_ALL=C tr -c 'A-Za-z0-9_-' '_' | cut -c1-96)"
-          socket_id="$-$RANDOM-$(date +%s%N)"
+          socket_id="$$-$RANDOM-$(date +%s%N)"
           env_file="$RUNNER_TEMP/crewdesk-ci.env"
           : > "$env_file"
           while IFS= read -r -d '' entry; do
@@ -152,7 +154,8 @@ jobs:
           bash "$RUNNER_TEMP/crewdesk-cargo.sh" test --locked --workspace --lib --no-fail-fast
           for suite in cli_contract events_cli dry_run_cli status_cli; do
             if [ -f "tests/$suite.rs" ]; then
-              bash "$RUNNER_TEMP/crewdesk-cargo.sh" test --locked --test "$suite" --no-fail-fast
+              # One test thread: events_cli floods PTYs and is timing-sensitive on small runners.
+              bash "$RUNNER_TEMP/crewdesk-cargo.sh" test --locked --test "$suite" --no-fail-fast -- --test-threads=1
             fi
           done
 
