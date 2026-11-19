@@ -18,6 +18,24 @@ pub(crate) fn usage(message: impl Into<String>) -> anyhow::Error {
     UsageError(message.into()).into()
 }
 
+/// `bail!` for a usage error: return it from the enclosing `anyhow::Result` function.
+macro_rules! usage_bail {
+    ($($arg:tt)*) => {
+        return Err($crate::cli_error::usage(format!($($arg)*)))
+    };
+}
+
+/// `ensure!` for a usage error.
+macro_rules! usage_ensure {
+    ($cond:expr, $($arg:tt)*) => {
+        if !$cond {
+            $crate::cli_error::usage_bail!($($arg)*);
+        }
+    };
+}
+
+pub(crate) use {usage_bail, usage_ensure};
+
 /// Process exit code for an error that reached the top-level handler.
 pub(crate) fn exit_code(error: &anyhow::Error) -> i32 {
     if error.downcast_ref::<UsageError>().is_some() {

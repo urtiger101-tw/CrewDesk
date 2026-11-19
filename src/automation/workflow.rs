@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -598,11 +598,12 @@ pub fn run(args: &[String]) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    ensure!(args.len() >= 2, "{HELP}");
+    use crate::cli_error::{usage, usage_bail, usage_ensure};
+    usage_ensure!(args.len() >= 2, "{HELP}");
     let action = &args[0];
-    ensure!(
+    usage_ensure!(
         action == "plan" || action == "advance" || action == "run",
-        "unknown workflow command: {action}"
+        "unknown workflow command: {action}; use crewdesk-hub workflow --help"
     );
     let mut execute = false;
     let mut allow_ci = false;
@@ -617,31 +618,35 @@ pub fn run(args: &[String]) -> Result<()> {
                 poll_ms = Some(
                     flags
                         .next()
-                        .context("--poll-ms requires a value")?
+                        .ok_or_else(|| usage("--poll-ms requires a value, e.g. --poll-ms 30000"))?
                         .parse::<u64>()
-                        .context("invalid --poll-ms")?,
+                        .map_err(|_| usage("invalid --poll-ms, e.g. --poll-ms 30000"))?,
                 )
             }
             "--timeout-ms" if action == "run" && timeout_ms.is_none() => {
                 timeout_ms = Some(
                     flags
                         .next()
-                        .context("--timeout-ms requires a value")?
+                        .ok_or_else(|| {
+                            usage("--timeout-ms requires a value, e.g. --timeout-ms 3600000")
+                        })?
                         .parse::<u64>()
-                        .context("invalid --timeout-ms")?,
+                        .map_err(|_| usage("invalid --timeout-ms, e.g. --timeout-ms 3600000"))?,
                 )
             }
-            _ => bail!("unknown or duplicate option: {arg}"),
+            _ => {
+                usage_bail!("unknown or duplicate option: {arg}; use crewdesk-hub workflow --help")
+            }
         }
     }
-    ensure!(
+    usage_ensure!(
         action != "plan" || (!execute && !allow_ci),
         "plan does not accept execution flags"
     );
-    ensure!(!allow_ci || execute, "--allow-ci also requires --execute");
+    usage_ensure!(!allow_ci || execute, "--allow-ci also requires --execute");
     let poll_ms = poll_ms.unwrap_or(30_000);
     let timeout_ms = timeout_ms.unwrap_or(3_600_000);
-    ensure!(
+    usage_ensure!(
         poll_ms > 0 && timeout_ms > 0,
         "poll and timeout must be positive"
     );

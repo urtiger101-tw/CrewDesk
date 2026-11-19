@@ -1,6 +1,10 @@
 //! Local management commands; none restart the daemon or change the firewall.
 use super::{server, setup};
-use anyhow::{Context, Result, bail, ensure};
+use crate::cli_error::{usage, usage_bail, usage_ensure};
+use anyhow::Result;
+
+const ENABLE_EXAMPLE: &str =
+    "e.g. crewdesk-hub lan enable --listen 192.168.1.20:7420 --allow-cidr 192.168.1.0/24";
 
 pub const HELP: &str = "crewdesk-hub lan enable --listen ADDR [--allow-cidr CIDR]... [--max-conns N]\ncrewdesk-hub lan disable\ncrewdesk-hub lan status [--json]\ncrewdesk-hub lan pair\ncrewdesk-hub lan devices [--json]\ncrewdesk-hub lan revoke DEVICE_ID|NAME\n\nPairing grants the device full local-user access, including running commands.\nLAN is disabled by default. Firewall changes are manual.";
 
@@ -23,29 +27,45 @@ pub fn run(args: &[String]) -> Result<i32> {
             let mut index = 1;
             while index < args.len() {
                 let flag = &args[index];
-                let value = args.get(index + 1).context("LAN option needs a value")?;
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| usage(format!("LAN option needs a value; {ENABLE_EXAMPLE}")))?;
                 match flag.as_str() {
                     "--listen" => {
-                        ensure!(listen.is_none(), "repeated --listen");
-                        listen = Some(value.parse()?);
+                        usage_ensure!(listen.is_none(), "repeated --listen");
+                        listen = Some(value.parse().map_err(|e| {
+                            usage(format!("invalid --listen {value}: {e}; {ENABLE_EXAMPLE}"))
+                        })?);
                     }
                     "--allow-cidr" => {
-                        value.parse::<super::limits::Cidr>()?;
+                        value.parse::<super::limits::Cidr>().map_err(|e| {
+                            usage(format!(
+                                "invalid --allow-cidr {value}: {e}; {ENABLE_EXAMPLE}"
+                            ))
+                        })?;
                         allow.push(value.clone());
                     }
                     "--max-conns" => {
-                        ensure!(max_conns.is_none(), "repeated --max-conns");
-                        max_conns = Some(value.parse()?);
+                        usage_ensure!(max_conns.is_none(), "repeated --max-conns");
+                        max_conns = Some(
+                            value
+                                .parse()
+                                .map_err(|e| usage(format!("invalid --max-conns {value}: {e}")))?,
+                        );
                     }
-                    _ => bail!("unknown LAN option; use crewdesk-hub lan --help"),
+                    _ => usage_bail!("unknown LAN option {flag}; use crewdesk-hub lan --help"),
                 }
                 index += 2;
             }
-            config.listen = listen.context("lan enable requires --listen ADDR")?;
+            config.listen = listen.ok_or_else(|| {
+                usage(format!(
+                    "lan enable requires --listen ADDR; {ENABLE_EXAMPLE}"
+                ))
+            })?;
             if config.listen.ip().is_unspecified() {
-                ensure!(
+                usage_ensure!(
                     !allow.is_empty(),
-                    "wildcard listen requires explicit --allow-cidr; keep access limited to trusted private networks"
+                    "wildcard listen requires explicit --allow-cidr; keep access limited to trusted private networks; {ENABLE_EXAMPLE}"
                 );
                 eprintln!(
                     "Warning: this address listens on all interfaces; only allowed CIDRs may connect."
@@ -73,12 +93,12 @@ pub fn run(args: &[String]) -> Result<i32> {
             );
         }
         "disable" => {
-            ensure!(args.len() == 1, "usage: crewdesk-hub lan disable");
+            usage_ensure!(args.len() == 1, "usage: crewdesk-hub lan disable");
             setup::disable(&dir)?;
             println!("LAN disabled; active LAN connections close within one second.");
         }
         "pair" => {
-            ensure!(args.len() == 1, "usage: crewdesk-hub lan pair");
+            usage_ensure!(args.len() == 1, "usage: crewdesk-hub lan pair");
             let invite = setup::create_invite(&dir)?;
             // This is the one intentional human-facing disclosure of the code.
             println!(
@@ -87,7 +107,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             );
         }
         "status" => {
-            ensure!(
+            usage_ensure!(
                 args.len() == 1 || (args.len() == 2 && args[1] == "--json"),
                 "usage: crewdesk-hub lan status [--json]"
             );
@@ -110,7 +130,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             }
         }
         "devices" => {
-            ensure!(
+            usage_ensure!(
                 args.len() == 1 || (args.len() == 2 && args[1] == "--json"),
                 "usage: crewdesk-hub lan devices [--json]"
             );
@@ -141,7 +161,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             }
         }
         "revoke" => {
-            ensure!(
+            usage_ensure!(
                 args.len() == 2,
                 "usage: crewdesk-hub lan revoke DEVICE_ID|NAME"
             );
@@ -150,7 +170,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                 "Revoked {count} device(s); their active connections close within one second."
             );
         }
-        _ => bail!("unknown LAN command; use crewdesk-hub lan --help"),
+        _ => usage_bail!("unknown LAN command: {command}; use crewdesk-hub lan --help"),
     }
     Ok(0)
 }

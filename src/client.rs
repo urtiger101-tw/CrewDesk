@@ -210,12 +210,38 @@ const NON_INTERACTIVE: &str = "attach needs an interactive terminal; from script
 
 /// Attaching takes over the terminal, so a piped caller (script, agent, CI) is refused with a
 /// usage error instead of spawning a daemon, creating a session or hanging in raw mode.
-fn require_terminal() -> Result<()> {
+fn interactive_terminal() -> bool {
     use std::io::IsTerminal;
-    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        Ok(())
-    } else {
-        Err(crate::cli_error::usage(NON_INTERACTIVE))
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// Why a non-interactive attach without create fails, found with a read-only snapshot so the
+/// probe never registers a client, resizes the session or bumps its last-used time. The
+/// server's own errors keep precedence: no server, then a missing session or workspace (same
+/// text the attach handshake replies with), and only then the terminal usage error.
+fn refuse_non_interactive_attach(
+    session: Option<&str>,
+    workspace_id: Option<usize>,
+    lang: Lang,
+) -> anyhow::Error {
+    let snapshot = match connect(false, lang) {
+        Ok(stream) => request_over(stream, crate::api::Request::ApiSnapshot),
+        Err(error) => return error,
+    };
+    let value = match snapshot {
+        Ok(crate::api::Reply::Json(value)) => value,
+        Ok(_) => return anyhow!("unexpected snapshot reply from server"),
+        Err(error) => return error.into(),
+    };
+    let sessions = value["sessions"].as_array().cloned().unwrap_or_default();
+    let field = |key: &str, wanted: &str| sessions.iter().any(|s| s[key] == wanted);
+    match (workspace_id, session) {
+        (Some(id), _) if !field("workspace_id", &crate::workspace::workspace_id_str(id)) => {
+            anyhow!("can't find workspace: w{id}")
+        }
+        (None, Some(name)) if !field("name", name) => anyhow!("can't find session: {name}"),
+        (None, None) if sessions.is_empty() => anyhow!("no sessions"),
+        _ => crate::cli_error::usage(NON_INTERACTIVE),
     }
 }
 
@@ -294,10 +320,17 @@ fn attach_target(
         return Err(anyhow!(tr(lang, "cli.err.nested")));
     }
     // The epoch handoff is driven by federation tooling; keep its behaviour unchanged.
-    let interactive_only = expected_epoch.is_none();
-    if create && interactive_only {
-        // Before connect: a create may spawn the daemon and always makes a session.
-        require_terminal()?;
+    if expected_epoch.is_none() && !interactive_terminal() {
+        if create {
+            // Before connect: a create may spawn the daemon and always makes a session.
+            return Err(crate::cli_error::usage(NON_INTERACTIVE));
+        }
+        // Never send the attach handshake: it would resize a live session for nothing.
+        return Err(refuse_non_interactive_attach(
+            session.as_deref(),
+            workspace_id,
+            lang,
+        ));
     }
     let s = connect(create, lang)?;
     let (mut r, mut w) = s.split();
@@ -344,10 +377,6 @@ fn attach_target(
     })?;
     if let ServerMsg::Error(e) = first {
         return Err(anyhow!(e));
-    }
-    // Server errors (missing session, ...) keep precedence over the terminal check.
-    if !create && interactive_only {
-        require_terminal()?;
     }
 
     let mut out = std::io::stdout();
@@ -468,13 +497,18 @@ impl Drop for TerminalGuard {
 /// herdr-style API command: prints `{"result": ...}` JSON (or raw text) on stdout and
 /// returns 0; on failure prints `{"error": {code, message}}` on stderr and returns 1.
 pub fn request(req: crate::api::Request) -> crate::api::ApiResult {
-    use crate::api::ApiError;
     let start = match &req {
         crate::api::Request::Workspace(r) => crate::workspace::starts_server(r),
         crate::api::Request::Worktree(_) => true,
         _ => false,
     };
     let s = connect(start, Lang::En).map_err(api_connect_error)?;
+    request_over(s, req)
+}
+
+/// Send one API request over an already connected stream and read its reply.
+fn request_over(s: Stream, req: crate::api::Request) -> crate::api::ApiResult {
+    use crate::api::ApiError;
     let (mut r, mut w) = s.split();
     write_msg(&mut w, &ClientMsg::Hello(Command::Api(req)))
         .map_err(|e| ApiError::new("transport_error", e.to_string()))?;

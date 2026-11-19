@@ -7,7 +7,8 @@ mod path_dirs;
 mod process;
 mod store;
 
-use anyhow::{Context, Result, bail, ensure};
+use crate::cli_error::{usage, usage_bail, usage_ensure};
+use anyhow::{Context, Result, ensure};
 pub(crate) use path_dirs::PanePluginPaths;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,34 +74,34 @@ fn parse(args: &[String], allowed_values: &[&str], allowed_flags: &[&str]) -> Re
             .split_once('=')
             .map_or((item.as_str(), None), |(k, v)| (k, Some(v)));
         if allowed_flags.contains(&key) || key == "--json" {
-            ensure!(inline.is_none(), "{key} takes no value");
-            ensure!(out.flags.insert(key.into()), "duplicate option: {key}");
+            usage_ensure!(inline.is_none(), "{key} takes no value");
+            usage_ensure!(out.flags.insert(key.into()), "duplicate option: {key}");
         } else if allowed_values.contains(&key) {
             let value = match inline {
                 Some(v) => v.to_owned(),
                 None => {
                     let value = args
                         .get(index)
-                        .with_context(|| format!("missing value for {key}"))?
+                        .ok_or_else(|| usage(format!("missing value for {key}")))?
                         .clone();
-                    ensure!(!value.starts_with("--"), "missing value for {key}");
+                    usage_ensure!(!value.starts_with("--"), "missing value for {key}");
                     index += 1;
                     value
                 }
             };
-            ensure!(
+            usage_ensure!(
                 out.values.insert(key.into(), value).is_none(),
                 "duplicate option: {key}"
             );
         } else {
-            bail!("unknown option: {key}");
+            usage_bail!("unknown option: {key}; use crewdesk-hub plugin --help");
         }
     }
     Ok(out)
 }
 
 fn count(args: &Args, min: usize, max: usize) -> Result<()> {
-    ensure!(
+    usage_ensure!(
         (min..=max).contains(&args.positional.len()),
         "expected {min}..{max} positional arguments; use crewdesk-hub plugin --help"
     );
@@ -111,14 +112,14 @@ fn number(args: &Args, name: &str, default: u64, max: u64) -> Result<u64> {
     let Some(value) = args.values.get(name) else {
         return Ok(default);
     };
-    ensure!(
+    usage_ensure!(
         !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()),
-        "{name} must be a positive integer"
+        "{name} must be a positive integer, e.g. {name} 10"
     );
     let value = value
         .parse::<u64>()
-        .with_context(|| format!("{name} is too large"))?;
-    ensure!((1..=max).contains(&value), "{name} must be in 1..={max}");
+        .map_err(|_| usage(format!("{name} is too large")))?;
+    usage_ensure!((1..=max).contains(&value), "{name} must be in 1..={max}");
     Ok(value)
 }
 
@@ -150,7 +151,9 @@ fn marketplace(args: &[String]) -> Result<()> {
                 json!({"source":format!("builtin:{}",m.id),"manifest":m,"code_executed":false}),
             );
         }
-        _ => bail!("unknown marketplace command: {sub}"),
+        _ => usage_bail!(
+            "unknown marketplace command: {sub}; e.g. crewdesk-hub plugin marketplace list"
+        ),
     };
     if a.flags.contains("--online") {
         entries.extend(discover(
@@ -462,9 +465,9 @@ pub fn run(args: &[String]) -> Result<i32> {
     let home = store::home()?;
     let value = match verb {
         "agentcmd" => {
-            ensure!(
+            usage_ensure!(
                 args.get(1).is_some_and(|s| s == "install"),
-                "agentcmd requires install"
+                "agentcmd requires install, e.g. crewdesk-hub plugin agentcmd install"
             );
             let a = parse(&args[2..], &["--source"], &["--offline", "--yes"])?;
             count(&a, 0, 0)?;
@@ -540,7 +543,9 @@ pub fn run(args: &[String]) -> Result<i32> {
             json!({"path":path})
         }
         "action" => {
-            let sub = args.get(1).context("action requires list or invoke")?;
+            let sub = args.get(1).ok_or_else(|| {
+                usage("action requires list or invoke, e.g. crewdesk-hub plugin action list")
+            })?;
             let a = parse(
                 &args[2..],
                 if sub == "invoke" {
@@ -567,19 +572,21 @@ pub fn run(args: &[String]) -> Result<i32> {
                     emit(result)?;
                     return Ok(code);
                 }
-                _ => bail!("action requires list or invoke"),
+                _ => usage_bail!(
+                    "action requires list or invoke, e.g. crewdesk-hub plugin action list"
+                ),
             }
         }
         "log" => {
-            ensure!(
+            usage_ensure!(
                 args.get(1).is_some_and(|s| s == "list"),
-                "log requires list"
+                "log requires list, e.g. crewdesk-hub plugin log list"
             );
             let a = parse(&args[2..], &["--plugin", "--limit"], &[])?;
             count(&a, 0, 0)?;
             json!({"logs":logs(&home,a.values.get("--plugin").map(String::as_str),number(&a,"--limit",20,100)? as usize)?})
         }
-        _ => bail!("unknown plugin command: {verb}; use crewdesk-hub plugin --help"),
+        _ => usage_bail!("unknown plugin command: {verb}; use crewdesk-hub plugin --help"),
     };
     emit(value)?;
     Ok(0)

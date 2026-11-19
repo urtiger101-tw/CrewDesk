@@ -143,6 +143,55 @@ fn client_side_usage_errors_exit_2() {
 }
 
 #[test]
+fn other_command_groups_exit_2_on_usage_errors() {
+    let fixture = Fixture::new();
+    for args in [
+        &["plugin", "frobnicate"][..],
+        &["plugin", "list", "extra"],
+        &["plugin", "list", "--bogus"],
+        &["plugin", "action"],
+        &["plugin", "marketplace", "frobnicate"],
+        &["lan", "frobnicate"],
+        &["lan", "enable"],
+        &["lan", "enable", "--listen", "not-an-address"],
+        &["lan", "status", "extra"],
+        &["profile", "frobnicate"],
+        &["profile", "add"],
+        &["profile", "add", "x", "--command"],
+        &["profile", "list", "extra"],
+        &["machine", "frobnicate"],
+        &["machine", "list", "extra"],
+        &["machine", "attach"],
+        &["machine", "status", "--timeout-ms", "x"],
+        &["federation", "frobnicate"],
+        &["orchestrator", "frobnicate", "plan.json"],
+        &["workflow", "frobnicate", "config.json"],
+        &["workflow", "run", "config.json", "--poll-ms", "x"],
+        &["decision", "frobnicate"],
+    ] {
+        let output = fixture.run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            describe(&output)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).starts_with("crewdesk-hub: "),
+            "{args:?}: {}",
+            describe(&output)
+        );
+    }
+    // `--machine` keeps its JSON error shape; only the exit code marks the usage error.
+    let output = fixture.run(&["--machine"]);
+    assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
+    let error: Value = serde_json::from_slice(&output.stderr)
+        .unwrap_or_else(|e| panic!("{e}: {}", describe(&output)));
+    assert_eq!(error["error"]["code"], "remote_error", "{error}");
+    fixture.assert_no_server();
+}
+
+#[test]
 fn server_errors_still_exit_1() {
     let fixture = Fixture::new();
     for args in [&["ls"][..], &["kill-session", "-t", "x"], &["doctor"]] {
@@ -175,4 +224,88 @@ fn piped_attach_fails_fast_without_spawning_a_daemon() {
         fixture.assert_no_server();
     }
     assert!(!fixture.root.join("state.json").exists());
+}
+
+/// The session as `api snapshot` reports it: (workspace_id, attached clients, cols, rows).
+#[cfg(windows)]
+fn live_session(fixture: &Fixture, name: &str) -> (String, u64, u64, u64) {
+    let output = fixture.detached(&["api", "snapshot"]);
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let session = value["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == name)
+        .unwrap_or_else(|| panic!("no session {name}: {value}"))
+        .clone();
+    (
+        session["workspace_id"].as_str().unwrap().to_owned(),
+        session["attached"].as_u64().unwrap(),
+        session["cols"].as_u64().unwrap(),
+        session["rows"].as_u64().unwrap(),
+    )
+}
+
+#[cfg(windows)]
+impl Fixture {
+    /// No console at all: the client's terminal size falls back to its defaults (new -d:
+    /// 120x30, attach: 80x24), so a stray attach handshake would visibly resize the session.
+    fn detached(&self, args: &[&str]) -> Output {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        self.command()
+            .creation_flags(DETACHED_PROCESS)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn piped_attach_to_a_live_session_never_attaches_or_resizes_it() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        fixture.root.join("config.toml"),
+        "persist = false\nshell = \"powershell.exe -NoLogo -NoProfile\"\n",
+    )
+    .unwrap();
+    let created = fixture.detached(&["new", "-d", "-s", "live"]);
+    assert_eq!(created.status.code(), Some(0), "{}", describe(&created));
+    let before = live_session(&fixture, "live");
+    assert_eq!(before.1, 0, "{before:?}");
+    // Precondition: an attach handshake from this client would change the size.
+    assert_ne!((before.2, before.3), (80, 24), "{before:?}");
+    let workspace = before.0.clone();
+    for args in [
+        &["attach", "-t", "live"][..],
+        &["attach"],
+        &[],
+        &["attach-workspace", &workspace],
+    ] {
+        let output = fixture.detached(args);
+        assert_usage(&output);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("interactive terminal"),
+            "{args:?}: {}",
+            describe(&output)
+        );
+    }
+    // Server-side lookups keep the attach handshake's error text and exit 1.
+    let missing = fixture.detached(&["attach", "-t", "missing"]);
+    assert_eq!(missing.status.code(), Some(1), "{}", describe(&missing));
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("can't find session: missing"),
+        "{}",
+        describe(&missing)
+    );
+    let missing = fixture.detached(&["attach-workspace", "w9999"]);
+    assert_eq!(missing.status.code(), Some(1), "{}", describe(&missing));
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("can't find workspace: w9999"),
+        "{}",
+        describe(&missing)
+    );
+    assert_eq!(live_session(&fixture, "live"), before);
 }
