@@ -66,6 +66,7 @@ mod remote;
 mod render;
 mod semantic;
 mod server;
+mod status_cli;
 // Shared with the crewdesk-shim binary; some helpers are used only there.
 #[allow(dead_code)]
 mod shim_core;
@@ -263,6 +264,10 @@ pub fn run() {
         },
         "server" if args.len() == 1 => server::run(),
         "doctor" => doctor::run(&args[1..]),
+        "status" => match status_cli::run(&args[1..]) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
         "lan" => match net::cli::run(&args[1..]) {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),
@@ -395,6 +400,7 @@ pub fn run() {
             println!("\n{}", remote::HELP);
             println!("\n{}", automation::HELP);
             println!("\n{}", net::cli::HELP);
+            println!("\n{}", status_cli::HELP);
             Ok(())
         }
         _ => {
