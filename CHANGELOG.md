@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0
 
 - CLI: `crewdesk-hub status` shows who needs you: one table, sorted needs-input, done, working,
   idle, with a summary line. `--attention` keeps blocked and done agents, `--state S` filters,
