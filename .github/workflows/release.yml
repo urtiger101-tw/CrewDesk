@@ -84,10 +84,12 @@ jobs:
           Copy-Item -LiteralPath LICENSE, README.md, README.en.md, CHANGELOG.md -Destination $stage
           New-Item -ItemType Directory -Force -Path (Join-Path $stage 'notices') | Out-Null
           Copy-Item -Recurse -LiteralPath notices/crewdesk -Destination (Join-Path $stage 'notices')
+          # Smoke test: the packaged CLI runs and reports the tagged version.
+          $reported = (& "$stage/crewdesk-hub.exe" --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "crewdesk-hub.exe --version failed with exit $LASTEXITCODE" }
+          if ($reported -ne "crewdesk-hub $env:VERSION") { throw "crewdesk-hub.exe reports '$reported', expected 'crewdesk-hub $env:VERSION'" }
           $zip = "dist/$name-windows-x86_64-portable.zip"
           Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal
-          & "$stage/crewdesk-hub.exe" --version
-          if ($LASTEXITCODE -ne 0) { throw "crewdesk-hub.exe --version failed with $LASTEXITCODE" }
       - name: Upload package
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
