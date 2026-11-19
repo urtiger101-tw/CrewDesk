@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub use cli::parse;
-pub const HELP: &str = "crewdesk-hub worktree list [--repo PATH]\ncrewdesk-hub worktree create --path PATH --branch NAME [--repo PATH] [--base REF] [--name NAME] [--focus | --no-focus] [--no-open]\ncrewdesk-hub worktree open (--path PATH | --branch NAME) [--repo PATH] [--name NAME] [--focus | --no-focus]\ncrewdesk-hub worktree remove --path PATH [--repo PATH]\n\nCreates normal Git worktrees and opens them as workspaces by default. Removal refuses active, dirty, ignored-file, locked and primary checkouts; branches are kept. --cwd is an alias for --repo, --label for --name.";
+pub const HELP: &str = "crewdesk-hub worktree list [--repo PATH]\ncrewdesk-hub worktree create --path PATH --branch NAME [--repo PATH] [--base REF] [--name NAME] [--focus | --no-focus] [--no-open]\ncrewdesk-hub worktree open (--path PATH | --branch NAME) [--repo PATH] [--name NAME] [--focus | --no-focus]\ncrewdesk-hub worktree remove --path PATH [--repo PATH] [--dry-run]\n\nCreates normal Git worktrees and opens them as workspaces by default. Removal refuses active, dirty, ignored-file, locked and primary checkouts; branches are kept. --dry-run runs every removal check and reports what would be removed without removing it. --cwd is an alias for --repo, --label for --name.";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Request {
@@ -353,7 +353,18 @@ fn active_paths(shared: &Shared) -> Vec<PathBuf> {
     paths
 }
 
-fn remove(shared: &Shared, repo: &str, path: &str) -> ApiResult {
+/// A removal that passed every check. It holds the removal reservation, so no Crew pane can
+/// enter the checkout until it is dropped.
+struct CheckedRemoval {
+    repo: PathBuf,
+    target: PathBuf,
+    branch: Option<String>,
+    _reservation: RemovalReservation,
+}
+
+/// Every refusal of `worktree remove`, in order: not registered, primary, locked, invalid
+/// checkout, busy, in use, dirty. Shared by the removal and its dry run so they cannot drift.
+fn check_remove(shared: &Shared, repo: &str, path: &str) -> Result<CheckedRemoval, ApiError> {
     let repo = git::repository(repo)?;
     let target = git::existing_dir(path)?;
     let entries = git::list(&repo)?;
@@ -373,7 +384,7 @@ fn remove(shared: &Shared, repo: &str, path: &str) -> ApiResult {
     git::validate_checkout(&repo, &target, false)?;
     // Reserve before checking users. Every pane creation checks this set while holding
     // State, so a concurrent Crew request cannot enter the checkout during Git removal.
-    let _reservation = RemovalReservation::new(shared, &target)?;
+    let reservation = RemovalReservation::new(shared, &target)?;
     if active_paths(shared)
         .iter()
         .filter_map(|p| p.canonicalize().ok())
@@ -390,15 +401,42 @@ fn remove(shared: &Shared, repo: &str, path: &str) -> ApiResult {
             "worktree contains modified, untracked or ignored files; preserve or clean them explicitly before removal",
         ));
     }
-    git::remove(&repo, &target)?;
+    let branch = entry.branch.clone();
+    Ok(CheckedRemoval {
+        repo,
+        target,
+        branch,
+        _reservation: reservation,
+    })
+}
+
+fn remove(shared: &Shared, repo: &str, path: &str) -> ApiResult {
+    let checked = check_remove(shared, repo, path)?;
+    git::remove(&checked.repo, &checked.target)?;
     lock(shared).events.record(
         "worktree.removed",
         None,
-        json!({"path": target, "branch": entry.branch, "branch_deleted": false}),
+        json!({"path": checked.target, "branch": checked.branch, "branch_deleted": false}),
     );
     Ok(Reply::Json(
-        json!({"removed": true, "path": target, "branch": entry.branch, "branch_deleted": false}),
+        json!({"removed": true, "path": checked.target, "branch": checked.branch, "branch_deleted": false}),
     ))
+}
+
+/// `worktree remove --dry-run`: every check of a real removal, under the same operation lock
+/// and with the same error codes, then the reservation is released and nothing is removed or
+/// recorded. Returns the `would` object of the dry-run reply.
+pub(crate) fn plan_remove(shared: &Shared, req: Request) -> Result<Value, ApiError> {
+    let Request::Remove { repo, path } = req else {
+        return Err(ApiError::invalid(
+            "--dry-run is only supported by worktree remove",
+        ));
+    };
+    let _operation = OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let checked = check_remove(shared, &repo, &path)?;
+    Ok(json!({"remove": {
+        "path": checked.target, "branch": checked.branch, "branch_deleted": false,
+    }}))
 }
 
 struct RemovalReservation {
@@ -423,5 +461,129 @@ impl RemovalReservation {
 impl Drop for RemovalReservation {
     fn drop(&mut self) {
         lock(&self.shared).removing_worktrees.remove(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::Arc;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=crew",
+                "-c",
+                "user.email=crew@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .expect("git is required for worktree tests");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    struct Checkouts {
+        root: PathBuf,
+        repo: PathBuf,
+        worktree: PathBuf,
+    }
+
+    impl Checkouts {
+        fn new() -> Self {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir()
+                .join(format!("crewdesk-wt-dry-{}-{nonce}", std::process::id()));
+            let repo = root.join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-q"]);
+            git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+            git(&repo, &["worktree", "add", "-q", "-b", "dry-feat", "../wt"]);
+            let worktree = root.join("wt");
+            Self {
+                root,
+                repo,
+                worktree,
+            }
+        }
+
+        fn remove_request(&self, path: &Path) -> Request {
+            Request::Remove {
+                repo: self.repo.to_str().unwrap().into(),
+                path: path.to_str().unwrap().into(),
+            }
+        }
+    }
+
+    impl Drop for Checkouts {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn code<T: std::fmt::Debug>(result: Result<T, ApiError>) -> String {
+        result.unwrap_err().code
+    }
+
+    /// The real removal for comparison; only ever called where it must refuse.
+    fn real(shared: &Shared, req: Request) -> String {
+        code(handle(shared, req))
+    }
+
+    #[test]
+    fn dry_run_remove_refuses_like_the_real_removal_and_changes_nothing() {
+        let checkouts = Checkouts::new();
+        let shared: Shared = Arc::new(Mutex::new(crate::server::test_state()));
+        let req = || checkouts.remove_request(&checkouts.worktree);
+
+        let plan = plan_remove(&shared, req()).unwrap();
+        assert_eq!(plan["remove"]["branch"], "dry-feat");
+        assert_eq!(plan["remove"]["branch_deleted"], false);
+        assert!(checkouts.worktree.is_dir());
+
+        let primary = checkouts.remove_request(&checkouts.repo);
+        assert_eq!(
+            code(plan_remove(&shared, primary.clone())),
+            "worktree_primary"
+        );
+        assert_eq!(real(&shared, primary), "worktree_primary");
+
+        let unregistered = checkouts.remove_request(&checkouts.root);
+        assert_eq!(
+            code(plan_remove(&shared, unregistered.clone())),
+            "worktree_not_found"
+        );
+        assert_eq!(real(&shared, unregistered), "worktree_not_found");
+
+        std::fs::write(checkouts.worktree.join("keep.txt"), "local work").unwrap();
+        assert_eq!(code(plan_remove(&shared, req())), "worktree_dirty");
+        assert_eq!(real(&shared, req()), "worktree_dirty");
+        assert!(checkouts.worktree.join("keep.txt").is_file());
+
+        let mut session = crate::server::test_session("inside", 80, 24, 1);
+        session.cwd = Some(checkouts.worktree.to_str().unwrap().into());
+        lock(&shared).sessions.push(session);
+        assert_eq!(code(plan_remove(&shared, req())), "worktree_in_use");
+        assert_eq!(real(&shared, req()), "worktree_in_use");
+
+        assert_eq!(
+            code(plan_remove(&shared, Request::List { repo: ".".into() })),
+            "invalid_argument"
+        );
+        let st = lock(&shared);
+        assert!(
+            st.removing_worktrees.is_empty(),
+            "no reservation outlives a plan"
+        );
+        assert!(checkouts.worktree.is_dir());
     }
 }

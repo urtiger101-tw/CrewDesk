@@ -38,7 +38,8 @@ pub const HELP: &str = "__help__";
 /// Parse `args` (starting at the group word, e.g. `["pane", "list"]`).
 /// `current` is the caller's pane id from `$CREWDESK_PANE_ID`, used by `--current` and as the
 /// fallback for omitted pane targets. Err = usage error message (CLI exits with status 2), or
-/// `HELP` exactly for every help request.
+/// `HELP` exactly for every help request. `--dry-run` on a destructive command (pane, tab or
+/// workspace close, worktree remove, server stop) wraps the parsed request in `Request::DryRun`.
 pub fn parse(args: &[String], current: Option<usize>) -> Result<Request, String> {
     let [group, sub, rest @ ..] = args else {
         return Err(HELP.to_string());
@@ -50,7 +51,68 @@ pub fn parse(args: &[String], current: Option<usize>) -> Result<Request, String>
     if is_help_word(sub) || (destructive && rest.iter().any(|arg| is_help_flag(arg))) {
         return Err(HELP.to_string());
     }
-    match group.as_str() {
+    if let Some(rest) = strip_dry_run(group, sub, rest, destructive)? {
+        return dispatch(group, sub, &rest, current).map(|inner| Request::DryRun(Box::new(inner)));
+    }
+    dispatch(group, sub, rest, current)
+}
+
+/// `--dry-run` before `--` on a destructive command: the remaining words, which are parsed
+/// as the real command and wrapped in `Request::DryRun`. `None` = no dry run requested.
+/// Every other use is a usage error, so an intended dry run can never execute: the flag on a
+/// command that does not support it, given twice or with a value, or (for a destructive
+/// command, where it would become an operand such as a workspace name) after `--`.
+fn strip_dry_run(
+    group: &str,
+    sub: &str,
+    rest: &[String],
+    destructive: bool,
+) -> Result<Option<Vec<String>>, String> {
+    const FLAG: &str = "--dry-run";
+    let is_flag = |arg: &String| arg == FLAG || arg.starts_with("--dry-run=");
+    let end = rest
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(rest.len());
+    let (options, tail) = rest.split_at(end);
+    let found = options.iter().filter(|arg| is_flag(arg)).count();
+    if found == 0 {
+        if destructive && tail.iter().any(is_flag) {
+            return Err(format!(
+                "{FLAG} must come before --, e.g. crewdesk-hub {group} {sub} {FLAG} ..."
+            ));
+        }
+        return Ok(None);
+    }
+    if !destructive {
+        return Err(format!(
+            "{FLAG} is not supported by {group} {sub}; it is accepted by pane close, tab close, \
+             workspace close, worktree remove and server stop, e.g. crewdesk-hub pane close p1 {FLAG}"
+        ));
+    }
+    if options.iter().any(|arg| arg.starts_with("--dry-run=")) {
+        return Err(format!("{FLAG} takes no value"));
+    }
+    if found > 1 {
+        return Err(format!("duplicate option: {FLAG}"));
+    }
+    Ok(Some(
+        options
+            .iter()
+            .filter(|arg| !is_flag(arg))
+            .chain(tail)
+            .cloned()
+            .collect(),
+    ))
+}
+
+fn dispatch(
+    group: &str,
+    sub: &str,
+    rest: &[String],
+    current: Option<usize>,
+) -> Result<Request, String> {
+    match group {
         "workspace" | "pane" if sub == "report-metadata" => crate::metadata::parse(group, rest),
         "workspace" | "tab" => crate::workspace::parse(group, sub, rest, current),
         "worktree" => crate::worktree::parse(sub, rest),
