@@ -271,6 +271,8 @@ mod daemon {
             limit: 100,
             epoch: None,
             timeout_ms: 0,
+            kinds: Vec::new(),
+            pane: None,
         };
         let Reply::Json(value) = crate::events::handle(shared, request).unwrap() else {
             panic!("expected JSON");
