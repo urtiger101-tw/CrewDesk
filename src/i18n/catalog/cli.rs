@@ -134,10 +134,12 @@ pane of the most recently used session.
 Output: success prints {"result": ...} on stdout, exit 0; text replies print raw.
 Errors print {"error":{"code","message"}} on stderr, exit 1. Usage errors exit 2.
 Use -- before text that starts with '-'. Use --opt=value to pass values starting with '--'.
+--dry-run (pane, tab and workspace close, worktree remove, server stop) prints what would
+happen as {"result":{"dry_run":true,"would":...}} and changes nothing.
 
 api snapshot
 session list [--json]
-server stop
+server stop [--dry-run]
 pane list [--session NAME]
 pane get <id>
 pane current [--pane ID | --current]
@@ -149,7 +151,7 @@ pane zoom [TARGET] [--toggle | --on | --off]
 pane layout <name> [--window N] [--session NAME]
 pane auto-focus <id> on|off
 pane rename <id> <label>  |  pane rename <id> --clear
-pane close <id>
+pane close <id> [--dry-run]
 pane read <id> [--source visible|recent] [--lines N]
 pane send-text <id> <text>        (no Enter is added)
 pane send-keys <id> <key>...      (e.g. Enter C-c Up)
@@ -179,10 +181,12 @@ agent rename <target> <name>  |  agent rename <target> --clear
 輸出：成功時在 stdout 印出 {"result": ...} 並以 0 結束；文字回覆則原樣輸出。
 錯誤時在 stderr 印出 {"error":{"code","message"}} 並以 1 結束。用法錯誤以 2 結束。
 文字若以 '-' 開頭，前面加 --。值若以 '--' 開頭，請用 --opt=value。
+--dry-run（pane、tab、workspace close，worktree remove，server stop）只印出將會發生的事
+{"result":{"dry_run":true,"would":...}}，不做任何變更。
 
 api snapshot
 session list [--json]
-server stop
+server stop [--dry-run]
 pane list [--session NAME]
 pane get <id>
 pane current [--pane ID | --current]
@@ -194,7 +198,7 @@ pane zoom [TARGET] [--toggle | --on | --off]
 pane layout <name> [--window N] [--session NAME]
 pane auto-focus <id> on|off
 pane rename <id> <label>  |  pane rename <id> --clear
-pane close <id>
+pane close <id> [--dry-run]
 pane read <id> [--source visible|recent] [--lines N]
 pane send-text <id> <text>        （不會加上 Enter）
 pane send-keys <id> <key>...      （例如 Enter C-c Up）
