@@ -140,3 +140,16 @@ fn detached_daemon_lists_blocked_agent_table_and_json() {
     let v: Value = serde_json::from_slice(&att.stdout).unwrap();
     assert_eq!(v["result"]["agents"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn status_help_is_its_own_and_needs_no_server() {
+    let hub = Hub::new();
+    for flag in ["--help", "-h"] {
+        let out = hub.run(&["status", flag]);
+        assert_eq!(out.status.code(), Some(0), "{flag}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("--attention"), "{flag}: {text}");
+    }
+    // Help never starts a daemon.
+    assert_eq!(hub.run(&["status"]).status.code(), Some(1));
+}
