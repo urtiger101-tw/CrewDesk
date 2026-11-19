@@ -1,6 +1,6 @@
 # Crew CAR API (P1-P2)
 
-`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+`crewdesk-cli` is a legacy compatibility alias for `crewdesk-hub`; use `crewdesk-hub` in new scripts.
 
 Every command is also a JSON-lines method on `crewdesk-hub api serve`
 (`{"id":1,"method":"task.create","params":{"args":["--title","..."]}}`).
