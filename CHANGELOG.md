@@ -4,10 +4,12 @@
 
 - CLI: client-side usage errors exit 2 (bad flags, missing arguments, unknown commands,
   `doctor` with bad arguments, `kill-session` without `-t`, `api serve`/`attach-workspace`
-  arity); runtime and server errors still exit 1. API JSON output is unchanged.
+  arity, and argument errors in `plugin`, `lan`, `profile`, `machine`/`federation` and the
+  automation commands); runtime and server errors still exit 1. API JSON output is unchanged.
 - CLI: `attach`, `new` without `-d` and a bare `crewdesk-hub` refuse to run without an
   interactive terminal and exit 2 with a hint (`new -d -s NAME`, `session list`, `pane list`).
-  A piped call no longer spawns a daemon, creates a session or hangs in raw mode.
+  A piped call no longer spawns a daemon, creates a session, resizes an attached session or
+  hangs in raw mode.
 - CLI: error lines start with `crewdesk-hub: ` instead of the old `crew: ` prefix; plain-text
   API usage errors add ``Run `crewdesk-hub <group> --help` for usage.`` `version --json` prints
   `{"version":"x.y.z"}`. The help text documents exit codes and non-interactive use (en, zh-TW).
