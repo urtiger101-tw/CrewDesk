@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.12.0)
+## 0.13.0
 
 - CLI: client-side usage errors exit 2 (bad flags, missing arguments, unknown commands,
   `doctor` with bad arguments, `kill-session` without `-t`, `api serve`/`attach-workspace`
@@ -28,6 +28,9 @@
 - Release: pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the Windows
   portable zip and source archives and publishes a GitHub Release with `SHA256SUMS` and
   generated notes.
+
+### Also included (0.12.0, not released separately)
+
 - Desktop: the sidebar can collapse to a 52 DIP icon rail (agent icons with state dots,
   "+N" overflow chip, Settings). The titlebar button and Ctrl+Shift+B toggle Expanded and
   Rail; a `«` button in the sidebar header collapses it; the `⋯` menu adds Hide / Show
