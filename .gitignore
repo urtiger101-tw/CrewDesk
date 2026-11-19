@@ -11,5 +11,6 @@ docs/**/*.patch
 .sites-runtime/
 .codex/
 .claude/settings.local.json
+.claude/worktrees/
 ci-logs/
 dist/
