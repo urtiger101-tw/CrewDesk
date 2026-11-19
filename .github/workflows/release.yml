@@ -1,7 +1,7 @@
 name: CrewDesk release
 
 # Pushing a tag such as v0.14.0 first runs fmt, clippy, the library tests and the CLI
-# contract tests on Linux, then builds the Windows portable package and a source
+# contract tests on Windows, then builds the Windows portable package and a source
 # archive, then publishes a GitHub Release with SHA256SUMS and generated notes.
 # Pushing a v* tag is the owner's explicit choice to spend hosted runner minutes.
 # Re-running the workflow for the same tag re-uploads the assets (--clobber).
@@ -54,89 +54,56 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   verify:
-    name: Gate (fmt, clippy, tests on Linux)
+    name: Gate (fmt, clippy, tests on Windows)
     if: ${{ github.repository == 'urtiger101-tw/CrewDesk' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    runs-on: windows-2025
+    timeout-minutes: 75
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Linux native build dependencies
+      - name: Rust toolchain (MSVC)
         shell: bash
-        # yeslogic-fontconfig-sys (via clippy and test) needs fontconfig.pc from pkg-config.
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev pkg-config
-      - name: Rust toolchain
-        shell: bash
-        run: rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install "$RUST_TOOLCHAIN-x86_64-pc-windows-msvc" --profile minimal --component rustfmt --component clippy
       - name: Private CrewDesk test environment
         shell: bash
-        # Mirrors .github/workflows/crewdesk_ci.py: drop CREW*/CREWDESK*/TMUXLIKE* variables, then
-        # point HOME, config, sockets, logs and the target dir into a disposable directory.
-        # CARGO_HOME and RUSTUP_HOME keep the runner's installed toolchains. Later steps cannot
-        # unset variables, so the environment is written to a file and applied with `env -i`.
+        # Same isolation as pr-gate.yml, for Git Bash on Windows: drop CREW*/CREWDESK*/TMUXLIKE*
+        # variables and point HOME, APPDATA, TEMP and every CREWDESK_* path into a private root.
         run: |
           set -euo pipefail
-          private="$(mktemp -d "$RUNNER_TEMP/crewdesk-ci-XXXXXX")"
-          private="$(cd "$private" && pwd -P)"
-          for name in home roaming local plugins tmp xdg-config xdg-data xdg-cache codex claude opencode; do
-            mkdir "$private/$name"
-          done
-          target="$private/target"
-          package_bin="$target/debug"
-          user="${USER:-${USERNAME:-default}}"
-          guard_user="$(printf '%s' "$user" | LC_ALL=C tr -c 'A-Za-z0-9_-' '_' | cut -c1-96)"
-          socket_id="$$-$RANDOM-$(date +%s%N)"
-          env_file="$RUNNER_TEMP/crewdesk-ci.env"
-          : > "$env_file"
-          while IFS= read -r -d '' entry; do
-            key="${entry%%=*}"
-            key="${key^^}"
-            case "$key" in
-              CREW|CREW_*|CREWDESK|CREWDESK_*|TMUXLIKE|TMUXLIKE_*) continue ;;
-            esac
-            printf '%s\0' "$entry" >> "$env_file"
-          done < <(env -0)
-          # Overrides come last: GNU env keeps the final value of a repeated name.
-          emit() { printf '%s\0' "$1" >> "$env_file"; }
-          emit "CREWDESK_HOME=$private/home"
-          emit "CREWDESK_SOCKET=crewdesk-ci-$socket_id.sock"
-          emit "CREWDESK_CONFIG=$private/config.toml"
-          emit "CREWDESK_STATE=$private/state.json"
-          emit "CREWDESK_PLUGIN_HOME=$private/plugins"
-          emit "CREWDESK_INBOX_STORE=$private/inbox.json"
-          emit "CREWDESK_MACHINES=$private/machines.json"
-          emit "CREWDESK_LOG=$private/crewdesk.log"
-          emit "CREWDESK_TEST_PACKAGE_BIN=$package_bin"
-          emit "CREWDESK_SESSION_ROOTS=[]"
-          emit "CREWDESK_NATIVE_NPM_BINS=[]"
-          emit "CREW_SOCKET=crewdesk-guard-$guard_user.sock"
-          emit "HOME=$private/home"
-          emit "APPDATA=$private/roaming"
-          emit "LOCALAPPDATA=$private/local"
-          emit "TMP=$private/tmp"
-          emit "TEMP=$private/tmp"
-          emit "TMPDIR=$private/tmp"
-          emit "XDG_CONFIG_HOME=$private/xdg-config"
-          emit "XDG_DATA_HOME=$private/xdg-data"
-          emit "XDG_CACHE_HOME=$private/xdg-cache"
-          emit "CODEX_HOME=$private/codex"
-          emit "CLAUDE_CONFIG_DIR=$private/claude"
-          emit "OPENCODE_DB=$private/opencode"
-          emit "CARGO_TARGET_DIR=$target"
-          emit "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}"
-          emit "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}"
-          emit "PATH=$package_bin:$PATH"
           cat > "$RUNNER_TEMP/crewdesk-cargo.sh" <<'WRAPPER'
           #!/usr/bin/env bash
           set -euo pipefail
-          mapfile -d '' -t crewdesk_env < "$RUNNER_TEMP/crewdesk-ci.env"
-          exec env -i "${crewdesk_env[@]}" cargo +1.96.1 "$@"
+          root="$(pwd -P)"
+          target="$root/target"
+          private="$RUNNER_TEMP/crewdesk-test-root"
+          mkdir -p "$private"
+          for name in home roaming local plugins tmp xdg-config xdg-data xdg-cache codex claude opencode; do mkdir -p "$private/$name"; done
+          w() { cygpath -w "$1"; }
+          args=()
+          while IFS='=' read -r -d '' key value; do
+            up="${key^^}"
+            case "$up" in CREW|CREW_*|CREWDESK|CREWDESK_*|TMUXLIKE|TMUXLIKE_*) continue ;; esac
+            args+=("$key=$value")
+          done < <(env -0)
+          args+=(
+            "CREWDESK_HOME=$(w "$private/home")" "CREWDESK_SOCKET=crewdesk-ci-$$-$RANDOM.sock"
+            "CREWDESK_CONFIG=$(w "$private/config.toml")" "CREWDESK_STATE=$(w "$private/state.json")"
+            "CREWDESK_PLUGIN_HOME=$(w "$private/plugins")" "CREWDESK_INBOX_STORE=$(w "$private/inbox.json")"
+            "CREWDESK_MACHINES=$(w "$private/machines.json")" "CREWDESK_LOG=$(w "$private/crewdesk.log")"
+            "CREWDESK_TEST_PACKAGE_BIN=$(w "$target/debug")" "CREWDESK_SESSION_ROOTS=[]" "CREWDESK_NATIVE_NPM_BINS=[]"
+            "CREW_SOCKET=crewdesk-guard-ci.sock"
+            "HOME=$(w "$private/home")" "APPDATA=$(w "$private/roaming")" "LOCALAPPDATA=$(w "$private/local")"
+            "TMP=$(w "$private/tmp")" "TEMP=$(w "$private/tmp")" "TMPDIR=$(w "$private/tmp")"
+            "XDG_CONFIG_HOME=$(w "$private/xdg-config")" "XDG_DATA_HOME=$(w "$private/xdg-data")" "XDG_CACHE_HOME=$(w "$private/xdg-cache")"
+            "CODEX_HOME=$(w "$private/codex")" "CLAUDE_CONFIG_DIR=$(w "$private/claude")" "OPENCODE_DB=$(w "$private/opencode")"
+            "CARGO_HOME=${CARGO_HOME:-$USERPROFILE/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$USERPROFILE/.rustup}"
+            "PATH=$target/debug:$PATH"
+          )
+          exec env -i "${args[@]}" cargo "+$RUST_TOOLCHAIN-x86_64-pc-windows-msvc" "$@"
           WRAPPER
-          echo "CrewDesk private test root: $private"
+          echo "CrewDesk private test root: $RUNNER_TEMP/crewdesk-test-root"
       - name: Format
         shell: bash
         run: bash "$RUNNER_TEMP/crewdesk-cargo.sh" fmt --all --check
@@ -149,14 +116,11 @@ jobs:
       - name: Library tests and CLI contract tests
         shell: bash
         # The CLI contract suites guard the exit-code, dry-run, events and status behaviour
-        # that scripts and agents rely on. The full suite stays in ci.yml and pr-gate.yml.
+        # that scripts and agents rely on. One test thread: events_cli floods PTYs.
         run: |
           bash "$RUNNER_TEMP/crewdesk-cargo.sh" test --locked --workspace --lib --no-fail-fast
           for suite in cli_contract events_cli dry_run_cli status_cli; do
-            if [ -f "tests/$suite.rs" ]; then
-              # One test thread: events_cli floods PTYs and is timing-sensitive on small runners.
-              bash "$RUNNER_TEMP/crewdesk-cargo.sh" test --locked --test "$suite" --no-fail-fast -- --test-threads=1
-            fi
+            bash "$RUNNER_TEMP/crewdesk-cargo.sh" test --locked --test "$suite" --no-fail-fast -- --test-threads=1
           done
 
   windows:
