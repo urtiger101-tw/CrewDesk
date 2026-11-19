@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+- CLI: `crewdesk-hub status` shows who needs you: one table, sorted needs-input, done, working,
+  idle, with a summary line. `--attention` keeps blocked and done agents, `--state S` filters,
+  and `--json` prints `{"result":{"agents":[...],"counts":{...}}}`. It is read-only, never starts
+  a daemon, and strips terminal control characters from table output.
+- Events: `events list|wait` accept `--kind K` (exact, or a prefix ending in `.`) and `--pane pN`.
+  `wait` wakes only on a matching event, so pane output no longer wakes a waiting agent.
+  `pane.output` is kept once per pane (newest only), so output floods no longer evict
+  `agent.*`, `pane.closed` or `task.*` events. `events_lost` now means an unread event was
+  dropped. Replies carry `filter_applied`; the CLI exits 1 with `unsupported_by_daemon` when an
+  older hub ignored a filter. At most 32 kinds of at most 64 bytes each.
+- CLI: `pane close`, `tab close`, `workspace close`, `worktree remove` and `server stop` accept
+  `--dry-run`. It runs the same lookups and checks and reports what would close, including
+  `stops_server`, but changes and records nothing. It is a new request variant, so an older hub
+  rejects it instead of executing it.
+- Desktop: the LAN devices dialog pages five devices at a time, so every paired device can be
+  revoked from the GUI.
+- CLI: `lan` and `profile` report unknown subcommands and bad arguments (exit 2) before they
+  read any configuration.
+- Build: fixed the Unix build of the LAN relay and server (`as_fd().as_raw_fd()`).
+- Code: `src/desktop_sessions.rs` (3,500 lines) is split into service, parse, native, activity
+  and tests modules with no behaviour change.
+- Release: a `v*` tag now publishes only after fmt, clippy, the library tests and the CLI
+  contract suites pass on Windows. The workflow can also be dispatched by hand to run only
+  that gate.
+
 ## 0.13.0
 
 - CLI: client-side usage errors exit 2 (bad flags, missing arguments, unknown commands,
