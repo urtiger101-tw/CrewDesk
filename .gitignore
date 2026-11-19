@@ -2,3 +2,14 @@ target/
 __pycache__/
 *.py[cod]
 /result_*.md
+docs/team/**/evidence/
+docs/team/**/shots/
+*.log
+docs/**/*.diff
+docs/**/*.patch
+/target-*/
+.sites-runtime/
+.codex/
+.claude/settings.local.json
+ci-logs/
+dist/
