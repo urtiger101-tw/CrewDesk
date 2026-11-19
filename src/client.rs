@@ -187,7 +187,11 @@ fn workspace_id(workspace: &str) -> Result<usize> {
         .strip_prefix('w')
         .and_then(|digits| digits.parse::<usize>().ok())
         .filter(|id| *id > 0 && format!("w{id}") == workspace)
-        .ok_or_else(|| anyhow!("workspace ID must be w followed by a positive integer"))
+        .ok_or_else(|| {
+            crate::cli_error::usage(
+                "workspace ID must be w followed by a positive integer, e.g. crewdesk-hub attach-workspace w1",
+            )
+        })
 }
 
 pub fn attach_workspace(workspace: &str) -> Result<()> {
@@ -200,6 +204,19 @@ pub fn attach_workspace_epoch(workspace: &str, epoch: &str) -> Result<()> {
         return Err(anyhow!("invalid expected server epoch"));
     }
     attach_target(None, Some(workspace_id(workspace)?), Some(epoch), false)
+}
+
+const NON_INTERACTIVE: &str = "attach needs an interactive terminal; from scripts use: crewdesk-hub new -d -s NAME | crewdesk-hub session list | crewdesk-hub pane list";
+
+/// Attaching takes over the terminal, so a piped caller (script, agent, CI) is refused with a
+/// usage error instead of spawning a daemon, creating a session or hanging in raw mode.
+fn require_terminal() -> Result<()> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        Ok(())
+    } else {
+        Err(crate::cli_error::usage(NON_INTERACTIVE))
+    }
 }
 
 fn nested_session() -> Result<bool> {
@@ -276,6 +293,12 @@ fn attach_target(
     if nested_session()? {
         return Err(anyhow!(tr(lang, "cli.err.nested")));
     }
+    // The epoch handoff is driven by federation tooling; keep its behaviour unchanged.
+    let interactive_only = expected_epoch.is_none();
+    if create && interactive_only {
+        // Before connect: a create may spawn the daemon and always makes a session.
+        require_terminal()?;
+    }
     let s = connect(create, lang)?;
     let (mut r, mut w) = s.split();
     let (cols, rows) = terminal::size().unwrap_or((80, 24));
@@ -321,6 +344,10 @@ fn attach_target(
     })?;
     if let ServerMsg::Error(e) = first {
         return Err(anyhow!(e));
+    }
+    // Server errors (missing session, ...) keep precedence over the terminal check.
+    if !create && interactive_only {
+        require_terminal()?;
     }
 
     let mut out = std::io::stdout();
