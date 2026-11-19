@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::bail;
 use std::process::{ExitStatus, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 

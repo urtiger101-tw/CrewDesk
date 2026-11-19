@@ -138,7 +138,8 @@ fn kind(action: &str) -> Option<Kind> {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    let Some(options) = parse(args)? else {
+    // Every parse failure is a client-side usage error (bad command, option or value).
+    let Some(options) = parse(args).map_err(|e| crate::cli_error::usage(format!("{e:#}")))? else {
         println!("{HELP}");
         return Ok(());
     };

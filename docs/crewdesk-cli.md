@@ -18,7 +18,7 @@ GUI-subsystem caveat: `crewdesk.exe` is a Windows GUI-subsystem program. When cm
 
 Keep `crewdesk.exe`, `crewdesk-hub.exe`, `crewdesk-cli.exe` and `crew.exe` from the same build in one directory.
 
-`crewdesk-hub --version` (also `-V`, `version`) prints `crewdesk-hub X.Y.Z`.
+`crewdesk-hub --version` (also `-V`, `version`) prints `crewdesk-hub X.Y.Z` and never connects to or starts a daemon. Add `--json` (`crewdesk-hub version --json`, `crewdesk-hub -V --json`) to get `{"version":"X.Y.Z"}` instead.
 
 ## 2. Output contract
 
@@ -29,13 +29,19 @@ This contract is frozen for the 0.x line. Hooks, skills and the desktop rely on 
 | Code | Meaning |
 |---|---|
 | `0` | Success. |
-| `1` | Runtime or server error: the request was valid but failed (pane not found, timeout, no server, daemon refused). |
-| `2` | Usage or environment error detected client-side, before any side effect: bad flag, missing argument, unknown subcommand, or an interactive-only command run without a terminal. |
+| `1` | Runtime or server error: the request was valid but failed (pane not found, timeout, no server, daemon refused, a server-side config error such as `source-file` with a bad file). |
+| `2` | Usage or environment error detected client-side, before any side effect: bad flag or flag value, missing or extra argument, unknown command or subcommand, or an interactive-only command run without a terminal. |
+
+Argument errors exit 2 in every command group: the API groups, `doctor`, `attach-workspace`, `kill-session`, `api serve|schema`, `plugin`, `profile`, `lan`, `machine`, `federation`, `--machine`, `integration`, `orchestrator`, `workflow`, `decision` and unknown top-level commands. Checks that need the daemon or the file system (a missing pane or session, a plugin that is not installed, an invalid plan or workflow file, an unreachable machine) are runtime errors and exit 1. `integration subagent-hook` deliberately exits 0 even on bad input so an agent hook never fails.
 
 ### Stdout and stderr
 
-- **API groups** (`pane`, `agent`, `api`, `session`, `server`, `workspace`, `tab`, `worktree`, `events`, `peer`, `msg`, `collab`, `task`, `profile list`) print `{"result": ...}` on **stdout** on success. Failures print `{"error":{"code","message"}}` on **stderr** and exit 1. Exceptions: `pane read`, `agent read` and similar text replies print raw text.
-- Human-readable error lines from the CLI itself are prefixed `crewdesk-hub: `. Read the exit code first, then stderr.
+- **API groups** (`pane`, `agent`, `api`, `session`, `server`, `workspace`, `tab`, `worktree`, `events`, `peer`, `msg`, `collab`, `task`) print `{"result": ...}` on **stdout** on success. Exceptions: `pane read`, `agent read` and similar text replies print raw text.
+- **Runtime failures** of the API groups print `{"error":{"code","message"}}` on **stderr**, one line, and exit 1.
+- **Usage errors** of `pane`, `agent`, `api`, `session`, `server`, `workspace`, `tab`, `worktree` and `events` are plain text on **stderr** and exit 2: a `crewdesk-hub: <reason>` line, then a hint line ``Run `crewdesk-hub <group> --help` for usage.`` Nothing is printed on stdout.
+- **Usage errors** of `peer`, `msg`, `collab` and `task` stay single-line JSON on stderr (`{"error":{"code":"invalid_argument","message":...}}`) and exit 2, so hooks can parse stderr as one JSON value.
+- `--machine` keeps its JSON error shape (`{"error":{"code":"remote_error",...}}` on stderr); a usage error there exits 2, a remote or transport failure exits 1.
+- Every other human-readable error line from the CLI is prefixed `crewdesk-hub: ` (for example `crewdesk-hub: usage: crewdesk-hub kill-session -t NAME`). Read the exit code first, then stderr.
 - Never parse human text when a JSON form exists. Read IDs (`pN`, `wN`, `tN`) from the JSON; do not guess them.
 - Commands that accept `--json` print JSON only with that flag (see the command map: only commands whose help lists `--json`). There is no global `--json` or `--dry-run`.
 - Pass `--` before text that starts with `-`, or use `--opt=value` for values that start with `--`.
@@ -47,6 +53,9 @@ These need an interactive terminal (TTY) and exit **2** with a hint when stdin/s
 - bare `crewdesk-hub` (attach to the last session or create one)
 - `crewdesk-hub new` without `-d`
 - `crewdesk-hub attach`
+- `crewdesk-hub attach-workspace wN`
+
+A refused run has no side effect: it never starts a daemon, creates a session, registers a client or resizes a live session. When the command would only attach (not create), the daemon's answer comes first: no daemon is `server_not_running` (exit 1), and a missing target is `can't find session: NAME` / `can't find workspace: wN` (exit 1). Only an attach that would have succeeded is refused with exit 2. Bare `crewdesk-hub` with no daemon or no session falls back to creating one, so it is refused with exit 2 before anything starts.
 
 Non-interactive alternatives: `crewdesk-hub new -d -s NAME` (create in background), `crewdesk-hub session list`, `crewdesk-hub pane list`.
 

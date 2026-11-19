@@ -1,6 +1,10 @@
 //! Local profile management. Output deliberately exposes environment keys only.
 use super::{AgentProfile, Source};
+use crate::cli_error::{usage, usage_bail, usage_ensure};
 use anyhow::{Result, anyhow, bail, ensure};
+
+const ADD_EXAMPLE: &str =
+    "e.g. crewdesk-hub profile add codex-work --command codex --env CODEX_HOME=C:/codex-work";
 use std::collections::BTreeMap;
 
 pub const HELP: &str = "crewdesk-hub profile add NAME --command CMD [--arg A]... [--env K=V]... [--cwd DIR] [--description TEXT] [--force]\ncrewdesk-hub profile list [--json]\ncrewdesk-hub profile remove NAME\n\nPrefer tool-specific isolated directories such as CODEX_HOME over putting API keys in profiles.";
@@ -23,9 +27,9 @@ pub fn run(args: &[String]) -> Result<i32> {
     let path = super::managed_path().map_err(|e| anyhow!(e.message))?;
     match command {
         "list" => {
-            ensure!(
+            usage_ensure!(
                 args.len() == 1 || args.len() == 2 && args[1] == "--json",
-                "profile list accepts only --json"
+                "profile list accepts only --json; usage: crewdesk-hub profile list [--json]"
             );
             let loaded = super::load_all_at(&cfg, &path).map_err(|e| anyhow!(e.message))?;
             let rows: Vec<_> = loaded.iter().map(|loaded| {
@@ -46,7 +50,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         "add" => {
             let name = args
                 .get(1)
-                .ok_or_else(|| anyhow!("profile add requires NAME"))?
+                .ok_or_else(|| usage(format!("profile add requires NAME; {ADD_EXAMPLE}")))?
                 .clone();
             let mut profile = AgentProfile {
                 name,
@@ -62,34 +66,41 @@ pub fn run(args: &[String]) -> Result<i32> {
             while index < args.len() {
                 let flag = args[index].as_str();
                 if flag == "--force" {
-                    ensure!(!force, "repeated --force");
+                    usage_ensure!(!force, "repeated --force");
                     force = true;
                     index += 1;
                     continue;
                 }
                 let value = args
                     .get(index + 1)
-                    .ok_or_else(|| anyhow!("profile option requires a value"))?;
+                    .ok_or_else(|| usage(format!("{flag} requires a value; {ADD_EXAMPLE}")))?;
                 if !matches!(flag, "--arg" | "--env") {
-                    ensure!(seen.insert(flag), "repeated profile option");
+                    usage_ensure!(seen.insert(flag), "repeated profile option: {flag}");
                 }
                 match flag {
                     "--command" => profile.command = value.clone(),
                     "--arg" => profile.args.push(value.clone()),
                     "--env" => {
-                        let (key, value) = value
-                            .split_once('=')
-                            .ok_or_else(|| anyhow!("--env requires KEY=VALUE"))?;
-                        ensure!(!profile.env.contains_key(key), "duplicate environment key");
+                        let (key, value) = value.split_once('=').ok_or_else(|| {
+                            usage(format!("--env requires KEY=VALUE; {ADD_EXAMPLE}"))
+                        })?;
+                        usage_ensure!(
+                            !profile.env.contains_key(key),
+                            "duplicate environment key: {key}"
+                        );
                         profile.env.insert(key.into(), value.into());
                     }
                     "--cwd" => profile.cwd = Some(value.clone()),
                     "--description" => profile.description = value.clone(),
-                    _ => bail!("unknown profile option; use profile --help"),
+                    _ => usage_bail!(
+                        "unknown profile option: {flag}; use crewdesk-hub profile --help"
+                    ),
                 }
                 index += 2;
             }
-            profile.validate().map_err(|e| anyhow!(e.message))?;
+            profile
+                .validate()
+                .map_err(|e| usage(format!("{}; {ADD_EXAMPLE}", e.message)))?;
             ensure!(
                 !cfg.profiles.iter().any(|p| p.name == profile.name),
                 "profile name exists in config.toml; edit config.toml"
@@ -130,7 +141,10 @@ pub fn run(args: &[String]) -> Result<i32> {
             );
         }
         "remove" => {
-            ensure!(args.len() == 2, "profile remove requires NAME");
+            usage_ensure!(
+                args.len() == 2,
+                "profile remove requires NAME; usage: crewdesk-hub profile remove NAME"
+            );
             let name = &args[1];
             if cfg.profiles.iter().any(|p| p.name == *name) {
                 bail!("profile comes from config.toml; edit config.toml");
@@ -149,7 +163,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             .map_err(|e| anyhow!(e.message))?;
             println!("Removed profile {name}.");
         }
-        _ => bail!("unknown profile command; use profile --help"),
+        _ => usage_bail!("unknown profile command: {command}; use crewdesk-hub profile --help"),
     }
     Ok(0)
 }
