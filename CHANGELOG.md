@@ -2,6 +2,30 @@
 
 ## Unreleased (0.12.0)
 
+- CLI: client-side usage errors exit 2 (bad flags, missing arguments, unknown commands,
+  `doctor` with bad arguments, `kill-session` without `-t`, `api serve`/`attach-workspace`
+  arity); runtime and server errors still exit 1. API JSON output is unchanged.
+- CLI: `attach`, `new` without `-d` and a bare `crewdesk-hub` refuse to run without an
+  interactive terminal and exit 2 with a hint (`new -d -s NAME`, `session list`, `pane list`).
+  A piped call no longer spawns a daemon, creates a session or hangs in raw mode.
+- CLI: error lines start with `crewdesk-hub: ` instead of the old `crew: ` prefix; plain-text
+  API usage errors add ``Run `crewdesk-hub <group> --help` for usage.`` `version --json` prints
+  `{"version":"x.y.z"}`. The help text documents exit codes and non-interactive use (en, zh-TW).
+- Docs: `docs/README.md` indexes the documentation into authoritative, reference and
+  historical tiers, with the build and test gates. `docs/crewdesk-cli.md` is now the full CLI
+  reference: binaries, output contract, exit codes, `error.code` table, command map, idempotency
+  and tracing.
+- Repo: removed 478 evidence logs, screenshots, diffs and patches (about 13 MB) from
+  `docs/team/` and `docs/collab/`. They remain in history under the tag
+  `archive/pre-prune-20261120`; see `docs/team/README.md`. `.gitignore` now covers local
+  evidence, logs and build output.
+- Proto: `crewdesk-proto`'s 2,400-line `desktop_protocol.rs` is split into ten domain modules
+  (handshake, grid, frame, action, message, error, codec, transaction, outbox, input). The wire
+  format and public paths are unchanged.
+- Tests: the collab contract fixture moved to `tests/fixtures/collab/b-v1.fixtures.json`.
+- Release: pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the Windows
+  portable zip and source archives and publishes a GitHub Release with `SHA256SUMS` and
+  generated notes.
 - Desktop: the sidebar can collapse to a 52 DIP icon rail (agent icons with state dots,
   "+N" overflow chip, Settings). The titlebar button and Ctrl+Shift+B toggle Expanded and
   Rail; a `«` button in the sidebar header collapses it; the `⋯` menu adds Hide / Show
