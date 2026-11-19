@@ -29,7 +29,7 @@ required-features = ["desktop"]
 name = "crewdesk-hub"
 path = "src/main.rs"
 
-# Compatibility alias for the pre-r11 name; remove one release after 0.7.0.
+# Legacy compatibility alias for crewdesk-hub (the pre-r11 name). Kept for existing scripts.
 [[bin]]
 name = "crewdesk-cli"
 path = "src/cli_alias.rs"
