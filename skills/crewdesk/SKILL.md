@@ -5,7 +5,7 @@ description: Orchestrate other panes from inside a CrewDesk pane. Use only when 
 
 # CrewDesk pane (窗格) orchestration
 
-`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+`crewdesk-cli` is a legacy compatibility alias for `crewdesk-hub`; use `crewdesk-hub` in new scripts.
 
 All `crewdesk-hub <group> <command>` commands print JSON. On success the output is `{"result": ...}` (exit 0). On failure, stderr is `{"error": {"code", "message"}}` (exit 1). A syntax error exits 2. `pane read` and `agent read` print plain text. When parsing, read IDs from the JSON; do not guess them.
 

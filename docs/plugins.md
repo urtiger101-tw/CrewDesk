@@ -1,6 +1,6 @@
 # Crew plugin marketplace
 
-`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+`crewdesk-cli` is a legacy compatibility alias for `crewdesk-hub`; use `crewdesk-hub` in new scripts.
 
 > CrewDesk validation status: the upstream smoke/installer examples in this document are historical and **NOT_RUN for this fork**. They still have legacy binary/environment assumptions; do not execute or simply retarget them. Follow the reviewed [Windows guardian](team/crewdesk/w1/guardian.md) and private namespace prerequisites. Full smoke/installer/SSH validation migration is tracked for W4.
 
