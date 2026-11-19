@@ -147,6 +147,106 @@ fn destructive_api_help_cannot_be_hidden_by_values_or_separator() {
 }
 
 #[test]
+fn dry_run_wraps_only_destructive_commands() {
+    let dry = |inner: Request| Ok(Request::DryRun(Box::new(inner)));
+    assert_eq!(
+        run(&["pane", "close", "p3", "--dry-run"]),
+        dry(Request::PaneClose { pane: 3 })
+    );
+    assert_eq!(
+        run(&["pane", "close", "--dry-run", "%3"]),
+        dry(Request::PaneClose { pane: 3 })
+    );
+    assert_eq!(
+        run(&["server", "stop", "--dry-run"]),
+        dry(Request::ServerStop)
+    );
+    assert_eq!(
+        run(&["workspace", "close", "--dry-run", "w1"]),
+        dry(Request::Workspace(
+            crate::workspace::Request::WorkspaceClose {
+                workspace: "w1".into()
+            }
+        ))
+    );
+    assert!(matches!(
+        run(&["tab", "close", "t2", "--dry-run", "--workspace", "w1"]),
+        Ok(Request::DryRun(inner)) if matches!(
+            *inner,
+            Request::Workspace(crate::workspace::Request::TabClose { ref tab, workspace: Some(ref w), .. })
+                if tab == "t2" && w == "w1"
+        )
+    ));
+    assert!(matches!(
+        run(&["worktree", "remove", "--path", "wt", "--dry-run"]),
+        Ok(Request::DryRun(inner)) if matches!(
+            *inner,
+            Request::Worktree(crate::worktree::Request::Remove { ref path, .. }) if path.ends_with("wt")
+        )
+    ));
+    // Help still wins, and the inner command keeps its own usage errors.
+    assert_eq!(
+        run(&["pane", "close", "p1", "--dry-run", "--help"]),
+        Err(HELP.into())
+    );
+    assert!(is_err(&["pane", "close", "--dry-run"]));
+    assert!(is_err(&["server", "stop", "--dry-run", "now"]));
+    // Text after -- is still text for the other commands.
+    assert!(matches!(
+        run(&["pane", "send-text", "p1", "--", "--dry-run"]),
+        Ok(Request::PaneSendText { text, .. }) if text == "--dry-run"
+    ));
+}
+
+#[test]
+fn dry_run_misuse_is_a_usage_error_never_a_real_request() {
+    for words in [
+        vec!["pane", "read", "p1", "--dry-run"],
+        vec!["pane", "list", "--dry-run"],
+        vec!["agent", "list", "--dry-run"],
+        vec!["workspace", "list", "--dry-run"],
+        vec!["worktree", "list", "--dry-run"],
+        vec!["msg", "send", "p2", "hello", "--dry-run"],
+        vec![
+            "pane",
+            "split",
+            "--direction",
+            "right",
+            "--command",
+            "--dry-run",
+        ],
+    ] {
+        let error = run(&words).unwrap_err();
+        assert!(
+            error.contains("--dry-run is not supported")
+                && error.contains("pane close p1 --dry-run"),
+            "{words:?}: {error}"
+        );
+    }
+    for (words, expected) in [
+        (
+            vec!["server", "stop", "--dry-run", "--dry-run"],
+            "duplicate option: --dry-run",
+        ),
+        (
+            vec!["pane", "close", "p1", "--dry-run=yes"],
+            "--dry-run takes no value",
+        ),
+        (
+            vec!["workspace", "close", "--", "--dry-run"],
+            "must come before --",
+        ),
+        (
+            vec!["pane", "close", "p1", "--", "--dry-run"],
+            "must come before --",
+        ),
+    ] {
+        let error = run(&words).unwrap_err();
+        assert!(error.contains(expected), "{words:?}: {error}");
+    }
+}
+
+#[test]
 fn unknown_group_and_subcommand_are_usage_errors() {
     assert!(run(&["nope", "list"]).unwrap_err().contains("group"));
     let e = run(&["pane", "frob"]).unwrap_err();

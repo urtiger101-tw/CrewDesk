@@ -10,7 +10,7 @@ use std::sync::{
 
 const MAX_LINE: usize = 1024 * 1024;
 const MAX_PENDING: usize = 16;
-pub const HELP: &str = "crewdesk-hub api serve   Newline JSON on stdin/stdout; replies carry the request id\ncrewdesk-hub api schema  Describe supported methods and the params.args array\ncrewdesk-hub events list|wait [--after N] [--epoch E] [--limit N] [--timeout MS]";
+pub const HELP: &str = "crewdesk-hub api serve   Newline JSON on stdin/stdout; replies carry the request id\ncrewdesk-hub api schema  Describe supported methods and the params.args array\ncrewdesk-hub events list|wait [--after N] [--epoch E] [--limit N] [--kind K]... [--pane pN] [--timeout MS]\n  --kind: exact kind or prefix ending in '.', repeatable (e.g. --kind agent.status --kind task.)\n  pane.output is kept once per pane (newest only); lifecycle events are never coalesced";
 
 const METHODS: &[&str] = &[
     "api.snapshot",

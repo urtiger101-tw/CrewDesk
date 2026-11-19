@@ -1,12 +1,15 @@
 name: CrewDesk release
 
-# Pushing a tag such as v0.13.0 builds the Windows portable package and a source
+# Pushing a tag such as v0.14.0 first runs fmt, clippy, the library tests and the CLI
+# contract tests on Windows, then builds the Windows portable package and a source
 # archive, then publishes a GitHub Release with SHA256SUMS and generated notes.
 # Pushing a v* tag is the owner's explicit choice to spend hosted runner minutes.
 # Re-running the workflow for the same tag re-uploads the assets (--clobber).
 on:
   push:
     tags: ['v*']
+  # Manual runs only exercise the verify gate; packaging and publishing need a v* tag.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,7 +25,7 @@ env:
 jobs:
   metadata:
     name: Check tag and version
-    if: ${{ github.repository == 'urtiger101-tw/CrewDesk' }}
+    if: ${{ github.repository == 'urtiger101-tw/CrewDesk' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -50,9 +53,79 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+  verify:
+    name: Gate (fmt, clippy, tests on Windows)
+    if: ${{ github.repository == 'urtiger101-tw/CrewDesk' }}
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (MSVC)
+        shell: bash
+        run: rustup toolchain install "$RUST_TOOLCHAIN-x86_64-pc-windows-msvc" --profile minimal --component rustfmt --component clippy
+      - name: Private CrewDesk test environment
+        shell: bash
+        # Same isolation as pr-gate.yml, for Git Bash on Windows: drop CREW*/CREWDESK*/TMUXLIKE*
+        # variables and point HOME, APPDATA, TEMP and every CREWDESK_* path into a private root.
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/crewdesk-cargo.sh" <<'WRAPPER'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          root="$(pwd -P)"
+          target="$root/target"
+          private="$RUNNER_TEMP/crewdesk-test-root"
+          mkdir -p "$private"
+          for name in home roaming local plugins tmp xdg-config xdg-data xdg-cache codex claude opencode; do mkdir -p "$private/$name"; done
+          w() { cygpath -w "$1"; }
+          args=()
+          while IFS='=' read -r -d '' key value; do
+            up="${key^^}"
+            case "$up" in CREW|CREW_*|CREWDESK|CREWDESK_*|TMUXLIKE|TMUXLIKE_*) continue ;; esac
+            args+=("$key=$value")
+          done < <(env -0)
+          args+=(
+            "CREWDESK_HOME=$(w "$private/home")" "CREWDESK_SOCKET=crewdesk-ci-$$-$RANDOM.sock"
+            "CREWDESK_CONFIG=$(w "$private/config.toml")" "CREWDESK_STATE=$(w "$private/state.json")"
+            "CREWDESK_PLUGIN_HOME=$(w "$private/plugins")" "CREWDESK_INBOX_STORE=$(w "$private/inbox.json")"
+            "CREWDESK_MACHINES=$(w "$private/machines.json")" "CREWDESK_LOG=$(w "$private/crewdesk.log")"
+            "CREWDESK_TEST_PACKAGE_BIN=$(w "$target/debug")" "CREWDESK_SESSION_ROOTS=[]" "CREWDESK_NATIVE_NPM_BINS=[]"
+            "CREW_SOCKET=crewdesk-guard-ci.sock"
+            "HOME=$(w "$private/home")" "APPDATA=$(w "$private/roaming")" "LOCALAPPDATA=$(w "$private/local")"
+            "TMP=$(w "$private/tmp")" "TEMP=$(w "$private/tmp")" "TMPDIR=$(w "$private/tmp")"
+            "XDG_CONFIG_HOME=$(w "$private/xdg-config")" "XDG_DATA_HOME=$(w "$private/xdg-data")" "XDG_CACHE_HOME=$(w "$private/xdg-cache")"
+            "CODEX_HOME=$(w "$private/codex")" "CLAUDE_CONFIG_DIR=$(w "$private/claude")" "OPENCODE_DB=$(w "$private/opencode")"
+            "CARGO_HOME=${CARGO_HOME:-$USERPROFILE/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$USERPROFILE/.rustup}"
+            "PATH=$target/debug:$PATH"
+          )
+          exec env -i "${args[@]}" cargo "+$RUST_TOOLCHAIN-x86_64-pc-windows-msvc" "$@"
+          WRAPPER
+          echo "CrewDesk private test root: $RUNNER_TEMP/crewdesk-test-root"
+      - name: Format
+        shell: bash
+        run: bash "$RUNNER_TEMP/crewdesk-cargo.sh" fmt --all --check
+      - name: Clippy
+        shell: bash
+        run: bash "$RUNNER_TEMP/crewdesk-cargo.sh" clippy --locked --workspace --all-targets -- -D warnings
+      - name: Build all bins
+        shell: bash
+        run: bash "$RUNNER_TEMP/crewdesk-cargo.sh" build --locked --workspace --bins
+      - name: Library tests and CLI contract tests
+        shell: bash
+        # The CLI contract suites guard the exit-code, dry-run, events and status behaviour
+        # that scripts and agents rely on. One test thread: events_cli floods PTYs.
+        run: |
+          bash "$RUNNER_TEMP/crewdesk-cargo.sh" test --locked --workspace --lib --no-fail-fast
+          for suite in cli_contract events_cli dry_run_cli status_cli; do
+            bash "$RUNNER_TEMP/crewdesk-cargo.sh" test --locked --test "$suite" --no-fail-fast -- --test-threads=1
+          done
+
   windows:
     name: Windows portable package
-    needs: metadata
+    needs: [metadata, verify]
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -127,7 +200,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [metadata, windows, source]
+    needs: [metadata, verify, windows, source]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

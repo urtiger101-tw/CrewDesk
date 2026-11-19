@@ -62,6 +62,8 @@ pub(super) fn events(shared: &Shared) -> Value {
             limit: 512,
             epoch: None,
             timeout_ms: 0,
+            kinds: Vec::new(),
+            pane: None,
         },
     )
     .unwrap() else {

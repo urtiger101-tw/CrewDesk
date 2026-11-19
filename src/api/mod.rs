@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 pub mod agent;
 pub mod cli;
+pub mod dry_run;
 pub mod pane;
 
 /// Agent/pane status. `Done` = idle but not yet seen by a viewer.
@@ -255,6 +256,13 @@ pub enum Request {
     AgentFocus {
         target: Target,
     },
+    /// Plan a destructive request without performing it (`--dry-run` on pane, tab and
+    /// workspace close, worktree remove and server stop); see `dry_run`. A variant, never a
+    /// field: `Request` does not deny unknown fields, so a daemon that predates dry runs would
+    /// drop a `dry_run: true` field and execute the request. It rejects this unknown variant
+    /// instead (`dry_run::tests::older_daemons_reject_the_variant_instead_of_executing`).
+    /// Keep it the last variant.
+    DryRun(Box<Request>),
 }
 
 /// Reported agent state stored on a pane (`Pane::agent`).
@@ -480,6 +488,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
         | Request::AgentWait { .. }
         | Request::AgentRename { .. }
         | Request::AgentFocus { .. } => agent::handle(shared, req),
+        Request::DryRun(inner) => dry_run::plan(shared, *inner),
         other => pane::handle(shared, other),
     }
 }

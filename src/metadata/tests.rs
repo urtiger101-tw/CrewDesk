@@ -505,6 +505,8 @@ fn handler_validates_direct_api_and_expiry_without_starting_a_server() {
             limit: 512,
             epoch: None,
             timeout_ms: 0,
+            kinds: Vec::new(),
+            pane: None,
         },
     )
     .unwrap() else {

@@ -43,7 +43,7 @@ Argument errors exit 2 in every command group: the API groups, `doctor`, `attach
 - `--machine` keeps its JSON error shape (`{"error":{"code":"remote_error",...}}` on stderr); a usage error there exits 2, a remote or transport failure exits 1.
 - Every other human-readable error line from the CLI is prefixed `crewdesk-hub: ` (for example `crewdesk-hub: usage: crewdesk-hub kill-session -t NAME`). Read the exit code first, then stderr.
 - Never parse human text when a JSON form exists. Read IDs (`pN`, `wN`, `tN`) from the JSON; do not guess them.
-- Commands that accept `--json` print JSON only with that flag (see the command map: only commands whose help lists `--json`). There is no global `--json` or `--dry-run`.
+- Commands that accept `--json` print JSON only with that flag (see the command map: only commands whose help lists `--json`). There is no global `--json`.
 - Pass `--` before text that starts with `-`, or use `--opt=value` for values that start with `--`.
 
 ### Interactive terminal requirement
@@ -103,7 +103,7 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 | `pane focus <id>` / `pane focus --direction left\|right\|up\|down` | Move focus. |
 | `pane zoom [TARGET] [--toggle \| --on \| --off]`, `pane layout <name> [--window N] [--session NAME]`, `pane auto-focus <id> on\|off` | View state. |
 | `pane rename <id> <label>` / `--clear` | Label a pane. |
-| `pane close <id>` | Close a pane (destructive; `--help` never closes). |
+| `pane close <id> [--dry-run]` | Close a pane (destructive; `--help` never closes). |
 | `pane read <id> [--source visible\|recent] [--lines N]` | Plain text. |
 | `pane send-text <id> <text>`, `pane send-keys <id> <key>...`, `pane run <id> <command>` | Send text (no Enter), keys (`Enter C-c Up`), or command plus Enter. |
 | `pane submit <id> <text> [--settle-ms N]` | Checked paste plus one Enter (settle 0..10000, default 2000). Never retry an `unconfirmed` result blindly; see the skill. |
@@ -121,18 +121,38 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 | Command | Purpose |
 |---|---|
 | `session list [--json]` | List sessions (JSON reply as with other API groups). |
-| `server stop` | Stop the daemon and every pane. Destructive; agents must not run it. |
+| `server stop [--dry-run]` | Stop the daemon and every pane. Destructive; agents must not run it. `--dry-run` reports the sessions, panes and agents it would end. |
+| `status [--attention] [--state S]... [--json]` | Read-only table of every agent, most urgent first; see below. |
 | `api snapshot` | Whole-state JSON snapshot. |
 | `api serve` | Newline-delimited JSON bridge on stdin/stdout; replies carry the request id. |
 | `api schema` | Describe bridge methods and the `params.args` array. |
-| `events list\|wait [--after N] [--epoch E] [--limit N] [--timeout MS]` | Bounded event journal (512 entries). `wait` defaults to a 30 s timeout. |
+| `events list\|wait [--after N] [--epoch E] [--limit N] [--timeout MS] [--kind K]... [--pane pN]` | Bounded event journal (512 entries). `wait` defaults to a 30 s timeout. Filters: see below. |
 | `doctor [--json]` | Client and daemon paths, socket, version, environment hazards. |
+
+### 4.3a `status` and event filters
+
+`crewdesk-hub status` prints one table of every agent, sorted needs-input, done, working, idle, unknown. Columns: pane, workspace/tab, agent, state (ASCII glyph plus word), message, cwd. It ends with a summary such as `2 need input, 1 done, 3 working`.
+
+- `--attention` keeps only blocked and done agents.
+- `--state S` (repeatable) keeps `idle|working|blocked|done|unknown`.
+- `--json` prints `{"result":{"agents":[...],"counts":{...}}}`; each agent is the same object as in `agent list`.
+- Read-only; it never starts a daemon. With no daemon it prints `server_not_running` JSON on stderr and exits 1. A bad flag exits 2 with a hint and an example. `status --help` prints its own help.
+
+`events list|wait` filters:
+
+- `--kind K` (repeatable): an exact kind such as `agent.status`, or a prefix ending in `.` such as `agent.`.
+- `--pane pN` (or `%N`): only events of that pane.
+- `wait` returns only on a matching event or at `--timeout`, so unrelated pane output does not wake it: `crewdesk-hub events wait --kind agent.status --pane p1 --timeout 30000`.
+- Coalescing: `pane.output` is kept once per pane (newest only). Lifecycle events (`agent.*`, `pane.closed`, `task.*`, ...) are never dropped for it.
+- `events_lost` is `true` only when the 512-entry journal dropped an event newer than your `--after` cursor. A merged `pane.output` gap is not a loss.
+- Replies include `"filter_applied": true`. The CLI checks it: when a filtered read (`--kind` or `--pane`) comes back without it, the running hub predates event filters, and the CLI exits 1 with `unsupported_by_daemon` instead of printing unfiltered events. Restart the hub with the new build.
+- Bad filters (`--kind ""`, `--pane x`, more than 32 kinds, a kind over 64 bytes) exit 2 with an example. The daemon refuses the same lists with `invalid_argument`.
 
 ### 4.4 Workspaces, tabs, worktrees
 
 `workspace list|get|create|rename|move|focus|close`, `tab list|get|create|rename|move|focus|close` (stable `wN`/`tN` ids, `--workspace ID|NAME`, `--cwd`, `--env K=V` repeatable, `--command TEXT|--profile NAME`, creation defaults to `--no-focus`). `tab move ... --to-workspace` transfers a live tab. See [workspace-move.md](workspace-move.md).
 
-`worktree list|create|open|remove` (`--repo PATH`, `create --path PATH --branch NAME [--base REF] [--no-open]`). Removal refuses active, dirty, locked and primary checkouts.
+`worktree list|create|open|remove [--dry-run]` (`--repo PATH`, `create --path PATH --branch NAME [--base REF] [--no-open]`). Removal refuses active, dirty, locked and primary checkouts. `workspace close`, `tab close`, `pane close`, `worktree remove` and `server stop` accept `--dry-run`; see [Preview with `--dry-run`](#preview-with---dry-run).
 
 ### 4.5 Messages and tasks
 
@@ -151,7 +171,7 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 ### 4.8 Machines, federation, LAN
 
 - `machine add|list|rename|enable|disable|remove|status|reconnect|attach`, `federation [list|workspaces|agents|watch]`, and `--machine ID|LABEL [--timeout-ms N] <group> ...` to route one command to a remote machine. `--machine` never falls back to local and never retries a possibly delivered request. See [ssh-federation.md](ssh-federation.md).
-- `lan enable --listen ADDR [--allow-cidr CIDR]... [--max-conns N]`, `lan disable`, `lan status [--json]`, `lan pair`, `lan devices [--json]`, `lan revoke DEVICE_ID|NAME`. LAN is off by default; pairing grants full local-user access including running commands.
+- `lan enable --listen ADDR [--allow-cidr CIDR]... [--max-conns N]`, `lan disable`, `lan status [--json]`, `lan pair`, `lan devices [--json]`, `lan revoke DEVICE_ID|NAME`. An unknown `lan` or `profile` subcommand or wrong argument shape exits 2 before any config or LAN directory is read. LAN is off by default; pairing grants full local-user access including running commands.
 
 ### 4.9 Automation
 
@@ -177,7 +197,22 @@ Confirmed against the parsers; flags not listed here do not exist.
 | Skip the connection probe | `machine add HOST --no-probe` |
 | Read a decision input from stdin | `decision ... --input -` |
 
-There is no `--dry-run`. To preview risky actions use the read-only forms: `orchestrator plan FILE`, `workflow plan FILE`, `plugin inspect`, `integration explain`.
+### Preview with `--dry-run`
+
+`pane close`, `tab close`, `workspace close`, `worktree remove` and `server stop` accept `--dry-run` (place it before any `--`). The target is resolved and checked exactly as for the real command; nothing is closed, removed, stopped or recorded, and the daemon is never started.
+
+```sh
+crewdesk-hub pane close p3 --dry-run
+# {"result":{"dry_run":true,"would":{"close":[{"pane_id":"p3","agent":"claude","state":"working",...}],"closes_tab":false,"closes_workspace":false}}}
+```
+
+- `worktree remove --dry-run` runs every removal check and reports `{"remove":{path,branch}}`; refusals keep their codes (`worktree_dirty`, `worktree_in_use`, ...).
+- `server stop --dry-run` reports the sessions, panes and agents it would end.
+- Every plan has `"stops_server"`: `true` when the hub would exit afterwards (`server stop`, or a close that ends the last workspace), `false` otherwise.
+- A missing target exits 1 with the usual code. `--dry-run` on any other command, given twice, with a value, or after `--` is a usage error (exit 2).
+- It is a separate request variant: an older daemon rejects it (unknown variant) instead of executing, so the real action never runs by mistake.
+
+For other risky actions use the read-only forms: `orchestrator plan FILE`, `workflow plan FILE`, `plugin inspect`, `integration explain`.
 
 ## 6. Idempotency and safe retries
 
@@ -193,7 +228,7 @@ There is no `--dry-run`. To preview risky actions use the read-only forms: `orch
 ## 7. Tracing and diagnostics
 
 - `CREWDESK_LOG=/path/to/file` makes the daemon and CLI append timestamped lines (`[epoch ms] message`). The file rotates once to `<file>.1` above 8 MiB. Unset means no logging; a failing write is dropped silently.
-- `crewdesk-hub events list|wait` is the structured, resumable stream of state changes.
+- `crewdesk-hub events list|wait` (with `--kind`/`--pane`) is the structured, resumable stream of state changes.
 - `crewdesk-hub doctor --json` returns `version`, `pid`, `executable`, `socket`, `client_executable`, `client_socket` and `environment_hazards`. Compare `client_socket` with the daemon `socket` when a command seems to reach the wrong hub. It is diagnostic only; do not restart a running daemon because of it.
 - Isolation variables: `CREWDESK_HOME`, `CREWDESK_SOCKET`, `CREWDESK_CONFIG`, `CREWDESK_STATE`, `CREWDESK_PLUGIN_HOME`, `CREWDESK_INBOX_STORE`, `CREWDESK_MACHINES`. See [crewdesk-hub.md](crewdesk-hub.md).
 
