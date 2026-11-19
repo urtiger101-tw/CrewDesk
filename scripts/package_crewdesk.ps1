@@ -150,15 +150,15 @@ CrewDesk — Windows x64
 Start crewdesk.exe. Closing the window detaches the GUI; CrewDesk daemon and panes
 continue until explicitly stopped through CrewDesk. The optional sign-in startup
 task is off by default in the installer. crew.exe is a refusal-only compatibility
-guard; use crewdesk-hub.exe for command-line access. crewdesk-cli.exe is the 0.7
-compatibility alias and is scheduled for removal in 0.8. crewdesk-shim.exe is the
+guard; use crewdesk-hub.exe for command-line access. crewdesk-cli.exe is a legacy
+alias of crewdesk-hub.exe with no version promise. crewdesk-shim.exe is the
 per-pane agent shim (CrewDesk copies it as claude/codex/agy into its own home and never
 writes provider configuration). Keep all five exes together.
 
 繁體中文：執行 crewdesk.exe。關閉視窗只會中斷圖形介面連線，CrewDesk
 背景服務與窗格繼續執行，需透過 CrewDesk 明確停止。安裝程式的登入時
 啟動選項預設關閉。crew.exe 僅供阻止舊命令，命令列請使用 crewdesk-hub.exe。
-crewdesk-cli 為 0.7 相容別名，預計於 0.8 移除。crewdesk-shim.exe 為窗格代理程式 shim
+crewdesk-cli 為 crewdesk-hub 的舊版別名，不保證版本相容。crewdesk-shim.exe 為窗格代理程式 shim
 （只在 CrewDesk 自己的目錄使用，不修改 claude/codex/agy 設定）。五支 exe 必須放在同一目錄。
 
 LAN access is off by default. The installer never changes Windows Firewall.

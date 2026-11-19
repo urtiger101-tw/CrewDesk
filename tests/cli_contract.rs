@@ -309,3 +309,20 @@ fn piped_attach_to_a_live_session_never_attaches_or_resizes_it() {
     );
     assert_eq!(live_session(&fixture, "live"), before);
 }
+
+#[test]
+fn bogus_lan_and_profile_subcommands_exit_2_even_with_a_corrupt_config() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.root.join("config.toml"), "this is = = not toml [").unwrap();
+    for args in [
+        &["lan", "bogus"][..],
+        &["lan", "revoke"],
+        &["lan", "status", "--bogus"],
+        &["profile", "bogus"],
+        &["profile", "list", "--bogus"],
+        &["profile", "remove"],
+    ] {
+        let output = fixture.run(args);
+        assert_usage(&output);
+    }
+}
