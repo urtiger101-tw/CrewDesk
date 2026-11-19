@@ -95,11 +95,11 @@ fn cancel_local(stream: &Stream) {
     }
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::{AsFd, AsRawFd};
         let Stream::UdSocket(socket) = stream;
         // SAFETY: shutdown does not close or transfer the retained stream descriptor.
         unsafe {
-            libc::shutdown(socket.as_raw_fd(), libc::SHUT_RDWR);
+            libc::shutdown(socket.as_fd().as_raw_fd(), libc::SHUT_RDWR);
         }
     }
 }
