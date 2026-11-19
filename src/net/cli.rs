@@ -17,11 +17,16 @@ pub fn run(args: &[String]) -> Result<i32> {
         println!("{HELP}");
         return Ok(0);
     }
+    if !matches!(
+        command,
+        "enable" | "disable" | "pair" | "status" | "devices" | "revoke"
+    ) {
+        usage_bail!("unknown LAN command: {command}; use crewdesk-hub lan --help");
+    }
     let dir = super::paths::lan_dir()?;
-    let mut config = server::load_config(&dir)?;
     match command {
         "enable" => {
-            let mut listen = None;
+            let mut listen: Option<std::net::SocketAddr> = None;
             let mut allow = Vec::new();
             let mut max_conns = None;
             let mut index = 1;
@@ -57,12 +62,12 @@ pub fn run(args: &[String]) -> Result<i32> {
                 }
                 index += 2;
             }
-            config.listen = listen.ok_or_else(|| {
+            let listen = listen.ok_or_else(|| {
                 usage(format!(
                     "lan enable requires --listen ADDR; {ENABLE_EXAMPLE}"
                 ))
             })?;
-            if config.listen.ip().is_unspecified() {
+            if listen.ip().is_unspecified() {
                 usage_ensure!(
                     !allow.is_empty(),
                     "wildcard listen requires explicit --allow-cidr; keep access limited to trusted private networks; {ENABLE_EXAMPLE}"
@@ -71,6 +76,8 @@ pub fn run(args: &[String]) -> Result<i32> {
                     "Warning: this address listens on all interfaces; only allowed CIDRs may connect."
                 );
             }
+            let mut config = server::load_config(&dir)?;
+            config.listen = listen;
             if !allow.is_empty() {
                 config.allow_cidrs = allow;
             }

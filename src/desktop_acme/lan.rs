@@ -22,6 +22,8 @@ pub enum Action {
     Invite,
     Copy,
     Revoke(String),
+    /// Move the device list by one page (-1 previous, 1 next); pure display state.
+    Page(i8),
     Join,
     #[cfg(windows)]
     Firewall,
@@ -35,6 +37,15 @@ pub struct HubDialog {
     pub message: String,
     pub error: bool,
     pub scroll: f32,
+    /// Zero-based page of the paired-device list.
+    pub page: usize,
+}
+
+/// Devices shown per page; keeps the dialog inside a 720x440 window.
+const DEVICE_PAGE: usize = 5;
+
+fn page_count(devices: usize) -> usize {
+    devices.div_ceil(DEVICE_PAGE).max(1)
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -86,6 +97,19 @@ impl Jobs {
     }
 
     pub fn start(&mut self, dialog: &mut Dialog, action: Action, remote: Remote, zh: bool) {
+        if let Action::Page(delta) = action {
+            if let Dialog::Lan(state) = dialog {
+                let pages = state
+                    .status
+                    .as_ref()
+                    .map_or(1, |s| page_count(s.devices.len()));
+                state.page = state
+                    .page
+                    .saturating_add_signed(delta as isize)
+                    .min(pages - 1);
+            }
+            return;
+        }
         let polling = action == Action::Poll;
         if self.pending.is_some() && (!self.polling || polling) {
             return;
@@ -206,7 +230,7 @@ fn prepare(dialog: &mut Dialog, action: Action) -> Option<Request> {
                 }
                 #[cfg(windows)]
                 Action::Firewall => enabled,
-                Action::Copy | Action::Join => false,
+                Action::Copy | Action::Join | Action::Page(_) => false,
             };
             if !allowed {
                 return None;
@@ -306,7 +330,9 @@ fn execute(
                             "已新增私人網路防火牆規則。",
                         )
                     }
-                    Action::Copy | Action::Join => anyhow::bail!("Invalid LAN operation"),
+                    Action::Copy | Action::Join | Action::Page(_) => {
+                        anyhow::bail!("Invalid LAN operation")
+                    }
                 };
                 Ok(Outcome::Hub(
                     Box::new(setup::status(&dir)?),
@@ -362,6 +388,7 @@ fn apply(
             if !status.config.enabled || !status.pairing_active {
                 state.invite = None;
             }
+            state.page = state.page.min(page_count(status.devices.len()) - 1);
             state.status = Some(*status);
             if invite.is_some() {
                 state.invite = invite;
@@ -507,7 +534,10 @@ pub(super) fn hub_parts(zh: bool, state: &HubDialog) -> Vec<DialogPart> {
                     state.busy,
                 )]));
             }
-            for device in status.devices.iter().take(5) {
+            let total = status.devices.len();
+            let page = state.page.min(page_count(total) - 1);
+            let start = page * DEVICE_PAGE;
+            for device in status.devices.iter().skip(start).take(DEVICE_PAGE) {
                 parts.push(DialogPart::Device(
                     device.name.clone(),
                     button(
@@ -519,15 +549,34 @@ pub(super) fn hub_parts(zh: bool, state: &HubDialog) -> Vec<DialogPart> {
                     ),
                 ));
             }
-            if status.devices.len() > 5 {
+            if total > DEVICE_PAGE {
+                let end = (start + DEVICE_PAGE).min(total);
                 parts.push(DialogPart::Line(
                     format!(
-                        "{} 5 / {}",
+                        "{} {}–{} / {}",
                         pick(zh, "Showing", "顯示"),
-                        status.devices.len()
+                        start + 1,
+                        end,
+                        total
                     ),
                     Tone::Muted,
                 ));
+                parts.push(DialogPart::Buttons(vec![
+                    button(
+                        zh,
+                        "Prev",
+                        "上一頁",
+                        Action::Page(-1),
+                        state.busy || page == 0,
+                    ),
+                    button(
+                        zh,
+                        "Next",
+                        "下一頁",
+                        Action::Page(1),
+                        state.busy || end == total,
+                    ),
+                ]));
             }
         } else {
             parts.push(DialogPart::Line(
@@ -738,3 +787,90 @@ mod join_tests;
 #[cfg(test)]
 #[path = "lan_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+    use crate::net::setup::Device;
+
+    fn dialog(devices: usize, page: usize) -> HubDialog {
+        HubDialog {
+            status: Some(Status {
+                config: crate::net::server::LanConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                fingerprint: None,
+                connected: 0,
+                devices: (0..devices)
+                    .map(|i| Device {
+                        device_id: format!("device-{i}"),
+                        name: format!("PC {i}"),
+                        created: 0,
+                        last_seen: 0,
+                        last_ip: "192.168.1.2".into(),
+                    })
+                    .collect(),
+                pairing_active: false,
+            }),
+            page,
+            ..Default::default()
+        }
+    }
+
+    fn revoke_ids(state: &HubDialog) -> Vec<String> {
+        hub_parts(false, state)
+            .into_iter()
+            .filter_map(|part| match part {
+                DialogPart::Device(_, button) => match button.action {
+                    UiAction::Lan(Action::Revoke(id)) => Some(id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_device_is_reachable_and_pages_stay_bounded() {
+        let mut seen = Vec::new();
+        for page in 0..page_count(12) {
+            let state = dialog(12, page);
+            let ids = revoke_ids(&state);
+            assert!(ids.len() <= DEVICE_PAGE);
+            assert!(hub_parts(false, &state).len() <= 16);
+            seen.extend(ids);
+        }
+        let expected: Vec<String> = (0..12).map(|i| format!("device-{i}")).collect();
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn page_clamps_after_revoke_and_on_navigation() {
+        let state = dialog(11, 2);
+        assert_eq!(revoke_ids(&state), ["device-10"]);
+        let mut shrunk = dialog(10, 0).status.unwrap();
+        shrunk.config.enabled = true;
+        let mut d = Dialog::Lan(state.clone());
+        apply(
+            &mut d,
+            Ok(Outcome::Hub(Box::new(shrunk), None, String::new())),
+            false,
+            false,
+        );
+        let Dialog::Lan(s) = &d else { unreachable!() };
+        assert_eq!(s.page, 1);
+        assert_eq!(revoke_ids(s).len(), 5);
+        // Navigation never leaves the valid range.
+        let mut jobs = Jobs::default();
+        let mut d = Dialog::Lan(dialog(12, 0));
+        for _ in 0..5 {
+            jobs.start(&mut d, Action::Page(1), Remote::default(), false);
+        }
+        let Dialog::Lan(s) = &d else { unreachable!() };
+        assert_eq!(s.page, 2);
+        jobs.start(&mut d, Action::Page(-1), Remote::default(), false);
+        let Dialog::Lan(s) = &d else { unreachable!() };
+        assert_eq!(s.page, 1);
+    }
+}

@@ -18,6 +18,20 @@ pub fn run(args: &[String]) -> Result<i32> {
         println!("{HELP}");
         return Ok(0);
     }
+    if !matches!(command, "list" | "add" | "remove") {
+        usage_bail!("unknown profile command: {command}; use crewdesk-hub profile --help");
+    }
+    match command {
+        "list" => usage_ensure!(
+            args.len() == 1 || args.len() == 2 && args[1] == "--json",
+            "profile list accepts only --json; usage: crewdesk-hub profile list [--json]"
+        ),
+        "remove" => usage_ensure!(
+            args.len() == 2,
+            "profile remove requires NAME; usage: crewdesk-hub profile remove NAME"
+        ),
+        _ => {}
+    }
     let config_path = crate::config::config_path().map_err(|e| anyhow!(e.message))?;
     let cfg = if config_path.exists() {
         crate::config::Config::load_from(&config_path).map_err(|e| anyhow!(e))?
