@@ -1,6 +1,6 @@
 # CrewDesk
 
-`crewdesk-cli` 為 0.7 相容別名，預計於 0.8 移除。
+`crewdesk-cli` 是 `crewdesk-hub` 的舊版相容別名；新腳本請使用 `crewdesk-hub`。
 
 可選的 [Luna Decision 決策層](docs/team/automation/luna-decision.md) 提供模型與 effort 路由、skill 選擇、檢索、記憶建議與上下文壓縮。`crewdesk-hub decision` 預設使用本機規則，無 Node、Luna 或 API key 也能運作；排程器可透過 `router.luna` 明確啟用。
 
@@ -9,6 +9,8 @@
 CrewDesk 是專為 AI 協作代理團隊打造的 Windows 優先原生桌面工作區（Native Rust Desktop Workspace）。本專案源自 [Crew](https://github.com/urtiger101-tw/Crew) 專案，保留完整的 Git 歷史演進與 [MIT 授權條款](LICENSE)。CrewDesk 作為全新的原生桌面客戶端，專注於提供高效能、低延遲、強型別隔離與多代理（Multi-Agent）協同環境。
 
 [English Documentation](README.en.md)
+
+文件索引：[docs/README.md](docs/README.md)
 
 啟動 `crewdesk.exe` 會開啟桌面；帶上命令時（例如 `crewdesk.exe doctor --json` 或 `crewdesk.exe pane list`），會使用與 `crewdesk-hub.exe` 相同的命令列入口與 daemon。`crewdesk.exe` 是 GUI 子系統程式：在 cmd 或 PowerShell 主控台直接執行時，殼層不會等待它結束，也不提供可靠的結束碼；腳本與 agent 請改用 `crewdesk-hub.exe`，或經管線／重導捕獲輸出（例如 PowerShell `| Out-String`）。正式 CLI 檔名是 `crewdesk-hub.exe`。請將同次建置的 `crewdesk.exe`、`crewdesk-hub.exe`、相容別名 `crewdesk-cli.exe` 與拒絕守衛 `crew.exe` 放在同一目錄。
 

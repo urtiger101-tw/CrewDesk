@@ -3,6 +3,7 @@ mod dashboard;
 pub(crate) mod store;
 mod transport;
 
+use crate::cli_error::{usage, usage_bail};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::io::IsTerminal;
@@ -51,10 +52,10 @@ pub fn run(args: &[String]) -> Result<i32> {
                     "{}",
                     json!({"error":{"code":"remote_error","message":error.to_string()}})
                 );
-                Ok(1)
+                Ok(crate::cli_error::exit_code(&error))
             }
         },
-        _ => bail!("unknown remote command"),
+        _ => usage_bail!("unknown remote command; use crewdesk-hub machine --help"),
     }
 }
 
@@ -70,9 +71,11 @@ fn print_result(value: Value) {
 }
 
 fn timeout(value: &str) -> Result<u64> {
-    let value: u64 = value.parse().context("timeout-ms must be an integer")?;
+    let value: u64 = value
+        .parse()
+        .map_err(|_| usage("timeout-ms must be an integer, e.g. --timeout-ms 5000"))?;
     if !(250..=300_000).contains(&value) {
-        bail!("timeout-ms must be 250..300000");
+        usage_bail!("timeout-ms must be 250..300000, e.g. --timeout-ms 5000");
     }
     Ok(value)
 }
@@ -80,10 +83,13 @@ fn timeout(value: &str) -> Result<u64> {
 fn route(args: &[String]) -> Result<Value> {
     let (selector, rest) = args
         .split_first()
-        .context("usage: crewdesk-hub --machine ID|LABEL COMMAND ...")?;
+        .ok_or_else(|| usage("usage: crewdesk-hub --machine ID|LABEL COMMAND ..., e.g. crewdesk-hub --machine m1 workspace list"))?;
     let (duration, rest) = if rest.first().is_some_and(|s| s == "--timeout-ms") {
         (
-            timeout(rest.get(1).context("missing timeout-ms")?)?,
+            timeout(
+                rest.get(1)
+                    .ok_or_else(|| usage("missing timeout-ms value, e.g. --timeout-ms 5000"))?,
+            )?,
             &rest[2..],
         )
     } else {
@@ -91,7 +97,7 @@ fn route(args: &[String]) -> Result<Value> {
     };
     // Validate before opening SSH; no implicit local pane id in a different server.
     crate::api::cli::parse(rest, None)
-        .map_err(|e| anyhow::anyhow!("invalid remote command: {e}"))?;
+        .map_err(|e| usage(format!("invalid remote command: {e}")))?;
     let catalog = store::load(&store::path()?)?;
     let machine = catalog.select(selector, true)?;
     transport::remote(machine, rest, false, duration)
@@ -156,7 +162,7 @@ fn machine_cli(args: &[String]) -> Result<i32> {
     match command.as_str() {
         "list" => {
             if !rest.is_empty() && rest != ["--json"] {
-                bail!("usage: crewdesk-hub machine list [--json]");
+                usage_bail!("usage: crewdesk-hub machine list [--json]");
             }
             let machines = store::load(&path)?
                 .machines
@@ -173,7 +179,9 @@ fn machine_cli(args: &[String]) -> Result<i32> {
         "add" => {
             let (destination, options) = rest
                 .split_first()
-                .context("machine add needs an SSH or lan:// target")?;
+                .ok_or_else(|| {
+                    usage("machine add needs an SSH or lan:// target, e.g. crewdesk-hub machine add user@host --label build")
+                })?;
             if destination.starts_with("lan://") {
                 let machine = crate::net::client::pair::run(destination, options)?;
                 let saved = save_lan_machine(&path, machine, false)?;
@@ -197,7 +205,7 @@ fn machine_cli(args: &[String]) -> Result<i32> {
             while i < options.len() {
                 let option = &options[i];
                 if !seen.insert(option) {
-                    bail!("repeated option: {option}");
+                    usage_bail!("repeated option: {option}");
                 }
                 if option == "--no-probe" {
                     probe = false;
@@ -206,7 +214,7 @@ fn machine_cli(args: &[String]) -> Result<i32> {
                 }
                 let value = options
                     .get(i + 1)
-                    .with_context(|| format!("missing value for {option}"))?;
+                    .ok_or_else(|| usage(format!("missing value for {option}")))?;
                 match option.as_str() {
                     "--label" => machine.label = value.clone(),
                     "--binary" => machine.binary = value.clone(),
@@ -217,7 +225,9 @@ fn machine_cli(args: &[String]) -> Result<i32> {
                                 .context("SSH config must exist")?,
                         )
                     }
-                    _ => bail!("unknown machine add option: {option}"),
+                    _ => usage_bail!(
+                        "unknown machine add option: {option}; use crewdesk-hub machine --help"
+                    ),
                 }
                 i += 2;
             }
@@ -234,18 +244,22 @@ fn machine_cli(args: &[String]) -> Result<i32> {
             print_result(json!({"machine":saved,"probed":probe}));
         }
         "rename" | "enable" | "disable" | "remove" => {
-            let selector = rest
-                .first()
-                .context("machine operation needs an id or label")?;
+            let selector = rest.first().ok_or_else(|| {
+                usage(format!(
+                    "machine {command} needs an id or label, e.g. crewdesk-hub machine {command} m1"
+                ))
+            })?;
             let label = if command == "rename" {
                 if rest.len() != 3 || rest[1] != "--label" {
-                    bail!("usage: crewdesk-hub machine rename ID --label TEXT");
+                    usage_bail!("usage: crewdesk-hub machine rename ID --label TEXT");
                 }
                 store::validate_label(&rest[2])?;
                 Some(rest[2].clone())
             } else {
                 if rest.len() != 1 {
-                    bail!("machine {command} takes one selector");
+                    usage_bail!(
+                        "machine {command} takes one selector, e.g. crewdesk-hub machine {command} m1"
+                    );
                 }
                 None
             };
@@ -287,7 +301,9 @@ fn machine_cli(args: &[String]) -> Result<i32> {
         "status" | "probe" | "reconnect" => {
             let (selector, duration) = status_options(rest)?;
             if command == "reconnect" && selector.is_none() {
-                bail!("reconnect requires a saved machine selector");
+                usage_bail!(
+                    "reconnect requires a saved machine selector, e.g. crewdesk-hub machine reconnect m1"
+                );
             }
             let catalog = store::load(&path)?;
             let machines = match selector {
@@ -302,13 +318,13 @@ fn machine_cli(args: &[String]) -> Result<i32> {
             return Ok(i32::from(!complete));
         }
         "attach" => {
-            let selector = rest
-                .first()
-                .context("attach needs a saved machine selector")?;
+            let selector = rest.first().ok_or_else(|| {
+                usage("attach needs a saved machine selector, e.g. crewdesk-hub machine attach m1")
+            })?;
             let workspace = match &rest[1..] {
                 [] => None,
                 [flag, value] if flag == "--workspace" => Some(value.as_str()),
-                _ => bail!("usage: crewdesk-hub machine attach ID|LABEL [--workspace NAME]"),
+                _ => usage_bail!("usage: crewdesk-hub machine attach ID|LABEL [--workspace NAME]"),
             };
             let catalog = store::load(&path)?;
             return attach(
@@ -316,7 +332,7 @@ fn machine_cli(args: &[String]) -> Result<i32> {
                 AttachTarget::Name(workspace),
             );
         }
-        _ => bail!("unknown machine operation: {command}\n{HELP}"),
+        _ => usage_bail!("unknown machine operation: {command}\n{HELP}"),
     }
     Ok(0)
 }
@@ -334,7 +350,10 @@ fn status_options(args: &[String]) -> Result<(Option<String>, u64)> {
                 i += 1;
             }
             "--timeout-ms" if !seen_timeout => {
-                duration = timeout(args.get(i + 1).context("missing timeout-ms value")?)?;
+                duration =
+                    timeout(args.get(i + 1).ok_or_else(|| {
+                        usage("missing timeout-ms value, e.g. --timeout-ms 5000")
+                    })?)?;
                 seen_timeout = true;
                 i += 2;
             }
@@ -342,7 +361,7 @@ fn status_options(args: &[String]) -> Result<(Option<String>, u64)> {
                 selector = Some(item.into());
                 i += 1;
             }
-            item => bail!("unexpected or repeated option: {item}"),
+            item => usage_bail!("unexpected or repeated option: {item}"),
         }
     }
     Ok((selector, duration))
@@ -370,13 +389,15 @@ fn federation_cli(args: &[String]) -> Result<i32> {
     };
     let (selector, duration) = status_options(rest)?;
     if selector.is_some() {
-        bail!("federation queries all saved machines; use --machine for one machine");
+        usage_bail!("federation queries all saved machines; use --machine for one machine");
     }
     if sub == "watch" {
         return dashboard::run(duration);
     }
     if !matches!(sub, "list" | "workspaces" | "agents") {
-        bail!("unknown federation operation: {sub}");
+        usage_bail!(
+            "unknown federation operation: {sub}; e.g. crewdesk-hub federation list --json"
+        );
     }
     let catalog = store::load(&store::path()?)?;
     let views = gather(catalog.machines, true, duration);

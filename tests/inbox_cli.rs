@@ -203,10 +203,7 @@ impl Drop for Server {
 }
 
 fn fixtures() -> Value {
-    serde_json::from_str(include_str!(
-        "../docs/collab/claude-codex/contract/b-v1.fixtures.json"
-    ))
-    .unwrap()
+    serde_json::from_str(include_str!("fixtures/collab/b-v1.fixtures.json")).unwrap()
 }
 
 #[test]

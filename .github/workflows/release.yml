@@ -1,24 +1,177 @@
-name: CrewDesk release (disabled)
+name: CrewDesk release
 
+# Pushing a tag such as v0.13.0 builds the Windows portable package and a source
+# archive, then publishes a GitHub Release with SHA256SUMS and generated notes.
+# Pushing a v* tag is the owner's explicit choice to spend hosted runner minutes.
+# Re-running the workflow for the same tag re-uploads the assets (--clobber).
 on:
-  workflow_dispatch:
-    inputs:
-      allow_hosted_minutes:
-        description: 'Reserved; this disabled workflow cannot build or publish a release'
-        required: true
-        default: false
-        type: boolean
+  push:
+    tags: ['v*']
 
 permissions:
   contents: read
 
-# Crew release scripts/installers still describe the original product. CrewDesk
-# local packaging is separate work; hosted minutes never authorize publication.
-# A job-level false condition avoids allocating any runner, even after dispatch.
+concurrency:
+  group: crewdesk-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: '1.96.1'
+
 jobs:
-  release-disabled:
-    if: ${{ false }}
+  metadata:
+    name: Check tag and version
+    if: ${{ github.repository == 'urtiger101-tw/CrewDesk' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - name: Publication is not authorized
-        run: echo 'CrewDesk release publication is disabled.'
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Tag must match Cargo.toml
+        id: version
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match Cargo.toml version $version. Bump [package] version to ${TAG#v} or push tag v$version." >&2
+            exit 1
+          fi
+          if ! grep -q "^## $version\$" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## $version' section. Add it before tagging." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows portable package
+    needs: metadata
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (MSVC)
+        shell: bash
+        run: rustup toolchain install "$RUST_TOOLCHAIN-x86_64-pc-windows-msvc" --profile minimal
+      - name: Build release binaries
+        shell: bash
+        env:
+          # Static CRT: the portable zip runs without the VC++ redistributable.
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo "+$RUST_TOOLCHAIN-x86_64-pc-windows-msvc" build --release --locked --bins
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "crewdesk-$env:VERSION"
+          $stage = Join-Path 'dist' $name
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          foreach ($exe in 'crewdesk.exe', 'crewdesk-hub.exe', 'crewdesk-cli.exe', 'crewdesk-shim.exe', 'crew.exe') {
+            Copy-Item -LiteralPath (Join-Path 'target/release' $exe) -Destination $stage
+          }
+          Copy-Item -LiteralPath LICENSE, README.md, README.en.md, CHANGELOG.md -Destination $stage
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'notices') | Out-Null
+          Copy-Item -Recurse -LiteralPath notices/crewdesk -Destination (Join-Path $stage 'notices')
+          # Smoke test: the packaged CLI runs and reports the tagged version.
+          $reported = (& "$stage/crewdesk-hub.exe" --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "crewdesk-hub.exe --version failed with exit $LASTEXITCODE" }
+          if ($reported -ne "crewdesk-hub $env:VERSION") { throw "crewdesk-hub.exe reports '$reported', expected 'crewdesk-hub $env:VERSION'" }
+          $zip = "dist/$name-windows-x86_64-portable.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal
+      - name: Upload package
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-windows
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  source:
+    name: Source archive
+    needs: metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: git archive
+        shell: bash
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="crewdesk-$VERSION/" -o "dist/crewdesk-$VERSION-source.tar.gz" "$GITHUB_SHA"
+          git archive --format=zip --prefix="crewdesk-$VERSION/" -o "dist/crewdesk-$VERSION-source.zip" "$GITHUB_SHA"
+      - name: Upload source
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-source
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [metadata, windows, source]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Download packages
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+      - name: Checksums and notes
+        shell: bash
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+          cd ..
+          # The CHANGELOG section for this version goes first; GitHub appends the
+          # generated list of merged pull requests and contributors.
+          awk -v heading="## $VERSION" '
+            $0 == heading { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          printf '\nVerify downloads with `SHA256SUMS` (`sha256sum -c SHA256SUMS`).\n' >> release-notes.md
+      - name: Create or update the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "CrewDesk $VERSION" --notes-file release-notes.md --generate-notes
+          fi

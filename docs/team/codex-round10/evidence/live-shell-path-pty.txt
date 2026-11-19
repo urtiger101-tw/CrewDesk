@@ -1,1 +1,0 @@
-PS D:\CrewDesk> "D:/CrewDesk/target/round10-gui/clipboard/clipboard-1794187231414732600-48796.png"

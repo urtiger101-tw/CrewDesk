@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn frozen_note_and_artifact_limits() {
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../docs/collab/claude-codex/contract/b-v1.fixtures.json"
+            "../../tests/fixtures/collab/b-v1.fixtures.json"
         ))
         .unwrap();
         for b in fixture["note_boundaries"].as_array().unwrap() {
@@ -384,7 +384,7 @@ mod tests {
     #[test]
     fn frozen_store_paths_and_override() {
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../docs/collab/claude-codex/contract/b-v1.fixtures.json"
+            "../../tests/fixtures/collab/b-v1.fixtures.json"
         ))
         .unwrap();
         for b in fixture["store_examples"].as_array().unwrap() {

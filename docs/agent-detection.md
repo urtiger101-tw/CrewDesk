@@ -1,6 +1,6 @@
 # Automatic agent-kind detection
 
-`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+`crewdesk-cli` is a legacy compatibility alias for `crewdesk-hub`; use `crewdesk-hub` in new scripts.
 
 > CrewDesk fork: use `crewdesk-hub`, `CREWDESK_*` and private `crewdesk-*.sock` endpoints. Original Crew data is never discovered or migrated. See [CLI isolation](crewdesk-hub.md).
 

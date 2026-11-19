@@ -5,7 +5,7 @@ description: Compatibility pointer for the CrewDesk fork. Use the crewdesk skill
 
 # CrewDesk command redirect
 
-`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+`crewdesk-cli` is a legacy compatibility alias for `crewdesk-hub`; use `crewdesk-hub` in new scripts.
 
 Use [the CrewDesk pane skill](../crewdesk/SKILL.md) and `crewdesk-hub` for this fork. The packaged `crew` executable only prints a refusal and the new CLI name. It cannot attach, start or control a daemon.
 

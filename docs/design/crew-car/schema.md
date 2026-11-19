@@ -1,6 +1,6 @@
 # Crew CAR frozen schemas (P0, schema_version 1)
 
-`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+`crewdesk-cli` is a legacy compatibility alias for `crewdesk-hub`; use `crewdesk-hub` in new scripts.
 
 Rust source of truth: `src/collab/schema/`. Add fields only with serde defaults;
 renaming or removing a field needs a new `schema_version`.

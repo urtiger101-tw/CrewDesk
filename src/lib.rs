@@ -12,6 +12,7 @@ mod api;
 pub mod automation;
 mod brand;
 mod bridge;
+mod cli_error;
 mod client;
 mod clipboard;
 mod collab;
@@ -287,14 +288,14 @@ pub fn run() {
         },
         "api" if args.get(1).is_some_and(|s| s == "serve") => {
             if args.len() != 2 {
-                Err(anyhow::anyhow!("usage: crewdesk-hub api serve"))
+                Err(cli_error::usage("usage: crewdesk-hub api serve"))
             } else {
                 bridge::serve()
             }
         }
         "api" if args.get(1).is_some_and(|s| s == "schema") => {
             if args.len() != 2 {
-                Err(anyhow::anyhow!("usage: crewdesk-hub api schema"))
+                Err(cli_error::usage("usage: crewdesk-hub api schema"))
             } else {
                 println!("{}", bridge::schema());
                 Ok(())
@@ -330,7 +331,9 @@ pub fn run() {
                         );
                         std::process::exit(2);
                     }
-                    eprintln!("crew: {usage}");
+                    eprintln!("crewdesk-hub: {usage}");
+                    // The JSON usage errors above stay one parseable line; text gets a hint.
+                    eprintln!("Run `crewdesk-hub {g} --help` for usage.");
                     std::process::exit(2);
                 }
             }
@@ -338,9 +341,11 @@ pub fn run() {
         "" => client::attach(None, false).or_else(|error| {
             // A denied/failed connection must not turn into a fresh startup attempt.
             // Keep the existing create-session fallback for a live empty server.
-            if error
-                .downcast_ref::<api::ApiError>()
-                .is_some_and(|failure| failure.code != "server_not_running")
+            // A non-interactive caller is refused outright, not retried as a create.
+            if error.downcast_ref::<cli_error::UsageError>().is_some()
+                || error
+                    .downcast_ref::<api::ApiError>()
+                    .is_some_and(|failure| failure.code != "server_not_running")
             {
                 Err(error)
             } else {
@@ -353,17 +358,17 @@ pub fn run() {
         "new" | "new-session" => client::attach(flag(&args, "-s"), true),
         "attach" | "a" | "attach-session" => client::attach(flag(&args, "-t"), false),
         "attach-workspace" if args.len() == 2 => client::attach_workspace(&args[1]),
-        "attach-workspace" => Err(anyhow::anyhow!("usage: crewdesk-hub attach-workspace wN")),
+        "attach-workspace" => Err(cli_error::usage("usage: crewdesk-hub attach-workspace wN")),
         "__attach-workspace-epoch" if args.len() == 3 => {
             client::attach_workspace_epoch(&args[1], &args[2])
         }
-        "__attach-workspace-epoch" => Err(anyhow::anyhow!(
-            "usage: crewdesk-hub __attach-workspace-epoch wN EXPECTED_EPOCH"
+        "__attach-workspace-epoch" => Err(cli_error::usage(
+            "usage: crewdesk-hub __attach-workspace-epoch wN EXPECTED_EPOCH",
         )),
         "ls" | "list-sessions" => client::simple(Command::List),
         "kill-session" => match flag(&args, "-t") {
             Some(s) => client::simple(Command::Kill { session: s }),
-            None => Err(anyhow::anyhow!("usage: crewdesk-hub kill-session -t NAME")),
+            None => Err(cli_error::usage("usage: crewdesk-hub kill-session -t NAME")),
         },
         "kill-server" => client::simple(Command::KillServer),
         "keys" | "list-keys" => {
@@ -371,7 +376,14 @@ pub fn run() {
             Ok(())
         }
         "-V" | "--version" | "version" => {
-            println!("crewdesk-hub {}", env!("CARGO_PKG_VERSION"));
+            if args[1..] == ["--json"] {
+                println!(
+                    "{}",
+                    serde_json::json!({"version": env!("CARGO_PKG_VERSION")})
+                );
+            } else {
+                println!("crewdesk-hub {}", env!("CARGO_PKG_VERSION"));
+            }
             Ok(())
         }
         "-h" | "--help" | "help" => {
@@ -394,13 +406,13 @@ pub fn run() {
                 .join(" ");
             match commands::parse(&line) {
                 Ok(_) => client::simple(Command::Run { line }),
-                Err(e) => Err(anyhow::anyhow!("{e}\n\n{}", tr(lang, "cli.help"))),
+                Err(e) => Err(cli_error::usage(format!("{e}\n\n{}", tr(lang, "cli.help")))),
             }
         }
     };
     if let Err(e) = res {
-        eprintln!("crew: {e}");
-        std::process::exit(1);
+        eprintln!("crewdesk-hub: {e}");
+        std::process::exit(cli_error::exit_code(&e));
     }
 }
 

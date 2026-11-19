@@ -1,6 +1,6 @@
 # Local validation and native packaging
 
-`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+`crewdesk-cli` is a legacy compatibility alias for `crewdesk-hub`; use `crewdesk-hub` in new scripts.
 
 > Historical original Crew procedure. It is not a CrewDesk installer or validation recipe. Do not run these steps for CrewDesk; use [the W1 prerequisites](crewdesk-hub.md#w1-validation-prerequisites). No original Crew stop, migration or installation change is required.
 

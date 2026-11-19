@@ -563,7 +563,7 @@ fn propose(args: &[String]) -> Result<()> {
             .split_once('=')
             .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
         if !name.starts_with("--") {
-            ensure!(request.is_none(), "propose accepts one request file");
+            crate::cli_error::usage_ensure!(request.is_none(), "propose accepts one request file");
             request = Some(PathBuf::from(arg));
             continue;
         }
@@ -574,14 +574,14 @@ fn propose(args: &[String]) -> Result<()> {
         }
         let value = inline
             .or_else(|| args.next().map(String::as_str))
-            .with_context(|| format!("{name} requires a value"))?;
+            .ok_or_else(|| crate::cli_error::usage(format!("{name} requires a value")))?;
         match name {
             "--out" => {
-                ensure!(out.is_none(), "duplicate --out");
+                crate::cli_error::usage_ensure!(out.is_none(), "duplicate --out");
                 out = Some(PathBuf::from(value));
             }
             "--config" => {
-                ensure!(config.is_none(), "duplicate --config");
+                crate::cli_error::usage_ensure!(config.is_none(), "duplicate --config");
                 let path = crate::brand::external_path(Path::new(value))?;
                 let bytes = std::fs::read(path)
                     .with_context(|| format!("read controller config {value}"))?;
@@ -590,12 +590,22 @@ fn propose(args: &[String]) -> Result<()> {
                         .context("invalid controller config")?,
                 );
             }
-            _ => bail!("unknown propose option {name}"),
+            _ => crate::cli_error::usage_bail!(
+                "unknown propose option {name}; use crewdesk-hub orchestrator --help"
+            ),
         }
     }
     planner::reject_execute(&execute_flags)?;
-    let request = request.context("propose requires a request file")?;
-    let out = out.context("propose requires --out PLAN.json")?;
+    let request = request.ok_or_else(|| {
+        crate::cli_error::usage(
+            "propose requires a request file, e.g. crewdesk-hub orchestrator propose request.json --out plan.json",
+        )
+    })?;
+    let out = out.ok_or_else(|| {
+        crate::cli_error::usage(
+            "propose requires --out PLAN.json, e.g. crewdesk-hub orchestrator propose request.json --out plan.json",
+        )
+    })?;
     if let Some(config) = &config {
         super::decision::validate(config)?;
     }
@@ -612,18 +622,21 @@ pub fn run(args: &[String]) -> Result<()> {
     if args[0] == "propose" {
         return propose(&args[1..]);
     }
+    use crate::cli_error::{usage_bail, usage_ensure};
     let [action, path, flags @ ..] = args else {
-        bail!("usage: crewdesk-hub orchestrator plan|run|status FILE [--execute]");
+        usage_bail!(
+            "usage: crewdesk-hub orchestrator plan|run|status FILE [--execute], e.g. crewdesk-hub orchestrator plan plan.json"
+        );
     };
-    ensure!(
+    usage_ensure!(
         matches!(action.as_str(), "plan" | "run" | "status"),
-        "unknown orchestrator command {action}"
+        "unknown orchestrator command {action}; use crewdesk-hub orchestrator --help"
     );
-    ensure!(
+    usage_ensure!(
         flags.is_empty() || (action == "run" && flags == ["--execute"]),
-        "unexpected orchestrator option"
+        "unexpected orchestrator option; use crewdesk-hub orchestrator --help"
     );
-    ensure!(
+    usage_ensure!(
         action != "run" || flags == ["--execute"],
         "run requires --execute; use plan for a preview"
     );

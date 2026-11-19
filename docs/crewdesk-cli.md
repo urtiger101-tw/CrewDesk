@@ -1,3 +1,235 @@
-# CrewDesk CLI compatibility pointer
-See [CrewDesk Hub CLI and isolation](crewdesk-hub.md) for current commands.
-`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+# CrewDesk CLI reference
+
+`crewdesk-cli` is a legacy compatibility alias for `crewdesk-hub`; use `crewdesk-hub` in new scripts.
+
+This is the command reference for scripts, agents and humans. Concepts and isolation rules live in [CrewDesk Hub CLI and isolation](crewdesk-hub.md); the agent-facing recipe is [skills/crewdesk/SKILL.md](../skills/crewdesk/SKILL.md). The built-in help (`crewdesk-hub --help`, `crewdesk-hub pane --help`, `crewdesk-hub plugin --help`, ...) is always the final word on flags; this page maps the whole surface and states the output contract.
+
+## 1. Binaries
+
+| Binary | Role | Use it for |
+|---|---|---|
+| `crewdesk-hub.exe` (`crewdesk-hub` on portable Unix builds) | CLI and background daemon | Scripts, agents, CI, hooks. Always safe to capture output and exit codes. |
+| `crewdesk.exe` | Desktop GUI | Humans. With no arguments it opens the desktop. With arguments (`doctor --json`, `pane list`) it runs the same CLI against the same endpoint. |
+| `crewdesk-cli.exe` | Legacy alias of `crewdesk-hub` | Existing scripts only. Same code, no deprecation warning on stderr. |
+| `crewdesk-shim.exe` | Pane PATH shim for `claude`/`codex`/`agy` | Not called by hand. See [agent-injection.md](agent-injection.md). |
+| `crew.exe` | Refusal guard for the original Crew command name | Prints the new CLI name and exits **2**. Does not load the library, use IPC or start a daemon. |
+
+GUI-subsystem caveat: `crewdesk.exe` is a Windows GUI-subsystem program. When cmd.exe or PowerShell runs it at a prompt, or assigns its output to a variable, the shell does not wait for it and exit codes are unreliable. Scripts and agents should call `crewdesk-hub.exe`. If `crewdesk.exe` must be used, pipe or redirect its output (`| Out-String`) or use `Start-Process -Wait`.
+
+Keep `crewdesk.exe`, `crewdesk-hub.exe`, `crewdesk-cli.exe` and `crew.exe` from the same build in one directory.
+
+`crewdesk-hub --version` (also `-V`, `version`) prints `crewdesk-hub X.Y.Z` and never connects to or starts a daemon. Add `--json` (`crewdesk-hub version --json`, `crewdesk-hub -V --json`) to get `{"version":"X.Y.Z"}` instead.
+
+## 2. Output contract
+
+This contract is frozen for the 0.x line. Hooks, skills and the desktop rely on it.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success. |
+| `1` | Runtime or server error: the request was valid but failed (pane not found, timeout, no server, daemon refused, a server-side config error such as `source-file` with a bad file). |
+| `2` | Usage or environment error detected client-side, before any side effect: bad flag or flag value, missing or extra argument, unknown command or subcommand, or an interactive-only command run without a terminal. |
+
+Argument errors exit 2 in every command group: the API groups, `doctor`, `attach-workspace`, `kill-session`, `api serve|schema`, `plugin`, `profile`, `lan`, `machine`, `federation`, `--machine`, `integration`, `orchestrator`, `workflow`, `decision` and unknown top-level commands. Checks that need the daemon or the file system (a missing pane or session, a plugin that is not installed, an invalid plan or workflow file, an unreachable machine) are runtime errors and exit 1. `integration subagent-hook` deliberately exits 0 even on bad input so an agent hook never fails.
+
+### Stdout and stderr
+
+- **API groups** (`pane`, `agent`, `api`, `session`, `server`, `workspace`, `tab`, `worktree`, `events`, `peer`, `msg`, `collab`, `task`) print `{"result": ...}` on **stdout** on success. Exceptions: `pane read`, `agent read` and similar text replies print raw text.
+- **Runtime failures** of the API groups print `{"error":{"code","message"}}` on **stderr**, one line, and exit 1.
+- **Usage errors** of `pane`, `agent`, `api`, `session`, `server`, `workspace`, `tab`, `worktree` and `events` are plain text on **stderr** and exit 2: a `crewdesk-hub: <reason>` line, then a hint line ``Run `crewdesk-hub <group> --help` for usage.`` Nothing is printed on stdout.
+- **Usage errors** of `peer`, `msg`, `collab` and `task` stay single-line JSON on stderr (`{"error":{"code":"invalid_argument","message":...}}`) and exit 2, so hooks can parse stderr as one JSON value.
+- `--machine` keeps its JSON error shape (`{"error":{"code":"remote_error",...}}` on stderr); a usage error there exits 2, a remote or transport failure exits 1.
+- Every other human-readable error line from the CLI is prefixed `crewdesk-hub: ` (for example `crewdesk-hub: usage: crewdesk-hub kill-session -t NAME`). Read the exit code first, then stderr.
+- Never parse human text when a JSON form exists. Read IDs (`pN`, `wN`, `tN`) from the JSON; do not guess them.
+- Commands that accept `--json` print JSON only with that flag (see the command map: only commands whose help lists `--json`). There is no global `--json` or `--dry-run`.
+- Pass `--` before text that starts with `-`, or use `--opt=value` for values that start with `--`.
+
+### Interactive terminal requirement
+
+These need an interactive terminal (TTY) and exit **2** with a hint when stdin/stdout is a pipe or redirect:
+
+- bare `crewdesk-hub` (attach to the last session or create one)
+- `crewdesk-hub new` without `-d`
+- `crewdesk-hub attach`
+- `crewdesk-hub attach-workspace wN`
+
+A refused run has no side effect: it never starts a daemon, creates a session, registers a client or resizes a live session. When the command would only attach (not create), the daemon's answer comes first: no daemon is `server_not_running` (exit 1), and a missing target is `can't find session: NAME` / `can't find workspace: wN` (exit 1). Only an attach that would have succeeded is refused with exit 2. Bare `crewdesk-hub` with no daemon or no session falls back to creating one, so it is refused with exit 2 before anything starts.
+
+Non-interactive alternatives: `crewdesk-hub new -d -s NAME` (create in background), `crewdesk-hub session list`, `crewdesk-hub pane list`.
+
+### error.code
+
+| `error.code` | Meaning and handling |
+|---|---|
+| `pane_not_found` | The pane id is gone. Run `pane list` and use the current id. |
+| `agent_not_found` | The pane has not reported an agent yet (or the name is wrong). Wait for its hook to call `pane report-agent`, or check `agent list`. |
+| `timeout` | A wait expired. The work may still be running; `read` first, then decide. A timeout does not mean input was not sent. |
+| `agent_blocked` | The agent is waiting for approval or a question. Send no input; read the screen and ask the human. |
+| `agent_prompt_stalled` | The prompt was sent but the agent did not start. `read` before resending. |
+| `invalid_argument` | Fix the arguments and retry. Nothing was sent. |
+| `session_not_found` | There is no such session. Report it; do not create one implicitly. |
+| `server_not_running` | No daemon is running. API commands print this JSON and exit 1; start one with `new -d -s NAME` only if that is your job. |
+| `message_conflict` | `msg send` reused a `--key` with different content. |
+| `remote_error` | A `--machine` / federation call failed on the remote side or transport. |
+
+Example failure:
+
+```sh
+$ crewdesk-hub pane get p999
+# stderr: {"error":{"code":"pane_not_found","message":"pane not found: p999"}}   exit 1
+```
+
+## 3. Targets and identifiers
+
+- Pane ids are `p<N>` (tmux-style `%<N>` is accepted). Workspaces are `wN`, tabs `tN`; they survive rename and restart (processes do not).
+- Pane TARGET is one of `<id>`, `--pane ID`, or `--current` (the `$CREWDESK_PANE_ID` of the calling pane). An omitted pane target uses the caller's pane when set, else the focused pane of the most recently used session.
+- Agent `<target>` is a pane id or an agent name matching `[a-z][a-z0-9_-]{0,31}` that does not look like a pane id.
+- `--until S` is one of `idle|working|blocked|done|unknown`, repeatable (default: idle, done, blocked). `--timeout MS` is in milliseconds; omitted means wait without limit, so always pass one.
+
+## 4. Command map
+
+Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli/](../src/api/cli/), the top-level dispatch in [src/lib.rs](../src/lib.rs), tmux-style commands in [src/commands.rs](../src/commands.rs). Square brackets are optional.
+
+### 4.1 Pane (`pane`)
+
+| Command | Purpose |
+|---|---|
+| `pane list [--session NAME]` | All panes with status. |
+| `pane get <id>` / `pane current [--pane ID \| --current]` | One pane. |
+| `pane split [TARGET] --direction right\|down [--ratio F] [--cwd PATH] [--focus \| --no-focus] [--command TEXT \| --profile NAME]` | Create a worker pane. Returns `result.pane.pane_id`. |
+| `pane swap <a> <b>` | Swap two panes of one tab. |
+| `pane focus <id>` / `pane focus --direction left\|right\|up\|down` | Move focus. |
+| `pane zoom [TARGET] [--toggle \| --on \| --off]`, `pane layout <name> [--window N] [--session NAME]`, `pane auto-focus <id> on\|off` | View state. |
+| `pane rename <id> <label>` / `--clear` | Label a pane. |
+| `pane close <id>` | Close a pane (destructive; `--help` never closes). |
+| `pane read <id> [--source visible\|recent] [--lines N]` | Plain text. |
+| `pane send-text <id> <text>`, `pane send-keys <id> <key>...`, `pane run <id> <command>` | Send text (no Enter), keys (`Enter C-c Up`), or command plus Enter. |
+| `pane submit <id> <text> [--settle-ms N]` | Checked paste plus one Enter (settle 0..10000, default 2000). Never retry an `unconfirmed` result blindly; see the skill. |
+| `pane wait-output <id> (--match TEXT \| --regex PAT) [--source S] [--lines N] [--timeout MS]` | Wait for output. |
+| `pane report-agent <id> --source ID --agent LABEL --state idle\|working\|blocked\|unknown [--message TEXT] [--seq N] [-- RESUME_CMD...]` | Hooks report agent state. |
+| `pane release-agent <id> --source ID --agent LABEL [--seq N]` | Release that report. |
+| `pane report-metadata pN --source ID [--token K=V] ...` | Display metadata; see [metadata-display.md](metadata-display.md). |
+
+### 4.2 Agent (`agent`)
+
+`agent list`, `agent get <target>`, `agent read <target> [--source visible|recent] [--lines N]`, `agent send-keys <target> <key>...`, `agent focus <target>`, `agent prompt <target> <text> [--wait [--until S]... [--timeout MS]]`, `agent wait <target> [--until S]... [--timeout MS]`, `agent rename <target> <name> | --clear`.
+
+### 4.3 Session, server, snapshot
+
+| Command | Purpose |
+|---|---|
+| `session list [--json]` | List sessions (JSON reply as with other API groups). |
+| `server stop` | Stop the daemon and every pane. Destructive; agents must not run it. |
+| `api snapshot` | Whole-state JSON snapshot. |
+| `api serve` | Newline-delimited JSON bridge on stdin/stdout; replies carry the request id. |
+| `api schema` | Describe bridge methods and the `params.args` array. |
+| `events list\|wait [--after N] [--epoch E] [--limit N] [--timeout MS]` | Bounded event journal (512 entries). `wait` defaults to a 30 s timeout. |
+| `doctor [--json]` | Client and daemon paths, socket, version, environment hazards. |
+
+### 4.4 Workspaces, tabs, worktrees
+
+`workspace list|get|create|rename|move|focus|close`, `tab list|get|create|rename|move|focus|close` (stable `wN`/`tN` ids, `--workspace ID|NAME`, `--cwd`, `--env K=V` repeatable, `--command TEXT|--profile NAME`, creation defaults to `--no-focus`). `tab move ... --to-workspace` transfers a live tab. See [workspace-move.md](workspace-move.md).
+
+`worktree list|create|open|remove` (`--repo PATH`, `create --path PATH --branch NAME [--base REF] [--no-open]`). Removal refuses active, dirty, locked and primary checkouts.
+
+### 4.5 Messages and tasks
+
+- `peer list`; `msg send --from NAME --to NAME --key KEY --kind handoff|review|question|answer|done --summary TEXT [--reply-to ID] [--repo-root ABS --file REL ...]`; `msg list --to NAME [--open|--unread] [--after CURSOR] [--limit 1..100]`; `msg read ID`; `msg ack ID --by NAME --stage read|done [--result ok|failed] [--note TEXT]`. See [inbox.md](inbox.md).
+- `collab schema|agents|register|heartbeat`; `task create|list|get|claim|accept|progress|complete|fail|approve|revise|pause|resume|takeover|cancel|done|reassign`. See [design/crew-car.md](design/crew-car.md) for the model.
+
+### 4.6 Profiles
+
+`profile list [--json]` (also remote). Local only: `profile add NAME --command CMD [--arg A]... [--env K=V]... [--cwd DIR] [--description TEXT] [--force]`, `profile remove NAME`. Prefer isolated tool directories such as `CODEX_HOME` over putting API keys in profiles.
+
+### 4.7 Plugins and integrations
+
+- `plugin marketplace list|search|show`, `plugin inspect`, `plugin install`, `plugin link`, `plugin update`, `plugin list`, `plugin enable|disable|unlink|uninstall ID`, `plugin action list|invoke`, `plugin log list`. Install/link show the exact manifest and ask for approval. See [plugins.md](plugins.md).
+- `integration list|doctor|explain|report|codex-progress|claude-compact|subagent ...|subagent-hook|inject-prepare|image-preview`, and `mcp serve` (CrewDesk's own stdio MCP server). See [agent-injection.md](agent-injection.md).
+
+### 4.8 Machines, federation, LAN
+
+- `machine add|list|rename|enable|disable|remove|status|reconnect|attach`, `federation [list|workspaces|agents|watch]`, and `--machine ID|LABEL [--timeout-ms N] <group> ...` to route one command to a remote machine. `--machine` never falls back to local and never retries a possibly delivered request. See [ssh-federation.md](ssh-federation.md).
+- `lan enable --listen ADDR [--allow-cidr CIDR]... [--max-conns N]`, `lan disable`, `lan status [--json]`, `lan pair`, `lan devices [--json]`, `lan revoke DEVICE_ID|NAME`. LAN is off by default; pairing grants full local-user access including running commands.
+
+### 4.9 Automation
+
+`orchestrator propose|plan|run|status`, `workflow plan|advance|run`, `decision status|examples|route|skills|retrieve|recall|remember|compress`. Plans are explicit JSON files; execution, GitHub writes and hosted CI are opt-in (`--execute`, `--allow-ci`). See [automation.md](automation.md).
+
+### 4.10 tmux-style session commands
+
+`crewdesk-hub new [-d] [-s NAME]`, `attach [-t NAME]` (alias `a`), `ls`, `kill-session -t NAME`, `kill-server`, `keys`, `capture-pane -p [-t S]`, `send-keys [-t S] KEYS`, `source-file [PATH]`, `split-window [-h] [--command COMMAND]`, `attach-workspace wN`. Any other tmux-style word (for example `set mouse off`, `bind-key`) is sent to the running server as a command line. `kill-server` also deletes saved layouts.
+
+`--help` / `-h` anywhere (except as a command payload or `split-window -h`) prints help before attaching, starting a server or mutating state. For destructive commands (`kill-*`, `pane|workspace|tab close`, `worktree remove`, `server stop`, `plugin uninstall|unlink`, `machine remove`) help always wins and nothing is executed.
+
+## 5. Non-interactive use
+
+Confirmed against the parsers; flags not listed here do not exist.
+
+| Need | Flag |
+|---|---|
+| Approve plugin install/link/update/agentcmd without a prompt | `--yes` (`plugin install ID --yes`) |
+| Pair a LAN machine without echoing the code | `machine add lan://HOST:PORT --code - --fingerprint sha256:... --label TEXT` reads the code from stdin |
+| Pin the hub identity when pairing | `--fingerprint sha256:...` (verify it against `lan pair` output) |
+| Replace an existing managed profile | `profile add NAME ... --force` |
+| JSON instead of text | `--json` on `session list`, `profile list`, `doctor`, `lan status|devices`, `machine list|status`, `federation`, `plugin ... list|show|inspect|search`, `integration list|doctor|explain` |
+| Skip the connection probe | `machine add HOST --no-probe` |
+| Read a decision input from stdin | `decision ... --input -` |
+
+There is no `--dry-run`. To preview risky actions use the read-only forms: `orchestrator plan FILE`, `workflow plan FILE`, `plugin inspect`, `integration explain`.
+
+## 6. Idempotency and safe retries
+
+| Operation | Mechanism |
+|---|---|
+| `pane report-agent` / `release-agent` | `--seq N` must increase; an older report returns `applied: false` and changes nothing. Use one unique `--source` per agent process. |
+| `msg send` | `--key KEY` deduplicates; resending the same key and content returns the stored message with `deduplicated: true`; changed content returns `message_conflict`. |
+| `profile add` | Fails with `invalid_argument` if the name exists unless `--force`. |
+| `pane report-metadata` | `--seq N` and `--ttl-ms N` bound stale updates. |
+| `events list` | `--after CURSOR` with `--epoch E` resumes without duplicates; a changed epoch means the daemon restarted. |
+| Waits (`wait-output`, `agent wait`, `agent prompt --wait`) | A timeout does not mean the input was not sent. `read` before re-sending. `pane submit` is never safe to retry blindly. |
+
+## 7. Tracing and diagnostics
+
+- `CREWDESK_LOG=/path/to/file` makes the daemon and CLI append timestamped lines (`[epoch ms] message`). The file rotates once to `<file>.1` above 8 MiB. Unset means no logging; a failing write is dropped silently.
+- `crewdesk-hub events list|wait` is the structured, resumable stream of state changes.
+- `crewdesk-hub doctor --json` returns `version`, `pid`, `executable`, `socket`, `client_executable`, `client_socket` and `environment_hazards`. Compare `client_socket` with the daemon `socket` when a command seems to reach the wrong hub. It is diagnostic only; do not restart a running daemon because of it.
+- Isolation variables: `CREWDESK_HOME`, `CREWDESK_SOCKET`, `CREWDESK_CONFIG`, `CREWDESK_STATE`, `CREWDESK_PLUGIN_HOME`, `CREWDESK_INBOX_STORE`, `CREWDESK_MACHINES`. See [crewdesk-hub.md](crewdesk-hub.md).
+
+## 8. Examples
+
+Orchestrate a worker pane (inside a CrewDesk pane):
+
+```sh
+test -n "$CREWDESK_PANE_ID" || { echo "not inside CrewDesk" >&2; exit 2; }
+W=$(crewdesk-hub pane split --current --direction right --no-focus | jq -r .result.pane.pane_id)
+crewdesk-hub pane run "$W" "cargo test"
+crewdesk-hub pane wait-output "$W" --regex 'test result' --timeout 300000
+crewdesk-hub pane read "$W" --source recent --lines 80
+crewdesk-hub pane close "$W"
+```
+
+Start a session from a script and inspect it:
+
+```sh
+crewdesk-hub new -d -s ci          # not bare `new`: that needs a terminal
+crewdesk-hub session list --json
+crewdesk-hub doctor --json
+```
+
+Hook reporting and a peer handoff:
+
+```sh
+crewdesk-hub pane report-agent "$CREWDESK_PANE_ID" --source my-hook --agent codex --state working --seq 3
+crewdesk-hub msg send --from builder --to reviewer --key pr-12-ready --kind handoff --summary "PR 12 ready for review"
+```
+
+Non-interactive plugin and profile setup:
+
+```sh
+crewdesk-hub plugin inspect owner/repo --json
+crewdesk-hub plugin install owner/repo --yes
+crewdesk-hub profile add reviewer --command codex --arg exec --env CODEX_HOME=C:/agents/reviewer --force
+printf '%s' "$CODE" | crewdesk-hub machine add lan://10.0.0.5:7788 --label desk --code - --fingerprint sha256:ABCD...
+```

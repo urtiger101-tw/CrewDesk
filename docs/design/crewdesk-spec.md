@@ -1,6 +1,6 @@
 # CrewDesk specification — CD-SPEC-2 (review 148 corrections)
 
-`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+`crewdesk-cli` is a legacy compatibility alias for `crewdesk-hub`; use `crewdesk-hub` in new scripts.
 
 Status: H1/M1 corrections folded in under Claude review148; that review explicitly permits W1 after this delta is recorded in149 without another full spec review. Owner Crew log146; lead Codex integrated three separate design instances. Source base a56b20d22ca88ed13ad1c8427b989092502dfa5a. Product implementation/dependency mutation remains NOT_RUN at this revision. [Dispatch plan](../team/crewdesk/dispatch-plan.md), [brief](../team/crewdesk/brief.md), and [review delta](../team/crewdesk/reviews/148-delta.md) define scope. This revision overrides conflicting original proposal text; record its manifest before W1.
 

@@ -31,6 +31,10 @@ AUTOMATION (herdr-style, JSON output; see `crewdesk-hub pane --help`):
   crewdesk-hub agent list|get|read|prompt|wait|rename|focus|send-keys
   crewdesk-hub session list   crewdesk-hub api snapshot   crewdesk-hub server [stop]
 
+EXIT CODES: 0 ok, 1 runtime or server error, 2 usage error (nothing was started or changed).
+Attaching (bare crewdesk-hub, new without -d, attach, attach-workspace) needs an interactive
+terminal; scripts and agents use `crewdesk-hub new -d -s NAME` and the JSON commands above.
+
 Config: $CREWDESK_CONFIG or <roaming-data>/crewdesk/config.toml"#,
         r#"crewdesk-hub - 跨平台終端多工器
 
@@ -54,6 +58,10 @@ Config: $CREWDESK_CONFIG or <roaming-data>/crewdesk/config.toml"#,
   crewdesk-hub pane list|get|split|read|send-text|send-keys|run|submit|wait-output|...
   crewdesk-hub agent list|get|read|prompt|wait|rename|focus|send-keys
   crewdesk-hub session list   crewdesk-hub api snapshot   crewdesk-hub server [stop]
+
+結束代碼 EXIT CODES：0 成功，1 執行期或伺服器錯誤，2 用法錯誤（未啟動或變更任何東西）。
+連線（不帶參數的 crewdesk-hub、不含 -d 的 new、attach、attach-workspace）需要互動式終端機；
+腳本與 agent 請改用 `crewdesk-hub new -d -s NAME` 及上方的 JSON 指令。
 
 設定檔 Config：$CREWDESK_CONFIG，或 <roaming-data>/crewdesk/config.toml"#,
     ),

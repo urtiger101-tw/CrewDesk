@@ -1,7 +1,0 @@
-compile_exit_code=0
-tree=Split { dir: V, ratio: 0.51, a: Split { dir: H, ratio: 0.33, a: Split { dir: V, ratio: 0.8, a: Leaf(1), b: Split { dir: H, ratio: 0.33, a: Leaf(2), b: Leaf(3) } }, b: Leaf(4) }, b: Split { dir: H, ratio: 0.33, a: Split { dir: V, ratio: 0.33, a: Leaf(5), b: Leaf(6) }, b: Leaf(7) } }
-size=(74, 34)
-panes=[PaneRect { pane_id: 1, tab_id: 1, row: 0, col: 0, rows: 13, cols: 24 }, PaneRect { pane_id: 2, tab_id: 1, row: 14, col: 0, rows: 3, cols: 8 }, PaneRect { pane_id: 3, tab_id: 1, row: 14, col: 9, rows: 3, cols: 15 }, PaneRect { pane_id: 4, tab_id: 1, row: 0, col: 25, rows: 17, cols: 49 }, PaneRect { pane_id: 5, tab_id: 1, row: 18, col: 0, rows: 5, cols: 24 }, PaneRect { pane_id: 6, tab_id: 1, row: 24, col: 0, rows: 10, cols: 24 }, PaneRect { pane_id: 7, tab_id: 1, row: 18, col: 25, rows: 16, cols: 49 }]
-boxes=[[3.0, 3.0, 256.0, 270.0], [3.0, 297.0, 96.0, 90.0], [115.0, 297.0, 166.0, 90.0], [297.0, 3.0, 506.0, 342.0], [3.0, 411.0, 256.0, 126.0], [3.0, 561.0, 256.0, 216.0], [275.0, 369.0, 506.0, 324.0]]
-FAIL overlap panes 3 7: 6 x 18; [115.0, 297.0, 166.0, 90.0] [275.0, 369.0, 506.0, 324.0]
-run_exit_code=1

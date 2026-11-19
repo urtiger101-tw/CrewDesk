@@ -1,12 +1,14 @@
 # CrewDesk
 
-`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+`crewdesk-cli` is a legacy compatibility alias for `crewdesk-hub`; use `crewdesk-hub` in new scripts.
 
 The optional [Luna Decision layer](docs/team/automation/luna-decision.md) provides model/effort routing, skill selection, retrieval, memory advice and context compression. `crewdesk-hub decision` defaults to local rules and works without Node, Luna or an API key. The orchestrator can opt in through `router.luna`.
 
 CrewDesk is a Windows-first native desktop workspace designed for coding agent teams. Derived from the [Crew](https://github.com/urtiger101-tw/Crew) project, it preserves the complete Git development history and the [MIT License](LICENSE). CrewDesk evolves as a completely new native client, engineered for high performance, low latency, strong process isolation, and multi-agent coordination.
 
 [繁體中文說明文件](README.md)
+
+Documentation index: [docs/README.md](docs/README.md)
 
 Use `crewdesk-hub.exe` for scripts, agents and command-line access; `crewdesk.exe` opens the desktop. Keep `crewdesk.exe`, `crewdesk-hub.exe`, the `crewdesk-cli.exe` compatibility alias and the `crew.exe` refusal guard from the same build together. See [Hub CLI, TLS pairing and manual firewall setup](docs/crewdesk-hub.md).
 

@@ -1,8 +1,0 @@
--gui/clipboard/clipboard-179418003681790030
-0-25644.png" ^C
-PS C:\Users\eda> "D:/CrewDesk/target/round9
--explorer/one image.png" "D:/CrewDesk/targe
-t/round9-explorer/two image.png" ^C
-PS C:\Users\eda> "D:/CrewDesk/target/round9
--gui/clipboard/clipboard-179418084022055320
-0-34324.png"

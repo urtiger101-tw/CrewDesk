@@ -1,6 +1,6 @@
 # Crew Collaborative Agent Runtime (Crew CAR) for CrewDesk
 
-`crewdesk-cli` is the 0.7 compatibility alias, scheduled for removal in 0.8.
+`crewdesk-cli` is a legacy compatibility alias for `crewdesk-hub`; use `crewdesk-hub` in new scripts.
 
 Status: P0 frozen, P1–P2 implemented in `src/collab/`. P3–P5 deferred.
 Source: the "Crew 優化與焦點功能" design conversation (2026-11), adapted to the

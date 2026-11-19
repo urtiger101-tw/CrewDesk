@@ -40,7 +40,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     }
     if !args.is_empty() && args != ["--json"] {
-        anyhow::bail!("{HELP}");
+        return Err(crate::cli_error::usage(format!("usage: {HELP}")));
     }
     let Reply::Json(mut value) = crate::client::request(Request::ServerDoctor)? else {
         anyhow::bail!("unexpected doctor response; update the daemon");
