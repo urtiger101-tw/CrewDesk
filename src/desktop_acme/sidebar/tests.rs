@@ -1,8 +1,16 @@
 //! Tests for `sidebar.rs`.
-use super::super::canvas::{Hit, Pointer, hit_at};
+use super::super::canvas::{Canvas, Hit, Pointer, UiAction, hit_at};
+use super::super::chrome::{CONTROL_H, ROW_GAP, SECTION_GAP, SIDEBAR_PAD, WORKSPACE_H, fits};
+use super::super::model::{
+    AgentModel, ChromeModel, NodeKey, PaneNode, RecentGroup, RecentModel, SidebarMode, TabNode,
+    WorkspaceNode,
+};
 use super::super::paint::{Fonts, Painter};
 use super::super::theme;
+use super::agents::{agent_row, ordered_agents, state_text};
+use super::rail::{RAIL_BTN, RailFit, rail_fit, rail_more_tooltip_text, rail_tooltip_text};
 use super::*;
+use crate::desktop_protocol::PaneState;
 use acme_core::Scene;
 
 const SIDEBAR: [f32; 4] = [10.0, 64.0, 280.0, 680.0];
