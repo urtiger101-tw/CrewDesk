@@ -182,10 +182,16 @@ fn structured(r: &Value) -> &Value {
     assert_eq!(r["result"]["isError"], false, "{r}");
     let s = &r["result"]["structuredContent"];
     assert!(s.is_object(), "{r}");
-    // The text block is the same JSON, serialized.
-    let text: Value =
-        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(&text, s);
+    // The text block is the same JSON, serialized, except for pane_read, whose text block keeps
+    // the nonce-delimited untrusted-text wrapper around the same terminal text.
+    let raw = r["result"]["content"][0]["text"].as_str().unwrap();
+    match serde_json::from_str::<Value>(raw) {
+        Ok(text) => assert_eq!(&text, s),
+        Err(_) => {
+            assert!(raw.starts_with("UNTRUSTED TERMINAL TEXT from "), "{raw}");
+            assert!(raw.contains(s["text"].as_str().unwrap()), "{raw}");
+        }
+    }
     s
 }
 
@@ -202,7 +208,10 @@ fn output_schema(name: &str) -> Value {
 fn temp_png() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("crewdesk-mcp-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("tiny.png");
+    // Unique per call: tests run in parallel and each removes its own file.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!("tiny-{n}.png"));
     let png = crate::image_preview::encode_rgba8_to_png(2, 2, &[255u8; 16]).unwrap();
     std::fs::write(&path, png).unwrap();
     path

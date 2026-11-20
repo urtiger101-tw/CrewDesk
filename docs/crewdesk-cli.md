@@ -211,7 +211,8 @@ Text output is an aligned table with `✓`, `!` and `✗` markers; when stdout i
 ### 4.7 Plugins and integrations
 
 - `plugin marketplace list|search|show`, `plugin inspect`, `plugin install`, `plugin link`, `plugin update`, `plugin list`, `plugin enable|disable|unlink|uninstall ID`, `plugin action list|invoke`, `plugin log list`. Install/link show the exact manifest and ask for approval. See [plugins.md](plugins.md).
-- `integration list|doctor|explain|report|codex-progress|claude-compact|subagent ...|subagent-hook|inject-prepare|image-preview`, and `mcp serve` (CrewDesk's own stdio MCP server). See [agent-injection.md](agent-injection.md).
+- `integration list|doctor|explain|report|codex-progress|claude-compact|subagent ...|subagent-hook|inject-prepare|image-preview`, and `mcp serve|config` (CrewDesk's own stdio MCP server and its setup snippets for Claude Code, Codex and other clients). See [agent-injection.md](agent-injection.md) and [mcp.md](mcp.md).
+- `image show PATH [--pane pN] [--title T]`: show a PNG in the pane's floating image card. See [image-preview.md](image-preview.md).
 
 ### 4.8 Machines, federation, LAN
 

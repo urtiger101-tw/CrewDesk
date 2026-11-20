@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased
+
+- Terminal: box drawing (light, heavy, double, dashed), block elements, shades and braille are
+  now drawn procedurally on whole device pixels, so frames and bars join without gaps at 100%,
+  125%, 150% and 175% scaling. Arcs, diagonals and Powerline glyphs stay on the font.
+- Terminal: glyphs that the atlas dropped when it was full are repainted on the next frame
+  instead of staying blank. A page eviction that would leave stale glyph pixels (black blocks)
+  now re-uploads the atlas. Hangul, CJK extension B+ and emoji get script-specific fallback
+  fonts (Malgun Gothic, MingLiU-ExtB, Segoe UI Emoji); width-2 cells always use a CJK face.
+- Terminal: the default font size is now 16 (was 14). Desktop prefs gain a `version`; an
+  unversioned prefs file that still holds the old default 14 moves to 16, any other saved size
+  is kept.
+- Desktop: clipboard reads and writes run on one background worker, so a clipboard held by
+  another program (Win+V history, RDP) no longer freezes the window after copy or paste.
+  Selection-drag repaints are capped at about 60 Hz, the glyph atlas is reset on focus only
+  after the window was away for 2 s, the PowerShell image decoder has a 30 s timeout, and
+  operations over 50 ms are logged. Shaped text layouts are shared instead of cloned per run.
+- Image float: the floating image card can be dragged by its header, resized from the corner,
+  zoomed with the wheel (1x-4x around the cursor), panned while zoomed and reset by
+  double-click. The header shows the image title (file name by default). New
+  `crewdesk-hub image show PATH [--pane pN] [--title T]` shows a PNG in the current pane;
+  previews may now be up to 1600 px on the long edge (the 600 KiB PNG cap is unchanged). See
+  [docs/image-preview.md](docs/image-preview.md).
+- Subagents: a Codex child with no event for 3 minutes and no stop report is marked stale
+  ("No activity for 3 min; assumed finished"), so its float can be dismissed and folds away
+  instead of staying "running" forever. Any later event for the child revives it. Claude and
+  agy children, which report completion, are unaffected.
+- MCP: the server now advertises protocol `2025-11-25` (it still accepts 2024-11-05,
+  2025-03-26 and 2025-06-18 and echoes a supported client version). Every tool has a `title`,
+  `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and
+  an `outputSchema`; results carry `structuredContent` plus a text block. Arguments are
+  validated against `inputSchema` (unknown properties, types and ranges); `pane_read` `lines`
+  outside 1-500 is now an error instead of being clamped. New tool `crewdesk_image_show`.
+  `mcp serve --version` works and help lists tools from the live tool table.
+- MCP: `crewdesk-hub mcp config [--client claude|codex|generic|all] [--json]` prints ready-to-
+  paste setup for Claude Code (`claude mcp add`), Codex (`~/.codex/config.toml`) and other
+  stdio clients. It never writes config. The injected `.mcp.json` now includes
+  `"type":"stdio"`. See [docs/mcp.md](docs/mcp.md).
+- CLI: `crewdesk-hub doctor` (also `--doctor`) is now a pass/warn/fail check list that works
+  when the daemon is down: daemon and version, paths, config, shim, injection bundle, claude /
+  codex / agy on PATH, an MCP self-test and environment hazards, each with a fix hint. It
+  exits 1 when any check fails; `--json` gives `{"result":{"ok","checks":[...]}}`.
+  `help <command>` works, `doctor help` exits 0, and an unknown command suggests the closest
+  one ("Did you mean ...?").
+- Code: `api/pane/submit.rs` and `desktop_acme/sidebar.rs` are split into modules and the
+  geometry tests moved to their own file, with no behaviour change.
+
 ## 0.15.0
 
 - Guard: `crewdesk-hub guard hold|release|pause-all|resume-all|status|check`. A held pane, or

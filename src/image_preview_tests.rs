@@ -105,11 +105,12 @@ fn decode_and_reencode_2000x500_aspect_bounds() {
     std::fs::write(&img_path, &raw).expect("write 2000x500");
 
     let prepared = prepare_preview(&img_path).expect("prepare 2000x500");
-    assert!(prepared.width <= 1024, "width: {}", prepared.width);
-    assert!(prepared.height <= 1024, "height: {}", prepared.height);
-    assert_eq!(prepared.width, 1024);
-    assert_eq!(prepared.height, 256);
-    // Aspect within 1 pixel: 2000/500 = 4.0; 1024/256 = 4.0
+    let edge = MAX_PREVIEW_DIMENSION;
+    assert!(prepared.width <= edge, "width: {}", prepared.width);
+    assert!(prepared.height <= edge, "height: {}", prepared.height);
+    assert_eq!(prepared.width, edge);
+    assert_eq!(prepared.height, edge / 4);
+    // Aspect within 1 pixel: 2000/500 = 4.0 at the longest allowed edge
     let aspect_orig = 2000.0 / 500.0;
     let aspect_scaled = prepared.width as f64 / prepared.height as f64;
     assert!((aspect_orig - aspect_scaled).abs() < 0.01);
