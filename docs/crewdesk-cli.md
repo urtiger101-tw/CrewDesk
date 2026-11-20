@@ -18,7 +18,7 @@ GUI-subsystem caveat: `crewdesk.exe` is a Windows GUI-subsystem program. When cm
 
 Keep `crewdesk.exe`, `crewdesk-hub.exe`, `crewdesk-cli.exe` and `crew.exe` from the same build in one directory.
 
-`crewdesk-hub --version` (also `-V`, `version`) prints `crewdesk-hub X.Y.Z` and never connects to or starts a daemon. Add `--json` (`crewdesk-hub version --json`, `crewdesk-hub -V --json`) to get `{"version":"X.Y.Z"}` instead.
+`crewdesk-hub help <command>` is the same as `<command> --help`. `crewdesk-hub --version` (also `-V`, `version`) prints `crewdesk-hub X.Y.Z` and never connects to or starts a daemon. Add `--json` (`crewdesk-hub version --json`, `crewdesk-hub -V --json`) to get `{"version":"X.Y.Z"}` instead.
 
 ## 2. Output contract
 
@@ -32,7 +32,7 @@ This contract is frozen for the 0.x line. Hooks, skills and the desktop rely on 
 | `1` | Runtime or server error: the request was valid but failed (pane not found, timeout, no server, daemon refused, a server-side config error such as `source-file` with a bad file). |
 | `2` | Usage or environment error detected client-side, before any side effect: bad flag or flag value, missing or extra argument, unknown command or subcommand, or an interactive-only command run without a terminal. |
 
-Argument errors exit 2 in every command group: the API groups, `doctor`, `attach-workspace`, `kill-session`, `api serve|schema`, `plugin`, `profile`, `lan`, `machine`, `federation`, `--machine`, `integration`, `orchestrator`, `workflow`, `decision` and unknown top-level commands. Checks that need the daemon or the file system (a missing pane or session, a plugin that is not installed, an invalid plan or workflow file, an unreachable machine) are runtime errors and exit 1. `integration subagent-hook` deliberately exits 0 even on bad input so an agent hook never fails.
+Argument errors exit 2 in every command group (an unknown top-level command also prints a `Did you mean` line naming the command when X is within edit distance 2 of a known command; valid tmux-style commands are never intercepted): the API groups, `doctor`, `attach-workspace`, `kill-session`, `api serve|schema`, `plugin`, `profile`, `lan`, `machine`, `federation`, `--machine`, `integration`, `orchestrator`, `workflow`, `decision` and unknown top-level commands. Checks that need the daemon or the file system (a missing pane or session, a plugin that is not installed, an invalid plan or workflow file, an unreachable machine) are runtime errors and exit 1. `integration subagent-hook` deliberately exits 0 even on bad input so an agent hook never fails.
 
 ### Stdout and stderr
 
@@ -131,7 +131,30 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 | `api serve` | Newline-delimited JSON bridge on stdin/stdout; replies carry the request id. |
 | `api schema` | Describe bridge methods and the `params.args` array. |
 | `events list\|wait [--after N] [--epoch E] [--limit N] [--timeout MS] [--kind K]... [--pane pN]` | Bounded event journal (512 entries). `wait` defaults to a 30 s timeout. Filters: see below. |
-| `doctor [--json]` | Client and daemon paths, socket, version, environment hazards. |
+| `doctor [--json] [--verbose]` (alias `--doctor`) | Health-check list that works without a daemon; exit 1 if any check fails. See 4.3b. |
+
+### 4.3b `doctor`
+
+`crewdesk-hub doctor` (also `crewdesk-hub --doctor`) runs a list of checks and never needs a running daemon. An unreachable daemon is one failed check, not an error that stops the rest. Each check has an `id`, a `status` (`pass`, `warn` or `fail`), a `summary` and, when not passing, a `hint` (also under `fix`) that says what to do.
+
+| `id` | Checks | Fails when |
+|---|---|---|
+| `daemon` | The daemon answers on the endpoint | It does not (hint: `crewdesk-hub new -d -s main` or open the desktop app) |
+| `version` | Client and daemon versions match | Never fails; warns on mismatch or when the daemon is unreachable |
+| `paths` | Endpoint name, home, config path, this executable | The path overrides (`CREWDESK_*`) are invalid |
+| `config` | The config file parses (a missing file means defaults) | The file exists but does not load |
+| `shim` | `crewdesk-shim` sits beside the hub | Never fails; warns when missing |
+| `shim_dir` | The injection shim directory is materialised and complete | Never fails; warns (hint: `integration inject-prepare`) |
+| `injection_bundle` | The injection bundle exists | Never fails; warns |
+| `agent.claude`, `agent.codex`, `agent.agy` | The CLI is on `PATH` (the CrewDesk shim directory is skipped, so the real CLI is shown); the resolved path is reported | Never fails; warns when missing |
+| `mcp` | `<this exe> mcp serve` answers `initialize` and `tools/list` over stdio within 5 s | It does not answer |
+| `environment` | Color or terminal hazards (`NO_COLOR`, `TERM=dumb`, `CLICOLOR=0`, `FORCE_COLOR=0`) | Never fails; warns |
+
+Exit code: `0` when no check failed (warnings are fine), `1` when any failed, `2` for a usage error (`doctor --bogus`). `doctor help`, `doctor --help` and `doctor -h` print help and exit 0.
+
+Text output is an aligned table with `✓`, `!` and `✗` markers; when stdout is not a terminal, or `NO_COLOR` is set, it uses `[ok]`, `[!!]` and `[xx]`. `--verbose` adds per-check details. When the daemon is reachable, the older daemon lines (`Client X / daemon Y (PID N)`, `Daemon executable:`, `Pane colors:`, ...) follow the table.
+
+`--json` prints `{"result":{"ok":bool,"checks":[{"id","status","summary","hint","fix","details"}],...}}` on stdout, with the same exit code. `result` also keeps the daemon fields (`version`, `pid`, `socket`, `executable`, `started_at_unix_ms`, `environment_hazards`, ...) when the daemon answered, plus `client_version`, `client_executable` and `client_socket`. Not covered: `crewdesk-hub integration doctor` (per-agent detection) stays a separate command.
 
 ### 4.3a `status` and event filters
 
@@ -251,7 +274,7 @@ For other risky actions use the read-only forms: `orchestrator plan FILE`, `work
 
 - `CREWDESK_LOG=/path/to/file` makes the daemon and CLI append timestamped lines (`[epoch ms] message`). The file rotates once to `<file>.1` above 8 MiB. Unset means no logging; a failing write is dropped silently.
 - `crewdesk-hub events list|wait` (with `--kind`/`--pane`) is the structured, resumable stream of state changes.
-- `crewdesk-hub doctor --json` returns `version`, `pid`, `executable`, `socket`, `client_executable`, `client_socket` and `environment_hazards`. Compare `client_socket` with the daemon `socket` when a command seems to reach the wrong hub. It is diagnostic only; do not restart a running daemon because of it.
+- `crewdesk-hub doctor --json` returns `ok`, a `checks` list (see 4.3b), `version`, `pid`, `executable`, `socket`, `client_executable`, `client_socket` and `environment_hazards`. Compare `client_socket` with the daemon `socket` when a command seems to reach the wrong hub. It is diagnostic only; do not restart a running daemon because of it.
 - Isolation variables: `CREWDESK_HOME`, `CREWDESK_SOCKET`, `CREWDESK_CONFIG`, `CREWDESK_STATE`, `CREWDESK_PLUGIN_HOME`, `CREWDESK_INBOX_STORE`, `CREWDESK_MACHINES`. See [crewdesk-hub.md](crewdesk-hub.md).
 
 ## 8. Examples
