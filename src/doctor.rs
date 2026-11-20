@@ -117,8 +117,47 @@ pub fn snapshot() -> Value {
 
 // ------------------------------------------------------------------ individual checks
 
+/// How long doctor waits for the daemon's own diagnostics: a wedged hub must not hang it.
+pub const DAEMON_TIMEOUT: Duration = Duration::from_secs(5);
+/// The error `query_daemon` reports when the daemon accepted no answer in time.
+pub const DAEMON_TIMEOUT_ERROR: &str = "daemon did not answer within 5 s";
+
+/// Run `query` on a worker thread and give up after `timeout`. A worker stuck on a wedged
+/// pipe is abandoned; doctor is a short-lived process.
+pub fn with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    query: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(query());
+    });
+    rx.recv_timeout(timeout)
+        .unwrap_or_else(|_| Err(DAEMON_TIMEOUT_ERROR.to_string()))
+}
+
+/// Ask the daemon for its diagnostics, bounded by `DAEMON_TIMEOUT`.
+pub fn query_daemon() -> Result<Value, String> {
+    with_timeout(DAEMON_TIMEOUT, || {
+        match crate::client::request(Request::ServerDoctor) {
+            Ok(Reply::Json(value)) => Ok(value),
+            Ok(_) => Err("unexpected doctor response; update the daemon".to_string()),
+            Err(error) => Err(error.to_string()),
+        }
+    })
+}
+
 pub fn check_daemon(daemon: &Result<Value, String>, socket: &str) -> Check {
     match daemon {
+        Err(error) if error == DAEMON_TIMEOUT_ERROR => Check::new(
+            "daemon",
+            Status::Fail,
+            format!("{DAEMON_TIMEOUT_ERROR} on {socket}"),
+        )
+        .hint(
+            "the hub accepted the connection but is not responding; check the hub log, then \
+             restart it (`crewdesk-hub kill-server` closes panes; save work first)",
+        ),
         Ok(value) => Check::new(
             "daemon",
             Status::Pass,
@@ -498,11 +537,7 @@ pub struct Gathered {
 pub fn gather() -> Gathered {
     let socket = crate::ipc::base_name();
     let exe = std::env::current_exe().ok();
-    let daemon = match crate::client::request(Request::ServerDoctor) {
-        Ok(Reply::Json(value)) => Ok(value),
-        Ok(_) => Err("unexpected doctor response; update the daemon".to_string()),
-        Err(error) => Err(error.to_string()),
-    };
+    let daemon = query_daemon();
     let runtime = crate::brand::paths().map_err(|e| e.to_string());
     let mut checks = vec![
         check_daemon(&daemon, &socket),
@@ -697,6 +732,27 @@ mod tests {
         assert_eq!(list[0]["status"], "fail");
         assert!(list[0]["hint"].is_string());
         serde_json::from_str::<Value>(&json!({"result": value}).to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_daemon_that_never_answers_times_out_as_a_failed_check() {
+        let started = Instant::now();
+        let daemon: Result<Value, String> = with_timeout(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(json!({}))
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "must not wait for the worker"
+        );
+        assert_eq!(daemon.as_ref().unwrap_err(), DAEMON_TIMEOUT_ERROR);
+        let check = check_daemon(&daemon, "s.sock");
+        assert_eq!(check.status, Status::Fail);
+        assert!(check.summary.contains("did not answer within 5 s"));
+        assert!(check.hint.as_deref().unwrap().contains("not responding"));
+        // A quick answer still passes through.
+        let quick = with_timeout(Duration::from_secs(5), || Ok::<_, String>(1));
+        assert_eq!(quick, Ok(1));
     }
 
     #[test]

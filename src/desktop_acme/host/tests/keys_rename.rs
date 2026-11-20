@@ -325,7 +325,7 @@ fn losing_focus_drops_a_titlebar_press_and_closes_the_menu() {
     assert!(host.menu.is_none());
 }
 
-fn ime_commit(text: &str) -> PlatformEvent {
+pub(super) fn ime_commit(text: &str) -> PlatformEvent {
     PlatformEvent::ImeCommit {
         window: WindowId(1),
         text: text.into(),
@@ -469,6 +469,64 @@ fn an_image_preview_card_keeps_focus_and_pointer_input_away_from_the_terminal() 
         ),
         "typing must still reach the parent terminal"
     );
+}
+
+#[test]
+fn focus_loss_escape_and_a_second_button_end_an_image_card_drag() {
+    use crate::desktop_acme::image_float::Part;
+    use crate::desktop_model::{DecodedImagePreview, ImagePreviewSnapshot};
+    use acme_core::{ImageKey, Rgba8Image};
+    let (mut host, _) = host();
+    host.app.state.connection = crate::desktop_model::ConnectionState::Connected;
+    let pixels: Arc<[u8]> = vec![255u8; 100 * 100 * 4].into();
+    let img = Rgba8Image::new(ImageKey::new(1), 1, 100, 100, pixels).expect("rgba8 image");
+    host.app.state.image_previews = Some(Arc::new(ImagePreviewSnapshot {
+        daemon_epoch: "e".into(),
+        revision: 1,
+        previews: vec![DecodedImagePreview {
+            pane_id: 1,
+            id: 1,
+            revision: 1,
+            width: 100,
+            height: 100,
+            sha256: "0".repeat(64),
+            image: img,
+        }],
+    }));
+    host.size = (1800.0, 1200.0);
+    host.paint(1800.0, 1200.0);
+    let card = host
+        .hits
+        .iter()
+        .rev()
+        .find(|h| matches!(h.action, UiAction::ImagePreviewCard { .. }))
+        .expect("painted image preview card")
+        .rect;
+    let x = card[0] + card[2] / 2.0;
+    let header = (0..card[3] as i32)
+        .map(|dy| (x, card[1] + dy as f32))
+        .find(|&p| matches!(host.image_floats.part_at(p), Some((_, Part::Header))))
+        .expect("card header");
+
+    host.pointer_button(true, header, 0);
+    assert!(host.image_floats.is_interacting());
+    host.event(PlatformEvent::FocusChanged {
+        window: WindowId(1),
+        gained: false,
+        node_id: 0,
+    });
+    assert!(!host.image_floats.is_interacting(), "focus loss");
+
+    host.pointer_button(true, header, 0);
+    assert!(host.image_floats.is_interacting());
+    host.event(key_event(PlatformKey::Escape));
+    assert!(!host.image_floats.is_interacting(), "Escape");
+
+    host.pointer_button(true, header, 0);
+    assert!(host.image_floats.is_interacting());
+    host.pointer_button(true, header, 1);
+    assert!(!host.image_floats.is_interacting(), "second button");
+    assert!(host.press.is_none(), "the second button starts nothing");
 }
 
 #[test]

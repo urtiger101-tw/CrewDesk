@@ -9,6 +9,8 @@ struct Fake {
     fail: bool,
     read_text: String,
     agent: Value,
+    /// Also list panes whose `pane_id` is not a string.
+    malformed_panes: bool,
 }
 
 impl Fake {
@@ -18,6 +20,7 @@ impl Fake {
             fail: false,
             read_text: "hello".into(),
             agent: Value::Null,
+            malformed_panes: false,
         }
     }
 }
@@ -33,11 +36,19 @@ impl Backend for Fake {
                 let ws = if pane == 9 { "w2" } else { "w1" };
                 json!({"pane": {"pane_id": format!("p{pane}"), "workspace_id": ws, "agent": self.agent}})
             }
-            Request::PaneList { .. } => json!({"panes": [
-                {"pane_id": "p1", "workspace_id": "w1", "label": "a", "status": "idle", "agent": null, "cwd": "C:/x", "focused": true},
-                {"pane_id": "p2", "workspace_id": "w1", "label": "b", "status": "working", "agent": {"agent": "claude", "state": "working"}, "cwd": null, "focused": false},
-                {"pane_id": "p9", "workspace_id": "w2", "label": "other", "status": "idle", "agent": null, "cwd": null, "focused": false}
-            ]}),
+            Request::PaneList { .. } => {
+                let mut panes = json!([
+                    {"pane_id": "p1", "workspace_id": "w1", "label": "a", "status": "idle", "agent": null, "cwd": "C:/x", "focused": true},
+                    {"pane_id": "p2", "workspace_id": "w1", "label": "b", "status": "working", "agent": {"agent": "claude", "state": "working"}, "cwd": null, "focused": false},
+                    {"pane_id": "p9", "workspace_id": "w2", "label": "other", "status": "idle", "agent": null, "cwd": null, "focused": false}
+                ]);
+                if self.malformed_panes {
+                    let list = panes.as_array_mut().unwrap();
+                    list.push(json!({"pane_id": 4, "workspace_id": "w1", "label": "n"}));
+                    list.push(json!({"workspace_id": "w1", "label": "none"}));
+                }
+                json!({ "panes": panes })
+            }
             Request::PaneRead { .. } => Value::String(self.read_text.clone()),
             Request::Subagent(_) => json!({"children": []}),
             _ => json!({"ok": true}),
@@ -200,9 +211,14 @@ fn output_schema(name: &str) -> Value {
 }
 
 fn temp_png() -> std::path::PathBuf {
+    temp_png_named("tiny.png")
+}
+
+/// A 2x2 PNG of its own, so a test that deletes it cannot race another test's file.
+fn temp_png_named(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("crewdesk-mcp-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("tiny.png");
+    let path = dir.join(name);
     let png = crate::image_preview::encode_rgba8_to_png(2, 2, &[255u8; 16]).unwrap();
     std::fs::write(&path, png).unwrap();
     path
@@ -425,6 +441,36 @@ fn pane_list_is_workspace_scoped() {
         .collect();
     assert_eq!(ids, ["p1", "p2"]);
     assert_eq!(body["panes"][0]["is_caller"], true);
+}
+
+#[test]
+fn pane_list_skips_entries_without_a_string_pane_id() {
+    let mut f = Fake::new();
+    f.malformed_panes = true;
+    let r = tool(&f, "crewdesk_pane_list", json!({}));
+    let s = structured(&r);
+    validate(&output_schema("crewdesk_pane_list"), s).unwrap_or_else(|e| panic!("{e}: {s}"));
+    let ids: Vec<&str> = s["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["pane_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["p1", "p2"]);
+}
+
+#[test]
+fn image_show_without_a_title_uses_the_file_name_like_the_cli() {
+    let f = Fake::new();
+    let png = temp_png_named("default-title.png");
+    for args in [
+        json!({"path": png.to_string_lossy()}),
+        json!({"path": png.to_string_lossy(), "title": "  "}),
+    ] {
+        let r = tool(&f, "crewdesk_image_show", args);
+        assert_eq!(structured(&r)["title"], "default-title.png");
+    }
+    let _ = std::fs::remove_file(png);
 }
 
 #[test]

@@ -95,6 +95,10 @@ impl Host {
         if let Dialog::Controller(panel) = &self.dialog {
             self.controller_panel = Some(panel.clone());
         }
+        if std::mem::discriminant(&self.dialog) != std::mem::discriminant(&dialog) {
+            // Another dialog (or none) opens: a late clipboard read for this one is stale.
+            self.dialog_generation += 1;
+        }
         self.dialog = dialog;
         self.app.modal = self.modal();
         self.app.sync_caret();

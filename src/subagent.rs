@@ -222,84 +222,83 @@ impl Store {
                 revived = true;
             }
         }
-        let changed = revived
-            || match event {
-                Event::Complete { .. } => {
-                    let index = self.position(key);
-                    self.remember_closed(key.clone());
-                    let Some(index) = index else {
-                        return Ok(Applied::Duplicate);
-                    };
-                    self.children.remove(index);
-                    self.bump();
-                    return Ok(Applied::Closed);
+        // Apply the event first, then combine: a revived child must still take the event.
+        let applied = match event {
+            Event::Complete { .. } => {
+                let index = self.position(key);
+                self.remember_closed(key.clone());
+                let Some(index) = index else {
+                    return Ok(Applied::Duplicate);
+                };
+                self.children.remove(index);
+                self.bump();
+                return Ok(Applied::Closed);
+            }
+            Event::Start { agent, label } => {
+                let (index, _) = self.ensure(key)?;
+                let child = &mut self.children[index];
+                if child.started {
+                    false
+                } else {
+                    child.started = true;
+                    child.state = ChildState::Running;
+                    child.agent = agent;
+                    child.label = label.and_then(|l| crate::api::clean_text(&l, MAX_LABEL_CHARS));
+                    true
                 }
-                Event::Start { agent, label } => {
-                    let (index, _) = self.ensure(key)?;
-                    let child = &mut self.children[index];
-                    if child.started {
-                        false
-                    } else {
-                        child.started = true;
-                        child.state = ChildState::Running;
-                        child.agent = agent;
-                        child.label =
-                            label.and_then(|l| crate::api::clean_text(&l, MAX_LABEL_CHARS));
-                        true
+            }
+            Event::Output { event_id, text } => {
+                let (index, created) = self.ensure(key)?;
+                let child = &mut self.children[index];
+                if child.recent.contains(&event_id) {
+                    created
+                } else {
+                    if child.recent.len() == RECENT_EVENT_IDS {
+                        child.recent.pop_front();
                     }
-                }
-                Event::Output { event_id, text } => {
-                    let (index, created) = self.ensure(key)?;
-                    let child = &mut self.children[index];
-                    if child.recent.contains(&event_id) {
-                        created
-                    } else {
-                        if child.recent.len() == RECENT_EVENT_IDS {
-                            child.recent.pop_front();
-                        }
-                        child.recent.push_back(event_id);
-                        append(child, &clean_content(&text));
-                        // New activity after a stop attempt proves the child continued.
-                        if child.stop_reported {
-                            child.stop_reported = false;
-                            child.state = ChildState::Running;
-                            child.message = None;
-                        }
-                        true
-                    }
-                }
-                Event::StopReported => {
-                    // A stop for a child that never started or produced output is a provider's
-                    // internal helper agent (Claude fires SubagentStop for those); no view.
-                    if self.position(key).is_none() {
-                        return Ok(Applied::Duplicate);
-                    }
-                    let (index, created) = self.ensure(key)?;
-                    let child = &mut self.children[index];
+                    child.recent.push_back(event_id);
+                    append(child, &clean_content(&text));
+                    // New activity after a stop attempt proves the child continued.
                     if child.stop_reported {
-                        created
-                    } else {
-                        child.stop_reported = true;
-                        child.state = ChildState::Unknown;
-                        child.message = Some(STOP_REPORTED_MESSAGE.to_owned());
-                        true
-                    }
-                }
-                Event::State { state, message } => {
-                    let (index, created) = self.ensure(key)?;
-                    let child = &mut self.children[index];
-                    let message =
-                        message.and_then(|m| crate::api::clean_text(&m, MAX_MESSAGE_CHARS));
-                    if child.state == state && child.message == message && !child.stop_reported {
-                        created
-                    } else {
-                        child.state = state;
-                        child.message = message;
                         child.stop_reported = false;
-                        true
+                        child.state = ChildState::Running;
+                        child.message = None;
                     }
+                    true
                 }
-            };
+            }
+            Event::StopReported => {
+                // A stop for a child that never started or produced output is a provider's
+                // internal helper agent (Claude fires SubagentStop for those); no view.
+                if self.position(key).is_none() {
+                    return Ok(Applied::Duplicate);
+                }
+                let (index, created) = self.ensure(key)?;
+                let child = &mut self.children[index];
+                if child.stop_reported {
+                    created
+                } else {
+                    child.stop_reported = true;
+                    child.state = ChildState::Unknown;
+                    child.message = Some(STOP_REPORTED_MESSAGE.to_owned());
+                    true
+                }
+            }
+            Event::State { state, message } => {
+                let (index, created) = self.ensure(key)?;
+                let child = &mut self.children[index];
+                let message = message.and_then(|m| crate::api::clean_text(&m, MAX_MESSAGE_CHARS));
+                if child.state == state && child.message == message && !child.stop_reported {
+                    created
+                } else {
+                    child.state = state;
+                    child.message = message;
+                    child.stop_reported = false;
+                    true
+                }
+            }
+        };
+        let changed = applied || revived;
         if changed {
             self.bump();
             Ok(Applied::Changed)

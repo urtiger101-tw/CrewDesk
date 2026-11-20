@@ -179,6 +179,9 @@ pub struct Host {
     last_tab_click: Option<(u64, Instant)>,
     sidebar_mode: SidebarMode,
     dialog: Dialog,
+    /// Bumped whenever a different dialog (or none) opens, so a late clipboard read for a
+    /// closed dialog never reaches a reopened one of the same kind.
+    dialog_generation: u64,
     lan_jobs: lan::Jobs,
     preedit: String,
     /// The IME's cursor inside `preedit` (byte range), for the focused pane.
@@ -253,6 +256,7 @@ impl Host {
             last_tab_click: None,
             sidebar_mode: SidebarMode::Expanded,
             dialog: Dialog::None,
+            dialog_generation: 0,
             lan_jobs: lan::Jobs::default(),
             preedit: String::new(),
             preedit_cursor: None,

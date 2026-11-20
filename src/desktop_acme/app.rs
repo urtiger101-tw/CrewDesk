@@ -401,6 +401,12 @@ impl App {
         }
     }
 
+    /// The text read is on the clipboard worker, which sends its text as a paste itself:
+    /// the next committed text is typing again.
+    pub fn paste_queued(&mut self) {
+        self.paste_armed = false;
+    }
+
     /// A clipboard text read finished after its pane went away: drop it quietly.
     pub fn paste_cancelled(&mut self) {
         self.paste_armed = false;

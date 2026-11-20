@@ -153,7 +153,7 @@ fn specs() -> Vec<Spec> {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Absolute path of a PNG file"},
-                    "title": {"type": "string", "description": "Optional caption echoed in the result"}
+                    "title": {"type": "string", "description": "Optional caption echoed in the result; defaults to the file name"}
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -299,13 +299,15 @@ fn pane_list(caller: Option<usize>, backend: &dyn Backend) -> Outcome {
         .into_iter()
         .flatten()
         .filter(|p| p["workspace_id"].as_str() == Some(own.as_str()))
-        .map(|p| {
-            json!({
-                "pane_id": p["pane_id"], "label": p["label"], "status": p["status"],
+        // `pane_id` is a required string in the output schema: skip malformed entries.
+        .filter_map(|p| {
+            let pane_id = p["pane_id"].as_str()?;
+            Some(json!({
+                "pane_id": pane_id, "label": p["label"], "status": p["status"],
                 "agent": p["agent"]["agent"], "agent_state": p["agent"]["state"],
                 "cwd": p["cwd"], "focused": p["focused"],
-                "is_caller": p["pane_id"].as_str() == Some(caller_id.as_str()),
-            })
+                "is_caller": pane_id == caller_id,
+            }))
         })
         .collect();
     ok(json!({"workspace_id": own, "panes": panes}))
@@ -508,30 +510,28 @@ fn image_show(args: &Value, caller: Option<usize>, backend: &dyn Backend) -> Out
     if !std::path::Path::new(path).is_absolute() {
         return fail("path must be an absolute path to a PNG file");
     }
-    let title = args.get("title").and_then(Value::as_str);
-    let prepared =
-        match crate::image_preview::prepare_preview_titled(std::path::Path::new(path), title) {
-            Ok(p) => p,
-            Err(e) => return fail(format!("cannot prepare image: {e}")),
-        };
-    let (width, height, bytes) = (prepared.width, prepared.height, prepared.png.len());
-    let request = Request::ImagePreview {
-        pane: caller,
-        key: prepared.key,
-        png: prepared.png,
-        w: width,
-        h: height,
-        sha256: prepared.sha256,
-    };
-    match backend.query(request) {
-        Ok(_) => ok(json!({
+    let file = std::path::Path::new(path);
+    // Like `crewdesk-hub image show`: a missing or blank title falls back to the file name.
+    let title = args
+        .get("title")
+        .and_then(Value::as_str)
+        .and_then(crate::image_preview::clean_title)
+        .or_else(|| crate::image_preview::default_title(file));
+    let sent = crate::image_preview::send_preview(caller, file, title.as_deref(), |request| {
+        backend.query(request)
+    });
+    match sent {
+        Ok(sent) => ok(json!({
             "pane": crate::api::pane_id_str(caller),
             "path": path,
             "title": title,
-            "width": width,
-            "height": height,
-            "bytes": bytes,
+            "width": sent.width,
+            "height": sent.height,
+            "bytes": sent.bytes,
         })),
-        Err(e) => api_fail(&e),
+        Err(crate::image_preview::SendPreviewError::Prepare(e)) => {
+            fail(format!("cannot prepare image: {e}"))
+        }
+        Err(crate::image_preview::SendPreviewError::Hub(e)) => api_fail(&e),
     }
 }
