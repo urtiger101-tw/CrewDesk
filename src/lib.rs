@@ -42,6 +42,7 @@ pub mod desktop_sessions;
 mod desktop_snapshot_budget;
 mod doctor;
 mod events;
+mod guard;
 mod i18n;
 pub mod image_preview;
 mod inbox;
@@ -314,20 +315,28 @@ pub fn run() {
                 .ok()
                 .and_then(|v| api::parse_pane_id(&v));
             match api::cli::parse(&args, current) {
-                Ok(req) => match client::api(req) {
-                    Ok(code) => std::process::exit(code),
-                    Err(e) => Err(e),
-                },
+                Ok(req) => {
+                    let result = if g == "guard" && !guard::cli::wants_json(&args) {
+                        guard::cli::run_human(req)
+                    } else {
+                        client::api(req)
+                    };
+                    match result {
+                        Ok(code) => std::process::exit(code),
+                        Err(e) => Err(e),
+                    }
+                }
                 Err(help) if help == api::cli::HELP => {
                     println!("{}", tr(lang, "cli.api_help"));
                     println!(
-                        "\n{}\n{}\n{}\n{}\n{}\n{}",
+                        "\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                         workspace::HELP,
                         worktree::HELP,
                         bridge::HELP,
                         metadata::HELP,
                         inbox::cli::HELP,
-                        collab::cli::HELP
+                        collab::cli::HELP,
+                        guard::HELP
                     );
                     Ok(())
                 }

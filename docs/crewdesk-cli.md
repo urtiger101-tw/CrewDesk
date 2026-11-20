@@ -36,9 +36,9 @@ Argument errors exit 2 in every command group: the API groups, `doctor`, `attach
 
 ### Stdout and stderr
 
-- **API groups** (`pane`, `agent`, `api`, `session`, `server`, `workspace`, `tab`, `worktree`, `events`, `peer`, `msg`, `collab`, `task`) print `{"result": ...}` on **stdout** on success. Exceptions: `pane read`, `agent read` and similar text replies print raw text.
+- **API groups** (`pane`, `agent`, `api`, `session`, `server`, `workspace`, `tab`, `worktree`, `events`, `peer`, `msg`, `collab`, `task`, `guard`) print `{"result": ...}` on **stdout** on success. Exceptions: `pane read`, `agent read` and similar text replies print raw text; `guard` prints human-readable output by default and `{"result": ...}` with `--json`.
 - **Runtime failures** of the API groups print `{"error":{"code","message"}}` on **stderr**, one line, and exit 1.
-- **Usage errors** of `pane`, `agent`, `api`, `session`, `server`, `workspace`, `tab`, `worktree` and `events` are plain text on **stderr** and exit 2: a `crewdesk-hub: <reason>` line, then a hint line ``Run `crewdesk-hub <group> --help` for usage.`` Nothing is printed on stdout.
+- **Usage errors** of `pane`, `agent`, `api`, `session`, `server`, `workspace`, `tab`, `worktree`, `events` and `guard` are plain text on **stderr** and exit 2: a `crewdesk-hub: <reason>` line, then a hint line ``Run `crewdesk-hub <group> --help` for usage.`` Nothing is printed on stdout.
 - **Usage errors** of `peer`, `msg`, `collab` and `task` stay single-line JSON on stderr (`{"error":{"code":"invalid_argument","message":...}}`) and exit 2, so hooks can parse stderr as one JSON value.
 - `--machine` keeps its JSON error shape (`{"error":{"code":"remote_error",...}}` on stderr); a usage error there exits 2, a remote or transport failure exits 1.
 - Every other human-readable error line from the CLI is prefixed `crewdesk-hub: ` (for example `crewdesk-hub: usage: crewdesk-hub kill-session -t NAME`). Read the exit code first, then stderr.
@@ -73,6 +73,10 @@ Non-interactive alternatives: `crewdesk-hub new -d -s NAME` (create in backgroun
 | `server_not_running` | No daemon is running. API commands print this JSON and exit 1; start one with `new -d -s NAME` only if that is your job. |
 | `message_conflict` | `msg send` reused a `--key` with different content. |
 | `remote_error` | A `--machine` / federation call failed on the remote side or transport. |
+| `guard_paused` | Global input pause (`guard pause-all`) is active. Nothing was written; wait for a human to run `guard resume-all`. |
+| `pane_held` | The target pane is held for Human Takeover (`guard hold <pN>`). Nothing was written; wait for a human to run `guard release <pN>`. |
+| `command_blocked` | Sensitive-command guard refused a shell command (`guard-commands = block`). Nothing was written; ask a human or inspect with `guard check`. |
+| `forbidden` | The caller is not permitted to perform this control action (for example `guard release` / `guard resume-all` or human-only `task` controls called from inside an agent pane with `CREWDESK_PANE_ID` set). |
 
 Example failure:
 
@@ -158,6 +162,22 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 
 - `peer list`; `msg send --from NAME --to NAME --key KEY --kind handoff|review|question|answer|done --summary TEXT [--reply-to ID] [--repo-root ABS --file REL ...]`; `msg list --to NAME [--open|--unread] [--after CURSOR] [--limit 1..100]`; `msg read ID`; `msg ack ID --by NAME --stage read|done [--result ok|failed] [--note TEXT]`. See [inbox.md](inbox.md).
 - `collab schema|agents|register|heartbeat`; `task create|list|get|claim|accept|progress|complete|fail|approve|revise|pause|resume|takeover|cancel|done|reassign`. See [design/crew-car.md](design/crew-car.md) for the model.
+
+### 4.5a Input guard (`guard`)
+
+| Command | Purpose |
+|---|---|
+| `guard hold <pN> [--reason T] [--json]` | Hold one pane (Human Takeover). Refuses API input (`pane_held`) while human typing keeps working. Drops when the pane closes. |
+| `guard release <pN> [--json]` | Release a held pane. Refused (`forbidden`) when `CREWDESK_PANE_ID` is set. |
+| `guard pause-all [--reason T] [--json]` | Pause all API input across the daemon (Kill Switch, `guard_paused`). |
+| `guard resume-all [--json]` | Resume all API input. Refused (`forbidden`) when `CREWDESK_PANE_ID` is set. |
+| `guard status [--json]` | Show `paused_all`, `held` panes (`[{pane, reason, since_ms}]`), and `commands` (`block`\|`off`). |
+| `guard check <text> [--json]` | Check whether `<text>` matches sensitive-command rules (`git-push-force`, `rm-rf`, `remove-item-recurse-force`, `rd-s`, `git-reset-hard`, `git-clean-force`). |
+
+- Default output is human-readable; pass `--json` for `{"result": ...}` (usage errors exit 2).
+- `hold` and `pause-all` are allowed from anywhere (fail-safe). `release` and `resume-all` check `CREWDESK_PANE_ID` so only a human outside an agent pane hands control back; this is a responsibility check, not cryptographic authentication.
+- Command rules apply to `pane run`, and to `pane send-text` / `pane submit` on panes with no reported or detected agent. Agent prompts are never rule-checked. Configure with `guard-commands = block|off` (default `block`, runtime `set`).
+- Journal events: `guard.hold`, `guard.release`, `guard.pause_all`, `guard.resume_all`, `guard.blocked` (`{pane, rule}` — never the command text). `pane get` / `pane list` include `"held": {"reason", "since_ms"} | null`.
 
 ### 4.6 Profiles
 

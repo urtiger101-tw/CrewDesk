@@ -124,6 +124,9 @@ pub struct Config {
     pub sidebar_workspace_template: String,
     /// Infer kind from live pane processes, without claiming a semantic lifecycle authority.
     pub agent_detection: bool,
+    /// Sensitive-command guard on API shell input: block (default) | off.
+    #[serde(alias = "guard-commands")]
+    pub guard_commands: crate::guard::CommandPolicy,
     /// Colors and glyphs (`[theme]` table)
     pub theme: crate::theme::ThemeCfg,
     /// UI language: auto (from each client's locale) | en | zh-TW
@@ -174,6 +177,7 @@ impl Default for Config {
             sidebar_pane_segments: Vec::new(),
             sidebar_workspace_template: String::new(),
             agent_detection: true,
+            guard_commands: crate::guard::CommandPolicy::Block,
             theme: crate::theme::ThemeCfg::default(),
             lang: "auto".into(),
             toolbar: true,
@@ -397,6 +401,13 @@ impl Config {
             "changed-files" => self.changed_files = parse_bool(val)?,
             "changed-files-width" => self.changed_files_width = num(val)?.clamp(16.0, 60.0) as u16,
             "agent-detection" => self.agent_detection = parse_bool(val)?,
+            "guard-commands" => {
+                self.guard_commands = match val.trim().to_ascii_lowercase().as_str() {
+                    "block" => crate::guard::CommandPolicy::Block,
+                    "off" => crate::guard::CommandPolicy::Off,
+                    _ => return Err(format!("guard-commands: expected block|off, got {val}")),
+                }
+            }
             "pane-template" | "sidebar-pane-template" | "sidebar-workspace-template" => {
                 crate::metadata::display::validate_template(val)?;
                 match key.replace('_', "-").as_str() {
