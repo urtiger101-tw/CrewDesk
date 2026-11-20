@@ -1,6 +1,7 @@
 use super::*;
 use crate::desktop_model::{AgentRow, DesktopBackend};
 mod chrome_menu;
+mod clipboard_worker;
 mod keys_rename;
 mod pointer_buttons;
 mod resize_gestures;

@@ -232,7 +232,10 @@ pub(crate) fn read_image() -> Result<Option<PathBuf>> {
 #[cfg(windows)]
 fn save_windows_image(path: &std::path::Path, bitmap: Option<&[u8]>) -> Result<bool> {
     use anyhow::Context;
-    use std::{io::Write, os::windows::process::CommandExt};
+    use std::{
+        io::{Read, Write},
+        os::windows::process::CommandExt,
+    };
     let powershell = PathBuf::from(
         std::env::var_os("SystemRoot")
             .ok_or_else(|| anyhow!("Windows system directory is unavailable"))?,
@@ -289,34 +292,93 @@ if ($null -ne $stream) { $stream.Dispose() }
     let mut child = command
         .spawn()
         .context("read clipboard image with Windows PowerShell")?;
-    let write_result = if let Some(bitmap) = bitmap {
-        child
-            .stdin
-            .take()
-            .context("open image decoder input")?
-            .write_all(bitmap)
-    } else {
-        Ok(())
+    let stdin = child.stdin.take();
+    if bitmap.is_some() && stdin.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(anyhow!("open image decoder input"));
+    }
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    // Feed stdin and drain both pipes on their own threads while this one waits with a
+    // deadline: a wedged decoder (a clipboard owner that never answers, a hung GDI+ call)
+    // is killed instead of holding the paste worker forever, and a large bitmap cannot
+    // deadlock against a full stdout pipe.
+    let (status, write_result, stdout, stderr) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || match (stdin, bitmap) {
+            // Dropping stdin after the write closes the pipe: the decoder sees EOF.
+            (Some(mut stdin), Some(bitmap)) => stdin.write_all(bitmap),
+            _ => Ok(()),
+        });
+        let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+            scope.spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut bytes);
+                }
+                bytes
+            })
+        };
+        let stdout = drain(stdout.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+        let stderr = drain(stderr.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+        // Killing the child on timeout closes its pipes, so every thread above ends.
+        let status = wait_timeout(&mut child, IMAGE_DECODER_TIMEOUT);
+        (
+            status,
+            writer.join().unwrap_or(Ok(())),
+            stdout.join().unwrap_or_default(),
+            stderr.join().unwrap_or_default(),
+        )
+    });
+    let Some(status) = status.context("wait for Windows image decoder")? else {
+        return Err(anyhow!(
+            "Windows image decoder did not finish within {} s",
+            IMAGE_DECODER_TIMEOUT.as_secs()
+        ));
     };
-    let output = child
-        .wait_with_output()
-        .context("wait for Windows image decoder")?;
     write_result.context("send clipboard DIBV5 to Windows image decoder")?;
-    match output.status.code() {
+    match status.code() {
         Some(0) => {
-            if !output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+            if !stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
                 return Err(anyhow!("Windows image decoder did not return a PNG image"));
             }
             let directory = path.parent().context("clipboard image has no directory")?;
             std::fs::create_dir_all(directory).context("create clipboard image directory")?;
-            std::fs::write(path, output.stdout).context("save clipboard PNG")?;
+            std::fs::write(path, stdout).context("save clipboard PNG")?;
             Ok(true)
         }
         Some(3) => Ok(false), // clipboard changed between the availability check and read
         _ => Err(anyhow!(
             "Windows clipboard image save failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         )),
+    }
+}
+
+/// Longest a Windows PowerShell image decode may take. A cold PowerShell start plus GDI+
+/// PNG encoding of a 4K screenshot takes a few seconds; anything past this is wedged.
+#[cfg(windows)]
+const IMAGE_DECODER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Wait for `child` up to `timeout`. `Ok(None)` means it was still running and has been
+/// killed (and reaped). An error waiting kills it too, so no decoder outlives its paste.
+#[cfg(windows)]
+fn wait_timeout(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            outcome => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return outcome.map(|_| None);
+            }
+        }
     }
 }
 
@@ -522,6 +584,29 @@ $image.Dispose()
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 2);
         assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_wedged_image_decoder_is_killed_at_its_deadline() {
+        let mut hung = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let status = wait_timeout(&mut hung, std::time::Duration::from_millis(200)).unwrap();
+        assert!(status.is_none(), "a decoder past its deadline is reported");
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert!(hung.try_wait().unwrap().is_some(), "and killed");
+
+        let mut quick = std::process::Command::new("cmd")
+            .args(["/D", "/C", "exit 3"])
+            .spawn()
+            .unwrap();
+        let status = wait_timeout(&mut quick, std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(status.and_then(|s| s.code()), Some(3));
     }
 
     #[test]
