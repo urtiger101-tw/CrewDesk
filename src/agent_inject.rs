@@ -167,7 +167,9 @@ pub(crate) fn claude_hooks_json(hub: &Path) -> String {
 }
 
 pub(crate) fn mcp_json(hub_command: &str) -> String {
-    pretty(&json!({"mcpServers": {"crewdesk": {"command": hub_command, "args": ["mcp", "serve"]}}}))
+    pretty(
+        &json!({"mcpServers": {"crewdesk": {"type": "stdio", "command": hub_command, "args": ["mcp", "serve"]}}}),
+    )
 }
 
 pub(crate) fn claude_args(bundle: &Path) -> Vec<String> {

@@ -143,7 +143,7 @@ fn claude_hooks_use_quoted_forward_slash_hub() {
     let mcp: serde_json::Value = serde_json::from_str(&mcp_json("C:/Users/a b/hub.exe")).unwrap();
     assert_eq!(
         mcp,
-        json!({"mcpServers": {"crewdesk": {"command": "C:/Users/a b/hub.exe", "args": ["mcp", "serve"]}}})
+        json!({"mcpServers": {"crewdesk": {"type": "stdio", "command": "C:/Users/a b/hub.exe", "args": ["mcp", "serve"]}}})
     );
     let plugin: serde_json::Value = serde_json::from_str(&claude_plugin_json()).unwrap();
     assert_eq!(plugin["name"], "crewdesk");
