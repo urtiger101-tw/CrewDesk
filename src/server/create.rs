@@ -111,6 +111,7 @@ impl State {
         si: usize,
         name: Option<String>,
         command: Option<String>,
+        source: StartupSource,
     ) -> Result<usize> {
         let shell = crate::workspace::startup_shell(self, command.as_deref())
             .map_err(|e| anyhow!(e.message))?;
@@ -127,7 +128,7 @@ impl State {
             true,
         )?;
         let pid = self.active_pane(si);
-        Self::submit_startup(shared, pid, command, native_startup);
+        Self::submit_startup(shared, pid, command, native_startup, source);
         Ok(pid)
     }
 

@@ -16,16 +16,23 @@ impl State {
                 horizontal,
                 command,
             } => {
+                // Reached from the human `:` prompt and the human key bindings (`State::exec`
+                // from `input::run_line` / the command prompt). Programmatic callers check the
+                // guard themselves before they get here: the JSON API in
+                // `api::pane::layout`, the socket CLI in `conn::run_cli_command`, desktop
+                // actions and `workspace::handle`.
                 self.split(
                     shared,
                     si,
                     if horizontal { Dir::H } else { Dir::V },
                     command,
+                    StartupSource::Human,
                 )
                 .map_err(e)?;
             }
             Cmd::NewWindow { name, command } => {
-                self.new_window(shared, si, name, command).map_err(e)?;
+                self.new_window(shared, si, name, command, StartupSource::Human)
+                    .map_err(e)?;
             }
             Cmd::RenameWindow(None) | Cmd::RenameSession(None) | Cmd::CommandPrompt => {
                 let s = &self.sessions[si];

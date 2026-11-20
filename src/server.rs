@@ -45,6 +45,9 @@ mod teardown;
 use conn::{event_may_spawn, handle_client_event, workspace_attach_name};
 #[cfg(test)]
 use spawn::{is_agent_session_var, pane_user_env};
+/// Who asked for a create whose command runs in the new pane: the guard applies to programmatic
+/// creates only. See `split::submit_startup`.
+pub(crate) use split::StartupSource;
 
 pub struct State {
     pub(crate) desktop: desktop::Hub,

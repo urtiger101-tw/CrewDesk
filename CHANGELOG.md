@@ -3,16 +3,21 @@
 ## Unreleased
 
 - Guard: `crewdesk-hub guard hold|release|pause-all|resume-all|status|check`. A held pane, or
-  every pane after `pause-all` (Kill Switch), refuses API input (`pane send-text|send-keys|run|
-  submit`, `agent send-keys|prompt`) with `pane_held` / `guard_paused`, and automatic Claude compact
-  submits are skipped; nothing is written. Human typing in the terminal or desktop is never blocked. Release and
+  every pane after `pause-all` (Kill Switch), refuses programmatic input with `pane_held` /
+  `guard_paused`: `pane send-text|send-keys|run|submit|resume`, `agent send-keys|prompt`, the
+  legacy CLI `send-keys`, and automatic Claude compact submits. The check is repeated at every
+  write, so a hold that lands between a paste and its Enter stops the Enter and leaves the text
+  uncommitted. During pause-all, `--command` on `pane split`, `workspace create`, `tab create`
+  and the legacy `split-window`/`new-window` is refused before anything is created. Human input
+  (terminal, desktop, the `:` prompt) is never blocked. Release and
   resume-all are refused from inside an agent pane (`forbidden`); this is a responsibility
   check, not authentication. Holds are in memory and drop when the pane closes. `pane_json`
   gains `held`.
 - Guard: API shell input is checked against sensitive-command rules (`git-push-force` but not
   `--force-with-lease`, `rm-rf`, `remove-item-recurse-force`, `rd-s`, `git-reset-hard`,
-  `git-clean-force`) and refused with `command_blocked`. Rules apply to `pane run`, and to
-  `send-text`/`submit` only on panes with no reported or detected agent. **Behaviour change:**
+  `git-clean-force`) and refused with `command_blocked`. Rules apply to `pane run`, to
+  `--command` on the create commands above, and to `send-text`/`submit` only on panes with no
+  reported or detected agent. **Behaviour change:**
   scripts that ran e.g. `pane run pN "rm -rf build"` are now refused; set `guard-commands = off`
   to restore the old behaviour. Events `guard.*` never carry command text.
 - Collab: a task that has been offered `MAX_HANDOFFS` (6) times since creation or its last

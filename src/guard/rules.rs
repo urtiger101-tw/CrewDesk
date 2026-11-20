@@ -259,11 +259,17 @@ fn walk_short_options<'a>(args: &'a [String], value_letters: &[char]) -> ShortOp
             continue;
         }
         if let Some(long) = tok.strip_prefix("--") {
-            let (name, attached) = long.split_once('=').unwrap_or((long, ""));
+            // Only a long option with **no** `=` takes the next token as its value. An
+            // explicitly empty value (`--exclude=`, `--push-option=""`) satisfies the option, so
+            // the following `-fd` / `--force` is a flag and must stay visible.
+            let (name, has_value) = match long.split_once('=') {
+                Some((name, _value)) => (name, true),
+                None => (long, false),
+            };
             match name {
                 "force" => out.long_force = true,
                 "dry-run" => out.long_dry_run = true,
-                _ if VALUE_LONG.contains(&name) && attached.is_empty() => i += 1,
+                _ if VALUE_LONG.contains(&name) && !has_value => i += 1,
                 _ => {}
             }
             continue;

@@ -1246,3 +1246,459 @@ fn git_short_options_with_attached_values_parse_per_subcommand() {
     // `-o` consumes the next token, so a flag-shaped push option is a value, not a flag.
     assert_eq!(rules::check("git push -o -f origin main"), None);
 }
+
+// ---------------------------------------------------------------------------
+// Round 3c: the admission-to-write window on `PaneSendText`, empty attached option
+// values, and the human exemption for typed startup commands.
+// ---------------------------------------------------------------------------
+
+/// Admission → guard change → real handler: the two steps `api::handle` runs, driven in the
+/// order the reviewer reproduced as a race. `PaneSendText` must write nothing.
+#[test]
+fn send_text_rechecks_after_admission() {
+    for paused in [false, true] {
+        let (shared, bytes) = plain_fixture();
+        let request = ApiRequest::PaneSendText {
+            pane: 9,
+            text: "echo review\r".into(),
+        };
+        // 1. Admission passes: no hold and no pause yet.
+        crate::guard::admit(&shared, &request).unwrap();
+        // 2. A hold or a pause-all lands after admission returned.
+        let guard_request = if paused {
+            Request::PauseAll {
+                reason: Some("incident".into()),
+                caller: None,
+            }
+        } else {
+            Request::Hold {
+                pane: 9,
+                reason: Some("human takeover".into()),
+                caller: None,
+            }
+        };
+        crate::api::handle(&shared, ApiRequest::Guard(guard_request)).unwrap();
+        // 3. The real pane handler runs the write, entered directly so this reproduces the
+        //    admission-to-write window instead of being admitted a second time.
+        let error = crate::api::pane::handle(&shared, request).unwrap_err();
+        let expected = if paused { "guard_paused" } else { "pane_held" };
+        assert_eq!(error.code, expected, "paused={paused}: {error}");
+        drain(&shared, 9);
+        assert!(
+            bytes.lock().unwrap().is_empty(),
+            "paused={paused}: send_text wrote {:?}",
+            String::from_utf8_lossy(&bytes.lock().unwrap())
+        );
+    }
+}
+
+/// The same two-phase interleaving for `PaneSendKeys`, whose write helper already re-checked:
+/// this pins that `send_keys` did not lose the check when `send_text` gained one.
+#[test]
+fn send_keys_rechecks_after_admission() {
+    let (shared, bytes) = plain_fixture();
+    let request = ApiRequest::PaneSendKeys {
+        pane: 9,
+        keys: vec!["echo review".into(), "Enter".into()],
+    };
+    crate::guard::admit(&shared, &request).unwrap();
+    crate::api::handle(
+        &shared,
+        ApiRequest::Guard(Request::Hold {
+            pane: 9,
+            reason: None,
+            caller: None,
+        }),
+    )
+    .unwrap();
+    // The pane handler runs on its own, as it does after `api::handle` admitted the request.
+    let error = crate::api::pane::handle(&shared, request).unwrap_err();
+    assert_eq!(error.code, "pane_held", "{error}");
+    drain(&shared, 9);
+    assert!(bytes.lock().unwrap().is_empty());
+}
+
+/// A long option that carries an **explicitly empty** value satisfies itself: the token after it
+/// is a flag again. `git clean --exclude= -fd` really does force-delete, so it must be blocked.
+#[test]
+fn empty_attached_option_values_do_not_swallow_the_next_flag() {
+    for blocked in [
+        "git clean --exclude= -fd",
+        "git clean --exclude=\"\" -fd",
+        "git clean --exclude= -f",
+        "git clean --exclude= -xfd",
+        "git clean -fd --exclude=",
+        "git push --push-option= --force origin main",
+        "git push --push-option=\"\" -f origin main",
+        "git push --push-option= -f origin main",
+        "git push -f --push-option=",
+    ] {
+        assert_eq!(
+            rules::check(blocked),
+            Some(blocked_rule(blocked)),
+            "{blocked}"
+        );
+    }
+    // The same options with a real value still consume a separated value and stay allowed.
+    for allowed in [
+        "git clean --exclude",
+        "git clean --exclude= -nfd",
+        "git push --push-option= origin main",
+        "git push --push-option=\"\" --force-with-lease origin main",
+    ] {
+        assert_eq!(rules::check(allowed), None, "{allowed}");
+    }
+}
+
+/// Which rule a blocked line is expected to produce (clean vs push).
+fn blocked_rule(line: &str) -> &'static str {
+    if line.starts_with("git clean") {
+        "git-clean-force"
+    } else {
+        "git-push-force"
+    }
+}
+
+/// A human `:` `new-window` / `split-window` types its command into a **real** new pane (a
+/// spawned `cmd.exe`), so this fixture gives pane `9` a recording writer and spawns a throwaway
+/// shell for the new pane. The command echoes a marker; the pane is torn down at the end.
+#[test]
+fn human_new_window_command_must_remain_exempt() {
+    use crate::commands::Cmd;
+    use crate::server::{test_client, test_state};
+    use std::time::{Duration, Instant};
+
+    let mut state = test_state();
+    state.cfg.shell = Some(if cfg!(windows) {
+        "cmd.exe /D /Q".into()
+    } else {
+        "/bin/sh".into()
+    });
+    state.cfg.pane_utf8 = false;
+    state.next_id = 100;
+    state
+        .sessions
+        .push(crate::server::test_session("private", 120, 30, 9));
+    state.clients.insert(1, test_client("private"));
+    state.guard.paused_all = Some(Hold {
+        reason: Some("R3C_HUMAN_TEST".into()),
+        since_ms: 1,
+    });
+    let shared: Shared = Arc::new(Mutex::new(state));
+    let pid = {
+        // The human command path: `State::exec` from an attached client, exactly what the `:`
+        // prompt and the default key bindings call.
+        let mut st = lock(&shared);
+        st.exec(
+            &shared,
+            1,
+            Cmd::NewWindow {
+                name: Some("human-exempt".into()),
+                command: Some("echo R3C_HUMAN_EXEMPT".into()),
+            },
+        )
+        .unwrap();
+        st.active_pane(0)
+    };
+    assert!(lock(&shared).panes.contains_key(&pid), "the window exists");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut output = String::new();
+    while Instant::now() < deadline {
+        {
+            let st = lock(&shared);
+            output = st
+                .panes
+                .get(&pid)
+                .map(|p| p.parser.screen().contents())
+                .unwrap_or_default();
+        }
+        if output.contains("R3C_HUMAN_EXEMPT") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (si, _) = lock(&shared).locate(pid).unwrap();
+    lock(&shared).kill_window_at(si, 0);
+    // The command ran: no refusal, no "startup command failed" for this pane beyond the kill.
+    assert!(
+        output.contains("R3C_HUMAN_EXEMPT"),
+        "the human startup command was not typed into {pid}: {output:?}"
+    );
+}
+
+/// The split half of the human exemption: `:` `split-window --command` under pause-all still
+/// types its command, and the API's `PaneSplit --command` is still refused.
+#[test]
+fn human_split_window_command_must_remain_exempt() {
+    use crate::commands::Cmd;
+    use crate::server::test_client;
+    use std::time::{Duration, Instant};
+
+    // Pane `9` (no PTY, recording writer) is the split source; the new pane gets a real shell.
+    let (mut state, _, _) = crate::server::mock_pane_state();
+    state.cfg.shell = Some(if cfg!(windows) {
+        "cmd.exe /D /Q".into()
+    } else {
+        "/bin/sh".into()
+    });
+    state.cfg.pane_utf8 = false;
+    state.next_id = 200;
+    state.clients.insert(1, test_client("private"));
+    let shared: Shared = Arc::new(Mutex::new(state));
+
+    // Programmatic: `PaneSplit --command` is refused by the real handler before it creates
+    // anything, so the human exemption did not un-guard this path.
+    let api_split = |command: &str| {
+        crate::api::handle(
+            &shared,
+            ApiRequest::PaneSplit {
+                pane: Some(9),
+                direction: crate::api::Direction::Right,
+                ratio: None,
+                cwd: None,
+                focus: false,
+                command: Some(command.into()),
+                profile: None,
+            },
+        )
+    };
+    assert_eq!(
+        api_split("git clean -fd").unwrap_err().code,
+        "command_blocked"
+    );
+    let panes_before = lock(&shared).panes.len();
+    crate::api::handle(
+        &shared,
+        ApiRequest::Guard(Request::PauseAll {
+            reason: Some("R3C_HUMAN_SPLIT".into()),
+            caller: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        api_split("echo R3C_API_SPLIT").unwrap_err().code,
+        "guard_paused"
+    );
+    assert_eq!(lock(&shared).panes.len(), panes_before, "nothing created");
+
+    // Human: the same create from the `:` prompt still types its command into the new pane.
+    let pid = {
+        let mut st = lock(&shared);
+        st.exec(
+            &shared,
+            1,
+            Cmd::SplitWindow {
+                horizontal: true,
+                command: Some("echo R3C_HUMAN_SPLIT".into()),
+            },
+        )
+        .unwrap();
+        st.active_pane(0)
+    };
+    assert_ne!(pid, 9, "the split created a pane");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut output = String::new();
+    while Instant::now() < deadline {
+        {
+            let st = lock(&shared);
+            output = st
+                .panes
+                .get(&pid)
+                .map(|p| p.parser.screen().contents())
+                .unwrap_or_default();
+        }
+        if output.contains("R3C_HUMAN_SPLIT") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (si, _) = lock(&shared).locate(pid).unwrap();
+    lock(&shared).kill_window_at(si, 0);
+    assert!(
+        output.contains("R3C_HUMAN_SPLIT"),
+        "the human split command was not typed into {pid}: {output:?}"
+    );
+}
+
+/// Audit of the admission-to-write window for **every** API input variant.
+///
+/// `guard::admit` runs at the top of `api::handle` and releases the lock, so each handler must
+/// re-check under the lock that writes. Every case below lets admission pass, installs the guard
+/// afterwards, then enters the domain handler directly (what `api::handle` dispatches to), which
+/// must refuse with the guard code and write zero bytes.
+#[test]
+fn every_api_write_rechecks_the_guard_after_admission() {
+    // `(request admission sees, handler that performs the write)`.
+    type Case = (ApiRequest, fn(&Shared) -> crate::api::ApiResult);
+    fn send_text(shared: &Shared) -> crate::api::ApiResult {
+        crate::api::pane::handle(
+            shared,
+            ApiRequest::PaneSendText {
+                pane: 9,
+                text: "echo review\r".into(),
+            },
+        )
+    }
+    fn send_keys(shared: &Shared) -> crate::api::ApiResult {
+        crate::api::pane::handle(
+            shared,
+            ApiRequest::PaneSendKeys {
+                pane: 9,
+                keys: vec!["echo review".into(), "Enter".into()],
+            },
+        )
+    }
+    fn run(shared: &Shared) -> crate::api::ApiResult {
+        crate::api::pane::handle(
+            shared,
+            ApiRequest::PaneRun {
+                pane: 9,
+                command: "echo review".into(),
+            },
+        )
+    }
+    fn submit(shared: &Shared) -> crate::api::ApiResult {
+        crate::api::pane::handle(
+            shared,
+            ApiRequest::PaneSubmit {
+                pane: 9,
+                text: "echo review".into(),
+                settle_ms: Some(0),
+            },
+        )
+    }
+    fn prompt(shared: &Shared) -> crate::api::ApiResult {
+        crate::api::agent::handle(
+            shared,
+            ApiRequest::AgentPrompt {
+                target: Target::Name("worker".into()),
+                text: "echo review".into(),
+                wait: None,
+            },
+        )
+    }
+    fn agent_keys(shared: &Shared) -> crate::api::ApiResult {
+        crate::api::agent::handle(
+            shared,
+            ApiRequest::AgentSendKeys {
+                target: Target::Name("worker".into()),
+                keys: vec!["echo review".into()],
+            },
+        )
+    }
+    let pane_cases: Vec<Case> = vec![
+        (
+            ApiRequest::PaneSendText {
+                pane: 9,
+                text: "echo review\r".into(),
+            },
+            send_text,
+        ),
+        (
+            ApiRequest::PaneSendKeys {
+                pane: 9,
+                keys: vec!["echo review".into(), "Enter".into()],
+            },
+            send_keys,
+        ),
+        (
+            ApiRequest::PaneRun {
+                pane: 9,
+                command: "echo review".into(),
+            },
+            run,
+        ),
+        (
+            ApiRequest::PaneSubmit {
+                pane: 9,
+                text: "echo review".into(),
+                settle_ms: Some(0),
+            },
+            submit,
+        ),
+    ];
+    let agent_cases: Vec<Case> = vec![
+        (
+            ApiRequest::AgentPrompt {
+                target: Target::Name("worker".into()),
+                text: "echo review".into(),
+                wait: None,
+            },
+            prompt,
+        ),
+        (
+            ApiRequest::AgentSendKeys {
+                target: Target::Name("worker".into()),
+                keys: vec!["echo review".into()],
+            },
+            agent_keys,
+        ),
+    ];
+    let guard_request = |paused: bool| {
+        ApiRequest::Guard(if paused {
+            Request::PauseAll {
+                reason: Some("incident".into()),
+                caller: None,
+            }
+        } else {
+            Request::Hold {
+                pane: 9,
+                reason: Some("human takeover".into()),
+                caller: None,
+            }
+        })
+    };
+    for paused in [false, true] {
+        let expected = if paused { "guard_paused" } else { "pane_held" };
+        for (shared, bytes, cases) in [
+            {
+                let (shared, bytes) = plain_fixture();
+                (shared, bytes, &pane_cases)
+            },
+            {
+                let (shared, bytes) = plain_fixture();
+                attach_agent(&shared, 9, "worker");
+                (shared, bytes, &agent_cases)
+            },
+        ] {
+            for (admitted, handler) in cases {
+                // 1. Admission passes, 2. the guard lands, 3. the handler runs the write.
+                crate::guard::admit(&shared, admitted).unwrap();
+                crate::api::handle(&shared, guard_request(paused)).unwrap();
+                let error = handler(&shared).unwrap_err();
+                assert_eq!(error.code, expected, "paused={paused}: {admitted:?}");
+                drain(&shared, 9);
+                assert!(
+                    bytes.lock().unwrap().is_empty(),
+                    "paused={paused}: {admitted:?} wrote {:?}",
+                    String::from_utf8_lossy(&bytes.lock().unwrap())
+                );
+                // Clear the guard again for the next case.
+                crate::api::handle(
+                    &shared,
+                    ApiRequest::Guard(Request::Release {
+                        pane: 9,
+                        caller: None,
+                    }),
+                )
+                .unwrap();
+                if paused {
+                    crate::api::handle(
+                        &shared,
+                        ApiRequest::Guard(Request::ResumeAll { caller: None }),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        // `PaneResume` needs a restored agent, so it has its own fixture and the same two phases.
+        let (shared, bytes) = resume_fixture();
+        crate::guard::admit(&shared, &ApiRequest::PaneResume { pane: 9 }).unwrap();
+        crate::api::handle(&shared, guard_request(paused)).unwrap();
+        let error =
+            crate::api::pane::handle(&shared, ApiRequest::PaneResume { pane: 9 }).unwrap_err();
+        assert_eq!(error.code, expected, "paused={paused}: PaneResume");
+        drain(&shared, 9);
+        assert!(bytes.lock().unwrap().is_empty(), "PaneResume wrote bytes");
+    }
+}

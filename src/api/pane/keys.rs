@@ -170,17 +170,50 @@ pub fn submit(
     text: &str,
     enter_delay_ms: u64,
 ) -> Result<(), ApiError> {
+    submit_inner(shared, pid, text, enter_delay_ms, true)
+}
+
+/// [`submit`] for a command line a human asked for directly.
+///
+/// The one caller is the typed startup command of a human `:` `new-window` / `split-window`
+/// (`server::split::submit_startup` with `StartupSource::Human`). The guard exists to stop
+/// API-shaped input — an agent or a script — from driving a pane a person took over or paused;
+/// a person typing the same line
+/// at the `:` prompt keeps the human exemption that direct `write_pane` typing already has. The
+/// pane must still exist, and nothing else is relaxed: the JSON API, `pane run`/`send-text` and
+/// the socket CLI all go through the guarded [`submit`].
+pub fn submit_human(
+    shared: &Shared,
+    pid: usize,
+    text: &str,
+    enter_delay_ms: u64,
+) -> Result<(), ApiError> {
+    submit_inner(shared, pid, text, enter_delay_ms, false)
+}
+
+/// `guarded = false` skips only the hold / pause-all check; see [`submit_human`].
+fn submit_inner(
+    shared: &Shared,
+    pid: usize,
+    text: &str,
+    enter_delay_ms: u64,
+    guarded: bool,
+) -> Result<(), ApiError> {
     {
         let mut st = lock(shared);
         ensure_pane(&st, pid)?;
-        st.guard.refuse(pid)?;
+        if guarded {
+            st.guard.refuse(pid)?;
+        }
         st.paste(pid, text);
         st.mark_dirty();
     }
     std::thread::sleep(Duration::from_millis(enter_delay_ms));
     let mut st = lock(shared);
     ensure_pane(&st, pid)?;
-    st.guard.refuse(pid)?;
+    if guarded {
+        st.guard.refuse(pid)?;
+    }
     st.write_pane(pid, b"\r");
     st.mark_dirty();
     Ok(())

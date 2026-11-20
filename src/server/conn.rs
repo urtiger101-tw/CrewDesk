@@ -390,6 +390,7 @@ fn run_cli_command(st: &mut State, shared: &Shared, c: Cmd) -> Result<String, St
                 si,
                 if horizontal { Dir::H } else { Dir::V },
                 command,
+                StartupSource::Programmatic,
             )
             .map(|id| format!("{}\n", crate::api::pane_id_str(id)))
             .map_err(|e| e.to_string())
@@ -397,7 +398,7 @@ fn run_cli_command(st: &mut State, shared: &Shared, c: Cmd) -> Result<String, St
         Cmd::NewWindow { name, command } => {
             let si = st.target_session(None)?;
             cli_startup_command_guard(st, si, command.as_deref())?;
-            st.new_window(shared, si, name, command)
+            st.new_window(shared, si, name, command, StartupSource::Programmatic)
                 .map(|id| format!("{}\n", crate::api::pane_id_str(id)))
                 .map_err(|e| e.to_string())
         }
