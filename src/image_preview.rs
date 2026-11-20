@@ -13,7 +13,16 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_RAW_DIMENSION: u32 = 8192;
+/// Largest edge the CLI tries first. The effective edge is also bounded by the wire limit
+/// `MAX_PREVIEW_DIMENSION`, so raising that proto constant is what unlocks sharper previews.
+pub const PREFERRED_MAX_EDGE: u32 = 1600;
+/// Retry edges below the wire maximum (kept for callers of the original API).
 pub const RETRY_DIMENSIONS: [u32; 2] = [768, 512];
+/// Edges tried, in order, until the re-encoded PNG fits `MAX_PNG_BYTES`.
+pub const CANDIDATE_EDGES: [u32; 5] = [PREFERRED_MAX_EDGE, 1280, 1024, 768, 512];
+/// Longest title kept in the PNG metadata (characters).
+pub const MAX_TITLE_CHARS: usize = 120;
+const TITLE_KEYWORD: &str = "Title";
 pub const MAX_PREVIEWS_PER_PANE: usize = 4;
 pub const MAX_TOTAL_STORE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -439,9 +448,36 @@ pub fn box_downscale_rgba8(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h
 }
 
 pub fn encode_rgba8_to_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    encode_rgba8_to_png_titled(w, h, rgba, None)
+}
+
+/// Clamp a user supplied title: trim, drop control characters, cap at `MAX_TITLE_CHARS`.
+pub fn clean_title(title: &str) -> Option<String> {
+    let cleaned: String = title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_TITLE_CHARS)
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Like `encode_rgba8_to_png`, and stores `title` in an iTXt `Title` chunk. The chunk is
+/// ancillary, so older readers ignore it and the wire format does not change.
+pub fn encode_rgba8_to_png_titled(
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    title: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, w, h);
+        if let Some(title) = title.and_then(clean_title) {
+            encoder
+                .add_itxt_chunk(TITLE_KEYWORD.to_string(), title)
+                .map_err(|e| e.to_string())?;
+        }
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Balanced);
@@ -449,6 +485,49 @@ pub fn encode_rgba8_to_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, Strin
         writer.write_image_data(rgba).map_err(|e| e.to_string())?;
     }
     Ok(out)
+}
+
+/// The title stored by `encode_rgba8_to_png_titled`, if any. Only metadata chunks before the
+/// image data are read.
+pub fn png_title(png_bytes: &[u8]) -> Option<String> {
+    let reader = png::Decoder::new(Cursor::new(png_bytes)).read_info().ok()?;
+    reader
+        .info()
+        .utf8_text
+        .iter()
+        .find(|chunk| chunk.keyword == TITLE_KEYWORD)
+        .and_then(|chunk| chunk.get_text().ok())
+        .and_then(|text| clean_title(&text))
+}
+
+static TITLES: std::sync::Mutex<std::collections::BTreeMap<(u64, u64), String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+const MAX_NOTED_TITLES: usize = 256;
+
+/// GUI side: remember the title embedded in the PNG of preview `(pane, id)`. Call it where a
+/// preview arrives from the hub; `title_of` then feeds the card header. Bounded, newest wins.
+pub fn note_png_title(pane: u64, id: u64, png_bytes: &[u8]) {
+    let mut titles = TITLES.lock().unwrap_or_else(|e| e.into_inner());
+    match png_title(png_bytes) {
+        Some(title) => {
+            if titles.len() >= MAX_NOTED_TITLES && !titles.contains_key(&(pane, id)) {
+                titles.pop_first();
+            }
+            titles.insert((pane, id), title);
+        }
+        None => {
+            titles.remove(&(pane, id));
+        }
+    }
+}
+
+/// The title noted for preview `(pane, id)`, if any.
+pub fn title_of(pane: u64, id: u64) -> Option<String> {
+    TITLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(pane, id))
+        .cloned()
 }
 
 fn scale_dimensions(w: u32, h: u32, max_edge: u32) -> (u32, u32) {
@@ -463,6 +542,12 @@ fn scale_dimensions(w: u32, h: u32, max_edge: u32) -> (u32, u32) {
 }
 
 pub fn prepare_preview(path: &Path) -> Result<PreparedPreview, String> {
+    prepare_preview_titled(path, None)
+}
+
+/// Decode the PNG at `path`, downscale it until it fits the wire limits and re-encode it,
+/// embedding `title` as metadata.
+pub fn prepare_preview_titled(path: &Path, title: Option<&str>) -> Result<PreparedPreview, String> {
     let canonical = path
         .canonicalize()
         .map_err(|e| format!("cannot canonicalize {}: {e}", path.display()))?;
@@ -482,15 +567,16 @@ pub fn prepare_preview(path: &Path) -> Result<PreparedPreview, String> {
     }
 
     let (src_w, src_h, rgba) = decode_to_rgba8(&bytes)?;
-    let candidate_edges = [
-        MAX_PREVIEW_DIMENSION,
-        RETRY_DIMENSIONS[0],
-        RETRY_DIMENSIONS[1],
-    ];
-    for max_edge in candidate_edges {
+    let mut tried = Vec::new();
+    for edge in CANDIDATE_EDGES {
+        let max_edge = edge.min(MAX_PREVIEW_DIMENSION);
         let (dst_w, dst_h) = scale_dimensions(src_w, src_h, max_edge);
+        if tried.contains(&(dst_w, dst_h)) {
+            continue;
+        }
+        tried.push((dst_w, dst_h));
         let scaled_rgba = box_downscale_rgba8(&rgba, src_w, src_h, dst_w, dst_h);
-        let encoded = encode_rgba8_to_png(dst_w, dst_h, &scaled_rgba)?;
+        let encoded = encode_rgba8_to_png_titled(dst_w, dst_h, &scaled_rgba, title)?;
         if encoded.len() <= MAX_PNG_BYTES {
             let sha256 = format!("{:x}", Sha256::digest(&encoded));
             return Ok(PreparedPreview {
@@ -502,7 +588,10 @@ pub fn prepare_preview(path: &Path) -> Result<PreparedPreview, String> {
             });
         }
     }
-    Err("encoded image exceeds 600 KiB limit after downscaling".into())
+    Err(format!(
+        "encoded image exceeds {} KiB limit after downscaling",
+        MAX_PNG_BYTES / 1024
+    ))
 }
 
 pub fn run_cli(args: &[String], current: Option<usize>) -> anyhow::Result<i32> {
@@ -535,6 +624,179 @@ pub fn run_cli(args: &[String], current: Option<usize>) -> anyhow::Result<i32> {
         }
         Err(error) => {
             eprintln!("{}", json!({ "error": error }));
+            Ok(1)
+        }
+    }
+}
+
+/// Parsed `crewdesk-hub image show` request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageShowSpec {
+    pub pane: usize,
+    pub file_path: PathBuf,
+    pub title: Option<String>,
+}
+
+fn split_option(arg: &str) -> (&str, Option<&str>) {
+    arg.split_once('=')
+        .map_or((arg, None), |(k, v)| (k, Some(v)))
+}
+
+/// Parse `image show PATH [--pane pN] [--title T]`. `current` is the pane from
+/// `CREWDESK_PANE_ID`; it is the default target and a different `--pane` is rejected.
+/// A relative PATH is resolved against `cwd`.
+pub fn parse_show_cli(
+    args: &[String],
+    current: Option<usize>,
+    cwd: Option<&Path>,
+) -> Result<ImageShowSpec, String> {
+    let mut pane_opt = None;
+    let mut title_opt: Option<String> = None;
+    let mut path_opt: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        i += 1;
+        if !arg.starts_with("--") {
+            if path_opt.is_some() {
+                return Err(format!("unexpected extra argument: {arg}"));
+            }
+            path_opt = Some(PathBuf::from(arg));
+            continue;
+        }
+        let (key, inline) = split_option(arg);
+        let value = match inline {
+            Some(v) => v,
+            None => {
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| format!("missing value for {key}"))?;
+                i += 1;
+                v.as_str()
+            }
+        };
+        match key {
+            "--pane" => {
+                if pane_opt.is_some() {
+                    return Err("duplicate option: --pane".into());
+                }
+                pane_opt = Some(
+                    crate::api::parse_pane_id(value)
+                        .ok_or_else(|| "--pane must be a pane ID such as p1".to_string())?,
+                );
+            }
+            "--title" => {
+                if title_opt.is_some() {
+                    return Err("duplicate option: --title".into());
+                }
+                title_opt = Some(value.to_string());
+            }
+            _ => return Err(format!("unknown option: {key}")),
+        }
+    }
+    let path =
+        path_opt.ok_or_else(|| "usage: image show PATH [--pane pN] [--title T]".to_string())?;
+    let file_path = if path.is_absolute() {
+        path
+    } else {
+        cwd.ok_or_else(|| "cannot resolve a relative path without a working directory".to_string())?
+            .join(path)
+    };
+    let meta = std::fs::metadata(&file_path)
+        .map_err(|e| format!("cannot read file {}: {e}", file_path.display()))?;
+    if !meta.is_file() {
+        return Err("path must be a regular file".into());
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err("file exceeds 32 MiB limit".into());
+    }
+    let current_pane = current
+        .ok_or_else(|| "run from the source pane; CREWDESK_PANE_ID is not set".to_string())?;
+    if let Some(target_pane) = pane_opt
+        && target_pane != current_pane
+    {
+        return Err("run from the source pane; --pane must equal CREWDESK_PANE_ID".into());
+    }
+    let title = title_opt
+        .as_deref()
+        .and_then(clean_title)
+        .or_else(|| default_title(&file_path));
+    Ok(ImageShowSpec {
+        pane: current_pane,
+        file_path,
+        title,
+    })
+}
+
+fn default_title(path: &Path) -> Option<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(clean_title)
+}
+
+fn current_pane_from_env() -> Option<usize> {
+    crate::brand::env_var("PANE_ID")
+        .ok()
+        .and_then(|v| crate::api::parse_pane_id(&v))
+}
+
+/// Send a spec to the daemon: re-encode, embed the title, and store it for the GUI float.
+pub fn show_spec(spec: &ImageShowSpec) -> anyhow::Result<serde_json::Value> {
+    let prepared = prepare_preview_titled(&spec.file_path, spec.title.as_deref())
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let request = crate::api::Request::ImagePreview {
+        pane: spec.pane,
+        key: prepared.key,
+        png: prepared.png,
+        w: prepared.width,
+        h: prepared.height,
+        sha256: prepared.sha256,
+    };
+    let value = crate::integrations::query(request)?;
+    Ok(value)
+}
+
+/// Show `path` in a floating image card over `pane` (for example `"p3"`). The pane must be
+/// the caller's own (`CREWDESK_PANE_ID`); `title` defaults to the file name. Shared by the
+/// `image show` CLI and the MCP tool.
+pub fn show_for_pane(
+    pane: &str,
+    path: &Path,
+    title: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let mut args = vec![
+        "--pane".to_string(),
+        pane.to_string(),
+        path.to_string_lossy().into_owned(),
+    ];
+    if let Some(title) = title {
+        args.push("--title".into());
+        args.push(title.to_string());
+    }
+    let cwd = std::env::current_dir().ok();
+    let spec = parse_show_cli(&args, current_pane_from_env(), cwd.as_deref())
+        .map_err(|e| anyhow::anyhow!(e))?;
+    show_spec(&spec)
+}
+
+/// `crewdesk-hub image show PATH [--pane pN] [--title T]`. Same output and exit codes as
+/// `run_cli`: 0 shown, 2 bad arguments, 1 daemon or image failure. `args` follow `show`.
+pub fn run_show_cli(args: &[String]) -> anyhow::Result<i32> {
+    let cwd = std::env::current_dir().ok();
+    let spec = match parse_show_cli(args, current_pane_from_env(), cwd.as_deref()) {
+        Ok(spec) => spec,
+        Err(err) => {
+            eprintln!("crewdesk-hub image show: {err}");
+            return Ok(2);
+        }
+    };
+    match show_spec(&spec) {
+        Ok(value) => {
+            println!("{}", json!({ "result": value }));
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("{}", json!({ "error": error.to_string() }));
             Ok(1)
         }
     }
