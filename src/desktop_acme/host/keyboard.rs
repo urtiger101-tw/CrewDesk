@@ -64,16 +64,8 @@ impl Host {
     ) {
         let paste = ctrl && character.is_some_and(|c| c.eq_ignore_ascii_case("v"));
         if paste {
-            let clip = self.clipboard.as_ref().and_then(|c| c.get_text().ok());
-            let machine = matches!(self.dialog, Dialog::Machines(_));
-            if let (Some(field), Some(clip)) = (lan::editable_field(&mut self.dialog), clip) {
-                let line = if machine {
-                    field.machine_paste(&clip)
-                } else {
-                    clip.lines().next().unwrap_or_default().to_owned()
-                };
-                insert(field, &line);
-            }
+            // Read off the UI thread; `clipboard_text_ready` inserts the text.
+            self.paste_into_dialog();
             return;
         }
         if key == PlatformKey::Escape {

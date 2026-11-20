@@ -401,6 +401,23 @@ impl App {
         }
     }
 
+    /// A clipboard text read finished after its pane went away: drop it quietly.
+    pub fn paste_cancelled(&mut self) {
+        self.paste_armed = false;
+    }
+
+    /// The pane `target` names is still in the current frame of the same daemon, so a
+    /// paste that resolved late still has somewhere to go.
+    pub fn target_live(&self, target: &GridTarget) -> bool {
+        self.pane(target.pane_id)
+            .is_some_and(|(current, _)| current.daemon_epoch == target.daemon_epoch)
+    }
+
+    /// A local mouse selection is being dragged out.
+    pub fn selecting(&self) -> bool {
+        self.selection.as_ref().is_some_and(|sel| sel.dragging)
+    }
+
     /// Text stays local; other formats need the exact pane's canonical occupant.
     pub fn request_paste(&mut self, target: GridTarget) {
         self.selection = None;
