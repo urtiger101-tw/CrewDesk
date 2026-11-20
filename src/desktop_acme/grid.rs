@@ -1,5 +1,6 @@
 //! Coalesce a daemon cell grid into styled runs for `TerminalView`.
 use super::palette::{self, DEFAULT_BG, DEFAULT_FG};
+use super::terminal::glyphs::procedural_char;
 use crate::desktop_protocol::{GridCell, PaneGrid};
 
 /// Toolkit-free run so the coalescing rules are unit tested without a window.
@@ -17,6 +18,10 @@ pub struct Run {
     /// Drawn with the symbol family: the mono family has no glyph for it (see
     /// [`needs_symbol_font`]).
     pub symbol: bool,
+    /// Drawn with the emoji family (see [`is_emoji`]).
+    pub emoji: bool,
+    /// One double-width cell (CJK, emoji): drawn with a CJK-capable family.
+    pub wide: bool,
 }
 
 /// Symbol blocks (arrows, technical, geometric, dingbats, misc symbols/arrows) that
@@ -25,6 +30,17 @@ pub struct Run {
 /// (e.g. Claude Code's `⏺ ⎿ ✻`). Box drawing and block elements stay mono so frames line up.
 const SYMBOL_BLOCKS: (u32, u32) = (0x2190, 0x2BFF);
 const MONO_BOX_BLOCKS: (u32, u32) = (0x2500, 0x259F);
+
+/// Emoji: the supplementary symbol planes (U+1F000–1FAFF), text with an emoji variation
+/// selector (U+FE0F), and symbols the terminal gave two cells (emoji presentation, such as
+/// `✅` or `⭐`). Narrow symbols keep the monochrome symbol family.
+pub(crate) fn is_emoji(text: &str, width: u8) -> bool {
+    text.chars().any(|c| {
+        let c = c as u32;
+        matches!(c, 0x1F000..=0x1FAFF | 0xFE0F)
+            || (width == 2 && (SYMBOL_BLOCKS.0..=SYMBOL_BLOCKS.1).contains(&c))
+    })
+}
 
 pub(crate) fn needs_symbol_font(text: &str) -> bool {
     text.chars().any(|c| {
@@ -103,8 +119,13 @@ pub fn runs(pane: &PaneGrid) -> Vec<Run> {
                 cell.text.as_str()
             };
             let blank = text == " " && s.bg.is_none() && !s.underline;
-            let symbol = needs_symbol_font(text);
-            let standalone = width == 2 || needs_standalone_cell(text, symbol);
+            // Box drawing, blocks and braille are painted as cell-filling shapes, never
+            // shaped as text (see `terminal::glyphs`), so each gets its own run.
+            let procedural = procedural_char(text).is_some();
+            let emoji = !procedural && is_emoji(text, cell.width);
+            let symbol = !procedural && !emoji && needs_symbol_font(text);
+            let standalone =
+                width == 2 || procedural || emoji || needs_standalone_cell(text, symbol);
             // Standalone cells (wide CJK, symbols, tone marks, proportional punctuation) get
             // their own run so fallback font advances never shift subsequent columns.
             let joinable = !blank && !standalone;
@@ -135,6 +156,8 @@ pub fn runs(pane: &PaneGrid) -> Vec<Run> {
                             italic: s.italic,
                             underline: s.underline,
                             symbol,
+                            emoji,
+                            wide: width == 2,
                         };
                         if standalone {
                             out.push(run);
@@ -233,6 +256,69 @@ mod tests {
         for c in ['⏺', '⎿', '✻', '✽', '◧', '☰', '↻'] {
             assert!(needs_symbol_font(&c.to_string()), "{c:?}");
         }
+    }
+
+    #[test]
+    fn box_blocks_and_braille_become_standalone_procedural_cells() {
+        let cells = vec![
+            cell("─", 1, GridColor::Default),
+            cell("─", 1, GridColor::Default),
+            cell("┐", 1, GridColor::Default),
+            cell("a", 1, GridColor::Default),
+            cell("█", 1, GridColor::Default),
+            cell("⣿", 1, GridColor::Default),
+            cell("╭", 1, GridColor::Default),
+            cell("╮", 1, GridColor::Default),
+        ];
+        let r = runs(&pane(cells));
+        let got: Vec<_> = r
+            .iter()
+            .map(|r| (r.col, r.cols, r.text.as_str(), r.symbol))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, 1, "─", false),
+                (1, 1, "─", false),
+                (2, 1, "┐", false),
+                (3, 1, "a", false),
+                (4, 1, "█", false),
+                (5, 1, "⣿", false),
+                (6, 2, "╭╮", false),
+            ],
+            "arcs stay on the mono font path"
+        );
+    }
+
+    #[test]
+    fn emoji_and_wide_cells_are_flagged() {
+        let cells = vec![
+            cell("🤖", 2, GridColor::Default),
+            cell("", 0, GridColor::Default),
+            cell("✅", 2, GridColor::Default),
+            cell("", 0, GridColor::Default),
+            cell("✻", 1, GridColor::Default),
+            cell("한", 2, GridColor::Default),
+            cell("", 0, GridColor::Default),
+            cell("x", 1, GridColor::Default),
+        ];
+        let r = runs(&pane(cells));
+        let got: Vec<_> = r
+            .iter()
+            .map(|r| (r.col, r.text.as_str(), r.emoji, r.symbol, r.wide))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, "🤖", true, false, true),
+                (2, "✅", true, false, true),
+                (4, "✻", false, true, false),
+                (5, "한", false, false, true),
+                (7, "x", false, false, false),
+            ]
+        );
+        assert!(is_emoji("❤\u{FE0F}", 1));
+        assert!(!is_emoji("❤", 1));
     }
 
     #[test]

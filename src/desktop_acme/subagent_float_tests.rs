@@ -454,6 +454,25 @@ fn long_ids_sharing_a_prefix_or_suffix_stay_apart() {
 }
 
 #[test]
+fn a_stale_codex_card_is_labelled_stale_and_dismissible() {
+    let mut floats = Floats::default();
+    let mut stale = child(1, "a");
+    stale.agent = Some("codex".into());
+    stale.stop_reported = true;
+    stale.state = ChildState::Unknown;
+    stale.message = Some(format!("{STALE_MESSAGE_PREFIX}3 min; assumed finished"));
+    let state = gui("e1", 1, vec![stale]);
+    floats.sync(&state);
+    assert!(floats.views[0].dismissible());
+    assert_eq!(status(&floats.views[0], true).0, "stale");
+    let hits = painted(&floats, &state, &[(1, SPLIT)]);
+    assert!(
+        hits.iter()
+            .any(|hit| matches!(hit.action, UiAction::DismissSubagent(_)))
+    );
+}
+
+#[test]
 fn a_reported_stop_remains_visible_until_dismissed_or_new_activity() {
     let mut floats = Floats::default();
     let mut stopped = child(1, "a");

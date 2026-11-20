@@ -2,7 +2,13 @@
 //! parent pane, reporter source and child id.
 //!
 //! The store is daemon memory only. A child leaves it on an explicit `complete` or when its
-//! parent pane is gone; silence, idle panes, PTY text and disconnects never close a child.
+//! parent pane is gone; PTY text and disconnects never close a child. Silence alone never
+//! removes one either, with one exception: Codex reports no completion event (only
+//! SubagentStop, which is a decision point), so a Codex child with no stop reported that has
+//! had no event for `CODEX_IDLE_TTL` is marked stale by `Store::expire_idle`: it is flagged
+//! stop-reported (dismissible, folded by the GUI) with a "No activity" message, never
+//! removed. Any later event for that child revives it. Claude and agy report real
+//! completions, so they are never expired by silence.
 //! Child text is display data: nothing here writes to a PTY, runs it, or answers an approval.
 use crate::api::{ApiError, ApiResult, Reply, lock, pane_id_str};
 use crate::server::{Shared, State};
@@ -13,6 +19,7 @@ pub use crewdesk_proto::subagent::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 pub const MAX_CHILDREN_PER_PANE: usize = 16;
 /// One output event; a longer one keeps its tail.
@@ -28,6 +35,10 @@ const SNAPSHOT_METADATA_BYTES: usize = 96 * 1024;
 pub const MIN_FRAME_BYTES: u32 = 128 * 1024;
 /// Shown when a provider reports a stop that another hook may still have overruled.
 const STOP_REPORTED_MESSAGE: &str = "Stop reported; completion is not confirmed";
+/// How long a Codex child may be silent before it is marked stale.
+pub const CODEX_IDLE_TTL: Duration = Duration::from_secs(180);
+/// Start of the message of a child marked stale; the GUI labels such cards "stale".
+pub const STALE_MESSAGE_PREFIX: &str = "No activity for ";
 const PARENT_ENDED_MESSAGE: &str = "parent agent ended before this child reported completion";
 
 /// One child: its parent pane, the reporter's source id and the reporter's child id.
@@ -107,6 +118,9 @@ struct Child {
     /// False while the child exists only because a non-start event arrived first.
     started: bool,
     stop_reported: bool,
+    /// Set by `expire_idle`; cleared by any later event.
+    stale: bool,
+    last_activity: Instant,
     agent: Option<String>,
     label: Option<String>,
     state: ChildState,
@@ -177,6 +191,8 @@ impl Store {
             key: key.clone(),
             started: false,
             stop_reported: false,
+            stale: false,
+            last_activity: Instant::now(),
             agent: None,
             label: None,
             state: ChildState::Unknown,
@@ -193,7 +209,21 @@ impl Store {
         if self.closed.contains(key) {
             return Ok(Applied::Duplicate);
         }
-        let changed = match event {
+        // Any event proves the child is alive: record it and undo a stale mark.
+        let mut revived = false;
+        if let Some(index) = self.position(key) {
+            let child = &mut self.children[index];
+            child.last_activity = Instant::now();
+            if child.stale {
+                child.stale = false;
+                child.stop_reported = false;
+                child.state = ChildState::Running;
+                child.message = None;
+                revived = true;
+            }
+        }
+        // Apply the event first, then combine: a revived child must still take the event.
+        let applied = match event {
             Event::Complete { .. } => {
                 let index = self.position(key);
                 self.remember_closed(key.clone());
@@ -268,12 +298,40 @@ impl Store {
                 }
             }
         };
+        let changed = applied || revived;
         if changed {
             self.bump();
             Ok(Applied::Changed)
         } else {
             Ok(Applied::Duplicate)
         }
+    }
+
+    /// Mark Codex children silent for longer than `ttl` as stale: stop-reported with a
+    /// "No activity" message, so the GUI can dismiss and fold them. Children that already
+    /// reported a stop, and children of providers with a real completion event, are left
+    /// alone. Later events revive a stale child. True if any changed.
+    pub fn expire_idle(&mut self, now: Instant, ttl: Duration) -> bool {
+        let mut changed = false;
+        for child in self.children.iter_mut().filter(|child| {
+            !child.stop_reported
+                && (child.agent.as_deref() == Some("codex")
+                    || child.key.source.starts_with("codex:"))
+                && now.saturating_duration_since(child.last_activity) > ttl
+        }) {
+            child.stale = true;
+            child.stop_reported = true;
+            child.state = ChildState::Unknown;
+            child.message = Some(format!(
+                "{STALE_MESSAGE_PREFIX}{} min; assumed finished",
+                (ttl.as_secs() / 60).max(1)
+            ));
+            changed = true;
+        }
+        if changed {
+            self.bump();
+        }
+        changed
     }
 
     /// The parent agent of `pane` was released or its process ended. Children that never

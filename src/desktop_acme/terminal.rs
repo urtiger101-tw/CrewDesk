@@ -11,6 +11,9 @@ use super::view::{self, PaneDrag, PaneView};
 use crate::desktop_protocol::PaneState;
 use acme_core::Color;
 
+#[path = "terminal_glyphs.rs"]
+pub(super) mod glyphs;
+
 /// Header strip height (`pane-frame.slint`: `header: 26px`).
 const HEADER_H: f32 = 26.0;
 /// Space between header items and the frame edge (`spacing: 6px`).
@@ -396,15 +399,43 @@ fn draw_runs(canvas: &mut Canvas<'_>, grid: [f32; 4], view: &PaneView, cell: (f3
 
 fn draw_run(canvas: &mut Canvas<'_>, grid: [f32; 4], run: &Run, cell: (f32, f32)) {
     let (x, y) = cell_origin(grid, cell, run.row, run.col);
-    let width = f32::from(run.cols) * cell.0;
+    // The far edges come from the next cell's origin, so a run ends exactly where its
+    // neighbour starts (the same float expression, rounded the same way).
+    let (right, bottom) = cell_origin(
+        grid,
+        cell,
+        run.row.saturating_add(1),
+        run.col.saturating_add(run.cols),
+    );
+    let width = right - x;
     if let Some(bg) = run.bg {
         // Snapped edges: neighbouring cell backgrounds share a pixel boundary exactly, so
         // no background line shows between them at fractional cell sizes or DPI scales.
-        let rect = canvas.painter.snap_rect([x, y, width, cell.1]);
+        let rect = snapped_edges(canvas, [x, y, right, bottom]);
         paint::quad(canvas.scene, rect, theme::rgb(bg), 0.0);
     }
+    let fg = theme::rgb(run.fg);
+    if let Some(c) = glyphs::procedural_char(&run.text) {
+        // Box drawing, blocks and braille fill the cell on whole device pixels.
+        let scale = canvas.painter.scale;
+        glyphs::draw(canvas.scene, c, [x, y, right, bottom], cell, scale, fg);
+        if run.underline {
+            let rect = underline_rect(canvas, x, y, width, cell);
+            paint::quad(canvas.scene, rect, fg, 0.0);
+        }
+        return;
+    }
+    let face = if run.emoji {
+        Face::Emoji
+    } else if run.symbol {
+        Face::Symbol
+    } else if run.wide {
+        Face::Cjk
+    } else {
+        Face::Mono
+    };
     let spec = TextSpec {
-        face: if run.symbol { Face::Symbol } else { Face::Mono },
+        face,
         size: canvas.painter.mono_size,
         bold: run.bold,
         italic: run.italic,
@@ -421,7 +452,6 @@ fn draw_run(canvas: &mut Canvas<'_>, grid: [f32; 4], run: &Run, cell: (f32, f32)
     } else {
         0.0
     };
-    let fg = theme::rgb(run.fg);
     canvas
         .painter
         .text_on_baseline(canvas.scene, &run.text, spec, (x + dx, baseline), fg);
@@ -429,6 +459,18 @@ fn draw_run(canvas: &mut Canvas<'_>, grid: [f32; 4], run: &Run, cell: (f32, f32)
         let rect = underline_rect(canvas, x, y, width, cell);
         paint::quad(canvas.scene, rect, fg, 0.0);
     }
+}
+
+/// `[left, top, right, bottom]` with each edge snapped to a device pixel, as `[x, y, w, h]`.
+fn snapped_edges(canvas: &Canvas<'_>, [left, top, right, bottom]: [f32; 4]) -> [f32; 4] {
+    let p = &canvas.painter;
+    let (l, t) = (p.snap(left), p.snap(top));
+    [
+        l,
+        t,
+        (p.snap(right) - l).max(0.0),
+        (p.snap(bottom) - t).max(0.0),
+    ]
 }
 
 /// A horizontal or vertical stroke `logical` thick, rounded to a whole number of physical
@@ -720,6 +762,8 @@ mod tests {
             italic: false,
             underline: false,
             symbol: false,
+            emoji: false,
+            wide: false,
         }
     }
 
@@ -983,6 +1027,56 @@ mod tests {
         let (tinted_scene, _) = painted(&tinted, ORIGIN, None);
         assert_eq!(quad_count(&tinted_scene), quad_count(&plain_scene) + 1);
         assert!(tinted_scene.validate().is_ok());
+    }
+
+    #[test]
+    fn procedural_cells_are_quads_on_the_cell_edges_not_text() {
+        let base = focused_view();
+        let text_count = |scene: &Scene| {
+            scene
+                .commands()
+                .iter()
+                .filter(|c| matches!(c, DrawCommand::Text(_)))
+                .count()
+        };
+        let mut empty = base.clone();
+        empty.runs = Vec::new();
+        let mut block = base;
+        block.runs = vec![Run {
+            text: "█".into(),
+            ..run_at(1, 3, Some((0, 0, 255)))
+        }];
+        let (empty_scene, _) = painted(&empty, ORIGIN, None);
+        let (block_scene, _) = painted(&block, ORIGIN, None);
+        assert_eq!(
+            text_count(&block_scene),
+            text_count(&empty_scene),
+            "no glyph text"
+        );
+        assert_eq!(quad_count(&block_scene), quad_count(&empty_scene) + 2);
+        // The background and the block cover the same snapped cell rect.
+        let quads: Vec<[f32; 4]> = block_scene
+            .commands()
+            .iter()
+            .filter_map(|c| match c {
+                DrawCommand::Quad(q) => Some([
+                    q.rect.origin.x.get(),
+                    q.rect.origin.y.get(),
+                    q.rect.size.width.get(),
+                    q.rect.size.height.get(),
+                ]),
+                _ => None,
+            })
+            .collect();
+        let grid = body_rect(frame_of(&block), &block, CELL);
+        let (x, y) = cell_origin(grid, CELL, 1, 3);
+        let want = [x, y, CELL.0, CELL.1];
+        let hits = quads
+            .iter()
+            .filter(|q| q.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3))
+            .count();
+        assert_eq!(hits, 2, "{want:?} in {quads:?}");
+        assert!(block_scene.validate().is_ok());
     }
 
     #[test]

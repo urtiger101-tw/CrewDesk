@@ -34,6 +34,21 @@ impl Host {
         }) else {
             return false;
         };
+        // Floating image cards: header drag, grip resize, image pan and double-click reset.
+        if button == 0 {
+            if pressed {
+                if !self.modal()
+                    && self.menu.is_none()
+                    && self.image_floats.pointer_down((x, y), Instant::now())
+                {
+                    self.sync_cursor((x, y));
+                    return true;
+                }
+            } else if self.image_floats.pointer_up() {
+                self.sync_cursor((x, y));
+                return true;
+            }
+        }
         if pressed {
             self.press_at((x, y), button, name);
             return true;
@@ -130,18 +145,20 @@ impl Host {
             self.app
                 .pointer(pane_id, row, col, held, "release", self.shift, 1);
         }
-        // A second button during a pane drag cancels it instead of starting
+        // A second button during a pane or image card drag cancels it instead of starting
         // something new under the pointer.
-        if matches!(
-            self.press,
-            Some(
-                Press::Header(_)
-                    | Press::Resize(_)
-                    | Press::Scrollbar { .. }
-                    | Press::SubagentMove { .. }
-                    | Press::SubagentScroll { .. }
+        if self.image_floats.is_interacting()
+            || matches!(
+                self.press,
+                Some(
+                    Press::Header(_)
+                        | Press::Resize(_)
+                        | Press::Scrollbar { .. }
+                        | Press::SubagentMove { .. }
+                        | Press::SubagentScroll { .. }
+                )
             )
-        ) {
+        {
             self.cancel_drag();
             return;
         }
@@ -345,6 +362,15 @@ impl Host {
     pub(super) fn pointer_moved(&mut self, point: (f32, f32)) -> bool {
         let before = self.hovered();
         self.pointer.pos = Some(point);
+        if self.image_floats.is_interacting() {
+            if self.modal() {
+                self.image_floats.pointer_up();
+            } else {
+                self.image_floats.pointer_move(point);
+                self.sync_cursor(point);
+                return true;
+            }
+        }
         if let Some(Press::SubagentMove { hub, key, grab }) = &self.press {
             if self.modal() || self.app.state.active_hub != *hub {
                 self.cancel_drag();
@@ -449,6 +475,16 @@ impl Host {
 
     /// I-beam over a terminal grid (selection works there), arrow elsewhere.
     pub(super) fn sync_cursor(&mut self, point: (f32, f32)) {
+        if !self.modal()
+            && let Some(kind) = self.image_floats.cursor_at(point)
+        {
+            self.set_cursor(match kind {
+                image_float::CursorKind::Grab | image_float::CursorKind::Pan => CursorIcon::Grab,
+                image_float::CursorKind::Grabbing => CursorIcon::Grabbing,
+                image_float::CursorKind::Resize => CursorIcon::ResizeNwSe,
+            });
+            return;
+        }
         if !self.modal() {
             match canvas::hit_at(&self.hits, point).map(|h| &h.action) {
                 Some(UiAction::SubagentDrag(_)) => {
@@ -541,6 +577,9 @@ impl Host {
                 delta_y,
                 self.app.zh,
             );
+        }
+        if let Some(changed) = self.image_floats.wheel(point, delta_y) {
+            return changed;
         }
         match canvas::hit_at(&self.hits, point).map(|h| h.action.clone()) {
             Some(UiAction::PaneBody(pane_id)) => {

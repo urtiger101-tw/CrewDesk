@@ -5,6 +5,12 @@ impl Host {
     /// Drop a pane drag (Escape, focus loss, second button); never dispatch a swap/reset.
     pub(super) fn cancel_drag(&mut self) -> bool {
         self.pane_resize.cancel();
+        // An image card move/resize/pan has no `press`; its release may never arrive either.
+        if self.image_floats.pointer_up() {
+            self.pointer.pressed = false;
+            self.set_cursor(CursorIcon::Default);
+            return true;
+        }
         if !matches!(
             self.press,
             Some(

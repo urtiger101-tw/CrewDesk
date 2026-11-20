@@ -4,7 +4,7 @@ use super::canvas::{ButtonKind, Canvas, SMALL_SIZE, TINY_SIZE, UiAction};
 use super::paint::{self, Face, TextSpec};
 use super::theme::agent_color;
 use crate::desktop_model::{ConnectionState, GuiState};
-use crate::subagent::{ChildState, ChildView};
+use crate::subagent::{ChildState, ChildView, STALE_MESSAGE_PREFIX};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -407,6 +407,15 @@ fn status(view: &FloatView, connected: bool) -> (&'static str, &'static str, Ton
     }
     if !connected {
         return ("connection lost", "連線中斷", Tone::Warning);
+    }
+    if view.child.stop_reported
+        && view
+            .child
+            .message
+            .as_deref()
+            .is_some_and(|m| m.starts_with(STALE_MESSAGE_PREFIX))
+    {
+        return ("stale", "閒置", Tone::Warning);
     }
     if view.child.stop_reported {
         return ("stop unconfirmed", "停止未確認", Tone::Warning);

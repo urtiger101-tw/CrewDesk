@@ -37,6 +37,7 @@ impl Host {
             return;
         };
         let current = Prefs {
+            version: prefs::PREFS_VERSION,
             sidebar_open: self.sidebar_mode != SidebarMode::Hidden,
             sidebar_mode: self.sidebar_mode,
             snap: self.app.snap,
@@ -93,6 +94,10 @@ impl Host {
         }
         if let Dialog::Controller(panel) = &self.dialog {
             self.controller_panel = Some(panel.clone());
+        }
+        if std::mem::discriminant(&self.dialog) != std::mem::discriminant(&dialog) {
+            // Another dialog (or none) opens: a late clipboard read for this one is stale.
+            self.dialog_generation += 1;
         }
         self.dialog = dialog;
         self.app.modal = self.modal();
@@ -432,6 +437,11 @@ impl Host {
             && self.press.is_none()
         {
             self.sync_cursor(point);
+        }
+        if self.painter.needs_repaint() {
+            // The glyph atlas was full and this frame lost glyphs; it makes room at the next
+            // frame, so ask for one now rather than leave holes until something else changes.
+            self.remote.wake();
         }
         scene
     }

@@ -4,6 +4,7 @@ mod actions;
 mod clipboard;
 mod keyboard;
 mod layout;
+mod pacer;
 mod panes;
 mod pointer;
 mod resize;
@@ -50,6 +51,45 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CARET_PERIOD: Duration = Duration::from_millis(530);
+/// Event, frame and clipboard work slower than this is logged (see [`log_slow`]).
+const SLOW: Duration = Duration::from_millis(50);
+/// Drag-select repaints are coalesced to about 60 Hz: a full CPU repaint for every mouse
+/// message (up to 1000 Hz with some mice) only keeps the UI thread busy.
+const DRAG_FRAME: Duration = Duration::from_millis(16);
+/// Focus lost at least this long ago may hide frames the renderer skipped for longer than
+/// a glyph upload is repeated (`paint::UPLOAD_REPEAT_MIN_AGE`, 2 s); see `FocusChanged`.
+const ATLAS_STALE_AFTER: Duration = Duration::from_secs(2);
+
+/// Log `what` when it has taken at least [`SLOW`] since `start`. Costs one clock read
+/// otherwise, and the log writes nowhere unless `CREWDESK_LOG` names a file.
+fn log_slow(what: &str, start: Instant) {
+    let took = start.elapsed();
+    if took >= SLOW {
+        crate::log!("desktop: slow {what}: {} ms", took.as_millis());
+    }
+}
+
+/// Regaining focus after losing it at `unfocused_at` must re-upload every glyph.
+fn atlas_stale(unfocused_at: Option<Instant>) -> bool {
+    unfocused_at.is_none_or(|at| at.elapsed() >= ATLAS_STALE_AFTER)
+}
+
+/// A short name for the slow-event log.
+fn event_name(event: &PlatformEvent) -> &'static str {
+    match event {
+        PlatformEvent::Resized { .. } => "event Resized",
+        PlatformEvent::Moved { .. } => "event Moved",
+        PlatformEvent::MaximizedChanged { .. } => "event MaximizedChanged",
+        PlatformEvent::PointerMoved { .. } => "event PointerMoved",
+        PlatformEvent::PointerButton { .. } => "event PointerButton",
+        PlatformEvent::Scroll { .. } => "event Scroll",
+        PlatformEvent::Key { .. } => "event Key",
+        PlatformEvent::ImePreedit { .. } => "event ImePreedit",
+        PlatformEvent::ImeCommit { .. } => "event ImeCommit",
+        PlatformEvent::FocusChanged { .. } => "event FocusChanged",
+        _ => "event",
+    }
+}
 
 enum ClipboardResult {
     Agent(
@@ -58,6 +98,10 @@ enum ClipboardResult {
         Result<Option<String>, String>,
     ),
     Paths(GridTarget, String, Result<Option<Vec<PathBuf>>, String>),
+    /// The clipboard worker placed the copied text, or could not.
+    Copied(Result<(), String>),
+    /// The clipboard worker read text for read `id` (see `clipboard::ClipboardWorker`).
+    Text(u64, Result<String, String>),
 }
 
 /// State shared with other threads: the waker and pending activation.
@@ -135,6 +179,9 @@ pub struct Host {
     last_tab_click: Option<(u64, Instant)>,
     sidebar_mode: SidebarMode,
     dialog: Dialog,
+    /// Bumped whenever a different dialog (or none) opens, so a late clipboard read for a
+    /// closed dialog never reaches a reopened one of the same kind.
+    dialog_generation: u64,
     lan_jobs: lan::Jobs,
     preedit: String,
     /// The IME's cursor inside `preedit` (byte range), for the focused pane.
@@ -158,7 +205,8 @@ pub struct Host {
     /// the system and is not written to the preferences file.
     zh_chosen: bool,
     requests: Vec<WindowRequest>,
-    clipboard: Option<Clipboard>,
+    /// The FIFO clipboard worker; the UI thread never opens the clipboard itself.
+    clipboard: clipboard::ClipboardWorker,
     clipboard_paths: (Sender<ClipboardResult>, Receiver<ClipboardResult>),
     clipboard_reader: fn() -> Result<Option<Vec<PathBuf>>, String>,
     /// The window is maximized, as last reported by `PlatformEvent::MaximizedChanged`.
@@ -175,6 +223,14 @@ pub struct Host {
     /// The controller dialog's state while it is closed; a run continues behind it.
     controller_panel: Option<Box<controller::Panel>>,
     launches: launch::Launches,
+    /// When the window last lost keyboard focus; decides whether regaining it resets the
+    /// glyph atlas.
+    unfocused_at: Option<Instant>,
+    /// When the last frame was built, for coalescing drag-select repaints.
+    last_frame: Option<Instant>,
+    /// A repaint was skipped to coalesce motion; `pacer` wakes the loop to paint it.
+    redraw_deferred: bool,
+    pacer: pacer::Pacer,
 }
 
 impl Host {
@@ -200,6 +256,7 @@ impl Host {
             last_tab_click: None,
             sidebar_mode: SidebarMode::Expanded,
             dialog: Dialog::None,
+            dialog_generation: 0,
             lan_jobs: lan::Jobs::default(),
             preedit: String::new(),
             preedit_cursor: None,
@@ -216,7 +273,7 @@ impl Host {
             prefs_path: None,
             zh_chosen: false,
             requests: Vec::new(),
-            clipboard: Clipboard::new().ok(),
+            clipboard: clipboard::ClipboardWorker::platform(),
             clipboard_paths: channel(),
             clipboard_reader: || crate::clipboard::read_paths().map_err(|e| format!("{e:#}")),
             maximized: false,
@@ -228,6 +285,31 @@ impl Host {
             controller_jobs: controller::Jobs::default(),
             controller_panel: None,
             launches: launch::Launches::default(),
+            unfocused_at: None,
+            last_frame: None,
+            redraw_deferred: false,
+            pacer: pacer::Pacer::default(),
+        }
+    }
+
+    /// Repaint at `at` rather than now. False (repaint now) when no wake can be scheduled.
+    fn schedule_frame(&mut self, at: Instant) -> bool {
+        if self.redraw_deferred || self.pacer.wake_at(at, &self.remote) {
+            self.redraw_deferred = true;
+            return true;
+        }
+        false
+    }
+
+    /// Drag-select motion repaints at most every [`DRAG_FRAME`]; the selection itself is
+    /// updated on every move, and a deferred repaint follows within one frame interval.
+    fn defer_drag_redraw(&mut self) -> bool {
+        if !self.app.selecting() {
+            return false;
+        }
+        match self.last_frame.map(|at| at + DRAG_FRAME) {
+            Some(next) if Instant::now() < next => self.schedule_frame(next),
+            _ => false,
         }
     }
 }
@@ -317,12 +399,95 @@ impl Application for Host {
     }
 
     fn wake(&mut self) -> bool {
-        let mut changed = false;
+        let start = Instant::now();
+        let mut changed = self.handle_wake();
+        // The last frame dropped glyphs (atlas full); host/layout.rs already woke the loop, so
+        // repaint once the deferred eviction has made room.
+        changed |= self.painter.needs_repaint();
+        log_slow("wake", start);
+        changed
+    }
+
+    fn take_window_requests(&mut self, _window: WindowId) -> Vec<WindowRequest> {
+        std::mem::take(&mut self.requests)
+    }
+
+    fn event(&mut self, event: PlatformEvent) -> bool {
+        let start = Instant::now();
+        let name = event_name(&event);
+        let changed = self.handle_event(event);
+        log_slow(name, start);
+        changed
+    }
+
+    fn ime_cursor_area(&self, _window: WindowId) -> Option<[f32; 4]> {
+        self.ime_rect
+    }
+
+    fn on_gpu_recovered(&mut self, _window: WindowId) {
+        self.painter.reset_atlas();
+    }
+
+    fn background_poll_interval(&self) -> Option<Duration> {
+        if self.app.blink.running() {
+            Some(CARET_PERIOD)
+        } else if matches!(self.dialog, Dialog::Lan(_)) {
+            Some(Duration::from_secs(1))
+        } else {
+            (self.agent_timer_running() || self.floats.auto_hide_pending())
+                .then_some(Duration::from_secs(1))
+        }
+    }
+
+    fn background_tick(&mut self) -> bool {
+        let caret = self.app.caret_tick();
+        let agents =
+            self.agent_timer_running() && self.last_agent_tick.elapsed() >= Duration::from_secs(1);
+        if agents {
+            self.last_agent_tick = Instant::now();
+        }
+        let lan_changed = self
+            .lan_jobs
+            .tick(&mut self.dialog, self.remote.clone(), self.app.zh);
+        let folded = self.floats.auto_hide(Instant::now());
+        caret || agents || lan_changed || folded
+    }
+
+    fn frame(&mut self, context: FrameContext) -> Scene {
+        if self.window.is_none() {
+            self.window = Some(context.window);
+            self.requests.push(WindowRequest::SetImeAllowed(true));
+        }
+        self.size = (context.logical_width, context.logical_height);
+        // This frame paints whatever a deferred repaint was waiting for.
+        self.redraw_deferred = false;
+        let start = Instant::now();
+        self.last_frame = Some(start);
+        self.painter.begin_frame(context.scale_factor);
+        let mut scene = self.paint(context.logical_width, context.logical_height);
+        log_slow("paint", start);
+        let finish = Instant::now();
+        self.painter.finish_frame(&mut scene);
+        log_slow("finish_frame", finish);
+        scene
+    }
+}
+
+impl Host {
+    fn handle_wake(&mut self) -> bool {
+        // A repaint deferred to coalesce motion is due (the pacer woke us), or another wake
+        // came first; either way this wake paints it.
+        let mut changed = std::mem::take(&mut self.redraw_deferred);
         if self.remote.activate.swap(false, Ordering::SeqCst) {
             self.requests.push(WindowRequest::Focus);
         }
         while let Ok(result) = self.clipboard_paths.1.try_recv() {
             match result {
+                ClipboardResult::Copied(Ok(())) => {}
+                ClipboardResult::Copied(Err(error)) => {
+                    self.app.local_notice = Some(format!("clipboard: {error}"));
+                }
+                ClipboardResult::Text(id, result) => self.clipboard_text_ready(id, result),
                 ClipboardResult::Agent(target, kind, result) => {
                     self.app.paste_agent_ready(target, kind, result);
                 }
@@ -334,7 +499,9 @@ impl Application for Host {
             }
             changed = true;
             // Dispatch this resolved request before another result can replace its slot.
-            self.serve_clipboard();
+            if self.clipboard_requested() {
+                self.serve_clipboard();
+            }
         }
         let (lan_changed, refresh_hubs) = self.lan_jobs.poll(&mut self.dialog, self.app.zh);
         if refresh_hubs {
@@ -363,15 +530,13 @@ impl Application for Host {
             changed |= self.cancel_drag();
         }
         self.sync_rename();
-        self.serve_clipboard();
+        if self.clipboard_requested() {
+            self.serve_clipboard();
+        }
         changed
     }
 
-    fn take_window_requests(&mut self, _window: WindowId) -> Vec<WindowRequest> {
-        std::mem::take(&mut self.requests)
-    }
-
-    fn event(&mut self, event: PlatformEvent) -> bool {
+    fn handle_event(&mut self, event: PlatformEvent) -> bool {
         let mut changed = false;
         if self.pane_resize.has_pending() {
             changed |= self.app.poll();
@@ -383,7 +548,9 @@ impl Application for Host {
                 self.maximized = maximized;
                 true
             }
-            PlatformEvent::PointerMoved { x, y, .. } => self.pointer_moved((x, y)),
+            PlatformEvent::PointerMoved { x, y, .. } => {
+                self.pointer_moved((x, y)) && !self.defer_drag_redraw()
+            }
             PlatformEvent::PointerButton {
                 pressed,
                 x,
@@ -521,6 +688,7 @@ impl Application for Host {
             }
             // Losing focus also drops a header drag whose release may never arrive.
             PlatformEvent::FocusChanged { gained: false, .. } => {
+                self.unfocused_at = Some(Instant::now());
                 self.app.window_focused = false;
                 self.app.sync_caret();
                 self.clear_preedit();
@@ -534,63 +702,27 @@ impl Application for Host {
             PlatformEvent::FocusChanged { .. } => {
                 // Coming back from a minimized, occluded or locked state: the renderer may
                 // have skipped frames for longer than glyph uploads are repeated, so upload
-                // every glyph afresh rather than risk stale atlas slots (garbled text).
-                self.painter.reset_atlas();
+                // every glyph afresh rather than risk stale atlas slots (garbled text, black
+                // blocks). Every upload is repeated for at least `ATLAS_STALE_AFTER`, so a
+                // shorter absence (Alt+Tab and back, a popup, a rapid focus toggle) cannot
+                // leave a stale slot, and re-rasterizing every glyph then only stalls the
+                // first frame. The first focus (no loss seen yet) resets as before.
+                if atlas_stale(self.unfocused_at.take()) {
+                    self.painter.reset_atlas();
+                }
                 self.app.window_focused = true;
                 self.app.wake_caret();
                 true
             }
             _ => false,
         };
-        self.serve_clipboard();
+        if self.clipboard_requested() {
+            self.serve_clipboard();
+        }
         changed | redraw
     }
-
-    fn ime_cursor_area(&self, _window: WindowId) -> Option<[f32; 4]> {
-        self.ime_rect
-    }
-
-    fn on_gpu_recovered(&mut self, _window: WindowId) {
-        self.painter.reset_atlas();
-    }
-
-    fn background_poll_interval(&self) -> Option<Duration> {
-        if self.app.blink.running() {
-            Some(CARET_PERIOD)
-        } else if matches!(self.dialog, Dialog::Lan(_)) {
-            Some(Duration::from_secs(1))
-        } else {
-            (self.agent_timer_running() || self.floats.auto_hide_pending())
-                .then_some(Duration::from_secs(1))
-        }
-    }
-
-    fn background_tick(&mut self) -> bool {
-        let caret = self.app.caret_tick();
-        let agents =
-            self.agent_timer_running() && self.last_agent_tick.elapsed() >= Duration::from_secs(1);
-        if agents {
-            self.last_agent_tick = Instant::now();
-        }
-        let lan_changed = self
-            .lan_jobs
-            .tick(&mut self.dialog, self.remote.clone(), self.app.zh);
-        let folded = self.floats.auto_hide(Instant::now());
-        caret || agents || lan_changed || folded
-    }
-
-    fn frame(&mut self, context: FrameContext) -> Scene {
-        if self.window.is_none() {
-            self.window = Some(context.window);
-            self.requests.push(WindowRequest::SetImeAllowed(true));
-        }
-        self.size = (context.logical_width, context.logical_height);
-        self.painter.begin_frame(context.scale_factor);
-        let mut scene = self.paint(context.logical_width, context.logical_height);
-        self.painter.finish_frame(&mut scene);
-        scene
-    }
 }
+
 impl Host {
     fn can_restart_hub(&self) -> bool {
         self.app.state.active_hub == "local"
@@ -628,7 +760,10 @@ impl Host {
                 );
             }
             UiAction::Lan(lan::Action::Copy) => {
-                lan::copy_invite(&mut self.dialog, self.clipboard.as_ref(), self.app.zh);
+                // A rare explicit button, still synchronous: `lan::copy_invite` takes the
+                // platform clipboard itself. The handle is opened only for this click.
+                let clipboard = Clipboard::new().ok();
+                lan::copy_invite(&mut self.dialog, clipboard.as_ref(), self.app.zh);
             }
             UiAction::Lan(action) => {
                 self.lan_jobs

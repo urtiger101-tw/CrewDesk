@@ -36,7 +36,8 @@ const HELP: &str = "Crew explicit integration hooks
   crewdesk-hub integration subagent-hook claude|codex|agy (hook JSON on stdin)
   crewdesk-hub integration inject-prepare                (materialise CrewDesk's pane shims)
   crewdesk-hub integration image-preview --pane pN --file PATH
-  crewdesk-hub mcp serve                                 (CrewDesk's own MCP server, stdio)
+  crewdesk-hub mcp serve [--version]                     (CrewDesk's own MCP server, stdio)
+  crewdesk-hub mcp config [--client claude|codex|generic|all] [--json]
 
 Subagent views close only on complete or when the parent pane closes; silence never closes
 one. stop-reported keeps the view as unconfirmed, and later output marks it running again.
@@ -259,7 +260,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                 "status": agent_injection,
                 "third_party_config_written": false,
                 "mcp_serve_command": mcp_serve_command(),
-                "mcp_tools": ["crewdesk_pane_list", "crewdesk_pane_read", "crewdesk_subagent_list", "crewdesk_report_status"],
+                "mcp_tools": crate::mcp::tool_names(),
                 "note": "CrewDesk injects its own hooks, MCP server and skills per session; provider configuration is never written."
             });
             print_json(json!({"agents": results, "server_probed": false,

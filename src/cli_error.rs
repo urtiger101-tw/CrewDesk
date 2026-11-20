@@ -36,6 +36,43 @@ macro_rules! usage_ensure {
 
 pub(crate) use {usage_bail, usage_ensure};
 
+/// Levenshtein distance (insert, delete, substitute) between two strings.
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (diagonal + usize::from(ca != *cb))
+                .min(row[j] + 1)
+                .min(above + 1);
+            diagonal = above;
+        }
+    }
+    row[b.len()]
+}
+
+/// The closest known command within edit distance 2 ("did you mean"). Short inputs are matched
+/// more strictly so `ls` or `a` typos do not suggest unrelated commands.
+pub(crate) fn suggest<'a>(
+    input: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let input = input.to_ascii_lowercase();
+    if input.chars().count() < 3 || input.starts_with('-') {
+        return None;
+    }
+    let limit = if input.chars().count() <= 4 { 1 } else { 2 };
+    candidates
+        .into_iter()
+        .map(|c| (edit_distance(&input, c), c))
+        .filter(|(d, c)| *d > 0 && *d <= limit && c.chars().count() >= 3)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, c)| c)
+}
+
 /// Process exit code for an error that reached the top-level handler.
 pub(crate) fn exit_code(error: &anyhow::Error) -> i32 {
     if error.downcast_ref::<UsageError>().is_some() {
@@ -59,5 +96,18 @@ mod tests {
         let api: anyhow::Error = crate::api::ApiError::new("server_not_running", "down").into();
         assert_eq!(exit_code(&api), 1);
         assert_eq!(usage("bad").to_string(), "bad");
+    }
+
+    #[test]
+    fn suggests_close_commands_only() {
+        let names = ["doctor", "status", "kill-session", "pane"];
+        assert_eq!(edit_distance("docter", "doctor"), 1);
+        assert_eq!(suggest("docter", names), Some("doctor"));
+        assert_eq!(suggest("statsu", names), Some("status"));
+        assert_eq!(suggest("kill-sesion", names), Some("kill-session"));
+        assert_eq!(suggest("frobnicate", names), None);
+        assert_eq!(suggest("doctor", names), None);
+        assert_eq!(suggest("--doctr", names), None);
+        assert_eq!(suggest("ls", names), None);
     }
 }

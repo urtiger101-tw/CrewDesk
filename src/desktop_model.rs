@@ -248,6 +248,11 @@ impl PendingPreviewAccumulator {
             return None;
         }
 
+        crate::image_preview::note_png_title(
+            frame.preview.pane_id,
+            frame.preview.id,
+            &frame.preview.png,
+        );
         let img = match decode_preview_to_rgba8(
             frame.preview.id,
             frame.preview.revision,

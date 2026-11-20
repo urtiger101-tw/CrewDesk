@@ -15,6 +15,16 @@ hooks.
 When a child stops, its float stays visible with an unconfirmed status so you can review its
 last activity. Close the card with ×; later activity from that child shows it again.
 
+Codex has no hook that confirms a child finished: SubagentStop only reports a stop attempt,
+and a missed or untrusted hook would leave the card on "running" forever. So the daemon
+applies an idle rule to Codex children only (Claude and agy report real completions and are
+never expired by silence). A Codex child with no stop reported and no event for 3 minutes
+is marked stale: the card shows "stale" with the message "No activity for 3 min; assumed
+finished", can be closed with ×, and folds away after a few seconds like an unconfirmed
+stop. Nothing is deleted: any later event from that child (output, state or start) shows it
+as running again. Very long single steps with no tool calls for over 3 minutes can therefore
+briefly show as stale until the child's next event.
+
 If no float appears, run `crewdesk-hub integration doctor codex --json` inside the pane and
 check `crewdesk_injection.status`: `enabled` should be true, the pane should report the shim
 directory on PATH, and the codex entry should list the `-c hooks.*` arguments.

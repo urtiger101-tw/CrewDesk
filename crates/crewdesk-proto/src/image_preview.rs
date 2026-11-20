@@ -3,7 +3,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub const MAX_PREVIEWS: usize = 64;
 pub const MAX_PNG_BYTES: usize = 600 * 1024;
-pub const MAX_PREVIEW_DIMENSION: u32 = 1024;
+/// Longest edge of a preview. The PNG byte cap below still bounds the frame size; the
+/// daemon falls back to smaller edges when a 1600 px encode does not fit.
+pub const MAX_PREVIEW_DIMENSION: u32 = 1600;
 /// Minimum grid frame size required to negotiate the `image_previews` capability.
 pub const MIN_FRAME_BYTES: u32 = 896 * 1024;
 

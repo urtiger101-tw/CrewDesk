@@ -121,8 +121,8 @@ fn help_args(args: &[String]) -> Option<Vec<String>> {
     if matches!(sub, "orchestrator" | "workflow" | "decision") {
         return None; // Automation parsers own their option/value boundaries.
     }
-    if sub == "status" {
-        return None; // status_cli prints its own help for --help/-h.
+    if sub == "status" || sub == "doctor" || sub == "image" {
+        return None; // these print their own help for --help/-h.
     }
     // API option scanners own their value boundaries and the help sentinel.
     if api::cli::API_COMMANDS.contains(&sub) && sub != "api" {
@@ -238,12 +238,76 @@ fn help_args(args: &[String]) -> Option<Vec<String>> {
     None
 }
 
+/// Top-level command names offered by "did you mean". Only consulted after the tmux-style
+/// fallback parser has rejected the input, so it never shadows a valid command.
+const SUGGESTABLE: &[&str] = &[
+    "doctor",
+    "status",
+    "version",
+    "help",
+    "keys",
+    "new",
+    "new-session",
+    "attach",
+    "attach-session",
+    "attach-workspace",
+    "ls",
+    "list-sessions",
+    "kill-session",
+    "kill-server",
+    "integration",
+    "mcp",
+    "plugin",
+    "profile",
+    "lan",
+    "machine",
+    "federation",
+    "orchestrator",
+    "workflow",
+    "decision",
+    "api",
+    "server",
+    "split-window",
+    "new-window",
+    "send-keys",
+    "capture-pane",
+    "kill-pane",
+    "select-pane",
+    "source-file",
+    "bind-key",
+    "set-option",
+    "display-message",
+];
+
+fn suggest_command(input: &str) -> Option<&'static str> {
+    cli_error::suggest(
+        input,
+        SUGGESTABLE
+            .iter()
+            .copied()
+            .chain(api::cli::API_COMMANDS.iter().copied()),
+    )
+}
+
+/// `--doctor` is an alias of `doctor`; `help <command>` is `<command> --help`.
+fn rewrite_aliases(mut args: Vec<String>) -> Vec<String> {
+    match args.first().map(String::as_str) {
+        Some("--doctor") => args[0] = "doctor".into(),
+        Some("help") if args.len() == 2 && !args[1].starts_with('-') => {
+            args = vec![args.remove(1), "--help".into()];
+        }
+        _ => {}
+    }
+    args
+}
+
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(error) = crate::brand::paths() {
         eprintln!("{}", serde_json::json!({"error": error}));
         std::process::exit(2);
     }
+    let args = rewrite_aliases(args);
     let args = help_args(&args).unwrap_or(args);
     let sub = args.first().map(|s| s.as_str()).unwrap_or("");
     let lang = client::lang();
@@ -268,7 +332,36 @@ pub fn run() {
             Err(e) => Err(e),
         },
         "server" if args.len() == 1 => server::run(),
-        "doctor" => doctor::run(&args[1..]),
+        "doctor" => match doctor::run(&args[1..]) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
+        "image" => {
+            const IMAGE_HELP: &str = "Usage: crewdesk-hub image show PATH [--pane pN] [--title TEXT]\n\nShow a PNG in this pane's floating image card (drag the header to move, the corner to\nresize, wheel to zoom, double-click to reset). Run it inside a CrewDesk pane; --pane\ndefaults to $CREWDESK_PANE_ID. Prints {\"result\":...} on success.\nExit codes: 0 shown, 1 daemon or image failure, 2 usage error.";
+            let rest = &args[1..];
+            let wants_help = |a: &[String]| {
+                a.iter()
+                    .any(|s| matches!(s.as_str(), "--help" | "-h" | "help"))
+            };
+            match rest.first().map(String::as_str) {
+                Some("show") if wants_help(&rest[1..]) => {
+                    println!("{IMAGE_HELP}");
+                    std::process::exit(0)
+                }
+                Some("show") => match crate::image_preview::run_show_cli(&rest[1..]) {
+                    Ok(code) => std::process::exit(code),
+                    Err(e) => Err(e),
+                },
+                Some("--help" | "-h" | "help") => {
+                    println!("{IMAGE_HELP}");
+                    std::process::exit(0)
+                }
+                _ => {
+                    eprintln!("{IMAGE_HELP}");
+                    std::process::exit(2)
+                }
+            }
+        }
         "status" => match status_cli::run(&args[1..]) {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),
@@ -414,6 +507,9 @@ pub fn run() {
             println!("\n{}", automation::HELP);
             println!("\n{}", net::cli::HELP);
             println!("\n{}", status_cli::HELP);
+            println!(
+                "\nDiagnostics:\n  crewdesk-hub doctor [--json] [--verbose]  health checks, works without a daemon (alias: --doctor)\n  crewdesk-hub help <command>               same as <command> --help\n\nExit codes: 0 ok, 1 runtime error, 2 usage error. Reference: docs/crewdesk-cli.md"
+            );
             Ok(())
         }
         _ => {
@@ -425,7 +521,15 @@ pub fn run() {
                 .join(" ");
             match commands::parse(&line) {
                 Ok(_) => client::simple(Command::Run { line }),
-                Err(e) => Err(cli_error::usage(format!("{e}\n\n{}", tr(lang, "cli.help")))),
+                Err(e) => {
+                    let hint = suggest_command(sub)
+                        .map(|name| format!("\nDid you mean `crewdesk-hub {name}`?"))
+                        .unwrap_or_default();
+                    Err(cli_error::usage(format!(
+                        "{e}{hint}\n\n{}",
+                        tr(lang, "cli.help")
+                    )))
+                }
             }
         }
     };
@@ -552,6 +656,35 @@ mod tests {
                 let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
                 assert_eq!(super::help_args(&args), None, "{args:?}");
             }
+        }
+    }
+
+    #[test]
+    fn aliases_rewrite_doctor_and_help_forms() {
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            super::rewrite_aliases(s(&["--doctor", "--json"])),
+            s(&["doctor", "--json"])
+        );
+        assert_eq!(
+            super::rewrite_aliases(s(&["help", "pane"])),
+            s(&["pane", "--help"])
+        );
+        assert_eq!(super::rewrite_aliases(s(&["help"])), s(&["help"]));
+        assert_eq!(super::rewrite_aliases(s(&["ls"])), s(&["ls"]));
+        // doctor and status own their help flag.
+        assert_eq!(super::help_args(&s(&["doctor", "--help"])), None);
+        assert_eq!(super::help_args(&s(&["doctor", "-h"])), None);
+    }
+
+    #[test]
+    fn did_you_mean_covers_typos_but_not_valid_tmux_commands() {
+        assert_eq!(super::suggest_command("docter"), Some("doctor"));
+        assert_eq!(super::suggest_command("statu"), Some("status"));
+        assert_eq!(super::suggest_command("workflw"), Some("workflow"));
+        assert_eq!(super::suggest_command("frobnicate"), None);
+        for valid in ["split-window", "send-keys", "source-file", "ls"] {
+            assert_eq!(super::suggest_command(valid), None, "{valid}");
         }
     }
 
