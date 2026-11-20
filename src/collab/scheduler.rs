@@ -6,6 +6,9 @@ use super::schema::{EventKind, TaskStatus};
 use super::state::{CollabState, Outcome};
 use serde_json::json;
 
+/// Maximum offer/requeue attempts since creation (or last human resume) before pausing the task.
+pub const MAX_HANDOFFS: u32 = 6;
+
 impl CollabState {
     pub fn tick(&mut self, now_ms: u64, advisor: Option<&dyn AgentAdvisor>) -> Outcome {
         let mut out = Outcome::default();
@@ -63,6 +66,22 @@ impl CollabState {
             let Some(task) = self.tasks.get(&id) else {
                 continue;
             };
+            if task.offers.saturating_sub(task.handoff_base) >= MAX_HANDOFFS {
+                let offers = task.offers;
+                if let Some(task) = self.tasks.get_mut(&id) {
+                    task.paused = true;
+                    task.updated_ms = now_ms;
+                }
+                out.events.push((
+                    EventKind::TaskGuard,
+                    json!({
+                        "task_id": id,
+                        "reason": "max_handoffs",
+                        "offers": offers,
+                    }),
+                ));
+                continue;
+            }
             let Some(agent_id) = route(self, task, now_ms, advisor) else {
                 continue;
             };

@@ -46,7 +46,13 @@ pub(super) fn new_pane(
         )
         .map_err(|_| GridError::SpawnFailed)?;
     let target_pane = Some(created as u64);
-    crate::server::State::submit_startup(shared, created, command, native_startup);
+    crate::server::State::submit_startup(
+        shared,
+        created,
+        command,
+        native_startup,
+        crate::server::StartupSource::Human,
+    );
     Ok(target_pane)
 }
 

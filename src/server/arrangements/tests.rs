@@ -200,6 +200,7 @@ pub(crate) fn mock_pane_state() -> (
                 restored_shell: false,
                 profile: None,
                 detected_agent: None,
+                prompt_hint: None,
                 label: None,
                 cwd: None,
                 env: Default::default(),

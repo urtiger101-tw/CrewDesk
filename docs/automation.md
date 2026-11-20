@@ -96,8 +96,11 @@ across sessions. Studio uses `prefix b` for the sidebar; Aurora retains
 Only transitions into the existing effective Blocked or Done state enqueue work.
 Done requires a reported or detected agent; ordinary shell/build output never
 creates an automatic focus target.
-Mode blocked accepts Blocked only; mode on accepts both. There are no new status
-heuristics. Repeated levels, enabling the mode, opting a pane back in, or attaching
+Mode blocked accepts Blocked only; mode on accepts both. For quiet detected-agent
+panes without an explicit report, the tier-3 prompt heuristic (`attention-heuristic`,
+default on) may infer `Blocked` from a confirmation prompt in the last 6 non-empty
+visible rows; plain shell panes are never classified, so plain shell output never
+creates a focus target. Repeated levels, enabling the mode, opting a pane back in, or attaching
 after a headless event do not replay old edges. Each queued item pins an occupant
 and generation; changes of status/occupant, closure, opt-out or scope remove stale
 items. Priority is Blocked, then same-window preference, then oldest edge. A

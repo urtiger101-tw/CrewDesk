@@ -53,7 +53,13 @@ pub(super) fn new_tab(
         )
         .map_err(|_| GridError::SpawnFailed)?;
     let target_pane = Some(state.active_pane(si) as u64);
-    crate::server::State::submit_startup(shared, state.active_pane(si), command, native_startup);
+    crate::server::State::submit_startup(
+        shared,
+        state.active_pane(si),
+        command,
+        native_startup,
+        crate::server::StartupSource::Human,
+    );
     Ok(target_pane)
 }
 

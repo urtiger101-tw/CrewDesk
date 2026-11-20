@@ -182,6 +182,7 @@ impl State {
             restored_shell: false,
             profile: None,
             detected_agent: None,
+            prompt_hint: None,
             label: None,
             cwd: start_dir,
             env: env.clone(),
@@ -261,6 +262,19 @@ fn bind_image_preview_cli(cmd: &mut CommandBuilder, resolved: anyhow::Result<std
     }
 }
 
+pub(super) fn record_command_finished(st: &mut State, id: usize, finished: Vec<Option<i32>>) {
+    for exit_code in finished {
+        st.events.record(
+            "pane.command_finished",
+            Some(id),
+            serde_json::json!({
+                "pane": crate::api::pane_id_str(id),
+                "exit_code": exit_code,
+            }),
+        );
+    }
+}
+
 fn spawn_pane_reader(shared: Shared, id: usize, mut reader: Box<dyn Read + Send>) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 16384];
@@ -290,6 +304,8 @@ fn spawn_pane_reader(shared: Shared, id: usize, mut reader: Box<dyn Read + Send>
                     };
                     let reset = p.vt(scrollback, |vt| vt.process(&buf[..n])).is_none();
                     let app_clipboard = p.parser.callbacks_mut().clipboard.take();
+                    let command_finished =
+                        std::mem::take(&mut p.parser.callbacks_mut().command_finished);
                     // Answer terminal queries (ConPTY and many apps block waiting for these).
                     let replies =
                         crate::keys::query_replies(&buf[..n], p.parser.screen().cursor_position());
@@ -311,6 +327,7 @@ fn spawn_pane_reader(shared: Shared, id: usize, mut reader: Box<dyn Read + Send>
                     if let Some(text) = app_clipboard {
                         st.app_clipboard(id, text);
                     }
+                    record_command_finished(&mut st, id, command_finished);
                     st.events
                         .record("pane.output", Some(id), serde_json::json!({"bytes": n}));
                     st.autofocus_update(Instant::now());

@@ -22,7 +22,7 @@ pub(crate) mod submit;
 // Kept public path for `super::pane::key_bytes`; no caller outside this module uses it yet.
 #[allow(unused_imports)]
 pub use keys::key_bytes;
-pub use keys::{send_keys, submit};
+pub use keys::{send_keys, submit, submit_human};
 pub use read::read_text;
 pub use resume::{resume, resume_pane};
 
@@ -153,9 +153,15 @@ fn read_pane(shared: &Shared, pane: usize, source: ReadSource, lines: Option<usi
     read_text(&mut st, pid, source, lines).map(Reply::Text)
 }
 
+/// Type raw text (any bytes, including `\r`) into a pane.
+///
+/// `api::handle` admitted this request before the handler ran, but admission takes and releases
+/// the lock on its own: a hold or pause-all that lands in between must still stop this write, so
+/// the guard is re-checked here, under the same lock as the write.
 fn send_text(shared: &Shared, pane: usize, text: &str) -> ApiResult {
     let mut st = lock(shared);
     let pid = resolve_pane(&st, Some(pane))?;
+    st.guard.refuse(pid)?;
     st.write_pane(pid, text.as_bytes());
     st.mark_dirty();
     Ok(sent())

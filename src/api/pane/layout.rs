@@ -160,6 +160,16 @@ fn split(shared: &Shared, request: SplitRequest) -> ApiResult {
             cwd = resolved.cwd;
             profile_env = Some(resolved.env);
         }
+        // The command runs in the new pane (typed in, or passed as the shell's startup argv),
+        // so it must clear the pause-all check and the command rules before anything is created.
+        if let Some(command) = command.as_deref() {
+            crate::guard::admit_startup_command(
+                &mut st,
+                Some(pid),
+                command,
+                "pane split --command",
+            )?;
+        }
         let shell = crate::workspace::startup_shell(&st, command.as_deref())?;
         let native_startup = shell.is_some();
         let previous = st.shared_workspace_id();

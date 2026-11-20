@@ -384,23 +384,48 @@ fn run_cli_command(st: &mut State, shared: &Shared, c: Cmd) -> Result<String, St
             command,
         } => {
             let si = st.target_session(None)?;
+            cli_startup_command_guard(st, si, command.as_deref())?;
             st.split(
                 shared,
                 si,
                 if horizontal { Dir::H } else { Dir::V },
                 command,
+                StartupSource::Programmatic,
             )
             .map(|id| format!("{}\n", crate::api::pane_id_str(id)))
             .map_err(|e| e.to_string())
         }
         Cmd::NewWindow { name, command } => {
             let si = st.target_session(None)?;
-            st.new_window(shared, si, name, command)
+            cli_startup_command_guard(st, si, command.as_deref())?;
+            st.new_window(shared, si, name, command, StartupSource::Programmatic)
                 .map(|id| format!("{}\n", crate::api::pane_id_str(id)))
                 .map_err(|e| e.to_string())
         }
-        c => st.exec_global(c).map(|_| String::new()),
+        // The CLI is API-shaped input: `send-keys` (and a `confirm-before` that runs it)
+        // must obey an active hold or pause-all. The human `:` prompt and
+        // `ClientMsg::Event` key paths call `exec`, not this function, and stay exempt.
+        c => st.exec_global_input(c).map(|_| String::new()),
     }
+}
+
+/// Guard a legacy CLI `split-window --command` / `new-window --command`.
+///
+/// `State::split` and `State::new_window` type the command into the new pane (or pass it as the
+/// shell's startup argv), which never passes through input admission. Like `api::pane::layout`
+/// and `workspace::handle`, the command is checked against pause-all and the command rules before
+/// anything is created. `si`'s active pane is the source pane the new one is created beside.
+fn cli_startup_command_guard(
+    st: &mut State,
+    si: usize,
+    command: Option<&str>,
+) -> Result<(), String> {
+    let Some(command) = command else {
+        return Ok(());
+    };
+    let pane = st.active_pane(si);
+    crate::guard::admit_startup_command(st, Some(pane), command, "cli split/new --command")
+        .map_err(|error| format!("{}: {}", error.code, error.message))
 }
 
 fn pump_client_messages(shared: &Shared, cid: usize, mut r: impl Read) {
@@ -524,5 +549,67 @@ mod tests {
         assert!(crate::api::lock(&shared).sessions.is_empty());
         assert!(!w.held.is_empty(), "the reply was written");
         assert!(w.held.iter().all(|&held| held));
+    }
+
+    /// The legacy CLI `split-window --command` / `new-window --command` type the command into a
+    /// new pane (or pass it as the shell's startup argv), so they must obey pause-all and the
+    /// command rules exactly like the JSON API's `PaneSplit` / `WorkspaceCreate` / `TabCreate`.
+    /// Both paths are refused before anything is spawned, so no PTY is created here.
+    #[test]
+    fn cli_creation_commands_are_refused_before_they_spawn() {
+        fn reply(shared: &Shared, line: &str) -> ServerMsg {
+            let mut bytes = Vec::new();
+            conn_run(shared, &mut bytes, line.to_string());
+            crate::proto::read_msg(&mut bytes.as_slice()).unwrap()
+        }
+        let shared = hub_with_sessions(&["only"]);
+
+        // The command rules apply to a create command regardless of any pane hold.
+        match reply(&shared, "split-window --command \"git push --force\"") {
+            ServerMsg::Error(error) => {
+                assert!(error.starts_with("command_blocked: "), "{error}");
+            }
+            other => panic!("expected an error reply, got {other:?}"),
+        }
+        assert!(
+            crate::api::lock(&shared).panes.is_empty(),
+            "no pane spawned"
+        );
+
+        // Pause-all refuses even a harmless command, before any pane exists.
+        crate::api::lock(&shared).guard.paused_all = Some(crate::guard::Hold {
+            reason: Some("incident".into()),
+            since_ms: 2,
+        });
+        for line in [
+            "split-window --command \"echo hi\"",
+            "new-window --command \"echo hi\"",
+        ] {
+            match reply(&shared, line) {
+                ServerMsg::Error(error) => {
+                    assert!(error.starts_with("guard_paused: "), "{line}: {error}");
+                    assert!(error.contains("incident"), "{line}: {error}");
+                }
+                other => panic!("{line}: expected an error reply, got {other:?}"),
+            }
+            assert!(
+                crate::api::lock(&shared).panes.is_empty(),
+                "{line}: no pane spawned"
+            );
+        }
+
+        // No command means the create path is untouched by the guard.
+        {
+            let mut st = crate::api::lock(&shared);
+            st.guard.paused_all = None;
+        }
+        match reply(&shared, "new-window -n free") {
+            ServerMsg::Text(id) => assert!(id.trim().starts_with('p'), "{id:?}"),
+            other => panic!("expected a pane id, got {other:?}"),
+        }
+        // Tear the spawned shell down so the test leaks no child process.
+        while !crate::api::lock(&shared).sessions.is_empty() {
+            crate::api::lock(&shared).kill_session(0);
+        }
     }
 }

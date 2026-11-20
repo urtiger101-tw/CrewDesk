@@ -29,6 +29,7 @@ pub const API_COMMANDS: &[&str] = &[
     "collab",
     "task",
     "profile",
+    "guard",
 ];
 
 /// Sentinel error returned for every help request (`pane --help`, `pane` alone, ...). The
@@ -119,6 +120,7 @@ fn dispatch(
         "events" => crate::events::parse(sub, rest),
         "peer" | "msg" => crate::inbox::cli::parse(group, sub, rest, current),
         "collab" | "task" => crate::collab::cli::parse(group, sub, rest, current),
+        "guard" => crate::guard::cli::parse(sub, rest, current),
         "pane" => pane_cmds::dispatch(sub, rest, current),
         "agent" => agent_cmds::dispatch(sub, rest),
         "api" => api(sub, rest),

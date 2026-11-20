@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.15.0
+
+- Guard: `crewdesk-hub guard hold|release|pause-all|resume-all|status|check`. A held pane, or
+  every pane after `pause-all` (Kill Switch), refuses programmatic input with `pane_held` /
+  `guard_paused`: `pane send-text|send-keys|run|submit|resume`, `agent send-keys|prompt`, the
+  legacy CLI `send-keys`, and automatic Claude compact submits. The check is repeated at every
+  write, so a hold that lands between a paste and its Enter stops the Enter and leaves the text
+  uncommitted. During pause-all, `--command` on `pane split`, `workspace create`, `tab create`
+  and the legacy `split-window`/`new-window` is refused before anything is created. Human input
+  (terminal, desktop, the `:` prompt) is never blocked. Release and
+  resume-all are refused from inside an agent pane (`forbidden`); this is a responsibility
+  check, not authentication. Holds are in memory and drop when the pane closes. `pane_json`
+  gains `held`.
+- Guard: API shell input is checked against sensitive-command rules (`git-push-force` but not
+  `--force-with-lease`, `rm-rf`, `remove-item-recurse-force`, `rd-s`, `git-reset-hard`,
+  `git-clean-force`) and refused with `command_blocked`. Rules apply to `pane run`, to
+  `--command` on the create commands above, and to `send-text`/`submit` only on panes with no
+  reported or detected agent. **Behaviour change:**
+  scripts that ran e.g. `pane run pN "rm -rf build"` are now refused; set `guard-commands = off`
+  to restore the old behaviour. Events `guard.*` never carry command text.
+- Collab: a task that has been offered `MAX_HANDOFFS` (6) times since creation or its last
+  human resume is paused and emits `collab.task.guard {reason: "max_handoffs"}`, ending endless
+  offer/requeue loops. `task resume` grants a fresh budget. Stores without the new
+  `handoff_base` field load unchanged.
+- Attention: quiet detected-agent panes without an explicit report whose last visible rows
+  show a confirmation prompt (`[y/N]`, `Allow?`, `Do you want to proceed`, `Press Enter to continue`,
+  `❯ 1. Yes`) now show as `blocked`, with `attention_hint` in `pane_json` and an
+  edge-triggered `pane.attention` event. An explicit report always wins; plain shell panes are
+  never affected. Config `attention-heuristic = on|off` (default on) and `attention-quiet-ms`
+  (default 3000).
+- Panes: OSC 133 shell-integration marks (`A`/`B`/`C`/`D;code`) are parsed into `pane_json`
+  `shell {phase, exit_code}` and a `pane.command_finished` event. Delivery depends on the shell
+  emitting them and ConPTY passing them through.
+
 ## 0.14.0
 
 - CLI: `crewdesk-hub status` shows who needs you: one table, sorted needs-input, done, working,

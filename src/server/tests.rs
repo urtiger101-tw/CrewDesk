@@ -520,6 +520,185 @@ fn osc52_writes_are_captured_for_the_clipboard_and_reads_are_ignored() {
 }
 
 #[test]
+fn osc133_marks_survive_chunked_input() {
+    use super::model::{ShellMark, ShellPhase};
+    let mut parser =
+        super::PaneParser::new_with_callbacks(4, 80, 0, super::PaneCallbacks::default());
+    assert_eq!(parser.callbacks().shell, None);
+    assert!(parser.callbacks().command_finished.is_empty());
+
+    // Split 133;A across chunks (BEL terminator).
+    parser.process(b"prompt\x1b]13");
+    assert_eq!(parser.callbacks().shell, None);
+    parser.process(b"3;A\x07$ ");
+    assert_eq!(
+        parser.callbacks().shell,
+        Some(ShellMark {
+            phase: ShellPhase::Prompt,
+            exit_code: None,
+        })
+    );
+    assert_eq!(parser.screen().contents(), "prompt$ ");
+
+    // 133;B with ST terminator (\x1b\\), split mid-sequence across reads.
+    parser.process(b"\x1b]133;");
+    assert_eq!(
+        parser.callbacks().shell.map(|m| m.phase),
+        Some(ShellPhase::Prompt)
+    );
+    parser.process(b"B\x1b\\ls");
+    assert_eq!(
+        parser.callbacks().shell,
+        Some(ShellMark {
+            phase: ShellPhase::Input,
+            exit_code: None,
+        })
+    );
+    assert_eq!(parser.screen().contents(), "prompt$ ls");
+
+    // 133;C with extra shell metadata parameter.
+    parser.process(b"\x1b]133;C;aid=42\x07");
+    assert_eq!(
+        parser.callbacks().shell,
+        Some(ShellMark {
+            phase: ShellPhase::Running,
+            exit_code: None,
+        })
+    );
+
+    // 133;D;0 chunked across multiple reads.
+    parser.process(b"\x1b]133;D;");
+    assert!(parser.callbacks().command_finished.is_empty());
+    parser.process(b"0\x07");
+    assert_eq!(
+        parser.callbacks().shell,
+        Some(ShellMark {
+            phase: ShellPhase::Finished,
+            exit_code: Some(0),
+        })
+    );
+    assert_eq!(parser.callbacks().command_finished, vec![Some(0)]);
+}
+
+#[test]
+fn osc133_d_parses_exit_code_and_rejects_garbage() {
+    use super::model::{ShellMark, ShellPhase};
+    let mut parser =
+        super::PaneParser::new_with_callbacks(4, 80, 0, super::PaneCallbacks::default());
+
+    // 133;D without an exit code.
+    parser.process(b"\x1b]133;D\x07");
+    assert_eq!(
+        parser.callbacks().shell,
+        Some(ShellMark {
+            phase: ShellPhase::Finished,
+            exit_code: None,
+        })
+    );
+    assert_eq!(
+        std::mem::take(&mut parser.callbacks_mut().command_finished),
+        vec![None]
+    );
+
+    // Positive, negative (Windows NTSTATUS), and trailing metadata exit codes.
+    parser.process(b"\x1b]133;D;127\x07");
+    assert_eq!(
+        parser.callbacks().shell,
+        Some(ShellMark {
+            phase: ShellPhase::Finished,
+            exit_code: Some(127),
+        })
+    );
+    parser.process(b"\x1b]133;D;-1073741510;aid=9\x07");
+    let expected = Some(ShellMark {
+        phase: ShellPhase::Finished,
+        exit_code: Some(-1073741510),
+    });
+    assert_eq!(parser.callbacks().shell, expected);
+    assert_eq!(
+        std::mem::take(&mut parser.callbacks_mut().command_finished),
+        vec![Some(127), Some(-1073741510)]
+    );
+
+    // Garbage exit codes and unknown OSC 133 phases are ignored without clobbering state.
+    for garbage in [
+        b"\x1b]133;D;abc\x07".as_slice(),
+        b"\x1b]133;D;12abc\x07",
+        b"\x1b]133;D;+1\x07",
+        b"\x1b]133;D;-\x07",
+        b"\x1b]133;D;99999999999999999\x07",
+        b"\x1b]133;D;0x10\x07",
+        b"\x1b]133;Z\x07",
+        b"\x1b]133;a\x07",
+        b"\x1b]133\x07",
+    ] {
+        parser.process(garbage);
+        assert_eq!(
+            parser.callbacks().shell,
+            expected,
+            "garbage mutated shell: {garbage:?}"
+        );
+        assert!(
+            parser.callbacks().command_finished.is_empty(),
+            "garbage queued command_finished: {garbage:?}"
+        );
+    }
+
+    // Verify pane_json serializes shell as {"phase", "exit_code"} | null and
+    // draining command_finished emits pane.command_finished {pane, exit_code}.
+    let (mut st, _, _) = super::mock_pane_state();
+    assert_eq!(
+        crate::api::pane_json(&st, 9).unwrap()["shell"],
+        serde_json::Value::Null
+    );
+    st.panes
+        .get_mut(&9)
+        .unwrap()
+        .parser
+        .process(b"\x1b]133;D;42\x07\x1b]133;D\x07");
+    let finished = std::mem::take(
+        &mut st
+            .panes
+            .get_mut(&9)
+            .unwrap()
+            .parser
+            .callbacks_mut()
+            .command_finished,
+    );
+    assert_eq!(finished, vec![Some(42), None]);
+    super::spawn::record_command_finished(&mut st, 9, finished);
+    assert_eq!(
+        crate::api::pane_json(&st, 9).unwrap()["shell"],
+        serde_json::json!({"phase": "finished", "exit_code": null})
+    );
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(st));
+    let crate::api::Reply::Json(reply) = crate::events::handle(
+        &shared,
+        crate::events::Request::Read {
+            after: 0,
+            limit: 10,
+            epoch: None,
+            timeout_ms: 0,
+            kinds: vec!["pane.command_finished".into()],
+            pane: Some(9),
+        },
+    )
+    .unwrap() else {
+        panic!("expected JSON reply");
+    };
+    let events = reply["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0]["data"],
+        serde_json::json!({"pane": "p9", "exit_code": 42})
+    );
+    assert_eq!(
+        events[1]["data"],
+        serde_json::json!({"pane": "p9", "exit_code": null})
+    );
+}
+
+#[test]
 fn app_clipboard_never_reaches_terminal_clients_or_background_panes() {
     let mut st = super::test_state();
     let mut shown = super::test_session("shown", 80, 24, 1);

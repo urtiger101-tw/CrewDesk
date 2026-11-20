@@ -2,6 +2,21 @@
 
 use crate::server::*;
 
+/// Who asked for a create whose `command` runs in the new pane.
+///
+/// The input guard stops API-shaped input from driving a pane. A command line a person typed at
+/// the `:` prompt (`State::exec` from `input::run_line` / the command prompt) is human input, so
+/// its typed startup command keeps the human exemption: it is typed even during pause-all or when
+/// a hold covers the pane, and so is a create the person clicked in the desktop app. Every
+/// programmatic entry (the JSON API, the socket CLI) stays guarded. These call sites *also* refuse before creating anything
+/// (`guard::admit_startup_command`, `server::conn::cli_startup_command_guard`), so the human
+/// exemption never un-guards a programmatic path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupSource {
+    Human,
+    Programmatic,
+}
+
 impl State {
     pub(super) fn split(
         &mut self,
@@ -9,6 +24,7 @@ impl State {
         si: usize,
         dir: Dir,
         command: Option<String>,
+        source: StartupSource,
     ) -> Result<usize> {
         let pid = self.active_pane(si);
         let shell = crate::workspace::startup_shell(self, command.as_deref())
@@ -24,7 +40,7 @@ impl State {
                 ..SplitOptions::default()
             },
         )?;
-        Self::submit_startup(shared, new_id, command, native_startup);
+        Self::submit_startup(shared, new_id, command, native_startup, source);
         Ok(new_id)
     }
 
@@ -34,11 +50,20 @@ impl State {
         pid: usize,
         command: Option<String>,
         native_startup: bool,
+        source: StartupSource,
     ) {
         if !native_startup && let Some(command) = command {
             let shared = shared.clone();
             std::thread::spawn(move || {
-                if let Err(error) = crate::api::pane::submit(&shared, pid, &command, 30) {
+                let submitted = match source {
+                    StartupSource::Human => {
+                        crate::api::pane::submit_human(&shared, pid, &command, 30)
+                    }
+                    StartupSource::Programmatic => {
+                        crate::api::pane::submit(&shared, pid, &command, 30)
+                    }
+                };
+                if let Err(error) = submitted {
                     crate::log!("pane {pid}: startup command failed: {}", error.message);
                 }
             });

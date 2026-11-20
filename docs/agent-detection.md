@@ -74,11 +74,34 @@ finish or replace an explicit `agent wait`. Restored reports retain existing
 restored-report semantics; a hint does not upgrade a restored state.
 
 Without a report, detection supplies a name in the sidebar/title and includes the
-pane in `agent list`. Status still uses Crew's existing PTY activity heuristic.
-A quiet process is not evidence that a task completed. Commands that need an
+pane in `agent list`. Status uses Crew's PTY activity heuristic, plus an optional
+tier-3 prompt heuristic (`attention-heuristic = on|off`, default `on`, quiet window
+`attention-quiet-ms = 3000`, clamped to at least `busy-secs`). When a pane has no
+explicit report, has a `detected_agent`, and has been quiet for at least the quiet
+window, the sampler inspects the last 6 non-empty visible rows case-insensitively
+for confirmation prompts (`yes-no`, `allow`, `press-enter`, `numbered-yes`). A match
+sets `attention_hint` (`{"source": "prompt-heuristic", "rule"}`), promotes effective
+status to `blocked`, and emits edge-triggered `pane.attention {pane, rule, active}`
+events. Any new pane output immediately invalidates the hint; when the same prompt is
+matched again on newer output, the sampler emits `active: false` for the old match before
+`active: true` for the new one, and repeated samples of unchanged output emit nothing.
+Turning `attention-heuristic` off clears all hints, and an explicit report always outranks
+the heuristic. Because the heuristic only applies to detected-agent panes, plain
+shell output never creates a `blocked` state or an automatic focus target.
+A quiet process without a matching prompt is still not evidence that a task
+completed. Commands that need an
 agent instance, including `agent wait` and `agent prompt`, still require an
 explicit report. Use `pane` commands for an inferred-only terminal and generic
 integration hooks for reliable lifecycle reporting.
+
+## Tier-2 OSC 133 shell marks (advisory)
+
+`PaneCallbacks` also parses OSC `133;A|B|C` and `133;D[;code]` marks into pane
+JSON (`"shell": {"phase": "prompt"|"input"|"running"|"finished", "exit_code": i32|null}`
+or `null`) and emits `pane.command_finished {pane, exit_code}` on `133;D`.
+Malformed or non-integer exit codes are ignored. This is parser-level support
+only and not an end-to-end guarantee: on Windows ConPTY may swallow OSC 133
+sequences, and shells require their own shell-integration hooks to emit them.
 
 ## Inspect the result
 

@@ -7,6 +7,10 @@ use std::io::Write;
 /// Shared by the JSON API and the focused pane's keyboard action. The state lock
 /// owns both the duplicate check and the single write ending in Enter.
 pub fn resume_pane(st: &mut State, pane: usize) -> Result<bool, ApiError> {
+    // A hold or pause that arrived after admission must stop this write: the resume text and
+    // its Enter are typed into the pane exactly like API pane input. Human keyboard input uses
+    // `write_pane` directly and is unaffected.
+    st.guard.refuse(pane)?;
     let shell = crate::commands::tokenize(&st.cfg.default_shell());
     let program = shell.first().map(String::as_str).unwrap_or("sh");
     if program.rsplit(['/', '\\']).next().is_some_and(|name| {

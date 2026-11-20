@@ -110,6 +110,7 @@ impl State {
         self.subagents.pane_removed(pid);
         self.image_previews.pane_removed(pid);
         self.desktop.pane_removed(pid);
+        self.guard.pane_removed(pid);
         self.pane_exited(pid);
         true
     }

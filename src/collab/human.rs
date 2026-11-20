@@ -39,7 +39,10 @@ impl CollabState {
         let previous = task.assigned_agent_id.clone();
         match &op {
             HumanOp::Pause => task.paused = true,
-            HumanOp::Resume => task.paused = false,
+            HumanOp::Resume => {
+                task.paused = false;
+                task.handoff_base = task.offers;
+            }
             HumanOp::Takeover | HumanOp::Reassign { .. } | HumanOp::Cancel => {
                 let to = if op == HumanOp::Cancel {
                     TaskStatus::Canceled

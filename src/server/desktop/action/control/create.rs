@@ -2,6 +2,7 @@
 use super::Origin;
 use crate::commands::Cmd;
 use crate::layout::Dir;
+use crate::server::StartupSource;
 use crate::server::desktop::*;
 
 pub(super) fn run(
@@ -26,6 +27,7 @@ pub(super) fn run(
                     si,
                     if horizontal { Dir::H } else { Dir::V },
                     command,
+                    StartupSource::Human,
                 )
                 .map_err(|_| GridError::SpawnFailed)?
         }
@@ -40,7 +42,7 @@ pub(super) fn run(
                 return Err(GridError::LimitExceeded);
             }
             state
-                .new_window(shared, si, name, command)
+                .new_window(shared, si, name, command, StartupSource::Human)
                 .map_err(|_| GridError::SpawnFailed)?
         }
         _ => return Err(GridError::InvalidRequest),

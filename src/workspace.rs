@@ -535,6 +535,16 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
                     cwd = checked_cwd(resolved.cwd)?;
                     profile_env = Some(resolved.env);
                 }
+                // The command runs in the new pane (typed in, or as the shell's startup argv),
+                // so it must clear the pause-all check and the command rules before creation.
+                if let Some(command) = command.as_deref() {
+                    crate::guard::admit_startup_command(
+                        &mut st,
+                        None,
+                        command,
+                        "workspace create --command",
+                    )?;
+                }
                 let shell = startup_shell(&st, command.as_deref())?;
                 let native_startup = shell.is_some();
                 let name = st
@@ -619,6 +629,16 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
                     ));
                 }
                 let previous = recent_name(&st);
+                // The tab's command runs in the new pane (typed in, or as the shell's startup
+                // argv), so it must clear the pause-all check and the command rules first.
+                if let Some(command) = command.as_deref() {
+                    crate::guard::admit_startup_command(
+                        &mut st,
+                        None,
+                        command,
+                        "tab create --command",
+                    )?;
+                }
                 let shell = startup_shell(&st, command.as_deref())?;
                 let native_startup = shell.is_some();
                 let tid = st

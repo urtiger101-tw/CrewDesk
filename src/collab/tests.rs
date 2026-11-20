@@ -610,3 +610,177 @@ fn frozen_schema_roundtrip() {
     );
     assert_eq!(serde_json::to_value(Provider::Claude).unwrap(), "claude");
 }
+
+#[test]
+fn offer_loop_pauses_at_max_handoffs() {
+    use super::scheduler::MAX_HANDOFFS;
+    use super::schema::EventKind;
+
+    let mut s = CollabState::default();
+    register(&mut s, "a", &[], 0);
+    let id = create(&mut s, &Caller::Human, spec("flaky offer"), 1)["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut now = 1;
+    let mut guard_events = Vec::new();
+    for expected_offer in 1..=MAX_HANDOFFS {
+        s.agents.get_mut("a").unwrap().last_heartbeat_ms = now;
+        let out = s.tick(now, None);
+        assert_eq!(status(&s, &id), TaskStatus::Assigned);
+        assert_eq!(s.tasks[&id].offers, expected_offer);
+        assert!(!s.tasks[&id].paused);
+        guard_events.extend(
+            out.events
+                .into_iter()
+                .filter(|(k, _)| *k == EventKind::TaskGuard),
+        );
+        // Expire the unaccepted offer on the next tick.
+        now += OFFER_MS + 1;
+    }
+    assert!(guard_events.is_empty());
+
+    // The next tick expires offer #6, sees offers - handoff_base == MAX_HANDOFFS, pauses the
+    // task instead of offering a 7th time, and emits collab.task.guard once.
+    s.agents.get_mut("a").unwrap().last_heartbeat_ms = now;
+    let out = s.tick(now, None);
+    assert_eq!(status(&s, &id), TaskStatus::Queued);
+    assert!(s.tasks[&id].paused);
+    assert_eq!(s.tasks[&id].offers, MAX_HANDOFFS);
+    let guards: Vec<_> = out
+        .events
+        .iter()
+        .filter(|(k, _)| *k == EventKind::TaskGuard)
+        .collect();
+    assert_eq!(guards.len(), 1);
+    assert_eq!(guards[0].0.as_str(), "collab.task.guard");
+    assert_eq!(
+        guards[0].1,
+        serde_json::json!({
+            "task_id": id,
+            "reason": "max_handoffs",
+            "offers": MAX_HANDOFFS,
+        })
+    );
+
+    // Subsequent ticks do not re-emit the guard event or re-offer the paused task.
+    now += 1000;
+    s.agents.get_mut("a").unwrap().last_heartbeat_ms = now;
+    let repeat = s.tick(now, None);
+    assert!(
+        repeat
+            .events
+            .iter()
+            .all(|(k, _)| *k != EventKind::TaskGuard && *k != EventKind::TaskOffered)
+    );
+    assert!(s.tasks[&id].paused);
+    assert_eq!(s.tasks[&id].offers, MAX_HANDOFFS);
+}
+
+#[test]
+fn human_resume_grants_a_fresh_budget() {
+    use super::scheduler::MAX_HANDOFFS;
+    use super::schema::EventKind;
+
+    let mut s = CollabState::default();
+    register(&mut s, "a", &[], 0);
+    let id = create(&mut s, &Caller::Human, spec("resume budget"), 1)["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut now = 1;
+    for _ in 0..=MAX_HANDOFFS {
+        s.agents.get_mut("a").unwrap().last_heartbeat_ms = now;
+        s.tick(now, None);
+        now += OFFER_MS + 1;
+    }
+    assert!(s.tasks[&id].paused);
+    assert_eq!(s.tasks[&id].offers, MAX_HANDOFFS);
+
+    // Human resume resets the handoff budget baseline to the current offer count.
+    apply(
+        &mut s,
+        &Caller::Human,
+        Request::Human {
+            caller: None,
+            task_id: id.clone(),
+            op: HumanOp::Resume,
+        },
+        now,
+    )
+    .unwrap();
+    assert!(!s.tasks[&id].paused);
+    assert_eq!(s.tasks[&id].handoff_base, MAX_HANDOFFS);
+
+    // Gets a full fresh budget of MAX_HANDOFFS more offers, then pauses at 2 * MAX_HANDOFFS.
+    for extra in 1..=MAX_HANDOFFS {
+        s.agents.get_mut("a").unwrap().last_heartbeat_ms = now;
+        s.tick(now, None);
+        assert_eq!(status(&s, &id), TaskStatus::Assigned);
+        assert_eq!(s.tasks[&id].offers, MAX_HANDOFFS + extra);
+        now += OFFER_MS + 1;
+    }
+    s.agents.get_mut("a").unwrap().last_heartbeat_ms = now;
+    let out = s.tick(now, None);
+    assert!(s.tasks[&id].paused);
+    assert_eq!(s.tasks[&id].offers, MAX_HANDOFFS * 2);
+    let guards: Vec<_> = out
+        .events
+        .iter()
+        .filter(|(k, _)| *k == EventKind::TaskGuard)
+        .collect();
+    assert_eq!(guards.len(), 1);
+    assert_eq!(guards[0].1["offers"], MAX_HANDOFFS * 2);
+}
+
+#[test]
+fn store_without_handoff_base_still_loads() {
+    let mut s = CollabState::default();
+    create(&mut s, &Caller::Human, spec("compat"), 10);
+    // Untouched task (handoff_base == 0) omits the field so older hubs still read it.
+    let serialized = serde_json::to_string(&s).unwrap();
+    assert!(
+        !serialized.contains("handoff_base"),
+        "zero handoff_base must be skipped on serialize: {serialized}"
+    );
+
+    // Pre-G2 store JSON without `handoff_base` loads cleanly with handoff_base = 0.
+    let legacy = r#"{
+        "version": 1,
+        "next_task": 2,
+        "agents": {},
+        "tasks": {
+            "T-1": {
+                "task_id": "T-1",
+                "created_by": "human",
+                "spec": {
+                    "key": null,
+                    "title": "legacy",
+                    "detail": "",
+                    "required_capabilities": [],
+                    "depends_on": [],
+                    "write_scopes": [],
+                    "priority": 50,
+                    "max_attempts": 2,
+                    "to": null,
+                    "parent_id": null
+                },
+                "status": "queued",
+                "assigned_agent_id": null,
+                "lease": null,
+                "paused": false,
+                "attempts": 0,
+                "offers": 3,
+                "offer_message_id": null,
+                "note": null,
+                "created_ms": 1,
+                "updated_ms": 1
+            }
+        }
+    }"#;
+    let loaded: CollabState = serde_json::from_str(legacy).unwrap();
+    assert_eq!(loaded.tasks["T-1"].offers, 3);
+    assert_eq!(loaded.tasks["T-1"].handoff_base, 0);
+}

@@ -70,6 +70,7 @@ mod tests {
             paused: false,
             attempts: 0,
             offers: 1,
+            handoff_base: 0,
             offer_message_id: None,
             note: None,
             created_ms: 0,

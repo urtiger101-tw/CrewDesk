@@ -8,7 +8,23 @@ mod session_cmds;
 
 impl State {
     /// Commands that do not need a client/session.
-    pub(super) fn exec_global(&mut self, cmd: Cmd) -> Result<(), String> {
+    pub(crate) fn exec_global(&mut self, cmd: Cmd) -> Result<(), String> {
+        self.exec_global_input_inner(cmd, false)
+    }
+
+    /// Legacy CLI input commands (`send-keys`) go through the input guard.
+    pub(crate) fn exec_global_input(&mut self, cmd: Cmd) -> Result<(), String> {
+        self.exec_global_input_inner(cmd, true)
+    }
+
+    /// `guarded` = check the input guard before a programmatic `send-keys` write.
+    ///
+    /// Human keyboard input, mouse paste and desktop input call `write_pane` directly and never
+    /// reach this function, so they stay exempt. The legacy CLI `send-keys` is API-shaped input:
+    /// while a pane is held or input is paused it reports `pane_held` / `guard_paused` and writes
+    /// nothing. Only hold and pause are checked; the shell command rules do not apply to opaque
+    /// key bytes. Client-side commands (the human `:` prompt, `resume-pane`) are not affected.
+    fn exec_global_input_inner(&mut self, cmd: Cmd, guarded: bool) -> Result<(), String> {
         match cmd {
             Cmd::Set(k, v) => {
                 let old_defaults = matches!(k.replace('_', "-").as_str(), "theme" | "theme-preset")
@@ -58,6 +74,11 @@ impl State {
             } => {
                 let si = self.target_session(target.as_deref())?;
                 let pid = self.active_pane(si);
+                if guarded {
+                    self.guard
+                        .refuse_text(pid)
+                        .map_err(|e| format!("{e}; send-keys was not delivered"))?;
+                }
                 let bytes: Vec<u8> = keys
                     .iter()
                     .flat_map(|k| commands::send_key_bytes(k, literal))
@@ -85,7 +106,7 @@ impl State {
                 } else {
                     "off"
                 };
-                self.exec_global(Cmd::Set("auto-focus".into(), next.into()))?;
+                self.exec_global_input_inner(Cmd::Set("auto-focus".into(), next.into()), guarded)?;
             }
             Cmd::SelectLayout(_) | Cmd::NextLayout => {
                 let si = self.target_session(None)?;
@@ -101,7 +122,7 @@ impl State {
             }
             Cmd::ConfirmBefore { command, .. } => {
                 // no client to ask: run the command as typed
-                self.exec_global(commands::parse(&command)?)?;
+                self.exec_global_input_inner(commands::parse(&command)?, guarded)?;
             }
             other => return Err(format!("\"{}\" needs an attached client", other.name())),
         }

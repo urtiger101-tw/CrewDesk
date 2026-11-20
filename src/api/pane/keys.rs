@@ -151,6 +151,9 @@ fn keys_to_bytes(keys: &[String], app_cursor: bool) -> Result<Vec<u8>, ApiError>
 /// Validate every key first, then write all bytes in one go. Nothing is sent if any key is bad.
 pub fn send_keys(st: &mut State, pid: usize, keys: &[String]) -> Result<(), ApiError> {
     ensure_pane(st, pid)?;
+    // Write-time guard check under the caller's lock: admission at `api::handle` cannot cover
+    // a hold that arrives afterwards.
+    st.guard.refuse(pid)?;
     let app_cursor = st.panes[&pid].parser.screen().application_cursor();
     let bytes = keys_to_bytes(keys, app_cursor)?;
     st.write_pane(pid, &bytes);
@@ -158,21 +161,59 @@ pub fn send_keys(st: &mut State, pid: usize, keys: &[String]) -> Result<(), ApiE
 }
 
 /// Paste `text` (bracketed-paste aware), wait `enter_delay_ms` without holding the lock, then Enter.
+///
+/// Both writes check guard state under the lock that performs them, so a hold or pause that
+/// arrives during the delay stops the Enter instead of submitting the pasted text.
 pub fn submit(
     shared: &Shared,
     pid: usize,
     text: &str,
     enter_delay_ms: u64,
 ) -> Result<(), ApiError> {
+    submit_inner(shared, pid, text, enter_delay_ms, true)
+}
+
+/// [`submit`] for a command line a human asked for directly.
+///
+/// The one caller is the typed startup command of a human `:` `new-window` / `split-window`
+/// (`server::split::submit_startup` with `StartupSource::Human`). The guard exists to stop
+/// API-shaped input — an agent or a script — from driving a pane a person took over or paused;
+/// a person typing the same line
+/// at the `:` prompt keeps the human exemption that direct `write_pane` typing already has. The
+/// pane must still exist, and nothing else is relaxed: the JSON API, `pane run`/`send-text` and
+/// the socket CLI all go through the guarded [`submit`].
+pub fn submit_human(
+    shared: &Shared,
+    pid: usize,
+    text: &str,
+    enter_delay_ms: u64,
+) -> Result<(), ApiError> {
+    submit_inner(shared, pid, text, enter_delay_ms, false)
+}
+
+/// `guarded = false` skips only the hold / pause-all check; see [`submit_human`].
+fn submit_inner(
+    shared: &Shared,
+    pid: usize,
+    text: &str,
+    enter_delay_ms: u64,
+    guarded: bool,
+) -> Result<(), ApiError> {
     {
         let mut st = lock(shared);
         ensure_pane(&st, pid)?;
+        if guarded {
+            st.guard.refuse(pid)?;
+        }
         st.paste(pid, text);
         st.mark_dirty();
     }
     std::thread::sleep(Duration::from_millis(enter_delay_ms));
     let mut st = lock(shared);
     ensure_pane(&st, pid)?;
+    if guarded {
+        st.guard.refuse(pid)?;
+    }
     st.write_pane(pid, b"\r");
     st.mark_dirty();
     Ok(())

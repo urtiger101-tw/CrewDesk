@@ -124,6 +124,15 @@ pub struct Config {
     pub sidebar_workspace_template: String,
     /// Infer kind from live pane processes, without claiming a semantic lifecycle authority.
     pub agent_detection: bool,
+    /// Infer confirmation prompts on quiet detected-agent panes without an explicit report.
+    #[serde(alias = "attention-heuristic")]
+    pub attention_heuristic: bool,
+    /// Minimum quiet milliseconds before the prompt heuristic classifies a pane (clamped to >= busy_secs).
+    #[serde(alias = "attention-quiet-ms")]
+    pub attention_quiet_ms: u64,
+    /// Sensitive-command guard on API shell input: block (default) | off.
+    #[serde(alias = "guard-commands")]
+    pub guard_commands: crate::guard::CommandPolicy,
     /// Colors and glyphs (`[theme]` table)
     pub theme: crate::theme::ThemeCfg,
     /// UI language: auto (from each client's locale) | en | zh-TW
@@ -174,6 +183,9 @@ impl Default for Config {
             sidebar_pane_segments: Vec::new(),
             sidebar_workspace_template: String::new(),
             agent_detection: true,
+            attention_heuristic: true,
+            attention_quiet_ms: 3000,
+            guard_commands: crate::guard::CommandPolicy::Block,
             theme: crate::theme::ThemeCfg::default(),
             lang: "auto".into(),
             toolbar: true,
@@ -397,6 +409,19 @@ impl Config {
             "changed-files" => self.changed_files = parse_bool(val)?,
             "changed-files-width" => self.changed_files_width = num(val)?.clamp(16.0, 60.0) as u16,
             "agent-detection" => self.agent_detection = parse_bool(val)?,
+            "attention-heuristic" => self.attention_heuristic = parse_bool(val)?,
+            "attention-quiet-ms" => {
+                self.attention_quiet_ms = val
+                    .parse()
+                    .map_err(|_| "attention-quiet-ms: expected milliseconds")?
+            }
+            "guard-commands" => {
+                self.guard_commands = match val.trim().to_ascii_lowercase().as_str() {
+                    "block" => crate::guard::CommandPolicy::Block,
+                    "off" => crate::guard::CommandPolicy::Off,
+                    _ => return Err(format!("guard-commands: expected block|off, got {val}")),
+                }
+            }
             "pane-template" | "sidebar-pane-template" | "sidebar-workspace-template" => {
                 crate::metadata::display::validate_template(val)?;
                 match key.replace('_', "-").as_str() {
@@ -765,5 +790,34 @@ sidebar_pane_segments = ["$workspace", {template="$task", fg="#abc", bold=false,
             err_unknown.contains("expected left|right"),
             "unexpected error: {err_unknown}"
         );
+    }
+
+    #[test]
+    fn attention_config_defaults_toml_and_set() {
+        let def = Config::default();
+        assert!(def.attention_heuristic);
+        assert_eq!(def.attention_quiet_ms, 3000);
+
+        let snake = load_text("attention_heuristic = false\nattention_quiet_ms = 4500\n").unwrap();
+        assert!(!snake.attention_heuristic);
+        assert_eq!(snake.attention_quiet_ms, 4500);
+
+        let kebab = load_text("attention-heuristic = false\nattention-quiet-ms = 1200\n").unwrap();
+        assert!(!kebab.attention_heuristic);
+        assert_eq!(kebab.attention_quiet_ms, 1200);
+
+        let mut cfg = Config::default();
+        cfg.set("attention-heuristic", "off").unwrap();
+        assert!(!cfg.attention_heuristic);
+        cfg.set("attention_heuristic", "on").unwrap();
+        assert!(cfg.attention_heuristic);
+        assert!(cfg.set("attention-heuristic", "maybe").is_err());
+
+        cfg.set("attention-quiet-ms", "5000").unwrap();
+        assert_eq!(cfg.attention_quiet_ms, 5000);
+        cfg.set("attention_quiet_ms", "0").unwrap();
+        assert_eq!(cfg.attention_quiet_ms, 0);
+        assert!(cfg.set("attention-quiet-ms", "-1").is_err());
+        assert!(cfg.set("attention-quiet-ms", "abc").is_err());
     }
 }

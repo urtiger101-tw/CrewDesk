@@ -45,6 +45,9 @@ mod teardown;
 use conn::{event_may_spawn, handle_client_event, workspace_attach_name};
 #[cfg(test)]
 use spawn::{is_agent_session_var, pane_user_env};
+/// Who asked for a create whose command runs in the new pane: the guard applies to programmatic
+/// creates only. See `split::submit_startup`.
+pub(crate) use split::StartupSource;
 
 pub struct State {
     pub(crate) desktop: desktop::Hub,
@@ -56,6 +59,7 @@ pub struct State {
     pub(crate) subagents: crate::subagent::Store,
     pub(crate) image_previews: crate::image_preview::Store,
     pub(crate) claude_compact: crate::claude_compact::Store,
+    pub(crate) guard: crate::guard::GuardState,
     /// Canonical checkouts reserved by an in-flight removal; pane creation shares this lock.
     pub(crate) removing_worktrees: std::collections::HashSet<std::path::PathBuf>,
     pub(crate) cfg: Config,
@@ -135,6 +139,7 @@ pub(crate) fn test_state() -> State {
         subagents: crate::subagent::Store::default(),
         image_previews: crate::image_preview::Store::default(),
         claude_compact: crate::claude_compact::Store::default(),
+        guard: crate::guard::GuardState::default(),
         removing_worktrees: Default::default(),
         cfg,
         bindings,
@@ -247,6 +252,7 @@ pub fn run() -> Result<()> {
         subagents: crate::subagent::Store::default(),
         image_previews: crate::image_preview::Store::default(),
         claude_compact: crate::claude_compact::Store::default(),
+        guard: crate::guard::GuardState::default(),
         removing_worktrees: Default::default(),
         cfg,
         bindings,
@@ -297,6 +303,7 @@ pub fn run() -> Result<()> {
             while rx.try_recv().is_ok() {}
             if last_tick.elapsed() > Duration::from_millis(500) {
                 crate::agent_detection::refresh(&sh);
+                crate::attention::refresh(&sh);
             }
             if last_collab.elapsed() > Duration::from_secs(2) {
                 last_collab = Instant::now();
