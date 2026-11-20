@@ -1,5 +1,6 @@
 use super::*;
 use crate::api::{AgentInfo, Reply, Request as ApiRequest, Status, Target};
+use crate::server::State;
 use crate::server::input_writer::QueuedWriter;
 use serde::Deserialize;
 use std::io::Write;
@@ -604,4 +605,644 @@ fn claude_compact_respects_hold_and_pause_all() {
     });
     assert!(!crate::claude_compact::ready(&state, 9, &token, &sample));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---------------------------------------------------------------------------
+// Round 3b review fixes: write-time checks, resume admission, create commands and
+// the legacy CLI `send-keys` path.
+// ---------------------------------------------------------------------------
+
+/// A state whose pane `9` has a restored agent with a saved resume argv, so `PaneResume` would
+/// write if the guard did not refuse it.
+fn resume_fixture() -> (Shared, Arc<Mutex<Vec<u8>>>) {
+    let (shared, pane, bytes) = fixture();
+    let mut st = lock(&shared);
+    st.cfg.shell = Some("powershell.exe".into());
+    let p = st.panes.get_mut(&pane).unwrap();
+    p.copy = None;
+    p.agent = Some(AgentInfo {
+        instance: 42,
+        source: crate::api::RESTORE_SOURCE.into(),
+        agent: "claude".into(),
+        state: Status::Idle,
+        message: None,
+        seq: None,
+        name: None,
+        resume: vec![
+            "claude".into(),
+            "--resume".into(),
+            "safe-review-session".into(),
+        ],
+    });
+    drop(st);
+    (shared, bytes)
+}
+
+/// Wait until the recording writer's FIFO has drained, so the assertion sees the final bytes.
+fn drain(shared: &Shared, pane: usize) {
+    let receipt = lock(shared).panes[&pane].writer.submit(Vec::new()).unwrap();
+    receipt
+        .wait_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+}
+
+#[test]
+fn resume_must_respect_hold_and_pause_all() {
+    for paused in [false, true] {
+        let (shared, bytes) = resume_fixture();
+        let guard_request = if paused {
+            Request::PauseAll {
+                reason: Some("incident".into()),
+                caller: None,
+            }
+        } else {
+            Request::Hold {
+                pane: 9,
+                reason: Some("human takeover".into()),
+                caller: None,
+            }
+        };
+        crate::api::handle(&shared, ApiRequest::Guard(guard_request)).unwrap();
+        let error = crate::api::handle(&shared, ApiRequest::PaneResume { pane: 9 }).unwrap_err();
+        drain(&shared, 9);
+        let expected = if paused { "guard_paused" } else { "pane_held" };
+        assert_eq!(error.code, expected, "paused={paused}: {error}");
+        assert!(
+            bytes.lock().unwrap().is_empty(),
+            "paused={paused}: resume wrote {:?}",
+            String::from_utf8_lossy(&bytes.lock().unwrap())
+        );
+        // The duplicate guard is untouched, so a later legal resume still works.
+        assert!(!lock(&shared).panes[&9].resume_requested);
+    }
+}
+
+/// Run `request` on a worker thread, block until its first write lands, then hold the pane.
+/// Returns the request's reply and the bytes the writer received, in FIFO order.
+fn hold_between_paste_and_enter(request: ApiRequest) -> (crate::api::ApiResult, Vec<u8>) {
+    let (shared, bytes) = resume_fixture();
+    // Drop the restored agent so AgentPrompt/PaneRun take the paths this test exercises.
+    {
+        let mut st = lock(&shared);
+        let p = st.panes.get_mut(&9).unwrap();
+        p.agent = Some(AgentInfo {
+            instance: 42,
+            source: "test".into(),
+            agent: "claude".into(),
+            state: Status::Idle,
+            message: None,
+            seq: None,
+            name: Some("worker".into()),
+            resume: Vec::new(),
+        });
+    }
+    let worker_shared = shared.clone();
+    let worker = std::thread::spawn(move || crate::api::handle(&worker_shared, request));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while bytes.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "paste not observed");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    crate::api::handle(
+        &shared,
+        ApiRequest::Guard(Request::Hold {
+            pane: 9,
+            reason: Some("human takeover".into()),
+            caller: None,
+        }),
+    )
+    .unwrap();
+    let reply = worker.join().unwrap();
+    drain(&shared, 9);
+    let actual = bytes.lock().unwrap().clone();
+    (reply, actual)
+}
+
+#[test]
+fn hold_between_paste_and_enter_must_stop_enter() {
+    // `AgentPrompt`: paste, wait 150 ms without the lock, then Enter.
+    let (reply, actual) = hold_between_paste_and_enter(ApiRequest::AgentPrompt {
+        target: Target::Name("worker".into()),
+        text: "echo review".into(),
+        wait: None,
+    });
+    assert_eq!(
+        reply.unwrap_err().code,
+        "pane_held",
+        "AgentPrompt must report the hold"
+    );
+    assert_eq!(&actual, b"echo review", "no Enter after the hold returned");
+
+    // `PaneRun`: paste, wait, then Enter.
+    let (reply, actual) = hold_between_paste_and_enter(ApiRequest::PaneRun {
+        pane: 9,
+        command: "echo review".into(),
+    });
+    assert_eq!(
+        reply.unwrap_err().code,
+        "pane_held",
+        "PaneRun must report the hold"
+    );
+    assert_eq!(&actual, b"echo review", "no Enter after the hold returned");
+}
+
+#[test]
+fn pause_all_between_paste_and_enter_must_stop_enter() {
+    let (shared, bytes) = resume_fixture();
+    let worker_shared = shared.clone();
+    let worker = std::thread::spawn(move || {
+        crate::api::handle(
+            &worker_shared,
+            ApiRequest::PaneRun {
+                pane: 9,
+                command: "echo review".into(),
+            },
+        )
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while bytes.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "paste not observed");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    crate::api::handle(
+        &shared,
+        ApiRequest::Guard(Request::PauseAll {
+            reason: Some("incident".into()),
+            caller: None,
+        }),
+    )
+    .unwrap();
+    let error = worker.join().unwrap().unwrap_err();
+    drain(&shared, 9);
+    assert_eq!(error.code, "guard_paused", "{error}");
+    assert_eq!(&*bytes.lock().unwrap(), b"echo review");
+}
+
+/// A state with pane `9` free of any agent, so `PaneSendText`/`PaneSubmit` are rule-checked.
+fn plain_fixture() -> (Shared, Arc<Mutex<Vec<u8>>>) {
+    let (shared, pane, bytes) = fixture();
+    {
+        let mut st = lock(&shared);
+        let p = st.panes.get_mut(&pane).unwrap();
+        p.agent = None;
+        p.detected_agent = None;
+    }
+    (shared, bytes)
+}
+
+#[test]
+fn held_pane_refuses_send_keys_and_send_text_at_write_time() {
+    let (shared, bytes) = plain_fixture();
+    crate::api::handle(
+        &shared,
+        ApiRequest::Guard(Request::Hold {
+            pane: 9,
+            reason: None,
+            caller: None,
+        }),
+    )
+    .unwrap();
+    for request in [
+        ApiRequest::PaneSendKeys {
+            pane: 9,
+            keys: vec!["a".into()],
+        },
+        ApiRequest::PaneSendText {
+            pane: 9,
+            text: "ls".into(),
+        },
+    ] {
+        let error = crate::api::handle(&shared, request.clone()).unwrap_err();
+        assert_eq!(error.code, "pane_held", "{request:?}");
+    }
+    drain(&shared, 9);
+    assert!(bytes.lock().unwrap().is_empty());
+    // The write-time helper reports the same codes as admission.
+    let st = lock(&shared);
+    assert_eq!(st.guard.refuse(9).unwrap_err().code, "pane_held");
+    assert!(st.guard.refuse(12).is_ok(), "other panes are unaffected");
+}
+
+#[test]
+fn write_helpers_refuse_a_hold_without_admission() {
+    // Admission at `api::handle` is not the only defence: every write helper checks the guard
+    // itself under the lock that performs the write. Calling them directly here models a hold
+    // that arrives after admission, which is the review's findings 1 and 2.
+    let (shared, bytes) = plain_fixture();
+    /// Install a hold (or pause-all) without going through admission.
+    ///
+    /// The guard state is written under a short-lived lock that is dropped before any helper
+    /// runs: `submit` and `resume` take the `State` lock themselves, and `std::sync::Mutex` is
+    /// not re-entrant, so holding the guard while calling them deadlocks.
+    fn install_guard(shared: &Shared, hold: Option<Hold>, paused: Option<Hold>) {
+        let mut st = lock(shared);
+        st.guard.held.clear();
+        st.guard.paused_all = None;
+        if let Some(hold) = hold {
+            st.guard.held.insert(9, hold);
+        }
+        st.guard.paused_all = paused;
+    }
+
+    install_guard(
+        &shared,
+        Some(Hold {
+            reason: Some("human takeover".into()),
+            since_ms: 1,
+        }),
+        None,
+    );
+    // Each helper is called with no `State` guard held.
+    assert_eq!(
+        crate::api::pane::send_keys(&mut lock(&shared), 9, &["Enter".into()])
+            .unwrap_err()
+            .code,
+        "pane_held"
+    );
+    assert_eq!(
+        crate::api::pane::submit(&shared, 9, "echo hi", 0)
+            .unwrap_err()
+            .code,
+        "pane_held",
+        "submit refuses before pasting"
+    );
+    assert_eq!(
+        crate::api::pane::resume_pane(&mut lock(&shared), 9)
+            .unwrap_err()
+            .code,
+        "pane_held"
+    );
+    drain(&shared, 9);
+    assert!(
+        bytes.lock().unwrap().is_empty(),
+        "held: no helper wrote {:?}",
+        String::from_utf8_lossy(&bytes.lock().unwrap())
+    );
+
+    // Pause-all refuses the same helpers even on an unheld pane. The guard is installed under
+    // its own lock and the lock is released again before the helpers run.
+    install_guard(
+        &shared,
+        None,
+        Some(Hold {
+            reason: None,
+            since_ms: 2,
+        }),
+    );
+    assert_eq!(
+        crate::api::pane::send_keys(&mut lock(&shared), 9, &["Enter".into()])
+            .unwrap_err()
+            .code,
+        "guard_paused"
+    );
+    assert_eq!(
+        crate::api::pane::submit(&shared, 9, "echo hi", 0)
+            .unwrap_err()
+            .code,
+        "guard_paused"
+    );
+    assert_eq!(
+        crate::api::pane::resume_pane(&mut lock(&shared), 9)
+            .unwrap_err()
+            .code,
+        "guard_paused"
+    );
+    drain(&shared, 9);
+    assert!(bytes.lock().unwrap().is_empty(), "paused: no helper wrote");
+}
+
+#[test]
+fn hold_between_settle_and_enter_stops_pane_submit_enter() {
+    // `PaneSubmit` pastes, settles without the lock, then sends Enter. The Enter must be
+    // re-checked inside the second lock: a hold that returns mid-settle stops it.
+    let (shared, bytes) = plain_fixture();
+    let worker_shared = shared.clone();
+    let worker = std::thread::spawn(move || {
+        crate::api::pane::submit::submit_checked(&worker_shared, 9, "echo review", Some(500))
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while bytes.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "paste not observed");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    crate::api::handle(
+        &shared,
+        ApiRequest::Guard(Request::Hold {
+            pane: 9,
+            reason: Some("human takeover".into()),
+            caller: None,
+        }),
+    )
+    .unwrap();
+    let Reply::Json(reply) = worker.join().unwrap().unwrap() else {
+        panic!("expected JSON reply");
+    };
+    drain(&shared, 9);
+    assert_eq!(reply["evidence"], "guard_blocked_before_enter", "{reply}");
+    assert_eq!(
+        &*bytes.lock().unwrap(),
+        b"echo review",
+        "no Enter after the hold returned"
+    );
+}
+
+#[test]
+fn guard_state_refuse_reports_pause_before_hold() {
+    let mut guard = GuardState::default();
+    assert!(guard.refuse(9).is_ok());
+    guard.held.insert(
+        9,
+        Hold {
+            reason: Some("editing".into()),
+            since_ms: 1,
+        },
+    );
+    assert_eq!(guard.refuse(9).unwrap_err().code, "pane_held");
+    guard.paused_all = Some(Hold {
+        reason: Some("incident".into()),
+        since_ms: 2,
+    });
+    let error = guard.refuse(9).unwrap_err();
+    assert_eq!(error.code, "guard_paused");
+    assert!(error.message.contains("incident"), "{error}");
+    assert_eq!(
+        guard.refuse_text(9).unwrap_err(),
+        "guard_paused: all API input is paused: incident"
+    );
+}
+
+#[test]
+fn create_commands_are_guarded_before_anything_is_created() {
+    // `guard::admit_startup_command` is what the PaneSplit / WorkspaceCreate / TabCreate
+    // handlers call before creating a pane.
+    let (shared, _) = plain_fixture();
+    let mut st = lock(&shared);
+    let split =
+        |st: &mut State, command: &str| admit_startup_command(st, Some(9), command, "pane split");
+    assert!(split(&mut st, "echo hi").is_ok());
+    let error = split(&mut st, "git push --force").unwrap_err();
+    assert_eq!(error.code, "command_blocked");
+    assert!(
+        !error.message.contains("git push --force"),
+        "no command text"
+    );
+
+    // `guard-commands = off` allows the same command.
+    st.cfg.set("guard-commands", "off").unwrap();
+    assert!(split(&mut st, "git push --force").is_ok());
+    st.cfg.set("guard-commands", "block").unwrap();
+
+    // Pause-all refuses every create command, even a harmless one.
+    st.guard.paused_all = Some(Hold {
+        reason: Some("incident".into()),
+        since_ms: 3,
+    });
+    let error = split(&mut st, "echo hi").unwrap_err();
+    assert_eq!(error.code, "guard_paused");
+    assert!(error.message.contains("incident"), "{error}");
+    let error =
+        admit_startup_command(&mut st, None, "rm -rf build", "tab create --command").unwrap_err();
+    assert_eq!(error.code, "guard_paused");
+    drop(st);
+
+    let blocked = events_of_kind(&shared, "guard.blocked");
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0]["data"]["rule"], "git-push-force");
+    assert_eq!(blocked[0]["data"]["pane"], "p9");
+}
+
+#[test]
+fn pane_split_command_is_refused_during_pause_all_and_by_command_rules() {
+    let (shared, bytes) = plain_fixture();
+    let split = |command: &str| {
+        crate::api::handle(
+            &shared,
+            ApiRequest::PaneSplit {
+                pane: Some(9),
+                direction: crate::api::Direction::Right,
+                ratio: None,
+                cwd: None,
+                focus: false,
+                command: Some(command.into()),
+                profile: None,
+            },
+        )
+    };
+    let panes_before = lock(&shared).panes.len();
+
+    let error = split("git reset --hard HEAD~1").unwrap_err();
+    assert_eq!(error.code, "command_blocked");
+    assert_eq!(
+        lock(&shared).panes.len(),
+        panes_before,
+        "a refused command creates no pane"
+    );
+
+    crate::api::handle(
+        &shared,
+        ApiRequest::Guard(Request::PauseAll {
+            reason: Some("incident".into()),
+            caller: None,
+        }),
+    )
+    .unwrap();
+    let error = split("echo hi").unwrap_err();
+    assert_eq!(error.code, "guard_paused");
+    assert_eq!(lock(&shared).panes.len(), panes_before);
+    drain(&shared, 9);
+    assert!(bytes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn workspace_and_tab_create_commands_are_refused_before_creation() {
+    let (shared, bytes) = plain_fixture();
+    let workspaces = lock(&shared).sessions.len();
+    let error = crate::api::handle(
+        &shared,
+        ApiRequest::Workspace(crate::workspace::Request::WorkspaceCreate {
+            name: Some("guarded".into()),
+            cwd: None,
+            env: Default::default(),
+            command: Some("rm -rf build".into()),
+            profile: None,
+            focus: false,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "command_blocked");
+    assert_eq!(lock(&shared).sessions.len(), workspaces);
+
+    crate::api::handle(
+        &shared,
+        ApiRequest::Guard(Request::PauseAll {
+            reason: None,
+            caller: None,
+        }),
+    )
+    .unwrap();
+    for request in [
+        ApiRequest::Workspace(crate::workspace::Request::WorkspaceCreate {
+            name: Some("guarded".into()),
+            cwd: None,
+            env: Default::default(),
+            command: Some("echo hi".into()),
+            profile: None,
+            focus: false,
+        }),
+        ApiRequest::Workspace(crate::workspace::Request::TabCreate {
+            workspace: None,
+            name: Some("guarded".into()),
+            cwd: None,
+            env: Default::default(),
+            command: Some("echo hi".into()),
+            profile: None,
+            focus: false,
+            current: None,
+        }),
+    ] {
+        let error = crate::api::handle(&shared, request).unwrap_err();
+        assert_eq!(error.code, "guard_paused");
+    }
+    assert_eq!(lock(&shared).sessions.len(), workspaces);
+    assert_eq!(
+        lock(&shared).sessions[0].windows.len(),
+        1,
+        "a refused tab command creates no tab"
+    );
+    drain(&shared, 9);
+    assert!(bytes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn legacy_cli_send_keys_respects_hold_and_pause_all() {
+    let (shared, bytes) = plain_fixture();
+    let send = |st: &mut State, guarded: bool| {
+        let cmd = crate::commands::Cmd::SendKeys {
+            target: Some("private".into()),
+            literal: false,
+            keys: vec!["Enter".into()],
+        };
+        if guarded {
+            st.exec_global_input(cmd)
+        } else {
+            st.exec_global(cmd)
+        }
+    };
+    // Unguarded (`exec_global`) keeps the pure exec path writing; the CLI caller
+    // (`exec_global_input`, used by `conn_run`) is the guarded one.
+    lock(&shared)
+        .exec_global(crate::commands::Cmd::SendKeys {
+            target: Some("private".into()),
+            literal: true,
+            keys: vec!["ok".into()],
+        })
+        .unwrap();
+    drain(&shared, 9);
+    assert_eq!(&*bytes.lock().unwrap(), b"ok");
+
+    crate::api::handle(
+        &shared,
+        ApiRequest::Guard(Request::Hold {
+            pane: 9,
+            reason: Some("human takeover".into()),
+            caller: None,
+        }),
+    )
+    .unwrap();
+    let error = send(&mut lock(&shared), true).unwrap_err();
+    assert!(error.starts_with("pane_held: "), "{error}");
+    assert!(error.contains("human takeover"), "{error}");
+    drain(&shared, 9);
+    assert_eq!(&*bytes.lock().unwrap(), b"ok", "held: no new bytes");
+
+    // Human keyboard input goes straight to `write_pane`, so a hold does not stop it. This is
+    // the exemption the brief requires; the write is asserted, not the key handler.
+    lock(&shared).write_pane(9, b"h");
+    drain(&shared, 9);
+    assert_eq!(&*bytes.lock().unwrap(), b"okh", "human typing still works");
+
+    crate::api::handle(
+        &shared,
+        ApiRequest::Guard(Request::Release {
+            pane: 9,
+            caller: None,
+        }),
+    )
+    .unwrap();
+    crate::api::handle(
+        &shared,
+        ApiRequest::Guard(Request::PauseAll {
+            reason: None,
+            caller: None,
+        }),
+    )
+    .unwrap();
+    let error = send(&mut lock(&shared), true).unwrap_err();
+    assert!(error.starts_with("guard_paused: "), "{error}");
+    drain(&shared, 9);
+    assert_eq!(&*bytes.lock().unwrap(), b"okh", "paused: no new bytes");
+
+    // The legacy `conn_run` path uses the guarded entry point; the unguarded one is untouched.
+    assert!(send(&mut lock(&shared), false).is_ok());
+    drain(&shared, 9);
+    assert_eq!(&*bytes.lock().unwrap(), b"okh\r");
+}
+
+#[test]
+fn git_short_options_with_attached_values_parse_per_subcommand() {
+    // `-e<pattern>` / `-e <pattern>` / `--exclude` take a value, so a pattern's letters are
+    // never read as flags: a real `-f` clean is still refused and no dry run is invented.
+    for blocked in [
+        "git clean -enode_modules -fd",
+        "git clean -eignored -f",
+        "git clean -f -e node_modules",
+        "git clean -fd -e node_modules",
+        "git clean --exclude=node_modules -fd",
+        "git clean --exclude node_modules -fd",
+        "git clean -xfd -eignored",
+        "git -C repo clean -fd -eignored",
+    ] {
+        assert_eq!(rules::check(blocked), Some("git-clean-force"), "{blocked}");
+    }
+    for allowed in [
+        "git clean -n",
+        "git clean -nd",
+        "git clean -nfd",
+        "git clean -eignored -n",
+        "git clean -ebuild",
+        "git clean -e build --dry-run",
+        "git clean -e-f",
+        // `-nf` is a dry run with force, which never deletes anything (as `-nfd` above).
+        "git clean -nf -e build",
+    ] {
+        assert_eq!(rules::check(allowed), None, "{allowed}");
+    }
+
+    // `-o<opt>` sets a push option, so its letters are values, not force flags.
+    for allowed in [
+        "git push -ofoo",
+        "git push -ofoo origin main",
+        "git push -ofoo --force-with-lease",
+        "git push -o foo origin main",
+        "git push --push-option=foo origin main",
+        "git push --push-option foo origin main",
+        "git push -o ci.skip -o merge_request.create",
+        // `-of` is the push option `f`, not `--force`.
+        "git push -of origin main",
+    ] {
+        assert_eq!(rules::check(allowed), None, "{allowed}");
+    }
+    // Grouped flags and refspecs still work, and `-o` never hides a separate `-f`.
+    for blocked in [
+        "git push -f",
+        "git push -uf origin main",
+        "git push -o ci.skip -f",
+        "git push -o ci.skip --force",
+        "git push origin +main",
+        "git push --force-with-lease -f origin main",
+    ] {
+        assert_eq!(rules::check(blocked), Some("git-push-force"), "{blocked}");
+    }
+    // `-o` consumes the next token, so a flag-shaped push option is a value, not a flag.
+    assert_eq!(rules::check("git push -o -f origin main"), None);
 }

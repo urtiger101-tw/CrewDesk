@@ -370,6 +370,11 @@ pub(crate) fn submit_claude_compact(shared: &Shared, pane: usize, token: &str) -
         let reg = st.claude_compact.panes.get_mut(&pane).unwrap();
         reg.stage = "paste_attempted";
         reg.attempted = Some((sample.session_id.clone(), sample.resets_at));
+        // Write-time check under this same lock, immediately before the paste: a hold or pause
+        // can never arrive between this check and the write because the lock is held.
+        if st.guard.is_blocked(pane) {
+            return false;
+        }
         (sample, generation, st.paste_checked(pane, "/compact"))
     };
     if paste
@@ -467,7 +472,7 @@ pub(crate) fn submit_claude_compact(shared: &Shared, pane: usize, token: &str) -
     finish_compact_attempt(&mut st, pane, token, &sample, stage)
 }
 
-pub(super) fn submit_checked(
+pub(crate) fn submit_checked(
     shared: &Shared,
     pane: usize,
     text: &str,
@@ -501,6 +506,9 @@ fn submit_with_settle(
         }
         let instance = st.panes[&pane].agent.as_ref().map(|a| a.instance);
         let detected = st.panes[&pane].detected_agent.clone();
+        // Write-time guard check under the same lock as the paste: a hold or pause that
+        // arrived after admission must leave the composer untouched.
+        st.guard.refuse(pane)?;
         let (screen, cursor) = capture(&mut st, pane)?;
         let had_placeholder = composer_had_placeholder(&screen, cursor);
         let receipt = st.paste_checked(pane, text);

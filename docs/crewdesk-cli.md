@@ -177,6 +177,8 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 - Default output is human-readable; pass `--json` for `{"result": ...}` (usage errors exit 2).
 - `hold` and `pause-all` are allowed from anywhere (fail-safe). `release` and `resume-all` check `CREWDESK_PANE_ID` so only a human outside an agent pane hands control back; this is a responsibility check, not cryptographic authentication.
 - Command rules apply to `pane run`, and to `pane send-text` / `pane submit` on panes with no reported or detected agent. Agent prompts are never rule-checked. Configure with `guard-commands = block|off` (default `block`, runtime `set`).
+- The guard is checked again under the lock that performs each write, so a hold or pause-all that lands between a paste and its delayed Enter stops the Enter. `pane resume` is refused like other input.
+- `--command` on `pane split`, `workspace create`, `tab create` and the legacy `split-window` / `new-window` is refused during pause-all and rule-checked before anything is created. The legacy CLI `send-keys` obeys hold and pause-all (no command rules). The human `:` prompt and terminal or desktop typing are never guarded.
 - Journal events: `guard.hold`, `guard.release`, `guard.pause_all`, `guard.resume_all`, `guard.blocked` (`{pane, rule}` — never the command text). `pane get` / `pane list` include `"held": {"reason", "since_ms"} | null`.
 
 ### 4.6 Profiles

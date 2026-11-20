@@ -174,6 +174,75 @@ fn hint_requires_quiet_and_detected_agent() {
     assert_eq!(prompt_err.code, "agent_not_found");
 }
 
+/// Regression for review finding 5: a hint re-detected on a *new* output generation must end the
+/// previous generation and activate the new one, even when the rule is unchanged.
+#[test]
+fn attention_same_rule_output_must_emit_edges() {
+    let shared = setup_pane_with_text("Allow?", Duration::from_secs(5), Some(detected("claude")));
+    {
+        let mut st = lock(&shared);
+        // Zero windows so the test drives output generations directly instead of sleeping.
+        st.cfg.busy_secs = 0.0;
+        st.cfg.attention_quiet_ms = 0;
+    }
+
+    refresh(&shared);
+    let events = attention_events(&shared);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        events[0]["data"],
+        json!({"pane": "p9", "rule": "allow", "active": true})
+    );
+
+    // Newer output invalidates the stored hint immediately (no reader-thread cooperation)...
+    {
+        let mut st = lock(&shared);
+        st.panes.get_mut(&9).unwrap().last_output = Instant::now();
+        assert_eq!(st.panes[&9].active_prompt_hint(&st.cfg), None);
+    }
+    // ...and the next refresh re-detects the same rule on the new generation. Subscribers must
+    // see the old generation end and the new one start.
+    refresh(&shared);
+    let events = attention_events(&shared);
+    assert_eq!(
+        events.len(),
+        3,
+        "same rule on a new generation lost its edges: {events:?}"
+    );
+    assert_eq!(
+        events[1]["data"],
+        json!({"pane": "p9", "rule": "allow", "active": false})
+    );
+    assert_eq!(
+        events[2]["data"],
+        json!({"pane": "p9", "rule": "allow", "active": true})
+    );
+
+    // Repeated refreshes on the same generation still emit nothing.
+    refresh(&shared);
+    refresh(&shared);
+    assert_eq!(attention_events(&shared).len(), 3);
+
+    // A different rule on yet another generation ends the old generation, then activates the new.
+    {
+        let mut st = lock(&shared);
+        let pane = st.panes.get_mut(&9).unwrap();
+        pane.parser.process(b"\r\nContinue? [y/n]");
+        pane.last_output = Instant::now();
+    }
+    refresh(&shared);
+    let events = attention_events(&shared);
+    assert_eq!(events.len(), 5, "{events:?}");
+    assert_eq!(
+        events[3]["data"],
+        json!({"pane": "p9", "rule": "allow", "active": false})
+    );
+    assert_eq!(
+        events[4]["data"],
+        json!({"pane": "p9", "rule": "yes-no", "active": true})
+    );
+}
+
 #[test]
 fn new_output_invalidates_hint() {
     let shared = setup_pane_with_text("❯ 1. Yes", Duration::from_secs(5), Some(detected("claude")));

@@ -602,6 +602,9 @@ fn agent_prompt(
                 "prompt timeout before submission; nothing was sent",
             ));
         }
+        // Write-time guard check under the same lock as the paste, so a hold that returned
+        // before this point never receives the prompt text.
+        st.guard.refuse(occupant.pane)?;
         // The identity check and text write share a lock. Do not delegate to pane::submit,
         // which is intentionally identity-agnostic for ordinary shell commands.
         st.paste(occupant.pane, text);
@@ -629,6 +632,9 @@ fn agent_prompt(
                 "text was pasted but prompt timed out before Enter",
             ));
         }
+        // A hold or pause that arrived while the lock was released must stop the delayed Enter:
+        // the pasted text stays in the composer, unsent.
+        st.guard.refuse(occupant.pane)?;
         // A replacement after paste must never receive the delayed Enter.
         st.write_pane(occupant.pane, b"\r");
         st.mark_dirty();

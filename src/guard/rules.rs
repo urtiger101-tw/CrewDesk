@@ -210,49 +210,99 @@ fn check_git(args: &[String]) -> Option<&'static str> {
     }
 }
 
-fn check_git_push(args: &[String]) -> Option<&'static str> {
-    let mut after_double_dash = false;
+/// Short option letters that consume the rest of their token as a value in `git push`.
+/// `git push -ofoo` sets `--push-option=foo`; an `f` inside that value is not a force flag.
+const PUSH_VALUE_SHORT: [char; 1] = ['o'];
+
+/// Short option letters that consume a value in `git clean`. `-e<pattern>` and `-e <pattern>`
+/// exclude a pattern, so `-enode_modules` must not be read as `-e -n -o ...`: the `n` there is
+/// part of the pattern and is not a dry run.
+const CLEAN_VALUE_SHORT: [char; 1] = ['e'];
+
+/// Long options that take a value, so the next token is not read as a flag.
+const VALUE_LONG: [&str; 5] = ["exclude", "push-option", "repo", "receive-pack", "exec"];
+
+/// Result of walking one git subcommand's arguments.
+struct ShortOptions<'a> {
+    /// Flag letters from short-option groups, with value-taking options already consumed.
+    flags: Vec<char>,
+    long_force: bool,
+    long_dry_run: bool,
+    /// Positional arguments, including anything after `--`.
+    positionals: Vec<&'a str>,
+}
+
+/// Walk `args` once, resolving short-option groups by `value_letters`. Handles:
+/// - a group of flags (`-fd`, `-xfd`, `-nf`) -> each letter is a flag;
+/// - an attached value (`-enode_modules`, `-ofoo`) -> the rest of the token is a value, so no
+///   letter inside it is read as a flag;
+/// - a separated value (`-e node_modules`) -> the next token is consumed;
+/// - `--` -> every later token is positional and never an option.
+fn walk_short_options<'a>(args: &'a [String], value_letters: &[char]) -> ShortOptions<'a> {
+    let mut out = ShortOptions {
+        flags: Vec::new(),
+        long_force: false,
+        long_dry_run: false,
+        positionals: Vec::new(),
+    };
     let mut i = 0;
+    let mut options_done = false;
     while i < args.len() {
         let tok = args[i].as_str();
         i += 1;
-        if !after_double_dash {
-            if tok == "--" {
-                after_double_dash = true;
-                continue;
+        if options_done {
+            out.positionals.push(tok);
+            continue;
+        }
+        if tok == "--" {
+            options_done = true;
+            continue;
+        }
+        if let Some(long) = tok.strip_prefix("--") {
+            let (name, attached) = long.split_once('=').unwrap_or((long, ""));
+            match name {
+                "force" => out.long_force = true,
+                "dry-run" => out.long_dry_run = true,
+                _ if VALUE_LONG.contains(&name) && attached.is_empty() => i += 1,
+                _ => {}
             }
-            if tok == "--force" {
-                return Some("git-push-force");
-            }
-            if tok == "--force-with-lease"
-                || tok.starts_with("--force-with-lease=")
-                || tok == "--force-if-includes"
-            {
-                continue;
-            }
-            if matches!(
-                tok,
-                "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec"
-            ) {
-                i += 1;
-                continue;
-            }
-            if tok.starts_with("--") {
-                continue;
-            }
-            if tok.starts_with('-') && tok.len() >= 2 {
-                if tok[1..].contains('f') {
-                    return Some("git-push-force");
+            continue;
+        }
+        if tok.len() >= 2 && tok.starts_with('-') {
+            let letters: Vec<char> = tok.chars().skip(1).collect();
+            let mut j = 0;
+            while j < letters.len() {
+                let letter = letters[j];
+                j += 1;
+                if value_letters.contains(&letter) {
+                    // The rest of this token is the value; a separated value is the next token.
+                    if j == letters.len() {
+                        i += 1;
+                    }
+                    break;
                 }
-                continue;
+                out.flags.push(letter);
             }
+            continue;
         }
-        // Positional refspec starting with '+' (e.g. `+main`, `+HEAD:main`).
-        if tok.starts_with('+') && tok.len() > 1 {
-            return Some("git-push-force");
-        }
+        out.positionals.push(tok);
     }
-    None
+    out
+}
+
+fn check_git_push(args: &[String]) -> Option<&'static str> {
+    // `git push -ofoo` sets a push option, so its `f` is a value, not `--force`. `-o` is the
+    // only short push option that takes a value.
+    let short = walk_short_options(args, &PUSH_VALUE_SHORT);
+    if short.long_force || short.flags.contains(&'f') {
+        return Some("git-push-force");
+    }
+    // A positional refspec starting with '+' forces (`+main`, `+HEAD:main`).
+    short
+        .positionals
+        .iter()
+        .any(|tok| tok.starts_with('+') && tok.len() > 1)
+        .then_some("git-push-force")
 }
 
 fn check_git_reset(args: &[String]) -> Option<&'static str> {
@@ -268,33 +318,11 @@ fn check_git_reset(args: &[String]) -> Option<&'static str> {
 }
 
 fn check_git_clean(args: &[String]) -> Option<&'static str> {
-    let mut i = 0;
-    let mut has_force = false;
-    let mut dry_run = false;
-    while i < args.len() {
-        let tok = args[i].as_str();
-        i += 1;
-        if tok == "--" {
-            break;
-        }
-        if matches!(tok, "-e" | "--exclude") {
-            i += 1;
-            continue;
-        }
-        if tok == "--force" {
-            has_force = true;
-        } else if tok == "--dry-run" {
-            dry_run = true;
-        } else if tok.starts_with('-') && !tok.starts_with("--") && tok.len() >= 2 {
-            let flags = &tok[1..];
-            if flags.contains('f') {
-                has_force = true;
-            }
-            if flags.contains('n') {
-                dry_run = true;
-            }
-        }
-    }
+    // `-e<pattern>` / `-e <pattern>` / `--exclude` consume a value; `-fd`, `-xfd` and `-nf`
+    // stay flag groups. A dry run and a force in the same call is not a destructive clean.
+    let short = walk_short_options(args, &CLEAN_VALUE_SHORT);
+    let has_force = short.long_force || short.flags.contains(&'f');
+    let dry_run = short.long_dry_run || short.flags.contains(&'n');
     (has_force && !dry_run).then_some("git-clean-force")
 }
 

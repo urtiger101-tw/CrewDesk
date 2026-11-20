@@ -12,8 +12,11 @@ use std::time::{Duration, Instant};
 /// Number of non-empty trailing visible rows inspected by [`classify`].
 const TAIL_NON_EMPTY_ROWS: usize = 6;
 
-/// Active prompt heuristic match bound to a specific pane output timestamp.
-/// Any newer output changes `Pane::last_output` and immediately invalidates the hint.
+/// Active prompt heuristic match bound to one output generation of a pane.
+///
+/// `output_mark` is the pane's `last_output` at detection, so any newer output changes
+/// `Pane::last_output` and immediately invalidates the hint without a reader-thread change.
+/// Two hints with the same rule but different marks belong to different generations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptHint {
     pub rule: &'static str,
@@ -201,17 +204,21 @@ pub fn refresh(shared: &Shared) {
             p.prompt_hint.filter(|h| h.output_mark == p.last_output)
         };
 
-        let prev_rule = p.prompt_hint.map(|h| h.rule);
-        let next_rule = desired.map(|h| h.rule);
-        if p.prompt_hint != desired {
+        // A stored hint is valid for one output generation (`output_mark`). `stored` is what
+        // subscribers have seen so far, so comparing it against `desired` compares both the rule
+        // and the generation: a mark invalidated by newer output ends the old generation
+        // (`active:false`) before a newly detected hint starts (`active:true`), even when the rule
+        // is unchanged. Repeated refreshes on the same mark keep `stored == desired` and emit
+        // nothing.
+        let stored = p.prompt_hint;
+        if stored != desired {
             p.prompt_hint = desired;
-        }
-        if prev_rule != next_rule {
             changed_panes.push(id);
-            match (prev_rule, next_rule) {
-                (_, Some(rule)) => edges.push((id, rule, true)),
-                (Some(rule), None) => edges.push((id, rule, false)),
-                (None, None) => {}
+            if let Some(old) = stored {
+                edges.push((id, old.rule, false));
+            }
+            if let Some(new) = desired {
+                edges.push((id, new.rule, true));
             }
         }
     }

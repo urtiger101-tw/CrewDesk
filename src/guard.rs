@@ -90,6 +90,30 @@ impl GuardState {
         self.paused_all.is_some() || self.held.contains_key(&pane)
     }
 
+    /// Write-time guard check for callers that already hold the `State` lock.
+    ///
+    /// Admission at the top of `api::handle` cannot protect a write that happens later: a hold
+    /// or pause may arrive between the admitted paste and the delayed Enter. Every code path
+    /// that writes API input calls this under the same lock that performs the write. Never call
+    /// the locking [`admit`] from here (or from anything holding the lock).
+    pub fn refuse(&self, pane: usize) -> Result<(), ApiError> {
+        if let Some(pause) = &self.paused_all {
+            return Err(paused_error(pause));
+        }
+        if let Some(hold) = self.held.get(&pane) {
+            return Err(held_error(pane, hold));
+        }
+        Ok(())
+    }
+
+    /// [`GuardState::refuse`] as a plain `code: message` string for the legacy CLI command
+    /// path (`exec_global`), which reports errors as untyped text. The message keeps the
+    /// stable `guard_paused` / `pane_held` code so scripts can still read it.
+    pub fn refuse_text(&self, pane: usize) -> Result<(), String> {
+        self.refuse(pane)
+            .map_err(|error| format!("{}: {}", error.code, error.message))
+    }
+
     pub fn held_json(&self, pane: usize) -> Value {
         match self.held.get(&pane) {
             Some(hold) => json!({
@@ -171,6 +195,13 @@ fn admit_state(st: &mut State, req: &ApiRequest) -> Result<(), ApiError> {
             check_always: false,
             shell_text: Some(text.as_str()),
         },
+        // A resume request types the saved argv and its Enter into the pane, so it is pane
+        // input like any other write; `resume_pane` re-checks under the write lock.
+        ApiRequest::PaneResume { pane } => InputTarget::Pane {
+            pane: *pane,
+            check_always: false,
+            shell_text: None,
+        },
         ApiRequest::AgentSendKeys { target, .. } | ApiRequest::AgentPrompt { target, .. } => {
             InputTarget::Agent(target)
         }
@@ -238,6 +269,7 @@ pub fn admit(shared: &Shared, req: &ApiRequest) -> Result<(), ApiError> {
             | ApiRequest::PaneSendKeys { .. }
             | ApiRequest::PaneRun { .. }
             | ApiRequest::PaneSubmit { .. }
+            | ApiRequest::PaneResume { .. }
             | ApiRequest::AgentSendKeys { .. }
             | ApiRequest::AgentPrompt { .. }
     ) {
@@ -245,6 +277,44 @@ pub fn admit(shared: &Shared, req: &ApiRequest) -> Result<(), ApiError> {
     }
     let mut st = lock(shared);
     admit_state(&mut st, req)
+}
+
+/// Guard check for a `command` that a create request will run in a freshly created pane.
+///
+/// `PaneSplit`, `WorkspaceCreate` and `TabCreate` type their `command` into the new pane (or
+/// pass it as the shell's startup argv), which never passes through the input admission above.
+/// Call this before creating anything: input is refused during pause-all (`guard_paused`) and
+/// the command rules (`command_blocked`) are applied. `pane` is the source pane when the
+/// request has one (the new pane does not exist yet); `reason` names the request in the message.
+pub fn admit_startup_command(
+    st: &mut State,
+    pane: Option<usize>,
+    command: &str,
+    reason: &str,
+) -> Result<(), ApiError> {
+    if let Some(pause) = &st.guard.paused_all {
+        return Err(ApiError::new(
+            "guard_paused",
+            format!("{reason}: {}", paused_error(pause).message),
+        ));
+    }
+    if st.cfg.guard_commands == CommandPolicy::Block
+        && let Some(rule) = rules::check(command)
+    {
+        st.events.record(
+            "guard.blocked",
+            pane,
+            json!({
+                "pane": pane.map(pane_id_str),
+                "rule": rule,
+            }),
+        );
+        return Err(ApiError::new(
+            "command_blocked",
+            format!("{reason}: sensitive command blocked by rule '{rule}'"),
+        ));
+    }
+    Ok(())
 }
 
 /// Handle `Request::Guard(...)`.

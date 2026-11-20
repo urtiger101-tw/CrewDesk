@@ -173,3 +173,60 @@ The supervisor owns `CHANGELOG.md`, `AGENTS.md`, and merges the two branches.
 Write `docs/team/r3-guardrails-attention/report-A.md` (or `report-B.md`) **in your worktree**:
 what changed per spec item, test names, exact command lines and summarised results,
 deviations, then the shared report block from `AGENTS.md`.
+
+## Round 3b — review fixes (from `review-codex-1.md`, REQUEST_CHANGES)
+
+Both implementers now work in the **integration worktree `F:\CrewDesk-r3`** (branch
+`feat/round3-guardrails`, already contains A + B). Never commit. The other implementer edits
+other files at the same time: if a build fails in a file you do not own, wait and retry; do
+not edit it. Use your own target dir:
+`R3_ROOT=/f/CrewDesk-r3 R3_TARGET=/f/CrewDesk-r3/target/<A|B> bash F:/CrewDesk/target/r3-tools/crewdesk-cargo.sh <args>`.
+Read `docs/team/r3-guardrails-attention/review-codex-1.md` (its appendix harnesses reproduce
+each finding; turn them into real tests).
+
+### B owns: `src/guard.rs`, `src/guard/**`, `tests/guard_cli.rs`, `src/api/pane/resume.rs`,
+`src/api/pane/keys.rs`, `src/api/pane/layout.rs`, `src/api/pane/submit.rs`, `src/workspace.rs`,
+`src/server/conn.rs`, `src/server/exec.rs`, and in `src/api/agent.rs` only the AgentPrompt /
+AgentSendKeys write path.
+
+1. **P1 PaneResume bypass.** Admit `PaneResume` (hold + pause-all) and re-check inside the lock
+   that performs the write. Test: hold / pause-all ⇒ resume writes zero bytes, returns
+   `pane_held` / `guard_paused`.
+2. **P1 Check at write time, not only at entry.** Every API write (paste, keys, and every
+   delayed Enter after the lock is released in `AgentPrompt`, `PaneRun`, `PaneSendKeys`,
+   `PaneSubmit`) must check guard state under the same `State` lock that performs that write.
+   Use a `&State` check helper (`GuardState::refuse(pane) -> Option<ApiError>` or similar);
+   never call the locking `guard::admit` while holding the lock. A hold that returns between
+   paste and Enter must stop the Enter. Tests: the review's
+   `hold_between_paste_and_enter_must_stop_enter` interleaving for `AgentPrompt` and `PaneRun`
+   (recording writer), asserting no `\r` after the hold.
+3. **P1 Git short options with attached values.** Parse per subcommand: `git clean -e<pat>` /
+   `-e <pat>` consumes a value (so `git clean -enode_modules -fd` ⇒ `git-clean-force`),
+   `git push -o<opt>` / `--push-option` consumes a value (so `git push -ofoo` ⇒ allowed,
+   `git push -ofoo --force-with-lease` ⇒ allowed), and grouped flags (`-fd`, `-xfd`, `-nf`)
+   still work. Regression tests for every example in the review plus the existing ones.
+4. **Programmatic paths found in the bypass inventory.**
+   - `PaneSplit`, `WorkspaceCreate`, `TabCreate` with a `command` that is typed into the new
+     pane via `pane::submit` (non native-startup path): refuse with `guard_paused` during
+     pause-all and apply command rules (`command_blocked`) before creating anything. The
+     native-startup argv path also gets the command rules and pause-all check, since it runs
+     the command. Tests for both.
+   - Legacy CLI `send-keys` / `run`-style commands through `conn_run` → `exec.rs`: refuse on
+     a held pane or during pause-all (no command rules there). Keep the human `:` prompt and
+     `ClientMsg::Event` key paths exempt. Test.
+
+### A owns: `src/attention.rs`, `src/attention/tests.rs`
+
+5. **P2 Same-rule re-activation loses edges.** Track the output generation (`output_mark`):
+   when a stored hint's mark is stale, emit `active:false` before adopting a new hint, then
+   `active:true` for the new generation, even with the same rule. Repeated refreshes on the
+   same mark still emit nothing. Test: the review's `attention_same_rule_output_must_emit_edges`
+   (true/false/true = 3 events).
+
+### Both
+
+- Run fmt, clippy (-D warnings) and the relevant tests in your target dir; B also runs the full
+  `test --workspace --no-fail-fast` at the end (A must have finished; check
+  `docs/team/r3-guardrails-attention/report-A-3b.md` exists first).
+- Report: `docs/team/r3-guardrails-attention/report-A-3b.md` / `report-B-3b.md`, each finding →
+  fix → test names → command results, then the shared report block.

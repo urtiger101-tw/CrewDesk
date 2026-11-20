@@ -20,7 +20,7 @@
   offer/requeue loops. `task resume` grants a fresh budget. Stores without the new
   `handoff_base` field load unchanged.
 - Attention: quiet detected-agent panes without an explicit report whose last visible rows
-  show a confirmation prompt (`[y/N]`, `Allow?`, `Do you want to proceed`, `Press Enter`,
+  show a confirmation prompt (`[y/N]`, `Allow?`, `Do you want to proceed`, `Press Enter to continue`,
   `❯ 1. Yes`) now show as `blocked`, with `attention_hint` in `pane_json` and an
   edge-triggered `pane.attention` event. An explicit report always wins; plain shell panes are
   never affected. Config `attention-heuristic = on|off` (default on) and `attention-quiet-ms`

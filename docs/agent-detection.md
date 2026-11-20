@@ -82,8 +82,10 @@ window, the sampler inspects the last 6 non-empty visible rows case-insensitivel
 for confirmation prompts (`yes-no`, `allow`, `press-enter`, `numbered-yes`). A match
 sets `attention_hint` (`{"source": "prompt-heuristic", "rule"}`), promotes effective
 status to `blocked`, and emits edge-triggered `pane.attention {pane, rule, active}`
-events. Any new pane output immediately invalidates the hint, turning
-`attention-heuristic` off clears all hints, and an explicit report always outranks
+events. Any new pane output immediately invalidates the hint; when the same prompt is
+matched again on newer output, the sampler emits `active: false` for the old match before
+`active: true` for the new one, and repeated samples of unchanged output emit nothing.
+Turning `attention-heuristic` off clears all hints, and an explicit report always outranks
 the heuristic. Because the heuristic only applies to detected-agent panes, plain
 shell output never creates a `blocked` state or an automatic focus target.
 A quiet process without a matching prompt is still not evidence that a task
