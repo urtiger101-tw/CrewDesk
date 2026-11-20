@@ -19,8 +19,8 @@ impl State {
                 // Reached from the human `:` prompt and the human key bindings (`State::exec`
                 // from `input::run_line` / the command prompt). Programmatic callers check the
                 // guard themselves before they get here: the JSON API in
-                // `api::pane::layout`, the socket CLI in `conn::run_cli_command`, desktop
-                // actions and `workspace::handle`.
+                // `api::pane::layout`, the socket CLI in `conn::run_cli_command` and
+                // `workspace::handle`. Desktop actions are human input, like this prompt.
                 self.split(
                     shared,
                     si,
