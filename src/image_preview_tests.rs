@@ -612,3 +612,136 @@ fn multi_frame_transport_two_large_pngs_regression() {
     let old_wire = ServerMsg::Grid(Box::new(GridServerMessage::ImagePreviews(snap)));
     assert!(fits_frame(&old_wire, MAX_FRAME_BYTES));
 }
+
+// ── image show, titles, quality limits ────────────────────────────────────────────
+
+fn temp_png(name: &str, w: u32, h: u32) -> PathBuf {
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, make_png(w, h, [10, 20, 30, 255])).expect("write png");
+    path
+}
+
+#[test]
+fn show_cli_defaults_to_current_pane_and_file_name_title() {
+    let path = temp_png("crewdesk_show_default.png", 8, 8);
+    let args = vec![path.to_string_lossy().into_owned()];
+    let spec = parse_show_cli(&args, Some(3), None).expect("spec");
+    assert_eq!(spec.pane, 3);
+    assert_eq!(spec.file_path, path);
+    assert_eq!(spec.title.as_deref(), Some("crewdesk_show_default.png"));
+
+    let args = vec![
+        path.to_string_lossy().into_owned(),
+        "--pane=p3".into(),
+        "--title".into(),
+        "  My shot  ".into(),
+    ];
+    let spec = parse_show_cli(&args, Some(3), None).expect("spec");
+    assert_eq!(spec.title.as_deref(), Some("My shot"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn show_cli_rejects_other_panes_missing_env_and_bad_arguments() {
+    let path = temp_png("crewdesk_show_reject.png", 8, 8);
+    let p = path.to_string_lossy().into_owned();
+    let err =
+        parse_show_cli(&[p.clone(), "--pane".into(), "p2".into()], Some(1), None).unwrap_err();
+    assert!(err.contains("--pane must equal CREWDESK_PANE_ID"), "{err}");
+    let err = parse_show_cli(std::slice::from_ref(&p), None, None).unwrap_err();
+    assert!(err.contains("CREWDESK_PANE_ID is not set"), "{err}");
+    let err = parse_show_cli(&[], Some(1), None).unwrap_err();
+    assert!(err.contains("usage"), "{err}");
+    let err = parse_show_cli(&[p.clone(), "other.png".into()], Some(1), None).unwrap_err();
+    assert!(err.contains("unexpected extra argument"), "{err}");
+    let err = parse_show_cli(&[p.clone(), "--wat".into(), "x".into()], Some(1), None).unwrap_err();
+    assert!(err.contains("unknown option"), "{err}");
+    let err = parse_show_cli(&[p.clone(), "--title".into()], Some(1), None).unwrap_err();
+    assert!(err.contains("missing value"), "{err}");
+    let err = parse_show_cli(&["--pane".into(), "zz".into(), p], Some(1), None).unwrap_err();
+    assert!(err.contains("pane ID"), "{err}");
+    let dir = std::env::temp_dir();
+    let err = parse_show_cli(&[dir.to_string_lossy().into_owned()], Some(1), None).unwrap_err();
+    assert!(err.contains("regular file"), "{err}");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn show_cli_resolves_relative_paths_against_cwd() {
+    let path = temp_png("crewdesk_show_rel.png", 8, 8);
+    let dir = path.parent().expect("dir").to_path_buf();
+    let spec = parse_show_cli(
+        &["crewdesk_show_rel.png".into()],
+        Some(1),
+        Some(dir.as_path()),
+    )
+    .expect("spec");
+    assert_eq!(spec.file_path, path);
+    let err = parse_show_cli(&["crewdesk_show_rel.png".into()], Some(1), None).unwrap_err();
+    assert!(err.contains("working directory"), "{err}");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn title_roundtrips_through_png_and_stays_valid_on_the_wire() {
+    let rgba = [1u8, 2, 3, 255].repeat(16 * 16);
+    let plain = encode_rgba8_to_png(16, 16, &rgba).expect("plain");
+    assert_eq!(png_title(&plain), None);
+    for title in ["shot.png", "螢幕截圖 2026-11-20.png"] {
+        let png = encode_rgba8_to_png_titled(16, 16, &rgba, Some(title)).expect("titled");
+        assert_eq!(png_title(&png).as_deref(), Some(title));
+        let hash = format!("{:x}", Sha256::digest(&png));
+        validate_image_payload(&png, 16, 16, &hash).expect("titled png is still a valid payload");
+        let (w, h, decoded) = decode_to_rgba8(&png).expect("decode");
+        assert_eq!((w, h), (16, 16));
+        assert_eq!(decoded, rgba);
+    }
+    assert_eq!(clean_title("  \n\t "), None);
+    assert_eq!(clean_title("a\u{7}b").as_deref(), Some("ab"));
+    assert_eq!(
+        clean_title(&"x".repeat(MAX_TITLE_CHARS + 50)).map(|t| t.chars().count()),
+        Some(MAX_TITLE_CHARS)
+    );
+}
+
+#[test]
+fn noted_titles_are_looked_up_by_pane_and_id() {
+    let rgba = [1u8, 2, 3, 255].repeat(4 * 4);
+    let png = encode_rgba8_to_png_titled(4, 4, &rgba, Some("noted.png")).expect("png");
+    assert_eq!(title_of(9_000_001, 7), None);
+    note_png_title(9_000_001, 7, &png);
+    assert_eq!(title_of(9_000_001, 7).as_deref(), Some("noted.png"));
+    // A newer revision without a title clears it.
+    let plain = encode_rgba8_to_png(4, 4, &rgba).expect("png");
+    note_png_title(9_000_001, 7, &plain);
+    assert_eq!(title_of(9_000_001, 7), None);
+}
+
+#[test]
+fn prepare_titled_preview_keeps_wire_limits_and_uses_largest_allowed_edge() {
+    let path = temp_png("crewdesk_show_1080p.png", 1920, 1080);
+    let prepared = prepare_preview_titled(&path, Some("1080p.png")).expect("prepare");
+    let edge = PREFERRED_MAX_EDGE.min(MAX_PREVIEW_DIMENSION);
+    assert_eq!(prepared.width, edge);
+    assert!(prepared.width <= MAX_PREVIEW_DIMENSION && prepared.height <= MAX_PREVIEW_DIMENSION);
+    assert!(prepared.png.len() <= MAX_PNG_BYTES);
+    assert_eq!(png_title(&prepared.png).as_deref(), Some("1080p.png"));
+    validate_image_payload(
+        &prepared.png,
+        prepared.width,
+        prepared.height,
+        &prepared.sha256,
+    )
+    .expect("valid payload");
+    // Whole base64 message plus JSON overhead stays inside one protocol frame.
+    let base64_len = prepared.png.len().div_ceil(3) * 4;
+    assert!(base64_len + 1024 <= crewdesk_proto::desktop_protocol::MAX_FRAME_BYTES as usize);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn candidate_edges_descend_from_the_preferred_edge() {
+    assert_eq!(CANDIDATE_EDGES[0], PREFERRED_MAX_EDGE);
+    assert!(CANDIDATE_EDGES.windows(2).all(|w| w[0] > w[1]));
+    const { assert!(MAX_TOTAL_STORE_BYTES >= MAX_PNG_BYTES * 4) };
+}
