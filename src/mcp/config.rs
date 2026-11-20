@@ -1,0 +1,151 @@
+//! `crewdesk-hub mcp config`: print-only setup snippets for using CrewDesk's MCP server from
+//! Claude Code, Codex or any other stdio MCP client. It never writes a configuration file.
+use serde_json::{Value, json};
+
+const CLIENTS: [&str; 4] = ["claude", "codex", "generic", "all"];
+/// Environment variables Codex must pass through to the server inside a CrewDesk pane.
+const CODEX_ENV_VARS: [&str; 3] = ["CREWDESK_PANE_ID", "CREWDESK_SOCKET", "CREWDESK_HOME"];
+
+pub(crate) const USAGE: &str =
+    "usage: crewdesk-hub mcp config [--client claude|codex|generic|all] [--json]";
+
+struct Options {
+    client: String,
+    json: bool,
+}
+
+fn parse(args: &[String]) -> Result<Options, String> {
+    let mut options = Options {
+        client: "all".into(),
+        json: false,
+    };
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--json" => options.json = true,
+            "--client" => {
+                let value = iter.next().ok_or("--client needs a value")?;
+                if !CLIENTS.contains(&value.as_str()) {
+                    return Err(format!(
+                        "unknown client {value}; use claude, codex, generic or all"
+                    ));
+                }
+                options.client = value.clone();
+            }
+            other => match other.strip_prefix("--client=") {
+                Some(value) if CLIENTS.contains(&value) => options.client = value.into(),
+                Some(value) => {
+                    return Err(format!(
+                        "unknown client {value}; use claude, codex, generic or all"
+                    ));
+                }
+                None => return Err(format!("unknown argument {other}")),
+            },
+        }
+    }
+    Ok(options)
+}
+
+fn shell_quote(path: &str) -> String {
+    if path.chars().any(|c| c.is_whitespace() || c == '"') {
+        format!("\"{}\"", path.replace('"', "\\\""))
+    } else {
+        path.to_string()
+    }
+}
+
+fn claude_command(exe: &str) -> String {
+    // Forward slashes survive every shell on Windows.
+    format!(
+        "claude mcp add crewdesk -- {} mcp serve",
+        shell_quote(&exe.replace('\\', "/"))
+    )
+}
+
+fn codex_toml(exe: &str) -> String {
+    let env: Vec<String> = CODEX_ENV_VARS
+        .iter()
+        .map(|v| crate::agent_inject::toml_str(v))
+        .collect();
+    format!(
+        "[mcp_servers.crewdesk]\ncommand = {}\nargs = [\"mcp\", \"serve\"]\nenv_vars = [{}]\n",
+        crate::agent_inject::toml_str(exe),
+        env.join(", ")
+    )
+}
+
+fn generic_json(exe: &str) -> Value {
+    json!({"mcpServers": {"crewdesk": {"type": "stdio", "command": exe, "args": ["mcp", "serve"]}}})
+}
+
+/// The text (or JSON) to print. `exe` is the absolute path of crewdesk-hub.
+pub(crate) fn render(args: &[String], exe: &str) -> Result<String, String> {
+    let options = parse(args)?;
+    let want = |name: &str| options.client == "all" || options.client == name;
+    if options.json {
+        let mut out = serde_json::Map::new();
+        out.insert("command".into(), json!(exe));
+        out.insert("args".into(), json!(["mcp", "serve"]));
+        if want("claude") {
+            out.insert("claude".into(), json!({"command": claude_command(exe)}));
+        }
+        if want("codex") {
+            out.insert(
+                "codex".into(),
+                json!({"config_file": "~/.codex/config.toml", "toml": codex_toml(exe)}),
+            );
+        }
+        if want("generic") {
+            out.insert("generic".into(), generic_json(exe));
+        }
+        return Ok(serde_json::to_string_pretty(&Value::Object(out)).unwrap_or_default());
+    }
+    let mut text = String::new();
+    if want("claude") {
+        text.push_str(&format!(
+            "# Claude Code (run once in a terminal)\n{}\n\n",
+            claude_command(exe)
+        ));
+    }
+    if want("codex") {
+        text.push_str(&format!(
+            "# Codex: append to ~/.codex/config.toml\n{}\n",
+            codex_toml(exe)
+        ));
+    }
+    if want("generic") {
+        text.push_str(&format!(
+            "# Any stdio MCP client (mcpServers JSON)\n{}\n\n",
+            serde_json::to_string_pretty(&generic_json(exe)).unwrap_or_default()
+        ));
+    }
+    text.push_str(
+        "# Notes\n# This only prints; nothing was written. The pane tools need CREWDESK_PANE_ID, so start the agent inside a CrewDesk pane.\n",
+    );
+    Ok(text)
+}
+
+pub(crate) fn run(args: &[String]) -> anyhow::Result<i32> {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        println!(
+            "{USAGE}\nPrints setup for CrewDesk's MCP server. It never writes any configuration."
+        );
+        return Ok(0);
+    }
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string())
+        .unwrap_or_else(|_| "crewdesk-hub".into());
+    match render(args, &exe) {
+        Ok(text) => {
+            print!("{text}");
+            if !text.ends_with('\n') {
+                println!();
+            }
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!("crewdesk-hub mcp config: {e}\n{USAGE}");
+            Ok(2)
+        }
+    }
+}

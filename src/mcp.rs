@@ -3,6 +3,8 @@
 //! Newline-delimited JSON-RPC 2.0 over stdio. Stdout carries protocol messages only;
 //! diagnostics go to stderr. The tools are thin, read-mostly wrappers over the local API and
 //! never send input or keys to any pane.
+mod config;
+mod schema;
 mod tools;
 
 use crate::api::{ApiError, Reply, Request};
@@ -12,9 +14,9 @@ use interprocess::local_socket::prelude::*;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
-pub(crate) const LATEST_PROTOCOL: &str = "2025-06-18";
+pub(crate) const LATEST_PROTOCOL: &str = "2025-11-25";
 const KNOWN_PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
-const USAGE: &str = "usage: crewdesk-hub mcp serve";
+const USAGE: &str = "usage: crewdesk-hub mcp serve [--version|--help]\n       crewdesk-hub mcp config [--client claude|codex|generic|all] [--json]";
 
 /// Transport to the hub. Tests substitute a fake.
 pub(crate) trait Backend {
@@ -103,10 +105,21 @@ pub fn run(args: &[String]) -> Result<i32> {
             serve(stdin.lock(), stdout.lock(), pane, &HubBackend)?;
             Ok(0)
         }
+        [verb, flag] if verb == "serve" && matches!(flag.as_str(), "--version" | "-V") => {
+            println!("crewdesk-hub mcp {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
+        [verb, flag] if verb == "serve" && matches!(flag.as_str(), "--help" | "-h") => {
+            print_help();
+            Ok(0)
+        }
+        [flag] if matches!(flag.as_str(), "--version" | "-V") => {
+            println!("crewdesk-hub mcp {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
+        [verb, rest @ ..] if verb == "config" => config::run(rest),
         [h] if matches!(h.as_str(), "--help" | "-h" | "help") => {
-            println!(
-                "{USAGE}\nCrewDesk's own MCP server (stdio). Tools: crewdesk_pane_list,\ncrewdesk_pane_read, crewdesk_subagent_list, crewdesk_report_status.\nIt never sends input to a pane and never writes third-party configuration."
-            );
+            print_help();
             Ok(0)
         }
         _ => {
@@ -114,6 +127,23 @@ pub fn run(args: &[String]) -> Result<i32> {
             Ok(2)
         }
     }
+}
+
+fn print_help() {
+    println!(
+        "{USAGE}\nCrewDesk's own MCP server (stdio, protocol {LATEST_PROTOCOL}). Tools:\n{}\nIt never sends input to a pane and never writes third-party configuration.\n`mcp config` prints ready-to-use setup for Claude Code, Codex and generic clients.",
+        tools::summary_lines().join("\n")
+    );
+}
+
+/// Names of every tool, for other help texts.
+pub(crate) fn tool_names() -> Vec<String> {
+    tools::list()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["name"].as_str().map(String::from))
+        .collect()
 }
 
 fn serve(
@@ -186,7 +216,7 @@ pub(crate) fn handle(line: &str, pane: Option<usize>, backend: &dyn Backend) -> 
                 json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": {"name": "crewdesk", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {"name": "crewdesk", "title": "CrewDesk", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": instructions(bundle_skill().as_deref())
                 }),
             )
@@ -212,10 +242,18 @@ pub(crate) fn handle(line: &str, pane: Option<usize>, backend: &dyn Backend) -> 
                 tools::Outcome::UnknownTool => {
                     error_reply(id, -32602, &format!("Invalid params: unknown tool {name}"))
                 }
-                tools::Outcome::Done { text, is_error } => result_reply(
-                    id,
-                    json!({"content": [{"type": "text", "text": text}], "isError": is_error}),
-                ),
+                tools::Outcome::Done {
+                    text,
+                    structured,
+                    is_error,
+                } => {
+                    let mut result =
+                        json!({"content": [{"type": "text", "text": text}], "isError": is_error});
+                    if let Some(structured) = structured {
+                        result["structuredContent"] = structured;
+                    }
+                    result_reply(id, result)
+                }
             }
         }
         _ => error_reply(id, -32601, "Method not found"),
