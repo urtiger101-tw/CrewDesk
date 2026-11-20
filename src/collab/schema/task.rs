@@ -42,6 +42,9 @@ fn default_priority() -> u8 {
 fn default_attempts() -> u32 {
     2
 }
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +61,9 @@ pub struct Task {
     pub attempts: u32,
     /// Offers sent; part of the deterministic Inbox key so re-sends deduplicate.
     pub offers: u32,
+    /// Offer count at the last human resume; offers since then are capped by `MAX_HANDOFFS`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub handoff_base: u32,
     pub offer_message_id: Option<String>,
     pub note: Option<String>,
     pub created_ms: u64,

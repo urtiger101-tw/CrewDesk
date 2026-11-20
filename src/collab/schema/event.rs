@@ -9,6 +9,7 @@ pub enum EventKind {
     TaskFinished,
     TaskLeaseExpired,
     TaskHuman,
+    TaskGuard,
 }
 
 impl EventKind {
@@ -22,6 +23,7 @@ impl EventKind {
             Self::TaskFinished => "collab.task.finished",
             Self::TaskLeaseExpired => "collab.task.lease_expired",
             Self::TaskHuman => "collab.task.human",
+            Self::TaskGuard => "collab.task.guard",
         }
     }
 }

@@ -130,6 +130,9 @@ pub struct Config {
     /// Minimum quiet milliseconds before the prompt heuristic classifies a pane (clamped to >= busy_secs).
     #[serde(alias = "attention-quiet-ms")]
     pub attention_quiet_ms: u64,
+    /// Sensitive-command guard on API shell input: block (default) | off.
+    #[serde(alias = "guard-commands")]
+    pub guard_commands: crate::guard::CommandPolicy,
     /// Colors and glyphs (`[theme]` table)
     pub theme: crate::theme::ThemeCfg,
     /// UI language: auto (from each client's locale) | en | zh-TW
@@ -182,6 +185,7 @@ impl Default for Config {
             agent_detection: true,
             attention_heuristic: true,
             attention_quiet_ms: 3000,
+            guard_commands: crate::guard::CommandPolicy::Block,
             theme: crate::theme::ThemeCfg::default(),
             lang: "auto".into(),
             toolbar: true,
@@ -410,6 +414,13 @@ impl Config {
                 self.attention_quiet_ms = val
                     .parse()
                     .map_err(|_| "attention-quiet-ms: expected milliseconds")?
+            }
+            "guard-commands" => {
+                self.guard_commands = match val.trim().to_ascii_lowercase().as_str() {
+                    "block" => crate::guard::CommandPolicy::Block,
+                    "off" => crate::guard::CommandPolicy::Off,
+                    _ => return Err(format!("guard-commands: expected block|off, got {val}")),
+                }
             }
             "pane-template" | "sidebar-pane-template" | "sidebar-workspace-template" => {
                 crate::metadata::display::validate_template(val)?;

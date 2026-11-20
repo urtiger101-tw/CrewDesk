@@ -328,6 +328,9 @@ pub(crate) fn submit_claude_compact(shared: &Shared, pane: usize, token: &str) -
             st.claude_compact.panes.get_mut(&pane).unwrap().stage = "waiting_for_fresh_sample";
             return false;
         }
+        if st.guard.is_blocked(pane) {
+            return false;
+        }
         if !crate::claude_compact::ready(&st, pane, token, &sample) {
             return false;
         }
@@ -379,6 +382,15 @@ pub(crate) fn submit_claude_compact(shared: &Shared, pane: usize, token: &str) -
     std::thread::sleep(Duration::from_millis(500));
     let enter = {
         let mut st = lock(shared);
+        if st.guard.is_blocked(pane) {
+            return finish_compact_attempt(
+                &mut st,
+                pane,
+                token,
+                &sample,
+                "guard_blocked_before_enter",
+            );
+        }
         if !crate::claude_compact::ready(&st, pane, token, &sample) {
             return finish_compact_attempt(
                 &mut st,
@@ -504,6 +516,9 @@ fn submit_with_settle(
     settle(Duration::from_millis(settle_ms));
     let (before, enter) = {
         let mut st = lock(shared);
+        if st.guard.is_blocked(pane) {
+            return result("unconfirmed", "pasted", "guard_blocked_before_enter");
+        }
         let Some(p) = st.panes.get(&pane) else {
             return result("unconfirmed", "pasted", "pane_closed_before_enter");
         };

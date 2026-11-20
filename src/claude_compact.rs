@@ -103,6 +103,7 @@ pub(crate) fn ready(st: &State, pane: usize, token: &str, sample: &Sample) -> bo
     };
     registration.token == token
         && !registration.session_changed
+        && !st.guard.is_blocked(pane)
         && registration.sample.as_ref().is_some_and(|current| {
             current.session_id == sample.session_id
                 && current.resets_at == sample.resets_at

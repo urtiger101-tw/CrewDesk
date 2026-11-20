@@ -94,6 +94,12 @@ const METHODS: &[&str] = &[
     "task.cancel",
     "task.done",
     "task.reassign",
+    "guard.hold",
+    "guard.release",
+    "guard.pause-all",
+    "guard.resume-all",
+    "guard.status",
+    "guard.check",
 ];
 
 pub fn schema() -> Value {

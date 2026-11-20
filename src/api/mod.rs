@@ -256,6 +256,7 @@ pub enum Request {
     AgentFocus {
         target: Target,
     },
+    Guard(crate::guard::Request),
     /// Plan a destructive request without performing it (`--dry-run` on pane, tab and
     /// workspace close, worktree remove and server stop); see `dry_run`. A variant, never a
     /// field: `Request` does not deny unknown fields, so a daemon that predates dry runs would
@@ -435,6 +436,7 @@ pub fn pane_json(st: &State, pid: usize) -> Option<Value> {
             "rule": rule,
         })),
         "shell": p.parser.callbacks().shell,
+        "held": st.guard.held_json(pid),
         "host_lost": p.host_lost.as_ref().map(|l| json!({
             "processes": crate::server::host::processes_json(&l.survivors),
         })),
@@ -446,6 +448,7 @@ pub fn pane_json(st: &State, pid: usize) -> Option<Value> {
 
 /// Server entry point for every API request. Long waits must not hold the lock.
 pub fn handle(shared: &Shared, req: Request) -> ApiResult {
+    crate::guard::admit(shared, &req)?;
     match req {
         Request::ProfileList => crate::profile::summaries(&lock(shared)).map(Reply::Json),
         Request::Workspace(req) => crate::workspace::handle(shared, req),
@@ -493,6 +496,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
         | Request::AgentWait { .. }
         | Request::AgentRename { .. }
         | Request::AgentFocus { .. } => agent::handle(shared, req),
+        Request::Guard(req) => crate::guard::handle(shared, req),
         Request::DryRun(inner) => dry_run::plan(shared, *inner),
         other => pane::handle(shared, other),
     }
