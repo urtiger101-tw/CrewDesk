@@ -271,6 +271,7 @@ pub(super) fn reader(
                     if hash != p.sha256 {
                         continue;
                     }
+                    crate::image_preview::note_png_title(p.pane_id, p.id, &p.png);
                     if let Ok(img) = crate::desktop_model::decode_preview_to_rgba8(
                         p.id, p.revision, p.width, p.height, &p.sha256, &p.png,
                     ) {

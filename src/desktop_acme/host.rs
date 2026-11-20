@@ -396,7 +396,10 @@ impl Application for Host {
 
     fn wake(&mut self) -> bool {
         let start = Instant::now();
-        let changed = self.handle_wake();
+        let mut changed = self.handle_wake();
+        // The last frame dropped glyphs (atlas full); host/layout.rs already woke the loop, so
+        // repaint once the deferred eviction has made room.
+        changed |= self.painter.needs_repaint();
         log_slow("wake", start);
         changed
     }

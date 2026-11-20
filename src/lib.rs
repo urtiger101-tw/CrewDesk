@@ -336,8 +336,32 @@ pub fn run() {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),
         },
-        // TODO(image): route `image` here once `image_preview::run_show_cli` lands:
-        //   "image" => crate::image_preview::run_show_cli(&args[1..]),
+        "image" => {
+            const IMAGE_HELP: &str = "Usage: crewdesk-hub image show PATH [--pane pN] [--title TEXT]\n\nShow a PNG in this pane's floating image card (drag the header to move, the corner to\nresize, wheel to zoom, double-click to reset). Run it inside a CrewDesk pane; --pane\ndefaults to $CREWDESK_PANE_ID. Prints {\"result\":...} on success.\nExit codes: 0 shown, 1 daemon or image failure, 2 usage error.";
+            let rest = &args[1..];
+            let wants_help = |a: &[String]| {
+                a.iter()
+                    .any(|s| matches!(s.as_str(), "--help" | "-h" | "help"))
+            };
+            match rest.first().map(String::as_str) {
+                Some("show") if wants_help(&rest[1..]) => {
+                    println!("{IMAGE_HELP}");
+                    std::process::exit(0)
+                }
+                Some("show") => match crate::image_preview::run_show_cli(&rest[1..]) {
+                    Ok(code) => std::process::exit(code),
+                    Err(e) => Err(e),
+                },
+                Some("--help" | "-h" | "help") => {
+                    println!("{IMAGE_HELP}");
+                    std::process::exit(0)
+                }
+                _ => {
+                    eprintln!("{IMAGE_HELP}");
+                    std::process::exit(2)
+                }
+            }
+        }
         "status" => match status_cli::run(&args[1..]) {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),

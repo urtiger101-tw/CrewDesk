@@ -252,9 +252,9 @@ fn font_chip_appears_only_when_the_font_differs_from_default() {
             .len()
     };
     let default = status(FONT_DEFAULT);
-    assert_eq!(status(14.0), default, "14 is the default");
+    assert_eq!(status(16.0), default, "16 is the default");
     assert_eq!(
-        status(16.0),
+        status(14.0),
         default + 3,
         "chip is a card, a dot and a label"
     );
