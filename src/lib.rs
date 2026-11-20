@@ -121,7 +121,7 @@ fn help_args(args: &[String]) -> Option<Vec<String>> {
     if matches!(sub, "orchestrator" | "workflow" | "decision") {
         return None; // Automation parsers own their option/value boundaries.
     }
-    if sub == "status" || sub == "doctor" {
+    if sub == "status" || sub == "doctor" || sub == "image" {
         return None; // these print their own help for --help/-h.
     }
     // API option scanners own their value boundaries and the help sentinel.

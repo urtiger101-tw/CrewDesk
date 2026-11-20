@@ -214,11 +214,11 @@ pub fn check_paths(
     paths: Result<(PathBuf, PathBuf), String>,
 ) -> Check {
     match paths {
-        Ok((home, config)) => Check::new("paths", Status::Pass, format!("home {}", home.display()))
+        Ok((home, config)) => Check::new("paths", Status::Pass, format!("home {}", shown(&home)))
             .details(vec![
                 format!("socket: {socket}"),
-                format!("home: {}", home.display()),
-                format!("config: {}", config.display()),
+                format!("home: {}", shown(&home)),
+                format!("config: {}", shown(&config)),
                 format!(
                     "executable: {}",
                     exe.map_or("unavailable".into(), |p| p.display().to_string())
@@ -238,18 +238,15 @@ pub fn check_config(path: &Path) -> Check {
         return Check::new(
             "config",
             Status::Pass,
-            format!(
-                "no config file at {}; built-in defaults apply",
-                path.display()
-            ),
+            format!("no config file at {}; built-in defaults apply", shown(path)),
         );
     }
     match crate::config::Config::load_from(path) {
-        Ok(_) => Check::new("config", Status::Pass, format!("{} parses", path.display())),
+        Ok(_) => Check::new("config", Status::Pass, format!("{} parses", shown(path))),
         Err(error) => Check::new(
             "config",
             Status::Fail,
-            format!("{} does not load: {error}", path.display()),
+            format!("{} does not load: {error}", shown(path)),
         )
         .hint(
             "fix the file (TOML syntax, option names and values) or move it aside to use defaults",
@@ -345,7 +342,7 @@ pub fn find_on_path(name: &str, path: &OsStr, skip_dir: Option<&Path>) -> Vec<Pa
     };
     let mut found = Vec::new();
     for dir in std::env::split_paths(path) {
-        if skip_dir.is_some_and(|skip| same_dir(&dir, skip)) {
+        if skip_dir.is_some_and(|skip| same_dir(&dir, skip)) || is_crewdesk_shim_dir(&dir) {
             continue;
         }
         for ext in &exts {
@@ -356,6 +353,19 @@ pub fn find_on_path(name: &str, path: &OsStr, skip_dir: Option<&Path>) -> Vec<Pa
         }
     }
     found
+}
+
+/// Any CrewDesk shim dir (`<roaming>/crewdesk/shims/<id>`), including another install's, which
+/// a parent CrewDesk pane may have put on PATH. Those wrap the real CLI and would hide it.
+fn is_crewdesk_shim_dir(dir: &Path) -> bool {
+    let norm = dir.to_string_lossy().replace('\\', "/").to_lowercase();
+    norm.contains("/crewdesk/shims/")
+}
+
+/// A path for people: without the `\\?\` verbatim prefix that canonicalize adds on Windows.
+fn shown(p: &Path) -> String {
+    let s = p.display().to_string();
+    s.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(s)
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
