@@ -8,7 +8,12 @@ use std::path::{Path, PathBuf};
 use super::model::SidebarMode;
 use super::paste::PasteOverride;
 
-pub const FONT_DEFAULT: f32 = 14.0;
+/// Terminal font size in points. Also the painter's starting size (`canvas::MONO_SIZE`).
+pub const FONT_DEFAULT: f32 = 16.0;
+/// The default before preferences were versioned; see [`migrate`].
+const FONT_DEFAULT_V0: f32 = 14.0;
+/// Version written with every save. Files without a `version` field are version 0.
+pub const PREFS_VERSION: u32 = 1;
 pub const FONT_MIN: f32 = 9.0;
 pub const FONT_MAX: f32 = 28.0;
 
@@ -17,6 +22,9 @@ const FILE_NAME: &str = "desktop-prefs.json";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    /// Format version ([`PREFS_VERSION`] once loaded or saved; 0 for an unversioned file).
+    #[serde(deserialize_with = "version_from_json")]
+    pub version: u32,
     /// Legacy flag, still written (`false` only for `Hidden`) so an older build can read the
     /// file. On load it only matters when `sidebar_mode` is absent.
     pub sidebar_open: bool,
@@ -37,6 +45,7 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            version: PREFS_VERSION,
             sidebar_open: true,
             sidebar_mode: SidebarMode::Expanded,
             snap: true,
@@ -54,6 +63,18 @@ impl Default for Prefs {
 fn font_from_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(value.as_f64().map_or(FONT_DEFAULT, |size| size as f32))
+}
+
+/// Any JSON value is accepted; anything but a whole number reads as 0 (unversioned).
+fn version_from_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(version_of(&value))
+}
+
+fn version_of(value: &serde_json::Value) -> u32 {
+    value
+        .as_u64()
+        .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX))
 }
 
 /// Any JSON value is accepted; an unknown name or type means `Expanded`.
@@ -83,13 +104,27 @@ impl Prefs {
             return Self::default();
         };
         let has_mode = value.get("sidebar_mode").is_some();
+        // A missing or non-numeric version is the unversioned (v0) format.
+        let version = value.get("version").map_or(0, version_of);
         let Ok(mut prefs) = serde_json::from_value::<Self>(value) else {
             return Self::default();
         };
         if !has_mode && !prefs.sidebar_open {
             prefs.sidebar_mode = SidebarMode::Hidden;
         }
-        prefs.sanitized()
+        prefs.version = version;
+        prefs.migrated().sanitized()
+    }
+
+    /// Bring an older file up to [`PREFS_VERSION`]. v0 saved the font size whether or not
+    /// the user chose it, so a v0 size equal to the old default (14) is taken as "never
+    /// changed" and moves to the new default; any other size is the user's and is kept.
+    fn migrated(mut self) -> Self {
+        if self.version == 0 && self.font_size.to_bits() == FONT_DEFAULT_V0.to_bits() {
+            self.font_size = FONT_DEFAULT;
+        }
+        self.version = PREFS_VERSION;
+        self
     }
 
     /// Write atomically (temp file + rename) so a crash never leaves a torn file.
@@ -111,6 +146,7 @@ impl Prefs {
     /// Enforce the value limits on data read from disk or about to be written.
     fn sanitized(mut self) -> Self {
         self.font_size = clamp_font(self.font_size);
+        self.version = PREFS_VERSION;
         self.sidebar_open = self.sidebar_mode != SidebarMode::Hidden;
         self
     }
@@ -186,6 +222,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.file("nested/deeper/desktop-prefs.json");
         let saved = Prefs {
+            version: PREFS_VERSION,
             sidebar_open: true,
             sidebar_mode: SidebarMode::Rail,
             snap: false,
@@ -388,6 +425,56 @@ mod tests {
         let blocker = dir.file("blocker");
         write(&blocker, "a file, not a directory");
         assert!(Prefs::default().save(&blocker.join("child.json")).is_err());
+    }
+
+    #[test]
+    fn unversioned_old_default_font_size_moves_to_the_new_default() {
+        let dir = TempDir::new();
+        let path = dir.file("desktop-prefs.json");
+        write(&path, r#"{"font_size": 14.0, "zh": true, "snap": false}"#);
+        let loaded = Prefs::load(&path);
+        assert_eq!(loaded.font_size, FONT_DEFAULT);
+        assert_eq!(loaded.version, PREFS_VERSION);
+        assert_eq!(
+            (loaded.zh, loaded.snap),
+            (Some(true), false),
+            "other fields kept"
+        );
+        // Saved back, the file is versioned and the migration never runs again.
+        loaded.save(&path).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["version"], PREFS_VERSION);
+        assert_eq!(Prefs::load(&path), loaded);
+    }
+
+    #[test]
+    fn migration_keeps_sizes_the_user_chose() {
+        let dir = TempDir::new();
+        let path = dir.file("desktop-prefs.json");
+        // Unversioned, but not the old default: the user's own size.
+        for (text, want) in [
+            (r#"{"font_size": 13.0}"#, 13.0),
+            (r#"{"font_size": 15}"#, 15.0),
+            (r#"{"font_size": 14.4}"#, 14.0),
+            (r#"{"font_size": 18.0}"#, 18.0),
+        ] {
+            write(&path, text);
+            assert_eq!(Prefs::load(&path).font_size, want, "input {text}");
+        }
+        // Versioned: 14 is a size the user picked after the default changed.
+        write(&path, r#"{"version": 1, "font_size": 14.0}"#);
+        assert_eq!(Prefs::load(&path).font_size, 14.0);
+        write(&path, r#"{"version": 7, "font_size": 14.0}"#);
+        assert_eq!(
+            Prefs::load(&path).font_size,
+            14.0,
+            "a newer file is not migrated"
+        );
+        // A bad version field reads as unversioned without losing the file.
+        write(&path, r#"{"version": "x", "font_size": 14.0, "zh": false}"#);
+        let loaded = Prefs::load(&path);
+        assert_eq!((loaded.font_size, loaded.zh), (FONT_DEFAULT, Some(false)));
     }
 
     #[test]

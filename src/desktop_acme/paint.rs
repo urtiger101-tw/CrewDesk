@@ -9,6 +9,7 @@ use acme_text::{
     TextWrap,
 };
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Shaped strings kept across frames. Terminal rows repeat, so a few thousand is plenty.
@@ -17,6 +18,8 @@ const ATLAS_EDGE: u32 = 2048;
 /// Atlas pages (2048² each). One page thrashes with many CJK glyphs, zoom levels or a
 /// high DPI scale: it fills mid-frame, drops glyphs and is then evicted whole.
 const ATLAS_PAGES: u32 = 4;
+/// Frames in a row that may ask for a repaint after dropping glyphs.
+const REPAINT_RETRIES: u32 = 3;
 /// Frames a glyph upload is sent again after it first appears.
 ///
 /// The renderer drops a frame without rendering when the swapchain is outdated or lost
@@ -48,7 +51,35 @@ pub enum Face {
     Symbol,
     /// Windows caption glyphs (Segoe Fluent Icons or Segoe MDL2 Assets); see [`Fonts::icon`].
     Icon,
+    /// A double-width terminal cell: a CJK-capable family chosen by script (see
+    /// [`script_family`]); the mono family where no explicit CJK family is configured.
+    Cjk,
+    /// Emoji ([`EMOJI_FAMILY`]); colour emoji are not a goal, the family's own glyphs are.
+    Emoji,
 }
+
+/// Emoji family per platform.
+const EMOJI_FAMILY: &str = if cfg!(windows) {
+    "Segoe UI Emoji"
+} else if cfg!(target_os = "macos") {
+    "Apple Color Emoji"
+} else {
+    "Noto Color Emoji"
+};
+/// Windows CJK families by script. JhengHei covers Han, Bopomofo, kana and fullwidth
+/// forms; it has no Hangul and no supplementary-plane ideographs.
+const CJK_FAMILY: &str = "Microsoft JhengHei UI";
+const HANGUL_FAMILY: &str = "Malgun Gothic";
+const EXT_B_FAMILY: &str = "MingLiU-ExtB";
+const EXT_G_FAMILY: &str = "SimSun-ExtG";
+/// Windows families with only a regular upright face; `cosmic-text` rejects a fallback face
+/// whose weight does not match, which would drop glyphs to tofu.
+const REGULAR_ONLY: [&str; 4] = [
+    "Segoe UI Emoji",
+    "Segoe UI Symbol",
+    EXT_B_FAMILY,
+    EXT_G_FAMILY,
+];
 
 /// A text style request in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -124,6 +155,9 @@ impl Fonts {
             Face::Mono => &self.mono,
             Face::Symbol => &self.symbol,
             Face::Icon => self.icon.as_deref().unwrap_or(&self.symbol),
+            Face::Cjk if cfg!(windows) => CJK_FAMILY,
+            Face::Cjk => &self.mono,
+            Face::Emoji => EMOJI_FAMILY,
         }
     }
 }
@@ -151,21 +185,49 @@ fn detect_icon_font() -> Option<String> {
 
 /// Characters that `Consolas`, `Segoe UI`, and `cosmic-text`'s Windows `script_fallback`
 /// table cannot resolve without an explicit CJK UI family (notably Bopomofo `ㄅㄆㄇㄈ` and
-/// Zhuyin spacing tone marks `ˇˊˋ˙`, plus CJK ideographs and fullwidth forms).
-fn needs_cjk_fallback(text: &str) -> bool {
-    text.chars().any(|c| {
-        matches!(
-            c as u32,
-            0x02C7
-                | 0x02CA
-                | 0x02CB
-                | 0x02D9
-                | 0x3000..=0x30FF
-                | 0x3100..=0x31BF
-                | 0x3400..=0x9FFF
-                | 0xF900..=0xFAFF
-                | 0xFF00..=0xFFEF
-        )
+/// Zhuyin spacing tone marks `ˇˊˋ˙`, plus CJK punctuation, kana, ideographs and fullwidth
+/// forms).
+fn needs_cjk_fallback(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x02C7
+            | 0x02CA
+            | 0x02CB
+            | 0x02D9
+            | 0x2E80..=0x2FDF
+            | 0x3000..=0x30FF
+            | 0x3100..=0x31BF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFFEF
+    )
+}
+
+fn is_hangul(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7AF | 0xD7B0..=0xD7FF
+    )
+}
+
+/// The explicit family the first script-specific character of `text` needs on Windows, if
+/// any: emoji, Hangul, supplementary ideographs (extension B and later) or other CJK.
+/// `Face::Symbol` keeps its own family for CJK and emoji (chrome icons stay monochrome);
+/// `Face::Icon` is never re-routed. Elsewhere the system fallback list is used.
+fn script_family(text: &str, face: Face) -> Option<&'static str> {
+    if !cfg!(windows) || matches!(face, Face::Icon | Face::Emoji) {
+        return None;
+    }
+    let symbol = face == Face::Symbol;
+    text.chars().find_map(|c| match c as u32 {
+        0x1F000..=0x1FAFF | 0xFE0F if !symbol => Some(EMOJI_FAMILY),
+        _ if is_hangul(c) => Some(HANGUL_FAMILY),
+        0x20000..=0x2FFFF => Some(EXT_B_FAMILY),
+        0x30000..=0x3FFFF => Some(EXT_G_FAMILY),
+        _ if needs_cjk_fallback(c) && !symbol => Some(CJK_FAMILY),
+        _ => None,
     })
 }
 
@@ -178,9 +240,9 @@ pub struct Metrics {
     pub baseline: f32,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct ShapeKey {
-    text: String,
+/// Everything a shaped layout depends on except its text.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct StyleKey {
     face: Face,
     size: u32,
     bold: bool,
@@ -188,11 +250,52 @@ struct ShapeKey {
     scale: u32,
 }
 
+/// Shaped layouts by style, then by text: a lookup borrows the text (no allocation on a
+/// hit) and a hit hands out a shared layout instead of a deep copy of its glyphs.
+#[derive(Default)]
+struct ShapeCache {
+    by_style: HashMap<StyleKey, HashMap<String, Arc<TextLayout>>>,
+    len: usize,
+}
+
+impl ShapeCache {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn clear(&mut self) {
+        self.by_style.clear();
+        self.len = 0;
+    }
+
+    fn get(&self, style: StyleKey, text: &str) -> Option<Arc<TextLayout>> {
+        self.by_style.get(&style)?.get(text).cloned()
+    }
+
+    fn insert(&mut self, style: StyleKey, text: &str, layout: Arc<TextLayout>) {
+        if self
+            .by_style
+            .entry(style)
+            .or_default()
+            .insert(text.to_owned(), layout)
+            .is_none()
+        {
+            self.len += 1;
+        }
+    }
+}
+
 pub struct Painter {
     fonts: FontSystem,
     atlas: GlyphAtlas,
     families: Fonts,
-    shapes: HashMap<ShapeKey, TextLayout>,
+    shapes: ShapeCache,
+    /// The atlas refused glyphs this frame (it was full); see [`Painter::needs_repaint`].
+    dropped_glyphs: bool,
+    /// Consecutive earlier frames that dropped glyphs.
+    dropped_streak: u32,
+    /// `mono_size` the caches were last filled at; a zoom clears them.
+    frame_mono_size: f32,
     /// Glyph uploads of the frame being painted.
     frame_uploads: Vec<AtlasUpload>,
     /// Uploads of the last few frames, re-sent in case a frame was never rendered.
@@ -209,16 +312,26 @@ pub struct Painter {
 
 impl Painter {
     pub fn new(families: Fonts) -> Self {
-        Self {
-            mono_size: super::canvas::MONO_SIZE,
-            fonts: FontSystem::new(),
-            atlas: GlyphAtlas::with_config(GlyphAtlasConfig {
+        Self::with_atlas(
+            families,
+            GlyphAtlasConfig {
                 page_width: ATLAS_EDGE,
                 page_height: ATLAS_EDGE,
                 max_pages: ATLAS_PAGES,
-            }),
+            },
+        )
+    }
+
+    fn with_atlas(families: Fonts, atlas: GlyphAtlasConfig) -> Self {
+        Self {
+            mono_size: super::canvas::MONO_SIZE,
+            frame_mono_size: super::canvas::MONO_SIZE,
+            fonts: FontSystem::new(),
+            atlas: GlyphAtlas::with_config(atlas),
             families,
-            shapes: HashMap::new(),
+            shapes: ShapeCache::default(),
+            dropped_glyphs: false,
+            dropped_streak: 0,
             frame_uploads: Vec::new(),
             recent_uploads: VecDeque::new(),
             repeat_min_age: UPLOAD_REPEAT_MIN_AGE,
@@ -244,28 +357,85 @@ impl Painter {
         } else {
             1.0
         };
-        if (scale - self.scale).abs() > f32::EPSILON {
+        let zoomed = self.mono_size.to_bits() != self.frame_mono_size.to_bits();
+        if (scale - self.scale).abs() > f32::EPSILON || zoomed {
             self.shapes.clear();
-            // Glyphs rasterized at the old scale are never used again; free their space.
-            self.atlas.clear();
+            // Glyphs rasterized at the old scale or terminal size are rarely used again;
+            // free their space instead of letting them crowd the atlas into evictions.
+            self.clear_atlas();
         }
         self.scale = scale;
+        self.frame_mono_size = self.mono_size;
         if self.shapes.len() > SHAPE_CACHE_LIMIT {
             self.shapes.clear();
         }
+        self.dropped_streak = if self.dropped_glyphs {
+            self.dropped_streak.saturating_add(1)
+        } else {
+            0
+        };
+        self.dropped_glyphs = false;
         self.atlas.begin_frame();
+        self.settle_atlas_epoch();
         self.frame_uploads.clear();
+    }
+
+    /// True when the frame just painted lost glyphs because the atlas was full. The atlas
+    /// makes room at the next [`begin_frame`](Self::begin_frame), so the host should paint
+    /// another frame right away instead of leaving holes until the next unrelated repaint.
+    /// Only a few frames in a row ask, so a working set larger than the whole atlas cannot
+    /// keep the window repainting forever.
+    pub fn needs_repaint(&self) -> bool {
+        self.dropped_glyphs && self.dropped_streak < REPAINT_RETRIES
+    }
+
+    /// Drop every atlas entry and the uploads waiting to be repeated for them.
+    fn clear_atlas(&mut self) {
+        self.atlas.clear();
+        self.recent_uploads.clear();
+        self.upload_epoch = self.atlas_epoch();
+    }
+
+    fn atlas_epoch(&self) -> (u64, u64) {
+        (self.atlas.generation(), self.atlas.page_evictions())
+    }
+
+    /// React to the atlas recycling slots (a page eviction) since the last check. The
+    /// repeated uploads cannot simply be dropped: one that never reached the renderer
+    /// (a skipped frame) belongs to a glyph the atlas still lists as resident, maybe on a
+    /// page that was not evicted, and that slot would show stale pixels (garbled or black
+    /// cells) until the glyph is evicted. Nor can they be re-sent, since slots on the
+    /// evicted page now belong to other glyphs. While a recent upload may still be unseen
+    /// (fewer than [`UPLOAD_REPEAT_FRAMES`] repeats), every glyph is uploaded afresh.
+    fn settle_atlas_epoch(&mut self) {
+        if self.atlas_epoch() == self.upload_epoch {
+            return;
+        }
+        let unseen = self
+            .recent_uploads
+            .iter()
+            .any(|entry| entry.repeats < UPLOAD_REPEAT_FRAMES);
+        if unseen {
+            self.atlas.clear();
+        }
+        self.recent_uploads.clear();
+        self.upload_epoch = self.atlas_epoch();
     }
 
     /// End the frame: append the uploads of the previous few frames to `scene` (in an
     /// empty text primitive), so a frame the renderer skipped cannot leave atlas slots
     /// without their pixels. Call once on the finished scene of every frame.
     pub fn finish_frame(&mut self, scene: &mut Scene) {
-        let epoch = (self.atlas.generation(), self.atlas.page_evictions());
-        if epoch != self.upload_epoch {
-            // Slots may have been reassigned; old pixels must not be written again.
-            self.recent_uploads.clear();
-            self.upload_epoch = epoch;
+        if self.atlas_epoch() != self.upload_epoch {
+            // A page was evicted while painting: slots may have been reassigned, so old
+            // pixels must not be written again (see `settle_atlas_epoch`).
+            let before = self.atlas_epoch();
+            self.settle_atlas_epoch();
+            if self.atlas_epoch() != before {
+                // The atlas was cleared: this frame's uploads name slots that will be
+                // reassigned, so they must not be repeated either.
+                self.frame_uploads.clear();
+            }
         }
         let repeat: Vec<AtlasUpload> = self
             .recent_uploads
@@ -327,60 +497,61 @@ impl Painter {
 
     /// The renderer lost its GPU atlas; re-upload every glyph on the next frame.
     pub fn reset_atlas(&mut self) {
-        self.atlas.clear();
-        self.recent_uploads.clear();
+        self.clear_atlas();
     }
 
-    fn layout(&mut self, text: &str, spec: TextSpec) -> &TextLayout {
-        let key = ShapeKey {
-            text: text.to_owned(),
+    fn layout(&mut self, text: &str, spec: TextSpec) -> Arc<TextLayout> {
+        let key = StyleKey {
             face: spec.face,
             size: spec.size.to_bits(),
             bold: spec.bold,
             italic: spec.italic,
             scale: self.scale.to_bits(),
         };
-        if !self.shapes.contains_key(&key) {
-            let cjk = cfg!(windows) && needs_cjk_fallback(text);
-            let family = if cjk && spec.face != Face::Symbol {
-                "Microsoft JhengHei UI".to_owned()
-            } else {
-                self.families.family(spec.face).to_owned()
-            };
-            // On Windows, `Segoe UI Symbol` only ships a regular (400) upright face, and CJK
-            // system fonts have no Italic face; `cosmic-text` rejects fallback faces whose
-            // style/weight do not match `TextStyle`, which would drop glyphs to tofu.
-            let bold = spec.bold && !(cfg!(windows) && spec.face == Face::Symbol);
-            let italic =
-                (text.is_ascii() || !cfg!(windows)) && spec.face != Face::Symbol && spec.italic;
-            let style = TextStyle {
-                font_size: spec.size,
-                line_height: (spec.size * 1.3).ceil(),
-                family,
-                bold,
-                italic,
-            };
-            let constraints = TextConstraints {
-                max_width: None,
-                wrap: TextWrap::None,
-            };
-            let mut layout = self.fonts.shape(text, &style, constraints, self.scale);
-            if (style.bold || style.italic)
-                && text.chars().any(|c| !c.is_whitespace())
-                && layout.glyphs.is_empty()
-            {
-                let fallback_style = TextStyle {
-                    bold: false,
-                    italic: false,
-                    ..style
-                };
-                layout = self
-                    .fonts
-                    .shape(text, &fallback_style, constraints, self.scale);
-            }
-            self.shapes.insert(key.clone(), layout);
+        if let Some(layout) = self.shapes.get(key, text) {
+            return layout;
         }
-        &self.shapes[&key]
+        let family = script_family(text, spec.face)
+            .unwrap_or_else(|| self.families.family(spec.face))
+            .to_owned();
+        // On Windows, `Segoe UI Symbol`, `Segoe UI Emoji` and the CJK extension fonts only
+        // ship a regular (400) upright face, and CJK system fonts have no Italic face;
+        // `cosmic-text` rejects fallback faces whose style/weight do not match
+        // `TextStyle`, which would drop glyphs to tofu.
+        let regular_only = cfg!(windows) && REGULAR_ONLY.contains(&family.as_str());
+        let bold = spec.bold && !regular_only && !(cfg!(windows) && spec.face == Face::Symbol);
+        let italic = (text.is_ascii() || !cfg!(windows))
+            && !matches!(spec.face, Face::Symbol | Face::Emoji)
+            && !regular_only
+            && spec.italic;
+        let style = TextStyle {
+            font_size: spec.size,
+            line_height: (spec.size * 1.3).ceil(),
+            family,
+            bold,
+            italic,
+        };
+        let constraints = TextConstraints {
+            max_width: None,
+            wrap: TextWrap::None,
+        };
+        let mut layout = self.fonts.shape(text, &style, constraints, self.scale);
+        if (style.bold || style.italic)
+            && text.chars().any(|c| !c.is_whitespace())
+            && layout.glyphs.is_empty()
+        {
+            let fallback_style = TextStyle {
+                bold: false,
+                italic: false,
+                ..style
+            };
+            layout = self
+                .fonts
+                .shape(text, &fallback_style, constraints, self.scale);
+        }
+        let layout = Arc::new(layout);
+        self.shapes.insert(key, text, Arc::clone(&layout));
+        layout
     }
 
     pub fn measure(&mut self, text: &str, spec: TextSpec) -> Metrics {
@@ -418,7 +589,7 @@ impl Painter {
         if text.is_empty() {
             return 0.0;
         }
-        let layout = self.layout(text, spec).clone();
+        let layout = self.layout(text, spec);
         self.push_layout(scene, &layout, (x, y + layout.baseline), color);
         layout.width
     }
@@ -438,7 +609,7 @@ impl Painter {
         if text.is_empty() {
             return 0.0;
         }
-        let layout = self.layout(text, spec).clone();
+        let layout = self.layout(text, spec);
         self.push_layout(scene, &layout, (x, baseline), color);
         layout.width
     }
@@ -453,19 +624,22 @@ impl Painter {
         color: Color,
     ) {
         let prepared = self.fonts.prepare(layout, &mut self.atlas);
+        if self.fonts.diagnostics().atlas_full_glyphs > 0 {
+            self.dropped_glyphs = true;
+        }
         let format = |f: AtlasFormat| match f {
             AtlasFormat::Alpha8 => GlyphFormat::Alpha8,
             AtlasFormat::Rgba8 => GlyphFormat::Rgba8,
         };
         let uploads = prepared
             .uploads
-            .iter()
+            .into_iter()
             .map(|u| AtlasUpload {
                 page: u.page,
                 origin: [u.x, u.y],
                 size: [u.width, u.height],
                 format: format(u.format),
-                pixels: u.pixels.clone(),
+                pixels: u.pixels,
             })
             .collect::<Vec<_>>();
         self.frame_uploads.extend(uploads.iter().cloned());
@@ -727,6 +901,163 @@ mod tests {
             let mut skipped = Scene::new();
             painter.finish_frame(&mut skipped);
             assert_eq!(uploads_in(&skipped), fresh, "still repeated within the age");
+        }
+    }
+
+    /// Painter with one tiny atlas page, so a frame of large glyphs overflows it.
+    fn tiny_atlas_painter() -> Painter {
+        Painter::with_atlas(
+            Fonts::platform(false),
+            GlyphAtlasConfig {
+                page_width: 64,
+                page_height: 64,
+                max_pages: 1,
+            },
+        )
+    }
+
+    const MANY: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+    #[test]
+    fn a_frame_that_drops_glyphs_asks_for_another_and_the_next_one_recovers() {
+        let mut painter = tiny_atlas_painter();
+        let white = Color::rgba(1.0, 1.0, 1.0, 1.0);
+        painter.begin_frame(1.0);
+        assert!(!painter.needs_repaint());
+        let mut scene = Scene::new();
+        painter.text(&mut scene, MANY, TextSpec::mono(40.0), (0.0, 0.0), white);
+        painter.finish_frame(&mut scene);
+        assert!(painter.needs_repaint(), "a full atlas dropped glyphs");
+
+        // The next frame makes room before painting; a frame that fits drops nothing.
+        painter.begin_frame(1.0);
+        assert!(!painter.needs_repaint());
+        let mut next = Scene::new();
+        painter.text(&mut next, "AB", TextSpec::mono(14.0), (0.0, 0.0), white);
+        painter.finish_frame(&mut next);
+        assert!(!painter.needs_repaint());
+        assert!(uploads_in(&next) > 0);
+
+        // A frame that never fits asks only a few times in a row.
+        let asked = (0..10)
+            .filter(|_| {
+                painter.begin_frame(1.0);
+                let mut scene = Scene::new();
+                painter.text(&mut scene, MANY, TextSpec::mono(40.0), (0.0, 0.0), white);
+                painter.finish_frame(&mut scene);
+                painter.needs_repaint()
+            })
+            .count();
+        assert_eq!(asked, REPAINT_RETRIES as usize);
+    }
+
+    #[test]
+    fn an_eviction_while_uploads_may_be_unseen_uploads_every_glyph_afresh() {
+        let mut painter = tiny_atlas_painter();
+        let white = Color::rgba(1.0, 1.0, 1.0, 1.0);
+        painter.begin_frame(1.0);
+        let mut scene = Scene::new();
+        painter.text(&mut scene, MANY, TextSpec::mono(40.0), (0.0, 0.0), white);
+        painter.finish_frame(&mut scene);
+        assert!(
+            !painter.recent_uploads.is_empty(),
+            "uploads wait to be repeated"
+        );
+        let before = painter.atlas_epoch();
+
+        // The overflow evicts a page at the next frame boundary. Repeats for glyphs on
+        // that page would now overwrite other glyphs; dropping them could leave a glyph
+        // that never reached the renderer resident with a stale slot. Start over instead.
+        painter.begin_frame(1.0);
+        assert_ne!(painter.atlas_epoch(), before);
+        assert!(painter.atlas.is_empty(), "every glyph is uploaded afresh");
+        assert!(painter.recent_uploads.is_empty());
+        let mut next = Scene::new();
+        painter.finish_frame(&mut next);
+        assert_eq!(uploads_in(&next), 0, "no stale repeats");
+    }
+
+    #[test]
+    fn a_terminal_zoom_clears_the_shape_and_glyph_caches() {
+        let mut painter = Painter::new(Fonts::platform(false));
+        let white = Color::rgba(1.0, 1.0, 1.0, 1.0);
+        painter.begin_frame(1.0);
+        let mut scene = Scene::new();
+        painter.text(&mut scene, "zoom", TextSpec::mono(16.0), (0.0, 0.0), white);
+        painter.finish_frame(&mut scene);
+        painter.begin_frame(1.0);
+        assert_eq!(painter.shapes.len(), 1, "same size keeps the caches");
+        assert!(!painter.atlas.is_empty());
+        painter.mono_size += 1.0;
+        painter.begin_frame(1.0);
+        assert_eq!(painter.shapes.len(), 0);
+        assert!(painter.atlas.is_empty());
+        assert!(painter.recent_uploads.is_empty());
+    }
+
+    #[test]
+    fn script_fallback_families() {
+        if !cfg!(windows) {
+            assert_eq!(script_family("한글", Face::Mono), None);
+            return;
+        }
+        for (text, face, want) in [
+            ("한글", Face::Mono, Some(HANGUL_FAMILY)),
+            ("ㅎ", Face::Cjk, Some(HANGUL_FAMILY)),
+            ("\u{20000}", Face::Mono, Some(EXT_B_FAMILY)),
+            ("\u{30000}", Face::Mono, Some(EXT_G_FAMILY)),
+            ("你好", Face::Mono, Some(CJK_FAMILY)),
+            ("かな", Face::Ui, Some(CJK_FAMILY)),
+            ("，", Face::Mono, Some(CJK_FAMILY)),
+            ("Ａ", Face::Mono, Some(CJK_FAMILY)),
+            ("你", Face::Symbol, None),
+            ("😀", Face::Mono, Some(EMOJI_FAMILY)),
+            ("😀", Face::Symbol, None),
+            ("😀", Face::Emoji, None),
+            ("abc", Face::Mono, None),
+            ("x", Face::Icon, None),
+        ] {
+            assert_eq!(script_family(text, face), want, "{text:?} {face:?}");
+        }
+        let fonts = Fonts::platform(false);
+        assert_eq!(fonts.family(Face::Emoji), EMOJI_FAMILY);
+        assert_eq!(fonts.family(Face::Cjk), CJK_FAMILY);
+    }
+
+    #[test]
+    fn shapes_and_rasterizes_hangul_supplementary_ideographs_and_emoji() {
+        if !cfg!(windows) {
+            return;
+        }
+        let mut painter = Painter::new(Fonts::platform(false));
+        painter.begin_frame(1.0);
+        for (sample, face, bold) in [
+            ("한글", Face::Cjk, true),
+            ("\u{20000}", Face::Cjk, true),
+            ("😀", Face::Emoji, true),
+            ("✅", Face::Emoji, false),
+            ("🤖", Face::Mono, false),
+        ] {
+            let spec = TextSpec {
+                face,
+                size: 16.0,
+                bold,
+                italic: false,
+            };
+            let mut scene = Scene::new();
+            let width = painter.text(
+                &mut scene,
+                sample,
+                spec,
+                (0.0, 0.0),
+                Color::rgba(1.0, 1.0, 1.0, 1.0),
+            );
+            assert!(width > 0.0, "{sample:?}");
+            let Some(DrawCommand::Text(primitive)) = scene.commands().first() else {
+                panic!("expected text command for {sample:?}");
+            };
+            assert!(!primitive.glyphs.is_empty(), "{sample:?} rasterized");
+            assert_eq!(painter.fonts.diagnostics().missing_glyphs, 0, "{sample:?}");
         }
     }
 

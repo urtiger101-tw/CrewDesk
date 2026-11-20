@@ -197,7 +197,9 @@ pub enum ButtonKind {
 pub const UI_SIZE: f32 = 13.0;
 pub const SMALL_SIZE: f32 = 12.0;
 pub const TINY_SIZE: f32 = 10.0;
-pub const MONO_SIZE: f32 = 14.0;
+/// Starting terminal font size: the preferences default, so a fresh install and a reset
+/// (`FontZoom(0)`) agree.
+pub const MONO_SIZE: f32 = super::prefs::FONT_DEFAULT;
 
 impl Canvas<'_> {
     /// Pick by language: `t("Cancel", "取消")`.

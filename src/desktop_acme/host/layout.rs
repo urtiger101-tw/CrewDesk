@@ -37,6 +37,7 @@ impl Host {
             return;
         };
         let current = Prefs {
+            version: prefs::PREFS_VERSION,
             sidebar_open: self.sidebar_mode != SidebarMode::Hidden,
             sidebar_mode: self.sidebar_mode,
             snap: self.app.snap,
@@ -432,6 +433,11 @@ impl Host {
             && self.press.is_none()
         {
             self.sync_cursor(point);
+        }
+        if self.painter.needs_repaint() {
+            // The glyph atlas was full and this frame lost glyphs; it makes room at the next
+            // frame, so ask for one now rather than leave holes until something else changes.
+            self.remote.wake();
         }
         scene
     }
