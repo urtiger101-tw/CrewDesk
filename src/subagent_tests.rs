@@ -388,6 +388,73 @@ fn a_stop_attempt_keeps_the_card_and_later_activity_resumes_it() {
     assert!(children(&store).is_empty());
 }
 
+fn codex_start() -> Event {
+    Event::Start {
+        agent: Some("codex".into()),
+        label: None,
+    }
+}
+
+#[test]
+fn expire_idle_marks_a_silent_codex_child_stale_and_any_event_revives_it() {
+    let ttl = Duration::from_secs(180);
+    let mut store = Store::default();
+    store.apply(&key(1, "x"), codex_start()).unwrap();
+    assert!(!store.expire_idle(Instant::now(), ttl), "not idle yet");
+    let later = Instant::now() + ttl + Duration::from_secs(1);
+    let revision = store.revision();
+    assert!(store.expire_idle(later, ttl));
+    assert!(store.revision() > revision);
+    let view = &children(&store)[0];
+    assert!(view.stop_reported);
+    assert_eq!(view.state, ChildState::Unknown);
+    assert!(
+        view.message
+            .as_deref()
+            .unwrap()
+            .starts_with(STALE_MESSAGE_PREFIX)
+    );
+    assert!(!store.expire_idle(later, ttl), "already stale: no change");
+    // A replayed (duplicate) start is still an event and revives the child.
+    assert_eq!(
+        store.apply(&key(1, "x"), codex_start()).unwrap(),
+        Applied::Changed
+    );
+    let view = &children(&store)[0];
+    assert!(!view.stop_reported);
+    assert_eq!(view.state, ChildState::Running);
+    assert_eq!(view.message, None);
+    // Output revives too.
+    assert!(store.expire_idle(later, ttl));
+    store.apply(&key(1, "x"), output("o1", "Read: a")).unwrap();
+    assert!(!children(&store)[0].stop_reported);
+}
+
+#[test]
+fn expire_idle_leaves_claude_children_and_confirmed_stops_alone() {
+    let ttl = Duration::from_secs(180);
+    let later = Instant::now() + ttl * 2;
+    let mut store = Store::default();
+    store.apply(&key(1, "claude"), start()).unwrap();
+    store.apply(&key(1, "cx"), codex_start()).unwrap();
+    store.apply(&key(1, "cx"), Event::StopReported).unwrap();
+    let message = children(&store)
+        .iter()
+        .find(|c| c.child == "cx")
+        .unwrap()
+        .message
+        .clone();
+    assert!(!store.expire_idle(later, ttl));
+    let views = children(&store);
+    let claude = views.iter().find(|c| c.child == "claude").unwrap();
+    assert!(!claude.stop_reported);
+    assert_eq!(claude.state, ChildState::Running);
+    assert_eq!(
+        views.iter().find(|c| c.child == "cx").unwrap().message,
+        message
+    );
+}
+
 #[test]
 fn a_replayed_output_does_not_undo_a_stop_report() {
     let mut store = Store::default();
