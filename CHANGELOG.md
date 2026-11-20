@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.0
 
 - Terminal: box drawing (light, heavy, double, dashed), block elements, shades and braille are
   now drawn procedurally on whole device pixels, so frames and bars join without gaps at 100%,
