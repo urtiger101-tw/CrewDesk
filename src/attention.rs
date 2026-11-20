@@ -1,0 +1,239 @@
+//! Tier-3 prompt heuristic for quiet detected-agent panes without an explicit report.
+//!
+//! Explicit agent reports remain authoritative. Plain shell panes (`detected_agent == None`)
+//! are never classified, so ordinary shell output never becomes `Blocked` or a focus target.
+use crate::api::{lock, pane_id_str};
+use crate::config::Config;
+use crate::server::{PaneParser, Shared};
+use serde_json::json;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// Number of non-empty trailing visible rows inspected by [`classify`].
+const TAIL_NON_EMPTY_ROWS: usize = 6;
+
+/// Active prompt heuristic match bound to a specific pane output timestamp.
+/// Any newer output changes `Pane::last_output` and immediately invalidates the hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptHint {
+    pub rule: &'static str,
+    pub output_mark: Instant,
+}
+
+/// Minimum quiet duration before classifying a pane: `attention-quiet-ms`,
+/// clamped to at least the pane busy window (`busy-secs`).
+pub fn quiet_window(cfg: &Config) -> Duration {
+    let quiet = Duration::from_millis(cfg.attention_quiet_ms);
+    let busy = if cfg.busy_secs.is_finite() && cfg.busy_secs > 0.0 {
+        Duration::from_secs_f32(cfg.busy_secs)
+    } else {
+        Duration::ZERO
+    };
+    quiet.max(busy)
+}
+
+/// Pure prompt classifier over the last 6 non-empty visible rows, case-insensitive.
+///
+/// Rule ids:
+/// - `yes-no`: `[y/n]`, `(y/n)`, `[yes/no]`, `(yes/no)`
+/// - `allow`: `Allow?`, `Do you want to proceed`
+/// - `press-enter`: `Press Enter to continue`
+/// - `numbered-yes`: `❯ 1. Yes`, `> 1. Yes`
+pub fn classify(lines: &[&str]) -> Option<&'static str> {
+    for line in lines
+        .iter()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(TAIL_NON_EMPTY_ROWS)
+    {
+        if let Some(rule) = classify_line(line) {
+            return Some(rule);
+        }
+    }
+    None
+}
+
+fn classify_line(line: &str) -> Option<&'static str> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("[y/n]")
+        || lower.contains("(y/n)")
+        || lower.contains("[yes/no]")
+        || lower.contains("(yes/no)")
+    {
+        return Some("yes-no");
+    }
+    if contains_word_start(&lower, "allow?") || lower.contains("do you want to proceed") {
+        return Some("allow");
+    }
+    if lower.contains("press enter to continue") {
+        return Some("press-enter");
+    }
+    if matches_numbered_yes(&lower) {
+        return Some("numbered-yes");
+    }
+    None
+}
+
+/// True when `needle` appears in `haystack` without an ASCII letter immediately before it.
+fn contains_word_start(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(needle) {
+        let idx = start + offset;
+        let prev = haystack[..idx].chars().next_back();
+        if !prev.is_some_and(|c| c.is_ascii_alphabetic()) {
+            return true;
+        }
+        start = idx + needle.len();
+    }
+    false
+}
+
+/// True when `❯ 1. yes` or `> 1. yes` appears with a word boundary after `yes`
+/// (and not preceded by an ASCII alphanumeric for `>`).
+fn matches_numbered_yes(lower: &str) -> bool {
+    for prefix in ["❯ 1. yes", "> 1. yes"] {
+        let mut start = 0;
+        while let Some(offset) = lower[start..].find(prefix) {
+            let idx = start + offset;
+            let prev_ok = prefix.starts_with('❯')
+                || !lower[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            let after = idx + prefix.len();
+            let next_ok = !lower[after..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            if prev_ok && next_ok {
+                return true;
+            }
+            start = after;
+        }
+    }
+    false
+}
+
+/// Copy the live visible rows of a pane without disturbing an active scrollback offset.
+fn visible_rows(vt: &mut PaneParser) -> Vec<String> {
+    let screen = vt.screen_mut();
+    let saved = screen.scrollback();
+    if saved != 0 {
+        screen.set_scrollback(0);
+    }
+    let width = screen.size().1;
+    let rows = screen.rows(0, width).collect();
+    if saved != 0 {
+        screen.set_scrollback(saved);
+    }
+    rows
+}
+
+/// Sample quiet detected-agent panes under the state lock, classify outside the lock,
+/// then write hints and edge-triggered `pane.attention` events back under the lock.
+pub fn refresh(shared: &Shared) {
+    let samples: Vec<(usize, Instant, Vec<String>)> = {
+        let mut st = lock(shared);
+        if !st.cfg.attention_heuristic {
+            Vec::new()
+        } else {
+            let now = Instant::now();
+            let quiet = quiet_window(&st.cfg);
+            let scrollback = st.cfg.scrollback;
+            let ids: Vec<usize> = st.panes.keys().copied().collect();
+            let mut out = Vec::new();
+            for id in ids {
+                let Some(p) = st.panes.get_mut(&id) else {
+                    continue;
+                };
+                if p.agent.is_some()
+                    || p.detected_agent.is_none()
+                    || now.saturating_duration_since(p.last_output) < quiet
+                {
+                    continue;
+                }
+                let mark = p.last_output;
+                if let Some(rows) = p.vt(scrollback, visible_rows) {
+                    out.push((id, mark, rows));
+                }
+            }
+            out
+        }
+    };
+
+    let classified: HashMap<usize, (Instant, Option<&'static str>)> = samples
+        .into_iter()
+        .map(|(id, mark, rows)| {
+            let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+            (id, (mark, classify(&refs)))
+        })
+        .collect();
+
+    let mut st = lock(shared);
+    let enabled = st.cfg.attention_heuristic;
+    let now = Instant::now();
+    let quiet = quiet_window(&st.cfg);
+    let mut ids: Vec<usize> = st.panes.keys().copied().collect();
+    ids.sort_unstable();
+    let mut edges: Vec<(usize, &'static str, bool)> = Vec::new();
+    let mut changed_panes: Vec<usize> = Vec::new();
+
+    for id in ids {
+        let Some(p) = st.panes.get_mut(&id) else {
+            continue;
+        };
+        let desired = if !enabled
+            || p.agent.is_some()
+            || p.detected_agent.is_none()
+            || now.saturating_duration_since(p.last_output) < quiet
+        {
+            None
+        } else if let Some(&(mark, rule)) = classified.get(&id) {
+            if mark == p.last_output {
+                rule.map(|rule| PromptHint {
+                    rule,
+                    output_mark: mark,
+                })
+            } else {
+                None
+            }
+        } else {
+            p.prompt_hint.filter(|h| h.output_mark == p.last_output)
+        };
+
+        let prev_rule = p.prompt_hint.map(|h| h.rule);
+        let next_rule = desired.map(|h| h.rule);
+        if p.prompt_hint != desired {
+            p.prompt_hint = desired;
+        }
+        if prev_rule != next_rule {
+            changed_panes.push(id);
+            match (prev_rule, next_rule) {
+                (_, Some(rule)) => edges.push((id, rule, true)),
+                (Some(rule), None) => edges.push((id, rule, false)),
+                (None, None) => {}
+            }
+        }
+    }
+
+    for (pid, rule, active) in edges {
+        st.events.record(
+            "pane.attention",
+            Some(pid),
+            json!({
+                "pane": pane_id_str(pid),
+                "rule": rule,
+                "active": active,
+            }),
+        );
+    }
+    if !changed_panes.is_empty() {
+        for pid in changed_panes {
+            st.relayout_pane(pid);
+        }
+        st.autofocus_update(now);
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -9,6 +9,7 @@ macro_rules! log {
 mod agent_detection;
 mod agent_inject;
 mod api;
+mod attention;
 pub mod automation;
 mod brand;
 mod bridge;

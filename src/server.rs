@@ -297,6 +297,7 @@ pub fn run() -> Result<()> {
             while rx.try_recv().is_ok() {}
             if last_tick.elapsed() > Duration::from_millis(500) {
                 crate::agent_detection::refresh(&sh);
+                crate::attention::refresh(&sh);
             }
             if last_collab.elapsed() > Duration::from_secs(2) {
                 last_collab = Instant::now();

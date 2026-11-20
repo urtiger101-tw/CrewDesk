@@ -430,6 +430,11 @@ pub fn pane_json(st: &State, pid: usize) -> Option<Value> {
         "agent": agent,
         "restore_state": crate::persist::restore_state(p),
         "detected_agent": p.detected_agent,
+        "attention_hint": p.active_prompt_hint(&st.cfg).map(|rule| json!({
+            "source": "prompt-heuristic",
+            "rule": rule,
+        })),
+        "shell": p.parser.callbacks().shell,
         "host_lost": p.host_lost.as_ref().map(|l| json!({
             "processes": crate::server::host::processes_json(&l.survivors),
         })),

@@ -18,12 +18,89 @@ pub(crate) struct Launch {
     pub profile_env: Option<BTreeMap<String, String>>,
 }
 
+/// Phase of an OSC 133 shell-integration mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShellPhase {
+    Prompt,
+    Input,
+    Running,
+    Finished,
+}
+
+/// Latest OSC 133 shell-integration mark observed on a pane.
+/// Advisory only: ConPTY may swallow OSC 133 and shells require integration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct ShellMark {
+    pub phase: ShellPhase,
+    pub exit_code: Option<i32>,
+}
+
+/// Cap pending `pane.command_finished` events buffered between reader drains.
+const OSC133_MAX_PENDING: usize = 32;
+
 /// Terminal titles are untrusted display hints, not agent identity or lifecycle reports.
 #[derive(Default)]
 pub struct PaneCallbacks {
     pub terminal_title: Option<String>,
     /// Latest OSC 52 clipboard write from the app, waiting for the server to deliver it.
     pub clipboard: Option<String>,
+    /// Latest OSC 133 shell-integration mark observed on this pane.
+    pub shell: Option<ShellMark>,
+    /// Completed commands (`133;D[;code]`) waiting to be drained into `pane.command_finished`.
+    pub command_finished: Vec<Option<i32>>,
+}
+
+fn parse_osc133_exit_code(raw: &[u8]) -> Option<i32> {
+    let s = std::str::from_utf8(raw).ok()?;
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<i32>().ok()
+}
+
+impl PaneCallbacks {
+    fn handle_osc133(&mut self, rest: &[&[u8]]) {
+        let Some((kind, extra)) = rest.split_first() else {
+            return;
+        };
+        let mark = match *kind {
+            b"A" => ShellMark {
+                phase: ShellPhase::Prompt,
+                exit_code: None,
+            },
+            b"B" => ShellMark {
+                phase: ShellPhase::Input,
+                exit_code: None,
+            },
+            b"C" => ShellMark {
+                phase: ShellPhase::Running,
+                exit_code: None,
+            },
+            b"D" => {
+                let exit_code = match extra.first().copied() {
+                    None | Some(b"") => None,
+                    Some(raw) => match parse_osc133_exit_code(raw) {
+                        Some(code) => Some(code),
+                        None => return,
+                    },
+                };
+                ShellMark {
+                    phase: ShellPhase::Finished,
+                    exit_code,
+                }
+            }
+            _ => return,
+        };
+        self.shell = Some(mark);
+        if mark.phase == ShellPhase::Finished {
+            if self.command_finished.len() >= OSC133_MAX_PENDING {
+                self.command_finished.remove(0);
+            }
+            self.command_finished.push(mark.exit_code);
+        }
+    }
 }
 
 /// Largest OSC 52 payload accepted from an app (base64 bytes), about 768 KiB of text.
@@ -55,8 +132,14 @@ impl vt100::Callbacks for PaneCallbacks {
 
     fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
         // vt100 splits OSC text on semicolons and only dispatches two-part titles itself.
-        if let [b"0" | b"2", title @ ..] = params {
-            self.set_window_title(screen, &title.join(&b';'));
+        match params {
+            [b"0" | b"2", title @ ..] => {
+                self.set_window_title(screen, &title.join(&b';'));
+            }
+            [b"133", rest @ ..] => {
+                self.handle_osc133(rest);
+            }
+            _ => {}
         }
     }
 }
@@ -87,6 +170,8 @@ pub struct Pane {
     pub restored_shell: bool,
     /// Inferred process identity; never substitutes for a reported lifecycle authority.
     pub detected_agent: Option<crate::agent_detection::Detection>,
+    /// Tier-3 prompt heuristic match, valid only while `last_output == output_mark`.
+    pub prompt_hint: Option<crate::attention::PromptHint>,
     /// user label (`pane rename`)
     pub label: Option<String>,
     /// working directory the pane was started in
@@ -119,6 +204,17 @@ impl Pane {
 
     pub fn busy(&self, cfg: &Config) -> bool {
         self.last_output.elapsed().as_secs_f32() < cfg.busy_secs
+    }
+
+    /// Valid tier-3 prompt heuristic rule for this pane, or `None` when disabled,
+    /// superseded by an explicit report, missing a detected agent, or invalidated by newer output.
+    pub fn active_prompt_hint(&self, cfg: &Config) -> Option<&'static str> {
+        if !cfg.attention_heuristic || self.agent.is_some() || self.detected_agent.is_none() {
+            return None;
+        }
+        self.prompt_hint
+            .filter(|h| h.output_mark == self.last_output)
+            .map(|h| h.rule)
     }
 
     /// Name of the foreground process in this pane, if the platform lets us find it.

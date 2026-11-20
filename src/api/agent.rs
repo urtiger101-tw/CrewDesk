@@ -78,15 +78,26 @@ fn missing_agent(pane: usize) -> ApiError {
 
 /// Effective status of a pane.
 pub fn status(p: &Pane, cfg: &Config) -> Status {
-    derive_status(p.agent.as_ref().map(|a| a.state), p.busy(cfg), p.attention)
+    derive_status(
+        p.agent.as_ref().map(|a| a.state),
+        p.busy(cfg),
+        p.attention,
+        p.active_prompt_hint(cfg).is_some(),
+    )
 }
 
 /// Pure decision table behind [`status`].
-pub fn derive_status(reported: Option<Status>, busy: bool, attention: bool) -> Status {
+pub fn derive_status(
+    reported: Option<Status>,
+    busy: bool,
+    attention: bool,
+    prompt: bool,
+) -> Status {
     match reported {
         Some(Status::Idle) if attention => Status::Done,
         Some(state) => state,
         None if busy => Status::Working,
+        None if prompt => Status::Blocked,
         None if attention => Status::Done,
         None => Status::Idle,
     }
@@ -666,29 +677,52 @@ mod tests {
 
     #[test]
     fn status_without_report_uses_heuristic() {
-        assert_eq!(derive_status(None, false, false), Status::Idle);
-        assert_eq!(derive_status(None, true, false), Status::Working);
-        assert_eq!(derive_status(None, false, true), Status::Done);
-        assert_eq!(derive_status(None, true, true), Status::Working);
+        assert_eq!(derive_status(None, false, false, false), Status::Idle);
+        assert_eq!(derive_status(None, true, false, false), Status::Working);
+        assert_eq!(derive_status(None, false, true, false), Status::Done);
+        assert_eq!(derive_status(None, true, true, false), Status::Working);
+        assert_eq!(derive_status(None, false, false, true), Status::Blocked);
+        assert_eq!(derive_status(None, false, true, true), Status::Blocked);
+        assert_eq!(derive_status(None, true, false, true), Status::Working);
     }
 
     #[test]
     fn reported_state_wins_except_idle_with_unseen_output() {
-        assert_eq!(derive_status(Some(Status::Idle), false, true), Status::Done);
         assert_eq!(
-            derive_status(Some(Status::Idle), false, false),
+            derive_status(Some(Status::Idle), false, true, false),
+            Status::Done
+        );
+        assert_eq!(
+            derive_status(Some(Status::Idle), false, false, false),
             Status::Idle
         );
         assert_eq!(
-            derive_status(Some(Status::Working), false, true),
+            derive_status(Some(Status::Working), false, true, false),
             Status::Working
         );
         assert_eq!(
-            derive_status(Some(Status::Blocked), true, true),
+            derive_status(Some(Status::Blocked), true, true, false),
             Status::Blocked
         );
         assert_eq!(
-            derive_status(Some(Status::Unknown), false, false),
+            derive_status(Some(Status::Unknown), false, false, false),
+            Status::Unknown
+        );
+        // Explicit report always outranks a prompt heuristic hint.
+        assert_eq!(
+            derive_status(Some(Status::Idle), false, false, true),
+            Status::Idle
+        );
+        assert_eq!(
+            derive_status(Some(Status::Idle), false, true, true),
+            Status::Done
+        );
+        assert_eq!(
+            derive_status(Some(Status::Working), false, false, true),
+            Status::Working
+        );
+        assert_eq!(
+            derive_status(Some(Status::Unknown), false, false, true),
             Status::Unknown
         );
     }
