@@ -101,6 +101,13 @@ pub fn refresh(shared: &Shared) {
             }
         }
     }
+    // Codex sends no completion event: children silent past the TTL are marked stale.
+    if st
+        .subagents
+        .expire_idle(std::time::Instant::now(), crate::subagent::CODEX_IDLE_TTL)
+    {
+        st.desktop.invalidate();
+    }
     for pid in changed {
         let detected = st.panes.get(&pid).and_then(|p| p.detected_agent.clone());
         st.events.record(
