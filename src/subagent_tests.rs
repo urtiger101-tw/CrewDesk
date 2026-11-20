@@ -527,3 +527,51 @@ fn a_stop_for_an_unseen_child_creates_no_view() {
     store.apply(&key(1, "a"), Event::StopReported).unwrap();
     assert!(children(&store)[0].stop_reported);
 }
+
+fn stale_codex_store() -> (Store, ChildKey) {
+    let ttl = Duration::from_secs(180);
+    let mut store = Store::default();
+    let child = key(1, "x");
+    store.apply(&child, codex_start()).unwrap();
+    store.apply(&child, output("o1", "first")).unwrap();
+    assert!(store.expire_idle(Instant::now() + ttl + Duration::from_secs(1), ttl));
+    assert!(children(&store)[0].stop_reported);
+    (store, child)
+}
+
+#[test]
+fn a_stop_that_revives_a_stale_child_still_reports_the_stop() {
+    let (mut store, child) = stale_codex_store();
+    assert_eq!(
+        store.apply(&child, Event::StopReported).unwrap(),
+        Applied::Changed
+    );
+    let view = &children(&store)[0];
+    assert!(view.stop_reported);
+    assert_eq!(view.state, ChildState::Unknown);
+    assert_eq!(view.message.as_deref(), Some(STOP_REPORTED_MESSAGE));
+}
+
+#[test]
+fn output_that_revives_a_stale_child_is_appended() {
+    let (mut store, child) = stale_codex_store();
+    assert_eq!(
+        store.apply(&child, output("o2", "second")).unwrap(),
+        Applied::Changed
+    );
+    let view = &children(&store)[0];
+    assert!(!view.stop_reported);
+    assert_eq!(view.state, ChildState::Running);
+    assert_eq!(view.content, "first\nsecond");
+}
+
+#[test]
+fn complete_for_a_stale_child_closes_it() {
+    let (mut store, child) = stale_codex_store();
+    assert_eq!(store.apply(&child, complete()).unwrap(), Applied::Closed);
+    assert!(children(&store).is_empty());
+    assert_eq!(
+        store.apply(&child, output("o3", "late")).unwrap(),
+        Applied::Duplicate
+    );
+}

@@ -8,7 +8,6 @@
 //! UI loop through [`Remote::wake`], as the path and agent paste workers do.
 use super::*;
 use std::collections::VecDeque;
-use std::mem::Discriminant;
 
 /// Blocking clipboard access. Only the clipboard worker thread calls it.
 pub(super) trait ClipboardIo {
@@ -35,8 +34,9 @@ pub(super) type ClipboardOpener =
 pub(super) enum TextSink {
     /// Paste into this pane, unless it is gone or belongs to another daemon by then.
     Pane(GridTarget),
-    /// Insert into the open dialog's text field, if that kind of dialog is still open.
-    Dialog(Discriminant<Dialog>),
+    /// Insert into the open dialog's text field, if the dialog opened as this generation
+    /// (`Host::dialog_generation`) is still open.
+    Dialog(u64),
 }
 
 enum Job {
@@ -52,6 +52,8 @@ pub(super) struct ClipboardWorker {
     next_id: u64,
     /// Reads queued on the worker, oldest first, with where their text goes.
     reads: VecDeque<(u64, TextSink)>,
+    /// Reads found lost with a dead worker, until the host reports them (`take_lost`).
+    lost: Vec<TextSink>,
 }
 
 impl ClipboardWorker {
@@ -61,6 +63,7 @@ impl ClipboardWorker {
             jobs: None,
             next_id: 0,
             reads: VecDeque::new(),
+            lost: Vec::new(),
         }
     }
 
@@ -135,15 +138,22 @@ impl ClipboardWorker {
     }
 
     /// Where the text of read `id` goes. Reads finish in order, so older ones still queued
-    /// were lost with a dead worker and are dropped; an unknown id is stale.
+    /// were lost with a dead worker: they move to `take_lost`. An unknown id is stale.
     pub(super) fn finish(&mut self, id: u64) -> Option<TextSink> {
         while self.reads.front().is_some_and(|(queued, _)| *queued < id) {
-            self.reads.pop_front();
+            if let Some((_, sink)) = self.reads.pop_front() {
+                self.lost.push(sink);
+            }
         }
         match self.reads.front() {
             Some((queued, _)) if *queued == id => self.reads.pop_front().map(|(_, sink)| sink),
             _ => None,
         }
+    }
+
+    /// Reads that will never finish because their worker died, oldest first.
+    pub(super) fn take_lost(&mut self) -> Vec<TextSink> {
+        std::mem::take(&mut self.lost)
     }
 }
 
@@ -233,9 +243,14 @@ impl Host {
                     &self.clipboard_paths.0,
                     &self.remote,
                 );
-                if let Err(error) = queued {
-                    self.app.paste_finished(false);
-                    self.app.local_notice = Some(format!("clipboard: {error}"));
+                match queued {
+                    // The text arrives as a Paste from `clipboard_text_ready`; text committed
+                    // while the worker is busy is typing, not clipboard text.
+                    Ok(()) => self.app.paste_queued(),
+                    Err(error) => {
+                        self.app.paste_finished(false);
+                        self.app.local_notice = Some(format!("clipboard: {error}"));
+                    }
                 }
             }
             Some(PasteRequest::Agent(target, kind)) => {
@@ -259,7 +274,7 @@ impl Host {
 
     /// Ctrl+V in a dialog field: read off the UI thread, insert when the text arrives.
     pub(super) fn paste_into_dialog(&mut self) {
-        let sink = TextSink::Dialog(std::mem::discriminant(&self.dialog));
+        let sink = TextSink::Dialog(self.dialog_generation);
         if let Err(error) = self
             .clipboard
             .read(sink, &self.clipboard_paths.0, &self.remote)
@@ -271,9 +286,22 @@ impl Host {
     /// The worker finished read `id`: do what the synchronous paste used to do, unless the
     /// read is stale (its pane is gone, or another daemon now serves the window).
     pub(super) fn clipboard_text_ready(&mut self, id: u64, result: Result<String, String>) {
-        let Some(sink) = self.clipboard.finish(id) else {
-            return;
-        };
+        if let Some(sink) = self.clipboard.finish(id) {
+            self.deliver_clipboard_text(sink, result);
+        }
+        // A pane paste lost with a dead worker gets the verdict a failed read gets. After
+        // the delivery above, whose successful send would clear the notice.
+        if self
+            .clipboard
+            .take_lost()
+            .iter()
+            .any(|lost| matches!(lost, TextSink::Pane(_)))
+        {
+            self.app.paste_finished(false);
+        }
+    }
+
+    fn deliver_clipboard_text(&mut self, sink: TextSink, result: Result<String, String>) {
         let text = result.ok().filter(|text| !text.is_empty());
         match sink {
             TextSink::Pane(target) => {
@@ -288,8 +316,8 @@ impl Host {
                 }
                 self.app.paste_finished(pasted);
             }
-            TextSink::Dialog(kind) => {
-                if std::mem::discriminant(&self.dialog) != kind {
+            TextSink::Dialog(generation) => {
+                if self.dialog == Dialog::None || self.dialog_generation != generation {
                     return;
                 }
                 let Some(clip) = text else { return };

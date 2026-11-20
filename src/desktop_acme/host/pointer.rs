@@ -145,18 +145,20 @@ impl Host {
             self.app
                 .pointer(pane_id, row, col, held, "release", self.shift, 1);
         }
-        // A second button during a pane drag cancels it instead of starting
+        // A second button during a pane or image card drag cancels it instead of starting
         // something new under the pointer.
-        if matches!(
-            self.press,
-            Some(
-                Press::Header(_)
-                    | Press::Resize(_)
-                    | Press::Scrollbar { .. }
-                    | Press::SubagentMove { .. }
-                    | Press::SubagentScroll { .. }
+        if self.image_floats.is_interacting()
+            || matches!(
+                self.press,
+                Some(
+                    Press::Header(_)
+                        | Press::Resize(_)
+                        | Press::Scrollbar { .. }
+                        | Press::SubagentMove { .. }
+                        | Press::SubagentScroll { .. }
+                )
             )
-        ) {
+        {
             self.cancel_drag();
             return;
         }

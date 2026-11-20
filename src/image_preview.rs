@@ -16,6 +16,9 @@ pub const MAX_RAW_DIMENSION: u32 = 8192;
 /// Largest edge the CLI tries first. The effective edge is also bounded by the wire limit
 /// `MAX_PREVIEW_DIMENSION`, so raising that proto constant is what unlocks sharper previews.
 pub const PREFERRED_MAX_EDGE: u32 = 1600;
+/// The longest edge a hub from before the 1600 px wire limit accepts. A hub that rejects a
+/// preview's dimensions gets one retry at this edge (`send_preview`).
+pub const LEGACY_MAX_EDGE: u32 = 1024;
 /// Retry edges below the wire maximum (kept for callers of the original API).
 pub const RETRY_DIMENSIONS: [u32; 2] = [768, 512];
 /// Edges tried, in order, until the re-encoded PNG fits `MAX_PNG_BYTES`.
@@ -548,6 +551,15 @@ pub fn prepare_preview(path: &Path) -> Result<PreparedPreview, String> {
 /// Decode the PNG at `path`, downscale it until it fits the wire limits and re-encode it,
 /// embedding `title` as metadata.
 pub fn prepare_preview_titled(path: &Path, title: Option<&str>) -> Result<PreparedPreview, String> {
+    prepare_preview_capped(path, title, MAX_PREVIEW_DIMENSION)
+}
+
+/// `prepare_preview_titled` with no edge longer than `max_edge` (and the wire limit).
+pub fn prepare_preview_capped(
+    path: &Path,
+    title: Option<&str>,
+    max_edge: u32,
+) -> Result<PreparedPreview, String> {
     let canonical = path
         .canonicalize()
         .map_err(|e| format!("cannot canonicalize {}: {e}", path.display()))?;
@@ -569,8 +581,8 @@ pub fn prepare_preview_titled(path: &Path, title: Option<&str>) -> Result<Prepar
     let (src_w, src_h, rgba) = decode_to_rgba8(&bytes)?;
     let mut tried = Vec::new();
     for edge in CANDIDATE_EDGES {
-        let max_edge = edge.min(MAX_PREVIEW_DIMENSION);
-        let (dst_w, dst_h) = scale_dimensions(src_w, src_h, max_edge);
+        let edge = edge.min(MAX_PREVIEW_DIMENSION).min(max_edge);
+        let (dst_w, dst_h) = scale_dimensions(src_w, src_h, edge);
         if tried.contains(&(dst_w, dst_h)) {
             continue;
         }
@@ -594,6 +606,78 @@ pub fn prepare_preview_titled(path: &Path, title: Option<&str>) -> Result<Prepar
     ))
 }
 
+/// A preview the hub accepted: the sent size and the hub's reply.
+#[derive(Debug)]
+pub struct SentPreview {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+    pub reply: serde_json::Value,
+}
+
+/// Why `send_preview` failed: the file could not be prepared, or the hub refused it.
+#[derive(Debug)]
+pub enum SendPreviewError {
+    Prepare(String),
+    Hub(ApiError),
+}
+
+impl From<SendPreviewError> for anyhow::Error {
+    fn from(error: SendPreviewError) -> Self {
+        match error {
+            SendPreviewError::Prepare(message) => anyhow::anyhow!(message),
+            SendPreviewError::Hub(error) => error.into(),
+        }
+    }
+}
+
+/// An older hub (limited to `LEGACY_MAX_EDGE`) refused the preview for its size.
+fn rejected_dimensions(error: &ApiError) -> bool {
+    error.code == "invalid_argument" && error.message.contains("dimensions out of bounds")
+}
+
+/// Prepare `path` for `pane` and send it with `send`. If the hub rejects the dimensions
+/// of a preview longer than `LEGACY_MAX_EDGE`, retry once at that edge.
+pub fn send_preview(
+    pane: usize,
+    path: &Path,
+    title: Option<&str>,
+    mut send: impl FnMut(crate::api::Request) -> Result<serde_json::Value, ApiError>,
+) -> Result<SentPreview, SendPreviewError> {
+    let mut max_edge = MAX_PREVIEW_DIMENSION;
+    loop {
+        let prepared =
+            prepare_preview_capped(path, title, max_edge).map_err(SendPreviewError::Prepare)?;
+        let (width, height, bytes) = (prepared.width, prepared.height, prepared.png.len());
+        let request = crate::api::Request::ImagePreview {
+            pane,
+            key: prepared.key,
+            png: prepared.png,
+            w: width,
+            h: height,
+            sha256: prepared.sha256,
+        };
+        match send(request) {
+            Ok(reply) => {
+                return Ok(SentPreview {
+                    width,
+                    height,
+                    bytes,
+                    reply,
+                });
+            }
+            Err(error)
+                if max_edge > LEGACY_MAX_EDGE
+                    && width.max(height) > LEGACY_MAX_EDGE
+                    && rejected_dimensions(&error) =>
+            {
+                max_edge = LEGACY_MAX_EDGE;
+            }
+            Err(error) => return Err(SendPreviewError::Hub(error)),
+        }
+    }
+}
+
 pub fn run_cli(args: &[String], current: Option<usize>) -> anyhow::Result<i32> {
     let spec = match parse_cli(args, current) {
         Ok(spec) => spec,
@@ -602,27 +686,16 @@ pub fn run_cli(args: &[String], current: Option<usize>) -> anyhow::Result<i32> {
             return Ok(2);
         }
     };
-    let prepared = match prepare_preview(&spec.file_path) {
-        Ok(p) => p,
-        Err(err) => {
-            eprintln!("{}", json!({ "error": err }));
-            return Ok(1);
-        }
-    };
-    let request = crate::api::Request::ImagePreview {
-        pane: spec.pane,
-        key: prepared.key,
-        png: prepared.png,
-        w: prepared.width,
-        h: prepared.height,
-        sha256: prepared.sha256,
-    };
-    match crate::integrations::query(request) {
-        Ok(value) => {
-            println!("{}", json!({ "result": value }));
+    match send_preview(spec.pane, &spec.file_path, None, crate::integrations::query) {
+        Ok(sent) => {
+            println!("{}", json!({ "result": sent.reply }));
             Ok(0)
         }
-        Err(error) => {
+        Err(SendPreviewError::Prepare(err)) => {
+            eprintln!("{}", json!({ "error": err }));
+            Ok(1)
+        }
+        Err(SendPreviewError::Hub(error)) => {
             eprintln!("{}", json!({ "error": error }));
             Ok(1)
         }
@@ -728,7 +801,8 @@ pub fn parse_show_cli(
     })
 }
 
-fn default_title(path: &Path) -> Option<String> {
+/// The caption a preview gets without an explicit title: the cleaned file name.
+pub fn default_title(path: &Path) -> Option<String> {
     path.file_name()
         .and_then(|name| name.to_str())
         .and_then(clean_title)
@@ -742,18 +816,13 @@ fn current_pane_from_env() -> Option<usize> {
 
 /// Send a spec to the daemon: re-encode, embed the title, and store it for the GUI float.
 pub fn show_spec(spec: &ImageShowSpec) -> anyhow::Result<serde_json::Value> {
-    let prepared = prepare_preview_titled(&spec.file_path, spec.title.as_deref())
-        .map_err(|e| anyhow::anyhow!(e))?;
-    let request = crate::api::Request::ImagePreview {
-        pane: spec.pane,
-        key: prepared.key,
-        png: prepared.png,
-        w: prepared.width,
-        h: prepared.height,
-        sha256: prepared.sha256,
-    };
-    let value = crate::integrations::query(request)?;
-    Ok(value)
+    let sent = send_preview(
+        spec.pane,
+        &spec.file_path,
+        spec.title.as_deref(),
+        crate::integrations::query,
+    )?;
+    Ok(sent.reply)
 }
 
 /// Show `path` in a floating image card over `pane` (for example `"p3"`). The pane must be

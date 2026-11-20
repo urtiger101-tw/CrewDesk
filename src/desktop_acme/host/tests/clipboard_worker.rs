@@ -182,6 +182,52 @@ fn dialog_paste_is_read_off_thread_and_lands_in_the_same_dialog() {
         panic!("wrong dialog")
     };
     assert_eq!(state.field.text, "");
+
+    // Nor does it reach a reopened dialog of the same kind.
+    host.set_dialog(Dialog::Launch(Default::default()));
+    host.dialog_key(PlatformKey::Other, Some("\u{16}"), Some("v"), true);
+    host.set_dialog(Dialog::None);
+    host.set_dialog(Dialog::Launch(Default::default()));
+    settle(&mut host);
+    let Dialog::Launch(state) = &host.dialog else {
+        panic!("wrong dialog")
+    };
+    assert_eq!(state.field.text, "", "a late read skips a reopened dialog");
+}
+
+#[test]
+fn typing_while_the_clipboard_is_busy_is_not_sent_as_a_paste() {
+    let (mut host, sent, _) = slow_host("clip", Duration::from_millis(200));
+    let pane = target(&host, 1);
+    host.app.request_paste(pane);
+    host.event(key_release());
+    assert!(host.app.paste_request.is_none(), "the read is queued");
+    host.event(ime_commit("x"));
+    assert!(
+        matches!(sent.lock().unwrap().as_slice(), [GuiAction::TextCommit { text, .. }] if text == "x"),
+        "typed text stays typing: {:?}",
+        sent.lock().unwrap()
+    );
+    settle(&mut host);
+    assert_eq!(pastes(&sent), vec![(1, "clip".to_owned())]);
+}
+
+#[test]
+fn a_paste_lost_with_a_dead_worker_reports_like_a_failed_read() {
+    let (mut host, sent) = host();
+    let pane = target(&host, 1);
+    let (tx, _rx) = channel();
+    let remote = Remote::default();
+    for _ in 0..2 {
+        host.clipboard
+            .read(TextSink::Pane(pane.clone()), &tx, &remote)
+            .unwrap();
+    }
+    // Read 0 never answers (its worker died); read 1 does.
+    host.clipboard_text_ready(1, Ok("later".into()));
+    assert!(host.clipboard.take_lost().is_empty(), "reported once");
+    assert!(host.app.local_notice.is_some(), "the lost paste is visible");
+    assert_eq!(pastes(&sent), vec![(1, "later".to_owned())]);
 }
 
 #[test]

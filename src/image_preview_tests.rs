@@ -623,6 +623,62 @@ fn temp_png(name: &str, w: u32, h: u32) -> PathBuf {
 }
 
 #[test]
+fn a_hub_that_rejects_the_size_gets_one_retry_at_the_legacy_edge() {
+    let path = temp_png("crewdesk_send_legacy.png", 1500, 300);
+    let mut sizes = Vec::new();
+    let sent = send_preview(3, &path, Some("t"), |request| {
+        let crate::api::Request::ImagePreview { pane, w, h, .. } = request else {
+            panic!("not a preview request");
+        };
+        assert_eq!(pane, 3);
+        sizes.push((w, h));
+        if w.max(h) > LEGACY_MAX_EDGE {
+            Err(ApiError::new(
+                "invalid_argument",
+                "dimensions out of bounds",
+            ))
+        } else {
+            Ok(json!({"accepted": true}))
+        }
+    })
+    .expect("retried at 1024");
+    assert_eq!(sizes, [(1500, 300), (1024, 205)]);
+    assert_eq!((sent.width, sent.height), (1024, 205));
+    assert_eq!(sent.reply["accepted"], true);
+
+    // Any other refusal, or one for a preview already within 1024, is final.
+    let mut calls = 0;
+    let other = send_preview(3, &path, None, |_| {
+        calls += 1;
+        Err(ApiError::new("not_found", "pane p3 does not exist"))
+    });
+    assert!(matches!(other, Err(SendPreviewError::Hub(e)) if e.code == "not_found"));
+    assert_eq!(calls, 1);
+    let small = temp_png("crewdesk_send_small.png", 64, 64);
+    let mut calls = 0;
+    let refused = send_preview(3, &small, None, |_| {
+        calls += 1;
+        Err(ApiError::new(
+            "invalid_argument",
+            "dimensions out of bounds",
+        ))
+    });
+    assert!(matches!(refused, Err(SendPreviewError::Hub(_))));
+    assert_eq!(calls, 1);
+    assert!(matches!(
+        send_preview(
+            3,
+            Path::new("C:/definitely/missing.png"),
+            None,
+            |_| unreachable!()
+        ),
+        Err(SendPreviewError::Prepare(_))
+    ));
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(small);
+}
+
+#[test]
 fn show_cli_defaults_to_current_pane_and_file_name_title() {
     let path = temp_png("crewdesk_show_default.png", 8, 8);
     let args = vec![path.to_string_lossy().into_owned()];
