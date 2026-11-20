@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.0
 
 - Guard: `crewdesk-hub guard hold|release|pause-all|resume-all|status|check`. A held pane, or
   every pane after `pause-all` (Kill Switch), refuses programmatic input with `pane_held` /
