@@ -230,3 +230,34 @@ AgentSendKeys write path.
   `docs/team/r3-guardrails-attention/report-A-3b.md` exists first).
 - Report: `docs/team/r3-guardrails-attention/report-A-3b.md` / `report-B-3b.md`, each finding →
   fix → test names → command results, then the shared report block.
+
+## Round 3c — second review fixes (from `review-codex-2.md`, BLOCK)
+
+Implementer B only, in `F:\CrewDesk-r3`. Never commit. Target dir `target/B`. Run guard tests with
+`--test-threads=1` under `timeout 900`. Never hold the `State` lock while calling anything that
+locks `shared`.
+
+B additionally owns for this round: `src/api/pane/mod.rs` (`send_text`),
+`src/server/exec/session_cmds.rs`, `src/server/create.rs`, `src/server/split.rs`.
+
+1. **P1 `PaneSendText` write-time check.** In `send_text`, call `st.guard.refuse(pid)?` (or the
+   equivalent lock-free check) inside the same lock, right before `write_pane`. Test the real
+   two-phase interleaving: `guard::admit` passes → hold / pause-all lands → real handler ⇒ zero
+   bytes, `pane_held` / `guard_paused` (the review's `send_text_rechecks_after_admission`).
+   Audit every other API write once more for the same admission-to-write gap.
+2. **P1 Empty attached value.** In `src/guard/rules.rs`, keep whether `split_once('=')`
+   succeeded: only an option with **no `=`** consumes the next token; `--opt=` and `--opt=""`
+   never do. Regression tests: `git clean --exclude= -fd`, `git clean --exclude="" -fd` ⇒
+   `git-clean-force`; `git push --push-option= --force origin main`,
+   `git push --push-option="" -f origin main` ⇒ `git-push-force`; keep all existing cases.
+3. **P2 Human `:` startup command exemption.** Carry the input source (human vs programmatic)
+   along the startup-command path (`State::exec` `NewWindow`/`SplitWindow` →
+   `create.rs`/`split.rs` → typed startup submit) so a human `:` new/split command is typed even
+   during pause-all or on panes affected by holds, while API and socket-CLI creates stay
+   guarded (their existing refusal tests must still pass). Test: the review's
+   `human_new_window_command_must_remain_exempt` (pause-all, human `:` new-window with a
+   command ⇒ the command is written, no `startup command failed` log) plus the split variant.
+
+Docs (finding 4) are the supervisor's. Checks: fmt, clippy -D warnings, build --bins,
+guard tests single-threaded, then the full workspace test. Report:
+`docs/team/r3-guardrails-attention/report-B-3c.md`.
