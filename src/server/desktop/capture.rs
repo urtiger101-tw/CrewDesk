@@ -1,5 +1,6 @@
 //! Capture: one consistent snapshot of the viewer's window, for a frame or a reply.
 use crate::server::desktop::controls::{bounded_metadata, controls};
+use crate::server::desktop::export::export_pane;
 use crate::server::desktop::*;
 
 pub(super) fn capture(shared: &Shared, id: u64) -> Result<Capture, GridError> {
@@ -51,9 +52,8 @@ pub(super) fn capture(shared: &Shared, id: u64) -> Result<Capture, GridError> {
     let client = desktop.clients.get_mut(&id).ok_or(GridError::StaleTarget)?;
     let session = &sessions[si];
     let window = &session.windows[wi];
-    // Preflight retained-source allocation BEFORE Screen::clone. Do not mistake
-    // the transport's post-export staging validation for this allocation bound.
-    let mut raw_bytes = 0usize;
+    // Preflight the exported DTO allocation BEFORE export. Export reads the live screen
+    // through offset accessors, so retained history is never copied and does not count.
     let mut dto_bytes = 0usize;
     for pane in &visible {
         let source = panes.get(pane).ok_or(GridError::StaleTarget)?;
@@ -67,11 +67,6 @@ pub(super) fn capture(shared: &Shared, id: u64) -> Result<Capture, GridError> {
             .panes
             .entry(*pane)
             .or_insert_with(|| PaneVersion::new(screen.size(), screen.alternate_screen()));
-        // The accessor measures allocated source rows in both grids, including
-        // retained rows with older widths. It does not clone or change offsets.
-        raw_bytes = raw_bytes
-            .checked_add(screen.estimated_clone_bytes())
-            .ok_or(GridError::LimitExceeded)?;
         // Cell payload retained by this vt100 version is at most 22 UTF-8 bytes.
         dto_bytes = dto_bytes
             .checked_add(
@@ -80,9 +75,7 @@ pub(super) fn capture(shared: &Shared, id: u64) -> Result<Capture, GridError> {
             .and_then(|bytes| bytes.checked_add(usize::from(rows) * 64 + 4096))
             .ok_or(GridError::LimitExceeded)?;
     }
-    if raw_bytes > client.limits.staging_bytes as usize
-        || dto_bytes > client.limits.staging_bytes as usize
-    {
+    if dto_bytes > client.limits.staging_bytes as usize {
         return Err(GridError::LimitExceeded);
     }
     if client.composition.as_ref().is_some_and(|target| {
@@ -109,16 +102,14 @@ pub(super) fn capture(shared: &Shared, id: u64) -> Result<Capture, GridError> {
             rows: version.size.0,
             cols: version.size.1,
         });
+        let screen = source.parser.screen();
+        let scroll = client.scroll.get_mut(&pane).map_or(0, |pin| {
+            pin.follow(screen.retained_scrollback_rows(), version.grid)
+        });
         captured.push(CapturedPane {
             id: pane,
             version,
-            scroll: client.scroll.get_mut(&pane).map_or(0, |pin| {
-                pin.follow(
-                    source.parser.screen().retained_scrollback_rows(),
-                    version.grid,
-                )
-            }),
-            screen: source.parser.screen().clone(),
+            grid: export_pane(screen, pane, version, scroll)?,
         });
     }
     Ok(Capture {

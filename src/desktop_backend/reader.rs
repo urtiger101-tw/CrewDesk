@@ -78,6 +78,55 @@ fn queue_resync(
     }
 }
 
+/// One stale episode asks for one resync. Once the assembler rejects a message, the rest of
+/// that transaction (every chunk, its end) and any transaction already in flight are rejected
+/// too; a resync for each would make the hub answer each with a Full, and the acks of all but
+/// the last would then be refused as superseded. The gate opens again once a Full begins
+/// cleanly or a frame is applied.
+#[derive(Default)]
+struct ResyncGate {
+    requested: bool,
+}
+
+/// What the reader does with one snapshot message.
+#[derive(Debug, PartialEq, Eq)]
+enum SnapshotStep {
+    Applied(grid::AppliedTransaction),
+    Staged,
+    /// Ask the hub for a resync with this reason.
+    Resync(grid::GridError),
+    /// Rejected, but this stale episode already asked for its resync.
+    AwaitingResync,
+}
+
+fn snapshot_step(
+    assembler: &mut grid::TransactionAssembler,
+    gate: &mut ResyncGate,
+    message: grid::GridServerMessage,
+) -> SnapshotStep {
+    let full_begin = matches!(
+        &message,
+        grid::GridServerMessage::SnapshotBegin(begin) if begin.kind == grid::TransactionKind::Full
+    );
+    match assembler.push(message) {
+        Ok(Some(applied)) => {
+            gate.requested = false;
+            SnapshotStep::Applied(applied)
+        }
+        Ok(None) => {
+            if full_begin {
+                gate.requested = false;
+            }
+            SnapshotStep::Staged
+        }
+        Err(_) if gate.requested => SnapshotStep::AwaitingResync,
+        Err(reason) => {
+            gate.requested = true;
+            SnapshotStep::Resync(reason)
+        }
+    }
+}
+
 pub(super) fn reader(
     shared: Arc<Mutex<Shared>>,
     stream: Arc<Stream>,
@@ -131,28 +180,31 @@ pub(super) fn reader(
         s.state.pane_resize = s.capabilities.iter().any(|cap| cap == "pane_resize");
     }
     let mut pending_accumulator = crate::desktop_model::PendingPreviewAccumulator::new();
+    let mut resync_gate = ResyncGate::default();
     while let Ok(ServerMsg::Grid(message)) =
         grid::read_frame::<ServerMsg>(&mut io, welcome.limits.frame_bytes)
     {
         match *message {
             grid::GridServerMessage::SnapshotBegin(_)
             | grid::GridServerMessage::SnapshotChunk(_)
-            | grid::GridServerMessage::SnapshotEnd(_) => match assembler.push(*message) {
-                Ok(Some(applied)) => {
-                    if !publish_snapshot(&shared, &outgoing, &assembler, applied) {
-                        break;
+            | grid::GridServerMessage::SnapshotEnd(_) => {
+                match snapshot_step(&mut assembler, &mut resync_gate, *message) {
+                    SnapshotStep::Applied(applied) => {
+                        if !publish_snapshot(&shared, &outgoing, &assembler, applied) {
+                            break;
+                        }
+                        wake(&shared);
                     }
-                    wake(&shared);
-                }
-                Ok(None) => {}
-                Err(reason) => {
-                    let queued = queue_resync(&shared, &outgoing, &assembler, reason);
-                    wake(&shared);
-                    if !queued {
-                        break;
+                    SnapshotStep::Staged | SnapshotStep::AwaitingResync => {}
+                    SnapshotStep::Resync(reason) => {
+                        let queued = queue_resync(&shared, &outgoing, &assembler, reason);
+                        wake(&shared);
+                        if !queued {
+                            break;
+                        }
                     }
                 }
-            },
+            }
             grid::GridServerMessage::Reply(reply) => {
                 let (resume_completed, rename_completed) = {
                     let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -167,7 +219,10 @@ pub(super) fn reader(
                         Some(grid::GridError::WrongEpoch | grid::GridError::StaleTarget)
                     ) {
                         let _ = assembler.finish_eof();
-                        if !queue_resync(&shared, &outgoing, &assembler, reply.error.unwrap()) {
+                        // A resync already asked for in this stale episode brings a Full.
+                        if !std::mem::replace(&mut resync_gate.requested, true)
+                            && !queue_resync(&shared, &outgoing, &assembler, reply.error.unwrap())
+                        {
                             break;
                         }
                     }
@@ -342,4 +397,153 @@ pub(super) fn reader(
     cancel(&stream);
     // Wake the writer if it is blocked in recv; a full queue already wakes it.
     let _ = outgoing.try_send(Message::Detach { request_id: 0 });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(text: &str) -> grid::GridFrame {
+        let cols = 4u16;
+        let cells = (0..cols)
+            .map(|col| grid::GridCell {
+                text: text
+                    .chars()
+                    .nth(usize::from(col))
+                    .map(String::from)
+                    .unwrap_or_default(),
+                ..grid::GridCell::default()
+            })
+            .collect();
+        grid::GridFrame {
+            daemon_epoch: "epoch".into(),
+            view_revision: 1,
+            viewport: grid::Viewport { cols, rows: 1 },
+            workspaces: vec![grid::WorkspaceMeta {
+                workspace_id: 1,
+                name: "w".into(),
+            }],
+            tabs: vec![grid::TabMeta {
+                tab_id: 1,
+                workspace_id: 1,
+                title: "t".into(),
+                state: None,
+            }],
+            pane_metadata: Vec::new(),
+            active_workspace: None,
+            active_tab: None,
+            active_pane: Some(1),
+            focus: grid::FocusState::default(),
+            layouts: vec![grid::PaneRect {
+                pane_id: 1,
+                tab_id: 1,
+                row: 0,
+                col: 0,
+                rows: 1,
+                cols,
+            }],
+            panes: vec![grid::PaneGrid {
+                pane_id: 1,
+                grid_epoch: 1,
+                revision: 1,
+                rows: 1,
+                cols,
+                cursor: grid::GridCursor {
+                    row: 0,
+                    col: 0,
+                    visible: true,
+                    shape: grid::CursorShape::Block,
+                    blink: false,
+                },
+                modes: grid::GridModes::default(),
+                history: grid::HistoryInfo::default(),
+                row_data: vec![grid::GridRow {
+                    row: 0,
+                    wrapped: false,
+                    cells,
+                }],
+            }],
+        }
+    }
+
+    fn steps(
+        assembler: &mut grid::TransactionAssembler,
+        gate: &mut ResyncGate,
+        transaction: grid::DisplayTransaction,
+    ) -> Vec<SnapshotStep> {
+        transaction
+            .messages
+            .into_iter()
+            .map(|message| snapshot_step(assembler, gate, message))
+            .collect()
+    }
+
+    #[test]
+    fn a_stale_client_asks_for_one_resync_until_the_next_full_begins() {
+        let limits = grid::GridLimits::default();
+        let mut assembler =
+            grid::TransactionAssembler::new("epoch".into(), limits.clone()).unwrap();
+        let mut gate = ResyncGate::default();
+        let first = frame("ab");
+        let mut second = frame("abc");
+        second.panes[0].revision = 2;
+        let mut third = frame("abcd");
+        third.panes[0].revision = 3;
+
+        // A patch with no applied frame under it: Begin, chunk and End are all rejected,
+        // and only the first rejection asks for a resync.
+        let patch = grid::patch_transaction(&first, &second, 1, 2, 1, &limits).unwrap();
+        assert!(patch.messages.len() >= 3);
+        let rejected = steps(&mut assembler, &mut gate, patch.clone());
+        assert!(
+            matches!(rejected[0], SnapshotStep::Resync(_)),
+            "{rejected:?}"
+        );
+        assert!(
+            rejected[1..]
+                .iter()
+                .all(|step| *step == SnapshotStep::AwaitingResync),
+            "{rejected:?}"
+        );
+        // Another transaction already in flight asks for nothing more.
+        assert!(
+            steps(&mut assembler, &mut gate, patch)
+                .iter()
+                .all(|step| *step == SnapshotStep::AwaitingResync)
+        );
+
+        // The hub's answer: a Full on a new stream is applied and reopens the gate.
+        let full = grid::full_transaction(&second, 2, 1, &limits).unwrap();
+        let applied = steps(&mut assembler, &mut gate, full);
+        assert_eq!(
+            applied.last(),
+            Some(&SnapshotStep::Applied(grid::AppliedTransaction {
+                stream_id: 2,
+                seq: 1,
+            }))
+        );
+        assert!(!gate.requested);
+
+        // A later failure (a patch still on the replaced stream) is a new episode with its
+        // own single resync.
+        let wrong_base = grid::patch_transaction(&first, &third, 1, 2, 1, &limits).unwrap();
+        let rejected = steps(&mut assembler, &mut gate, wrong_base);
+        assert!(
+            matches!(rejected[0], SnapshotStep::Resync(_)),
+            "{rejected:?}"
+        );
+        assert!(
+            rejected[1..]
+                .iter()
+                .all(|step| *step == SnapshotStep::AwaitingResync)
+        );
+
+        // A Full whose Begin is accepted reopens the gate even before it completes.
+        let full = grid::full_transaction(&third, 3, 1, &limits).unwrap();
+        assert_eq!(
+            snapshot_step(&mut assembler, &mut gate, full.messages[0].clone()),
+            SnapshotStep::Staged
+        );
+        assert!(!gate.requested);
+    }
 }

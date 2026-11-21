@@ -42,6 +42,9 @@ Argument errors exit 2 in every command group (an unknown top-level command also
 - **Usage errors** of `peer`, `msg`, `collab` and `task` stay single-line JSON on stderr (`{"error":{"code":"invalid_argument","message":...}}`) and exit 2, so hooks can parse stderr as one JSON value.
 - `--machine` keeps its JSON error shape (`{"error":{"code":"remote_error",...}}` on stderr); a usage error there exits 2, a remote or transport failure exits 1.
 - Every other human-readable error line from the CLI is prefixed `crewdesk-hub: ` (for example `crewdesk-hub: usage: crewdesk-hub kill-session -t NAME`). Read the exit code first, then stderr.
+- Tables use Unicode glyphs only on a terminal. When stdout is not a terminal, `NO_COLOR` is set to a non-empty value, or `TERM=dumb`, they fall back to ASCII (`doctor` today).
+- Shell completion: `source <(crewdesk-hub completions bash)`; `crewdesk-hub completions powershell | Out-String | Invoke-Expression`. zsh and fish: redirect the script into your completions directory.
+- Machine-readable shapes: `crewdesk-hub schema --list`, then `crewdesk-hub schema doctor`.
 - Never parse human text when a JSON form exists. Read IDs (`pN`, `wN`, `tN`) from the JSON; do not guess them.
 - Commands that accept `--json` print JSON only with that flag (see the command map: only commands whose help lists `--json`). There is no global `--json`.
 - Pass `--` before text that starts with `-`, or use `--opt=value` for values that start with `--`.
@@ -131,6 +134,11 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 | `api serve` | Newline-delimited JSON bridge on stdin/stdout; replies carry the request id. |
 | `api schema` | Describe bridge methods and the `params.args` array. |
 | `events list\|wait [--after N] [--epoch E] [--limit N] [--timeout MS] [--kind K]... [--pane pN]` | Bounded event journal (512 entries). `wait` defaults to a 30 s timeout. Filters: see below. |
+| `completions <bash\|zsh\|fish\|powershell>` | Print a static shell completion script (top-level commands and group subcommands). Installs nothing. Unknown or missing shell exits 2. |
+| `schema [NAME] [--list]` | JSON Schema (draft 2020-12) of the `--json` output of `status`, `doctor`, `events` (list and wait) and `version`. `--list` prints the names; an unknown name exits 2. Offline. |
+| `mcp serve\|config [--client claude\|claude-desktop\|codex\|generic\|all] [--json]` | CrewDesk's own MCP server and print-only setup snippets; bare `mcp` prints help. See [mcp.md](mcp.md). |
+| `ls --json` / `list-sessions --json` | Same as `session list --json`. |
+| `help <command> [<sub>]` | Same as `<command> [<sub>] --help`, e.g. `help pane list`. |
 | `doctor [--json] [--verbose]` (alias `--doctor`) | Health-check list that works without a daemon; exit 1 if any check fails. See 4.3b. |
 
 ### 4.3b `doctor`
@@ -147,12 +155,13 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 | `shim_dir` | The injection shim directory is materialised and complete | Never fails; warns (hint: `integration inject-prepare`) |
 | `injection_bundle` | The injection bundle exists | Never fails; warns |
 | `agent.claude`, `agent.codex`, `agent.agy` | The CLI is on `PATH` (the CrewDesk shim directory is skipped, so the real CLI is shown); the resolved path is reported | Never fails; warns when missing |
+| `mcp_registered` | Claude Code or Codex config registers CrewDesk's MCP server (read-only; see [mcp.md](mcp.md)) | Never fails; `pass` when registered, otherwise `skip` (with the fix command as a hint; panes get the server injected automatically) |
 | `mcp` | `<this exe> mcp serve` answers `initialize` and `tools/list` over stdio within 5 s | It does not answer |
 | `environment` | Color or terminal hazards (`NO_COLOR`, `TERM=dumb`, `CLICOLOR=0`, `FORCE_COLOR=0`) | Never fails; warns |
 
 Exit code: `0` when no check failed (warnings are fine), `1` when any failed, `2` for a usage error (`doctor --bogus`). `doctor help`, `doctor --help` and `doctor -h` print help and exit 0.
 
-Text output is an aligned table with `✓`, `!` and `✗` markers; when stdout is not a terminal, or `NO_COLOR` is set, it uses `[ok]`, `[!!]` and `[xx]`. `--verbose` adds per-check details. When the daemon is reachable, the older daemon lines (`Client X / daemon Y (PID N)`, `Daemon executable:`, `Pane colors:`, ...) follow the table.
+Text output is an aligned table with `✓`, `!`, `✗` and `-` (skipped) markers; when stdout is not a terminal, `NO_COLOR` is set and non-empty, or `TERM=dumb`, it uses `[ok]`, `[!!]`, `[xx]` and `[--]`. `--verbose` adds per-check details. When the daemon is reachable, the older daemon lines (`Client X / daemon Y (PID N)`, `Daemon executable:`, `Pane colors:`, ...) follow the table.
 
 `--json` prints `{"result":{"ok":bool,"checks":[{"id","status","summary","hint","fix","details"}],...}}` on stdout, with the same exit code. `result` also keeps the daemon fields (`version`, `pid`, `socket`, `executable`, `started_at_unix_ms`, `environment_hazards`, ...) when the daemon answered, plus `client_version`, `client_executable` and `client_socket`. Not covered: `crewdesk-hub integration doctor` (per-agent detection) stays a separate command.
 

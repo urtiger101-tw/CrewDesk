@@ -199,6 +199,8 @@ pub struct Host {
     /// Local observations, scoped to this daemon epoch and currently visible agents.
     agent_observations: (Option<String>, BTreeMap<u64, (PaneState, Instant)>),
     last_agent_tick: Instant,
+    /// Row runs of the previous frame, reused for rows that did not change.
+    run_cache: view::RunCache,
     /// Where preferences are saved; `None` when the CrewDesk home is unavailable.
     prefs_path: Option<PathBuf>,
     /// The user picked the language (saved prefs or the toggle); otherwise it follows
@@ -270,6 +272,7 @@ impl Host {
             collapsed: BTreeSet::new(),
             agent_observations: (None, BTreeMap::new()),
             last_agent_tick: Instant::now(),
+            run_cache: view::RunCache::default(),
             prefs_path: None,
             zh_chosen: false,
             requests: Vec::new(),
@@ -575,6 +578,7 @@ impl Host {
                 ..
             } => {
                 self.shift = shift;
+                let mut key_redraw = true;
                 if key == PlatformKey::Enter && !repeat {
                     self.restart_enter_held = false;
                 }
@@ -603,17 +607,19 @@ impl Host {
                     }
                     self.dialog_key(key, text.as_deref(), character.as_deref(), ctrl);
                 } else {
-                    let had = self.app.selection.is_some();
-                    self.terminal_key(
+                    // The forwarded key changes nothing on screen by itself; the echo frame
+                    // repaints when it arrives. Repaint now only if local state changed.
+                    // Fall through to the clipboard service below (copy and paste run on
+                    // key-down) and keep `changed`.
+                    key_redraw = self.terminal_key(
                         key,
                         text.as_deref(),
                         character.as_deref(),
                         (ctrl, alt, shift),
                         repeat,
                     );
-                    let _ = had;
                 }
-                true
+                key_redraw
             }
             PlatformEvent::Key { key, shift, .. } => {
                 if key == PlatformKey::Enter {

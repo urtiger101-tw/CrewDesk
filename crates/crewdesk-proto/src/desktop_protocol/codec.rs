@@ -32,6 +32,13 @@ impl Write for LimitedWriter {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes serialized by [`encoded_size`] on this thread; lets tests bound encoder work
+    /// deterministically instead of timing it.
+    pub(super) static ENCODED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn encoded_size<T: Serialize>(value: &T, limit: usize) -> Result<usize, GridError> {
     let mut writer = LimitedWriter {
         bytes: Vec::new(),
@@ -39,7 +46,10 @@ pub(super) fn encoded_size<T: Serialize>(value: &T, limit: usize) -> Result<usiz
         count: 0,
         retain: false,
     };
-    serde_json::to_writer(&mut writer, value).map_err(|_| GridError::LimitExceeded)?;
+    let result = serde_json::to_writer(&mut writer, value);
+    #[cfg(test)]
+    ENCODED_BYTES.with(|bytes| bytes.set(bytes.get() + writer.count));
+    result.map_err(|_| GridError::LimitExceeded)?;
     Ok(writer.count)
 }
 

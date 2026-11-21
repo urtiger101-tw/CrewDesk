@@ -33,6 +33,21 @@ impl Host {
         character: Option<&str>,
         (ctrl, alt, shift): (bool, bool, bool),
         repeat: bool,
+    ) -> bool {
+        let before = self.app.visual_state();
+        self.forward_key(key, text, character, (ctrl, alt, shift), repeat);
+        self.app.visual_state() != before
+    }
+
+    /// Send one key to the active pane. Returns nothing; [`Self::terminal_key`] reports
+    /// whether the local view changed.
+    fn forward_key(
+        &mut self,
+        key: PlatformKey,
+        text: Option<&str>,
+        character: Option<&str>,
+        (ctrl, alt, shift): (bool, bool, bool),
+        repeat: bool,
     ) {
         if let Some(named) = Self::named(key) {
             self.app
@@ -133,5 +148,146 @@ impl Host {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop_acme::selection::Selection;
+    use crate::desktop_model::DesktopBackend;
+
+    #[derive(Default)]
+    struct Null(std::sync::Arc<std::sync::Mutex<Option<crate::desktop_model::GuiState>>>);
+
+    impl DesktopBackend for Null {
+        fn poll(&mut self) -> Option<crate::desktop_model::GuiState> {
+            self.0.lock().unwrap().take()
+        }
+        fn send(&mut self, _: crate::desktop_model::GuiAction) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn host() -> Host {
+        host_with(Null::default())
+    }
+
+    fn host_with(backend: Null) -> Host {
+        let mut app = App::new(Box::new(backend), false);
+        app.state.frame = Some(std::sync::Arc::new(
+            super::super::super::snapshot::sample_frame(),
+        ));
+        Host::new(app, Remote::default(), WindowConfig::default())
+    }
+
+    fn press(host: &mut Host, key: PlatformKey) -> bool {
+        press_with(host, key, false, None)
+    }
+
+    fn press_with(host: &mut Host, key: PlatformKey, ctrl: bool, character: Option<&str>) -> bool {
+        host.event(PlatformEvent::Key {
+            window: WindowId(1),
+            key,
+            pressed: true,
+            shift: false,
+            ctrl,
+            alt: false,
+            meta: false,
+            repeat: false,
+            text: None,
+            character: character.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn a_plain_terminal_key_waits_for_the_echo_frame_to_repaint() {
+        let mut host = host();
+        // The first key starts the blink phase, which is visible.
+        assert!(press(&mut host, PlatformKey::ArrowUp));
+        assert!(host.app.blink.on());
+        assert!(
+            !press(&mut host, PlatformKey::ArrowUp),
+            "nothing visible changed"
+        );
+        assert!(!press(&mut host, PlatformKey::ArrowDown));
+    }
+
+    #[test]
+    fn a_key_that_clears_the_selection_repaints() {
+        let mut host = host();
+        press(&mut host, PlatformKey::ArrowUp);
+        host.app.selection = Some(Selection::start(1, (0, 0)));
+        assert!(press(&mut host, PlatformKey::ArrowUp));
+        assert!(host.app.selection.is_none());
+        assert!(!press(&mut host, PlatformKey::ArrowUp));
+    }
+
+    #[test]
+    fn a_key_that_shows_a_hidden_caret_repaints() {
+        let mut host = host();
+        press(&mut host, PlatformKey::ArrowUp);
+        assert!(host.app.blink.tick(), "the blink turns the caret off");
+        assert!(!host.app.blink.on());
+        assert!(press(&mut host, PlatformKey::ArrowUp));
+        assert!(host.app.blink.on());
+    }
+
+    #[test]
+    fn a_key_that_returns_to_live_history_repaints() {
+        let mut host = host();
+        press(&mut host, PlatformKey::ArrowUp);
+        host.app.scroll_to(1, 5);
+        assert_eq!(host.app.history_offset(1), 5);
+        assert!(press(&mut host, PlatformKey::ArrowUp));
+        assert_eq!(host.app.history_offset(1), 0);
+    }
+
+    struct Clip;
+
+    impl super::super::clipboard::ClipboardIo for Clip {
+        fn set_text(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn get_text(&mut self) -> Result<String, String> {
+            Ok("pasted".into())
+        }
+    }
+
+    #[test]
+    fn terminal_ctrl_v_is_served_on_key_down() {
+        let mut host = host();
+        host.clipboard = super::super::clipboard::ClipboardWorker::new(std::sync::Arc::new(|| {
+            Ok(Box::new(Clip) as Box<dyn super::super::clipboard::ClipboardIo>)
+        }));
+        host.app.clipboard_probe = || crate::clipboard::ClipboardKind::Text;
+        press_with(&mut host, PlatformKey::Other, true, Some("v"));
+        assert!(
+            host.app.paste_request.is_none(),
+            "the paste request was handed to the clipboard worker in the same event"
+        );
+        assert_eq!(host.clipboard.pending_reads(), 1);
+    }
+
+    #[test]
+    fn a_polled_change_survives_a_no_op_key() {
+        let backend = Null::default();
+        let slot = backend.0.clone();
+        let mut host = host_with(backend);
+        press(&mut host, PlatformKey::ArrowUp);
+        assert!(!press(&mut host, PlatformKey::ArrowUp));
+        host.pane_resize
+            .defer(&host.app.state, crate::desktop_model::GuiAction::NewPane);
+        assert!(host.pane_resize.has_pending());
+        *slot.lock().unwrap() = Some(crate::desktop_model::GuiState {
+            frame: Some(std::sync::Arc::new(
+                super::super::super::snapshot::sample_frame(),
+            )),
+            ..Default::default()
+        });
+        assert!(
+            press(&mut host, PlatformKey::ArrowUp),
+            "the poll that ran before the key is still reported"
+        );
     }
 }

@@ -31,6 +31,8 @@ impl Fixture {
             .env("CREWDESK_CONFIG", self.root.join("config.toml"))
             .env("CREWDESK_STATE", self.root.join("state.json"))
             .env("CREWDESK_LANG", "en")
+            .env("CLAUDE_CONFIG_DIR", self.root.join("no-claude"))
+            .env("CODEX_HOME", self.root.join("no-codex"))
             .stdin(Stdio::null());
         command.args(args).output().unwrap()
     }
@@ -88,7 +90,7 @@ fn doctor_without_a_daemon_exits_1_with_hints_and_valid_json() {
         let mcp = list.iter().find(|c| c["id"] == "mcp").unwrap();
         assert_eq!(mcp["status"], "pass", "{mcp}");
         for check in list {
-            assert!(["pass", "warn", "fail"].contains(&check["status"].as_str().unwrap()));
+            assert!(["pass", "warn", "fail", "skip"].contains(&check["status"].as_str().unwrap()));
             assert!(check["summary"].is_string());
         }
     }

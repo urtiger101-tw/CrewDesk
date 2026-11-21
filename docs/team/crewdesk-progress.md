@@ -78,10 +78,10 @@
 - [x] 0.14.0：LAN 裝置對話框分頁、desktop_sessions 拆分、release 測試閘門
 - [ ] R3 子代理窗格
 - [ ] R4 GUI 設定檔編輯器
-- [ ] kill switch
-- [ ] 危險指令防護 / 最大交接次數
+- [x] kill switch（0.15.0 `guard pause-all`）
+- [x] 危險指令防護 / 最大交接次數（0.15.0 guard 指令規則、`MAX_HANDOFFS = 6`）
 - [ ] GUI 總覽卡片 / 核准列
-- [ ] JSON Schema
+- [x] JSON Schema（0.17.0 `crewdesk-hub schema`）
 - [ ] 結構化事件轉接器
 - [ ] LAN 分頁的實機 GUI 驗證
 
@@ -90,3 +90,15 @@
 | 版本 | 日期 | 內容 | 影響範圍 |
 |------|------|------|----------|
 | v1.0 | 2026-11-09 | 初版 | docs/team |
+
+## v0.17.0（Round 5：歷史輸入延遲、MCP/CLI、拆分）
+
+- [x] 上下鍵歷史輸入卡頓：hub 只讀可見列、線性編碼器、每幀只驗證一次、`patch` 能力送列差異
+- [x] 長捲動歷史造成桌面斷線重連（`LimitExceeded`）修正
+- [x] GUI：無畫面變化的按鍵不重繪、每列文字 run 快取
+- [x] CLI：`completions`、`schema`、`ls --json`、`help <群組> <子指令>`
+- [x] MCP：`resources/list`、`prompts/list` 空清單、cursor 驗證、`mcp` 說明與錯誤格式、Claude Desktop 設定
+- [x] doctor：`mcp_registered`（唯讀）與 `skip` 狀態
+- [x] 拆分 agent_inject、image_preview、net::devices；五個檔案的測試移出
+- [ ] 實機 GUI 手感驗證（按住上下鍵）待主人確認
+- [ ] 後續：controls 快取、autofocus 節流、PaneView.runs 改 Arc（量測後再做）

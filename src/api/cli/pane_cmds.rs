@@ -10,7 +10,7 @@ use super::scan::{
 };
 use crate::api::{Direction, Pattern, Request, ZoomMode};
 
-const PANE_SUBS: &[&str] = &[
+pub(super) const PANE_SUBS: &[&str] = &[
     "list",
     "get",
     "resume",

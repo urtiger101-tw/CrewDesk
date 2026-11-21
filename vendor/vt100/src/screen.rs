@@ -509,6 +509,26 @@ impl Screen {
             .is_some_and(crate::row::Row::wrapped)
     }
 
+    /// Returns the [`Cell`](crate::Cell) that [`cell`](Self::cell) would
+    /// return with the scrollback position set to `scrollback` (clamped to the
+    /// retained history). The screen's own scrollback position is not changed.
+    #[must_use]
+    pub fn cell_at(&self, scrollback: usize, row: u16, col: u16) -> Option<&crate::Cell> {
+        self.grid()
+            .visible_row_at(scrollback, row)
+            .and_then(|r| r.get(col))
+    }
+
+    /// Returns what [`row_wrapped`](Self::row_wrapped) would return with the
+    /// scrollback position set to `scrollback` (clamped to the retained
+    /// history). The screen's own scrollback position is not changed.
+    #[must_use]
+    pub fn row_wrapped_at(&self, scrollback: usize, row: u16) -> bool {
+        self.grid()
+            .visible_row_at(scrollback, row)
+            .is_some_and(crate::row::Row::wrapped)
+    }
+
     /// Returns whether the alternate screen is currently in use.
     #[must_use]
     pub fn alternate_screen(&self) -> bool {

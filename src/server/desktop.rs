@@ -54,6 +54,7 @@ const CAPABILITIES: &[&str] = &[
     "clipboard",
     "subagents",
     "image_previews",
+    "patch",
 ];
 const METADATA_ITEMS: usize = 256;
 const METADATA_BYTES: usize = 256;
@@ -609,11 +610,11 @@ fn watch_deadline(connection: Arc<Connection>) {
     }
 }
 
+/// One visible pane, exported under the state lock.
 struct CapturedPane {
     id: usize,
     version: PaneVersion,
-    scroll: u32,
-    screen: vt100::Screen,
+    grid: PaneGrid,
 }
 
 struct Capture {
@@ -631,13 +632,6 @@ impl Write for Fingerprint {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-}
-
-struct Pending {
-    stream: u64,
-    deadline: Instant,
-    targets: BTreeMap<usize, PaneVersion>,
-    fingerprint: [u8; 32],
 }
 
 fn reply(

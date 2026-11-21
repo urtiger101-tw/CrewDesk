@@ -4,7 +4,8 @@
 //! diagnostics go to stderr. The tools are thin, read-mostly wrappers over the local API and
 //! never send input or keys to any pane.
 mod config;
-mod schema;
+pub(crate) mod registered;
+pub(crate) mod schema;
 mod tools;
 
 use crate::api::{ApiError, Reply, Request};
@@ -16,7 +17,7 @@ use std::io::{BufRead, Write};
 
 pub(crate) const LATEST_PROTOCOL: &str = "2025-11-25";
 const KNOWN_PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
-const USAGE: &str = "usage: crewdesk-hub mcp serve [--version|--help]\n       crewdesk-hub mcp config [--client claude|codex|generic|all] [--json]";
+const USAGE: &str = "usage: crewdesk-hub mcp serve [--version|--help]\n       crewdesk-hub mcp config [--client claude|claude-desktop|codex|generic|all] [--json]";
 
 /// Transport to the hub. Tests substitute a fake.
 pub(crate) trait Backend {
@@ -122,16 +123,35 @@ pub fn run(args: &[String]) -> Result<i32> {
             print_help();
             Ok(0)
         }
-        _ => {
-            eprintln!("{USAGE}");
+        [] => {
+            print_help();
+            Ok(0)
+        }
+        [verb, ..] => {
+            eprintln!("{}", usage_error(args, verb));
             Ok(2)
         }
     }
 }
 
+/// The standard `crewdesk-hub: ` usage line for an unknown `mcp` word or serve argument.
+fn usage_error(args: &[String], verb: &str) -> String {
+    if verb == "serve" {
+        let bad = &args[1..];
+        return format!(
+            "crewdesk-hub: unknown argument '{}' for mcp serve\n{USAGE}",
+            bad.join(" ")
+        );
+    }
+    let hint = crate::cli_error::suggest(verb, ["serve", "config"])
+        .map(|name| format!("\nDid you mean `crewdesk-hub mcp {name}`?"))
+        .unwrap_or_default();
+    format!("crewdesk-hub: unknown mcp command '{verb}'{hint}\n{USAGE}")
+}
+
 fn print_help() {
     println!(
-        "{USAGE}\nCrewDesk's own MCP server (stdio, protocol {LATEST_PROTOCOL}). Tools:\n{}\nIt never sends input to a pane and never writes third-party configuration.\n`mcp config` prints ready-to-use setup for Claude Code, Codex and generic clients.",
+        "{USAGE}\nCrewDesk's own MCP server (stdio, protocol {LATEST_PROTOCOL}). Tools:\n{}\nIt never sends input to a pane and never writes third-party configuration.\n`mcp config` prints ready-to-use setup for Claude Code, Claude Desktop, Codex and generic clients.",
         tools::summary_lines().join("\n")
     );
 }
@@ -186,6 +206,13 @@ pub(crate) fn handle(line: &str, pane: Option<usize>, backend: &dyn Backend) -> 
     let Ok(message) = serde_json::from_str::<Value>(line) else {
         return Some(error_reply(Value::Null, -32700, "Parse error"));
     };
+    if message.is_array() {
+        return Some(error_reply(
+            Value::Null,
+            -32600,
+            "Invalid Request: batch requests are not supported; send one message per line",
+        ));
+    }
     let Some(object) = message.as_object() else {
         return Some(error_reply(Value::Null, -32600, "Invalid Request"));
     };
@@ -222,7 +249,19 @@ pub(crate) fn handle(line: &str, pane: Option<usize>, backend: &dyn Backend) -> 
             )
         }
         "ping" => result_reply(id, json!({})),
-        "tools/list" => result_reply(id, json!({"tools": tools::list()})),
+        "tools/list" => match params.get("cursor") {
+            // The whole list is one page, so no cursor this server issued can exist.
+            None | Some(Value::Null) => result_reply(id, json!({"tools": tools::list()})),
+            Some(Value::String(c)) if c.is_empty() => {
+                result_reply(id, json!({"tools": tools::list()}))
+            }
+            Some(_) => error_reply(id, -32602, "Invalid cursor"),
+        },
+        // Nothing to offer: answer empty rather than "Method not found" for probing clients.
+        // The matching capabilities are deliberately not advertised.
+        "resources/list" => result_reply(id, json!({"resources": []})),
+        "resources/templates/list" => result_reply(id, json!({"resourceTemplates": []})),
+        "prompts/list" => result_reply(id, json!({"prompts": []})),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(error_reply(id, -32602, "Invalid params: missing tool name"));

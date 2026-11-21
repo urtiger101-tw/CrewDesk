@@ -316,7 +316,14 @@ impl Host {
         let on = self.app.blink.on();
         let mut panes: Vec<PaneView> = self.app.state.frame.as_deref().map_or_else(Vec::new, |f| {
             let snap = self.app.snap.then_some((layout.panes[2], layout.panes[3]));
-            view::panes(f, cell, on, self.app.selection.as_ref(), snap)
+            view::panes_cached(
+                f,
+                cell,
+                on,
+                self.app.selection.as_ref(),
+                snap,
+                &mut self.run_cache,
+            )
         });
         for pane in &mut panes {
             pane.history_offset = self.app.history_offset(pane.pane_id);
@@ -363,6 +370,11 @@ impl Host {
                 ime = Some(terminal::ime_rect(&mut canvas, body, pane, cell, preedit));
             }
             bodies.push((pane.pane_id, body));
+        }
+        // The runs are drawn; the next frame reuses the rows that did not change.
+        for pane in &mut panes {
+            self.run_cache
+                .recycle(pane.pane_id, std::mem::take(&mut pane.runs));
         }
         if panes.is_empty() {
             chrome::empty_panes(&mut canvas, layout.panes, &model);

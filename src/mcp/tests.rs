@@ -681,3 +681,121 @@ fn serve_loop_exits_on_eof_and_writes_only_replies() {
     let text = String::from_utf8(out).unwrap();
     assert_eq!(text.lines().count(), 1);
 }
+
+#[test]
+fn empty_list_methods_and_cursor_validation() {
+    let f = Fake::new();
+    let r = call(&f, r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#);
+    assert_eq!(r["result"], json!({"resources": []}));
+    let r = call(
+        &f,
+        r#"{"jsonrpc":"2.0","id":2,"method":"resources/templates/list"}"#,
+    );
+    assert_eq!(r["result"], json!({"resourceTemplates": []}));
+    let r = call(&f, r#"{"jsonrpc":"2.0","id":3,"method":"prompts/list"}"#);
+    assert_eq!(r["result"], json!({"prompts": []}));
+    for params in [
+        "",
+        r#","params":{}"#,
+        r#","params":{"cursor":null}"#,
+        r#","params":{"cursor":""}"#,
+    ] {
+        let line = format!(r#"{{"jsonrpc":"2.0","id":4,"method":"tools/list"{params}}}"#);
+        assert_eq!(
+            call(&f, &line)["result"]["tools"].as_array().unwrap().len(),
+            5,
+            "{params}"
+        );
+    }
+    for cursor in [r#""abc""#, "7"] {
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{{"cursor":{cursor}}}}}"#
+        );
+        let r = call(&f, &line);
+        assert_eq!(r["error"]["code"], -32602, "{cursor}");
+        assert_eq!(r["error"]["message"], "Invalid cursor");
+    }
+    // Capabilities stay tools-only: the empty lists are courtesy answers, not features.
+    let init = call(
+        &f,
+        r#"{"jsonrpc":"2.0","id":6,"method":"initialize","params":{}}"#,
+    );
+    assert_eq!(
+        init["result"]["capabilities"],
+        json!({"tools": {"listChanged": false}})
+    );
+}
+
+#[test]
+fn batch_requests_are_rejected_and_unknown_notifications_ignored() {
+    let f = Fake::new();
+    let r = call(&f, r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#);
+    assert_eq!(r["error"]["code"], -32600);
+    assert!(r["error"]["message"].as_str().unwrap().contains("batch"));
+    assert_eq!(r["id"], Value::Null);
+    assert!(
+        handle(
+            r#"{"jsonrpc":"2.0","method":"notifications/whatever","params":{}}"#,
+            Some(1),
+            &f
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn mcp_config_claude_desktop_and_json_errors() {
+    let exe = r"C:\Users\a\crewdesk-hub.exe";
+    let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let text = config::render(&args(&["--client", "claude-desktop"]), exe).unwrap();
+    assert!(
+        text.contains(r"%APPDATA%\Claude\claude_desktop_config.json"),
+        "{text}"
+    );
+    assert!(text.contains("mcpServers") && !text.contains("claude mcp add"));
+    let v: Value = serde_json::from_str(
+        &config::render(&args(&["--client=claude-desktop", "--json"]), exe).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        v["claude_desktop"]["mcpServers"]["crewdesk"]["command"],
+        exe
+    );
+    assert_eq!(
+        v["claude_desktop"]["config_file"],
+        r"%APPDATA%\Claude\claude_desktop_config.json"
+    );
+    let all: Value =
+        serde_json::from_str(&config::render(&args(&["--json"]), exe).unwrap()).unwrap();
+    assert!(all.get("claude_desktop").is_some());
+    let err = config::error_text(&args(&["--json", "--client", "vim"]), "unknown client vim");
+    let err: Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(err["error"]["code"], "invalid_argument");
+    assert_eq!(err["error"]["message"], "unknown client vim");
+    let plain = config::error_text(&args(&["--client", "vim"]), "unknown client vim");
+    assert!(
+        plain.starts_with("crewdesk-hub: mcp config: unknown client vim"),
+        "{plain}"
+    );
+}
+
+#[test]
+fn run_bare_mcp_prints_help_and_unknown_words_are_usage_errors() {
+    let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(run(&[]).unwrap(), 0);
+    assert_eq!(run(&a(&["conf"])).unwrap(), 2);
+    let line = usage_error(&a(&["confg"]), "confg");
+    assert!(
+        line.starts_with("crewdesk-hub: unknown mcp command 'confg'"),
+        "{line}"
+    );
+    assert!(
+        line.contains("Did you mean `crewdesk-hub mcp config`?"),
+        "{line}"
+    );
+    let line = usage_error(&a(&["serve", "--bogus"]), "serve");
+    assert!(
+        line.starts_with("crewdesk-hub: unknown argument '--bogus' for mcp serve"),
+        "{line}"
+    );
+}

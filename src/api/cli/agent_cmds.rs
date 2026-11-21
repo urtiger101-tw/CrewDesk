@@ -5,7 +5,7 @@ use super::args::{
 use super::scan::{PROMPT_OPTS, READ_OPTS, WAIT_OPTS, flag, no_opts, scan};
 use crate::api::{Request, is_agent_name};
 
-const AGENT_SUBS: &[&str] = &[
+pub(super) const AGENT_SUBS: &[&str] = &[
     "list",
     "get",
     "read",
