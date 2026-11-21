@@ -2,6 +2,10 @@
 
 ## 0.17.0
 
+- Panes: a startup command for a new pane (`split-window`/`new-window` with a command, a
+  desktop create with a command) waits up to 5 s for the shell's first output before it is
+  typed. ConPTY could drop text typed while cmd.exe or a POSIX shell was still starting, so on
+  a slow machine the command was sometimes lost. PowerShell already started its command natively.
 - Desktop: holding Up/Down for shell or agent history no longer lags. Pane output used to
   cost one full-screen frame per update: the hub copied every visible pane's scrollback (up to
   10,000 rows) under its state lock, encoded the frame with a loop whose cost grew with the
