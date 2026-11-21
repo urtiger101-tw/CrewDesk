@@ -157,11 +157,12 @@ mod tests {
     use crate::desktop_acme::selection::Selection;
     use crate::desktop_model::DesktopBackend;
 
-    struct Null;
+    #[derive(Default)]
+    struct Null(std::sync::Arc<std::sync::Mutex<Option<crate::desktop_model::GuiState>>>);
 
     impl DesktopBackend for Null {
         fn poll(&mut self) -> Option<crate::desktop_model::GuiState> {
-            None
+            self.0.lock().unwrap().take()
         }
         fn send(&mut self, _: crate::desktop_model::GuiAction) -> Result<(), String> {
             Ok(())
@@ -169,7 +170,11 @@ mod tests {
     }
 
     fn host() -> Host {
-        let mut app = App::new(Box::new(Null), false);
+        host_with(Null::default())
+    }
+
+    fn host_with(backend: Null) -> Host {
+        let mut app = App::new(Box::new(backend), false);
         app.state.frame = Some(std::sync::Arc::new(
             super::super::super::snapshot::sample_frame(),
         ));
@@ -177,17 +182,21 @@ mod tests {
     }
 
     fn press(host: &mut Host, key: PlatformKey) -> bool {
+        press_with(host, key, false, None)
+    }
+
+    fn press_with(host: &mut Host, key: PlatformKey, ctrl: bool, character: Option<&str>) -> bool {
         host.event(PlatformEvent::Key {
             window: WindowId(1),
             key,
             pressed: true,
             shift: false,
-            ctrl: false,
+            ctrl,
             alt: false,
             meta: false,
             repeat: false,
             text: None,
-            character: None,
+            character: character.map(str::to_owned),
         })
     }
 
@@ -232,5 +241,53 @@ mod tests {
         assert_eq!(host.app.history_offset(1), 5);
         assert!(press(&mut host, PlatformKey::ArrowUp));
         assert_eq!(host.app.history_offset(1), 0);
+    }
+
+    struct Clip;
+
+    impl super::super::clipboard::ClipboardIo for Clip {
+        fn set_text(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn get_text(&mut self) -> Result<String, String> {
+            Ok("pasted".into())
+        }
+    }
+
+    #[test]
+    fn terminal_ctrl_v_is_served_on_key_down() {
+        let mut host = host();
+        host.clipboard = super::super::clipboard::ClipboardWorker::new(std::sync::Arc::new(|| {
+            Ok(Box::new(Clip) as Box<dyn super::super::clipboard::ClipboardIo>)
+        }));
+        host.app.clipboard_probe = || crate::clipboard::ClipboardKind::Text;
+        press_with(&mut host, PlatformKey::Other, true, Some("v"));
+        assert!(
+            host.app.paste_request.is_none(),
+            "the paste request was handed to the clipboard worker in the same event"
+        );
+        assert_eq!(host.clipboard.pending_reads(), 1);
+    }
+
+    #[test]
+    fn a_polled_change_survives_a_no_op_key() {
+        let backend = Null::default();
+        let slot = backend.0.clone();
+        let mut host = host_with(backend);
+        press(&mut host, PlatformKey::ArrowUp);
+        assert!(!press(&mut host, PlatformKey::ArrowUp));
+        host.pane_resize
+            .defer(&host.app.state, crate::desktop_model::GuiAction::NewPane);
+        assert!(host.pane_resize.has_pending());
+        *slot.lock().unwrap() = Some(crate::desktop_model::GuiState {
+            frame: Some(std::sync::Arc::new(
+                super::super::super::snapshot::sample_frame(),
+            )),
+            ..Default::default()
+        });
+        assert!(
+            press(&mut host, PlatformKey::ArrowUp),
+            "the poll that ran before the key is still reported"
+        );
     }
 }

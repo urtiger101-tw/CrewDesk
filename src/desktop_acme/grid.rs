@@ -1,8 +1,10 @@
 //! Coalesce a daemon cell grid into styled runs for `TerminalView`.
 use super::palette::{self, DEFAULT_BG, DEFAULT_FG};
 use super::terminal::glyphs::procedural_char;
-use crate::desktop_protocol::{GridCell, GridRow, PaneGrid};
+use crate::desktop_protocol::{GridCell, GridColor, GridRow, PaneGrid};
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 /// Toolkit-free run so the coalescing rules are unit tested without a window.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,8 +188,11 @@ pub fn row_runs(row: &GridRow, out: &mut Vec<Run>) {
     }
 }
 
-/// Per-pane row cache: a row whose `GridRow` equals the previous frame's row at the same
-/// index keeps its runs instead of re-classifying every cell.
+/// Per-pane row cache keyed by a hash of a row's cells (not its index), so rows that only
+/// moved, as when output scrolls, still hit. The cache never clones a miss: the runs it
+/// serves from are the previous frame's own output, handed back by [`RunCache::recycle`]
+/// after painting. A 64-bit SipHash collision between two different rows of one pane would
+/// show the wrong row for a frame; that is accepted as practically impossible.
 #[derive(Default)]
 pub struct RunCache {
     panes: HashMap<u64, PaneRuns>,
@@ -198,11 +203,38 @@ struct PaneRuns {
     epoch: u64,
     rows: u16,
     cols: u16,
-    cached: HashMap<u16, (GridRow, Vec<Run>)>,
+    /// The previous frame's runs and, per row hash, the range of `prev` holding that row.
+    prev: Vec<Run>,
+    index: HashMap<u64, (usize, usize)>,
+    /// Index of the frame being built, valid for an output of `next_len` runs.
+    next: HashMap<u64, (usize, usize)>,
+    next_len: usize,
+}
+
+fn row_hash(row: &GridRow) -> u64 {
+    fn color(h: &mut DefaultHasher, c: GridColor) {
+        match c {
+            GridColor::Default => 0u8.hash(h),
+            GridColor::Indexed(i) => (1u8, i).hash(h),
+            GridColor::Rgb(r, g, b) => (2u8, r, g, b).hash(h),
+        }
+    }
+    let mut h = DefaultHasher::new();
+    row.cells.len().hash(&mut h);
+    for cell in &row.cells {
+        cell.text.hash(&mut h);
+        cell.width.hash(&mut h);
+        color(&mut h, cell.fg);
+        color(&mut h, cell.bg);
+        let a = cell.attrs;
+        (a.bold, a.dim, a.italic, a.underline, a.inverse).hash(&mut h);
+    }
+    h.finish()
 }
 
 impl RunCache {
-    /// Runs of `pane`, equal to [`runs`]. Call [`RunCache::retain`] after each frame.
+    /// Runs of `pane`, equal to [`runs`]. Hand the result back with [`RunCache::recycle`]
+    /// once drawn, or the next frame finds nothing to reuse.
     pub fn runs(&mut self, pane: &PaneGrid) -> Vec<Run> {
         let entry = self.panes.entry(pane.pane_id).or_default();
         if (entry.epoch, entry.rows, entry.cols) != (pane.grid_epoch, pane.rows, pane.cols) {
@@ -210,24 +242,39 @@ impl RunCache {
                 epoch: pane.grid_epoch,
                 rows: pane.rows,
                 cols: pane.cols,
-                cached: HashMap::new(),
+                ..PaneRuns::default()
             };
         }
-        let mut old = std::mem::take(&mut entry.cached);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(entry.prev.len());
+        let mut next = HashMap::with_capacity(pane.row_data.len());
         for row in &pane.row_data {
-            let runs = match old.remove(&row.row) {
-                Some((prev, runs)) if prev == *row => runs,
-                _ => {
-                    let mut runs = Vec::new();
-                    row_runs(row, &mut runs);
-                    runs
+            let hash = row_hash(row);
+            let start = out.len();
+            match entry.index.get(&hash) {
+                Some(&(from, to)) => {
+                    out.extend(entry.prev[from..to].iter().cloned().map(|mut run| {
+                        run.row = row.row;
+                        run
+                    }));
                 }
-            };
-            out.extend(runs.iter().cloned());
-            entry.cached.insert(row.row, (row.clone(), runs));
+                None => row_runs(row, &mut out),
+            }
+            next.entry(hash).or_insert((start, out.len()));
         }
+        entry.next = next;
+        entry.next_len = out.len();
         out
+    }
+
+    /// Take back the runs [`RunCache::runs`] returned for `pane_id` after the frame was
+    /// drawn; they serve the next frame's hits.
+    pub fn recycle(&mut self, pane_id: u64, runs: Vec<Run>) {
+        if let Some(entry) = self.panes.get_mut(&pane_id)
+            && runs.len() == entry.next_len
+        {
+            entry.index = std::mem::take(&mut entry.next);
+            entry.prev = runs;
+        }
     }
 
     /// Drop the panes that were not drawn this frame, keeping memory bounded.
@@ -437,21 +484,26 @@ mod tests {
         p
     }
 
+    /// Run `p` through the cache as a drawn frame does: compare, then recycle.
+    fn frame(cache: &mut RunCache, p: &PaneGrid) -> Vec<Run> {
+        let got = cache.runs(p);
+        assert_eq!(got, runs(p));
+        cache.recycle(p.pane_id, got.clone());
+        got
+    }
+
     #[test]
     fn cached_runs_equal_fresh_runs_across_frames() {
         let red = GridColor::Indexed(1);
         let mut cache = RunCache::default();
-        let check = |cache: &mut RunCache, p: &PaneGrid| {
-            assert_eq!(cache.runs(p), runs(p));
-        };
         let a = grid(
             1,
             1,
             3,
             vec![text_row(0, "one", red), text_row(1, "two", red)],
         );
-        check(&mut cache, &a);
-        check(&mut cache, &a);
+        frame(&mut cache, &a);
+        frame(&mut cache, &a);
         // One row changes, one is added, one repeats unchanged.
         let b = grid(
             1,
@@ -463,40 +515,81 @@ mod tests {
                 text_row(2, "你 x", red),
             ],
         );
-        check(&mut cache, &b);
-        // Same row content at a different index must not reuse another row's runs.
+        frame(&mut cache, &b);
         let c = grid(1, 1, 3, vec![text_row(0, "twO", GridColor::Default)]);
-        check(&mut cache, &c);
+        frame(&mut cache, &c);
         // A resize and an epoch change reset the pane.
         let mut d = b.clone();
         d.rows = 4;
         d.cols = 40;
-        check(&mut cache, &d);
+        frame(&mut cache, &d);
         let mut e = b.clone();
         e.grid_epoch = 2;
-        check(&mut cache, &e);
+        frame(&mut cache, &e);
         // A second pane; then pane 1 vanishes and its entry is dropped.
         let other = grid(2, 1, 3, vec![text_row(0, "pane2", red)]);
-        check(&mut cache, &other);
+        frame(&mut cache, &other);
         assert_eq!(cache.len(), 2);
         cache.retain(|id| id == 2);
         assert_eq!(cache.len(), 1);
-        check(&mut cache, &a);
-        check(&mut cache, &other);
+        frame(&mut cache, &a);
+        frame(&mut cache, &other);
     }
 
     #[test]
-    fn unchanged_rows_are_served_from_the_cache() {
+    fn an_unrecycled_frame_is_still_correct() {
         let red = GridColor::Indexed(1);
         let mut cache = RunCache::default();
-        let p = grid(1, 1, 3, vec![text_row(0, "one", red)]);
-        cache.runs(&p);
-        // Poison the stored runs: a hit returns them, proving the row was not recomputed.
+        let p = grid(
+            1,
+            1,
+            2,
+            vec![text_row(0, "one", red), text_row(1, "two", red)],
+        );
+        assert_eq!(cache.runs(&p), runs(&p));
+        assert_eq!(cache.runs(&p), runs(&p));
+    }
+
+    #[test]
+    fn a_scrolled_frame_hits_for_the_shifted_rows() {
+        let red = GridColor::Indexed(1);
+        let mut cache = RunCache::default();
+        let a = grid(
+            1,
+            1,
+            3,
+            vec![
+                text_row(0, "alpha", red),
+                text_row(1, "beta", red),
+                text_row(2, "gamma", red),
+            ],
+        );
+        frame(&mut cache, &a);
+        // Scroll by one: beta and gamma move up a row, delta is new.
+        let b = grid(
+            1,
+            1,
+            3,
+            vec![
+                text_row(0, "beta", red),
+                text_row(1, "gamma", red),
+                text_row(2, "delta", red),
+            ],
+        );
+        // Poison the stored runs of "beta" and "gamma": a hit serves them, with the row
+        // rewritten, while the new row is computed.
         let entry = cache.panes.get_mut(&1).unwrap();
-        entry.cached.get_mut(&0).unwrap().1[0].text = "cached".into();
-        assert_eq!(cache.runs(&p)[0].text, "cached");
-        let mut changed = p.clone();
-        changed.row_data[0] = text_row(0, "two", red);
-        assert_eq!(cache.runs(&changed)[0].text, "two");
+        for run in &mut entry.prev {
+            if run.text == "beta" || run.text == "gamma" {
+                run.text.make_ascii_uppercase();
+            }
+        }
+        let got = cache.runs(&b);
+        let rows: Vec<_> = got.iter().map(|r| (r.row, r.text.as_str())).collect();
+        assert_eq!(rows, vec![(0, "BETA"), (1, "GAMMA"), (2, "delta")]);
+        // Unpoisoned, the same shift equals the fresh runs.
+        let mut cache = RunCache::default();
+        frame(&mut cache, &a);
+        frame(&mut cache, &b);
     }
 }
