@@ -31,6 +31,8 @@ impl Fixture {
             .env("CREWDESK_CONFIG", self.root.join("config.toml"))
             .env("CREWDESK_STATE", self.root.join("state.json"))
             .env("CREWDESK_LANG", "en")
+            .env("CLAUDE_CONFIG_DIR", self.root.join("no-claude"))
+            .env("CODEX_HOME", self.root.join("no-codex"))
             .stdin(Stdio::null());
         command.args(args).output().unwrap()
     }

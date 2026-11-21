@@ -155,7 +155,7 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 | `shim_dir` | The injection shim directory is materialised and complete | Never fails; warns (hint: `integration inject-prepare`) |
 | `injection_bundle` | The injection bundle exists | Never fails; warns |
 | `agent.claude`, `agent.codex`, `agent.agy` | The CLI is on `PATH` (the CrewDesk shim directory is skipped, so the real CLI is shown); the resolved path is reported | Never fails; warns when missing |
-| `mcp_registered` | Claude Code or Codex config registers CrewDesk's MCP server (read-only; see [mcp.md](mcp.md)) | Never fails; `pass`, `warn` with the fix command, or `skip` when no config exists |
+| `mcp_registered` | Claude Code or Codex config registers CrewDesk's MCP server (read-only; see [mcp.md](mcp.md)) | Never fails; `pass` when registered, otherwise `skip` (with the fix command as a hint; panes get the server injected automatically) |
 | `mcp` | `<this exe> mcp serve` answers `initialize` and `tools/list` over stdio within 5 s | It does not answer |
 | `environment` | Color or terminal hazards (`NO_COLOR`, `TERM=dumb`, `CLICOLOR=0`, `FORCE_COLOR=0`) | Never fails; warns |
 

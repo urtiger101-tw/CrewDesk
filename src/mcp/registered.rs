@@ -12,7 +12,7 @@ pub(crate) struct Locations {
 }
 
 impl Locations {
-    /// `HOME` (then `USERPROFILE`), `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides.
+    /// `USERPROFILE` on Windows (`HOME` elsewhere), then the OS home directory; `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides.
     pub(crate) fn from_env() -> Self {
         let var = |name: &str| {
             std::env::var_os(name)
@@ -20,9 +20,13 @@ impl Locations {
                 .map(PathBuf::from)
         };
         Self {
-            home: var("HOME")
-                .or_else(|| var("USERPROFILE"))
-                .or_else(dirs::home_dir),
+            // Node-based clients read USERPROFILE on Windows and HOME elsewhere.
+            home: if cfg!(windows) {
+                var("USERPROFILE")
+            } else {
+                var("HOME")
+            }
+            .or_else(dirs::home_dir),
             codex_home: var("CODEX_HOME"),
             claude_config_dir: var("CLAUDE_CONFIG_DIR"),
         }
@@ -69,10 +73,8 @@ fn is_crewdesk(name: &str, command: Option<&str>, args: &[String]) -> bool {
         return false;
     };
     let file = command.rsplit(['/', '\\']).next().unwrap_or(command);
-    let stem = file
-        .strip_suffix(".exe")
-        .unwrap_or(file)
-        .to_ascii_lowercase();
+    let lower = file.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
     stem == "crewdesk-hub" && args.iter().any(|a| a == "mcp") && args.iter().any(|a| a == "serve")
 }
 
@@ -94,7 +96,9 @@ fn json_servers_match(servers: &Value) -> bool {
 
 /// `mcpServers` at the top level or under any `projects.<path>` of a `.claude.json`.
 pub(crate) fn claude_json_registers(text: &str) -> Result<bool, String> {
-    let root: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    // Never echo the parser's message: it can quote a source line that holds a secret.
+    let root: Value = serde_json::from_str(text)
+        .map_err(|e| format!("parse error at line {} column {}", e.line(), e.column()))?;
     if json_servers_match(&root["mcpServers"]) {
         return Ok(true);
     }
@@ -107,12 +111,21 @@ pub(crate) fn claude_json_registers(text: &str) -> Result<bool, String> {
 
 /// `[mcp_servers.*]` tables of a Codex `config.toml`.
 pub(crate) fn codex_toml_registers(text: &str) -> Result<bool, String> {
-    let root: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let root: toml::Table = toml::from_str(text).map_err(|e| {
+        let start = e.span().map_or(0, |s| s.start).min(text.len());
+        let before = text.as_bytes().get(..start).unwrap_or_default();
+        let line = before.iter().filter(|b| **b == b'\n').count() + 1;
+        let column = before.iter().rev().take_while(|b| **b != b'\n').count() + 1;
+        format!("parse error at line {line} column {column}")
+    })?;
     Ok(root
         .get("mcp_servers")
         .and_then(toml::Value::as_table)
         .is_some_and(|servers| {
             servers.iter().any(|(name, entry)| {
+                if entry.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
+                    return false; // a disabled server does not start
+                }
                 let args: Vec<String> = entry
                     .get("args")
                     .and_then(toml::Value::as_array)
@@ -131,6 +144,8 @@ pub(crate) fn codex_toml_registers(text: &str) -> Result<bool, String> {
         }))
 }
 
+const MAX_CONFIG_BYTES: u64 = 64 * 1024 * 1024;
+
 fn inspect(
     path: &Path,
     label: &str,
@@ -139,8 +154,32 @@ fn inspect(
     checked: &mut Vec<String>,
     unreadable: &mut Vec<String>,
 ) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false; // absent files are the normal case, not a problem
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false, // the normal case
+        Err(_) => {
+            unreadable.push(format!("{}: cannot be read", path.display()));
+            return false;
+        }
+    };
+    if meta.len() > MAX_CONFIG_BYTES {
+        unreadable.push(format!(
+            "{}: too large to inspect (over 64 MiB)",
+            path.display()
+        ));
+        return false;
+    }
+    let text = match std::fs::read(path).map(String::from_utf8) {
+        Ok(Ok(text)) => text,
+        Ok(Err(_)) => {
+            unreadable.push(format!("{}: not valid UTF-8", path.display()));
+            return false;
+        }
+        Err(_) => {
+            unreadable.push(format!("{}: cannot be read", path.display()));
+            return false;
+        }
     };
     match parse(&text) {
         Ok(registered) => {
@@ -299,6 +338,46 @@ mod tests {
             panic!("expected NoConfig");
         };
         assert_eq!(unreadable.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_errors_never_quote_the_source_and_edge_cases() {
+        let secret = "sk-SECRET-123";
+        let error = claude_json_registers(&format!("{{\"token\": {secret}")).unwrap_err();
+        assert!(
+            !error.contains(secret) && error.starts_with("parse error at line"),
+            "{error}"
+        );
+        let error = codex_toml_registers(&format!("a = 1\nkey = {secret}\n")).unwrap_err();
+        assert!(
+            !error.contains(secret) && error.contains("line 2"),
+            "{error}"
+        );
+        assert_eq!(
+            codex_toml_registers("[mcp_servers.crewdesk]\ncommand = \"c\"\nenabled = false\n"),
+            Ok(false)
+        );
+        assert!(is_crewdesk(
+            "h",
+            Some("C:\\X\\CREWDESK-HUB.EXE"),
+            &["mcp".into(), "serve".into()]
+        ));
+    }
+
+    #[test]
+    fn non_utf8_files_are_reported_unreadable() {
+        let root = temp("utf8");
+        std::fs::write(root.join(".claude.json"), [0xff, 0xfe, 0x00]).unwrap();
+        let locations = Locations {
+            home: None,
+            codex_home: None,
+            claude_config_dir: Some(root.clone()),
+        };
+        let Detection::NoConfig { unreadable } = detect(&locations) else {
+            panic!("expected NoConfig");
+        };
+        assert!(unreadable[0].contains("not valid UTF-8"), "{unreadable:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

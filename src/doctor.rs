@@ -541,8 +541,9 @@ pub fn check_mcp(result: Result<(String, usize), String>) -> Check {
     }
 }
 
-/// Whether an agent client is set up to start CrewDesk's MCP server. Read-only: the hint is the
-/// command to run, never something doctor runs itself.
+/// Whether agents started OUTSIDE CrewDesk panes can reach CrewDesk's MCP server. Panes get it
+/// injected at launch, so a missing registration is information, never a warning: it is `skip`
+/// with the fix command as a hint, and doctor stays green. Read-only.
 pub fn check_mcp_registered(found: &crate::mcp::registered::Detection) -> Check {
     use crate::mcp::registered::Detection;
     match found {
@@ -560,14 +561,17 @@ pub fn check_mcp_registered(found: &crate::mcp::registered::Detection) -> Check 
             let exe = std::env::current_exe()
                 .map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string())
                 .unwrap_or_else(|_| "crewdesk-hub".into());
-            let hint = crate::mcp::registered::fix_hint(*claude, *codex, &exe);
+            let hint = format!(
+                "only needed for agents you start outside CrewDesk panes; {}",
+                crate::mcp::registered::fix_hint(*claude, *codex, &exe)
+            );
             let mut details: Vec<String> =
                 checked.iter().map(|c| format!("checked: {c}")).collect();
             details.extend(unreadable.iter().map(|u| format!("unreadable: {u}")));
             Check::new(
                 "mcp_registered",
-                Status::Warn,
-                "crewdesk MCP server is not registered in your agent client config",
+                Status::Skip,
+                "not registered for agents started outside CrewDesk (panes get it automatically)",
             )
             .hint(hint)
             .details(details)
@@ -674,7 +678,7 @@ pub fn render_table(checks: &[Check], unicode: bool, verbose: bool) -> String {
             check.summary
         ));
         if let Some(hint) = &check.hint
-            && !matches!(check.status, Status::Pass | Status::Skip)
+            && check.status != Status::Pass
         {
             out.push_str(&format!("       {:<width$}  fix: {hint}\n", ""));
         }
@@ -901,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_registration_is_pass_warn_or_skip_and_never_fails() {
+    fn mcp_registration_is_pass_or_skip_and_never_fails() {
         use crate::mcp::registered::Detection;
         let pass = check_mcp_registered(&Detection::Registered {
             places: vec!["Codex (x)".into()],
@@ -913,7 +917,8 @@ mod tests {
             checked: vec!["Claude Code (a)".into()],
             unreadable: vec![],
         });
-        assert_eq!(warn.status, Status::Warn);
+        assert_eq!(warn.status, Status::Skip);
+        assert!(warn.summary.contains("outside CrewDesk"));
         let hint = warn.hint.as_deref().unwrap();
         assert!(hint.contains("claude mcp add crewdesk --") && hint.contains("--client codex"));
         let skip = check_mcp_registered(&Detection::NoConfig { unreadable: vec![] });
