@@ -278,6 +278,29 @@ fn apply(cache: &mut TransactionAssembler, transaction: &DisplayTransaction) {
     let applied = applied.expect("SnapshotEnd commits");
     assert_eq!(applied.stream_id, transaction.stream_id);
     assert_eq!(applied.seq, transaction.seq);
+    assert_wire_cache(cache);
+}
+
+/// The assembler's cached applied-frame size equals a fresh whole-frame encode, per row
+/// and in total.
+fn assert_wire_cache(cache: &TransactionAssembler) {
+    let frame = &cache.current().unwrap().frame;
+    assert_eq!(
+        cache.current_wire,
+        encoded_size(frame, usize::MAX).unwrap(),
+        "cached applied-frame size"
+    );
+    let rows: Vec<Vec<usize>> = frame
+        .panes
+        .iter()
+        .map(|pane| {
+            pane.row_data
+                .iter()
+                .map(|row| encoded_size(row, usize::MAX).unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(cache.current_row_wire, rows);
 }
 
 fn chunk_count(tx: &DisplayTransaction) -> usize {
@@ -661,4 +684,117 @@ fn seeded_random_full_then_patch_reproduces_next_frame() {
     }
     assert!(patched >= 200, "patched {patched}");
     assert!(refused > 0 && split > 0, "refused {refused} split {split}");
+}
+
+#[test]
+fn applying_a_one_row_patch_does_not_encode_the_whole_frame() {
+    let limits = GridLimits::default();
+    let previous = dense_frame(42, 50, 120);
+    let mut next = previous.clone();
+    next.view_revision = 2;
+    next.panes[0].revision = 2;
+    next.panes[0].row_data[25].cells[3] = GridCell {
+        text: "Z".into(),
+        ..GridCell::default()
+    };
+    normalize_row(&mut next.panes[0].row_data[25].cells);
+    let frame_json = serde_json::to_vec(&previous).unwrap().len();
+    let full = full_transaction(&previous, 10, 1, &limits).unwrap();
+    let patch = patch_transaction(&previous, &next, 10, 2, 1, &limits).unwrap();
+    let mut cache = TransactionAssembler::new(previous.daemon_epoch.clone(), limits).unwrap();
+    for message in full.messages {
+        cache.push(message).unwrap();
+    }
+    ENCODED_BYTES.with(|bytes| bytes.set(0));
+    let mut applied = None;
+    for message in patch.messages {
+        applied = cache.push(message).unwrap().or(applied);
+    }
+    let measured = ENCODED_BYTES.with(|bytes| bytes.replace(0));
+    assert!(applied.is_some());
+    assert!(
+        measured * 20 < frame_json,
+        "patch apply encoded {measured} bytes; whole frame is {frame_json}"
+    );
+    assert_eq!(&cache.current().unwrap().frame, &next);
+    assert_wire_cache(&cache);
+}
+
+#[test]
+fn patch_begin_staging_rejection_matches_whole_frame_encode_exactly() {
+    let previous = dense_frame(9, 20, 60);
+    let mut next = previous.clone();
+    next.view_revision = 2;
+    next.panes[0].cursor.col = (previous.panes[0].cursor.col + 1) % 60;
+    let limits = GridLimits::default();
+    let patch = patch_transaction(&previous, &next, 10, 2, 1, &limits).unwrap();
+    let GridServerMessage::SnapshotBegin(begin) = &patch.messages[0] else {
+        panic!("expected begin");
+    };
+    // The pre-cache formula: header memory + whole applied frame encode + incoming Begin.
+    let needed = frame_memory(&begin.frame).unwrap()
+        + encoded_size(&previous, usize::MAX).unwrap()
+        + encoded_size(&patch.messages[0], usize::MAX).unwrap();
+    let end_bytes = encoded_size(&patch.messages[1], usize::MAX).unwrap();
+    for (staging, accepted) in [(needed - 1, false), (needed + end_bytes, true)] {
+        let mut cache =
+            TransactionAssembler::new(previous.daemon_epoch.clone(), limits.clone()).unwrap();
+        apply(
+            &mut cache,
+            &full_transaction(&previous, 10, 1, &limits).unwrap(),
+        );
+        cache.limits.staging_bytes = staging as u32;
+        let begin = cache.push(patch.messages[0].clone());
+        if accepted {
+            assert_eq!(begin, Ok(None));
+            assert!(cache.push(patch.messages[1].clone()).unwrap().is_some());
+            assert_eq!(&cache.current().unwrap().frame, &next);
+        } else {
+            assert_eq!(begin, Err(GridError::LimitExceeded));
+            assert!(cache.is_stale());
+            assert_eq!(&cache.current().unwrap().frame, &previous);
+        }
+    }
+}
+
+#[test]
+fn failed_patch_after_rows_were_touched_keeps_the_applied_frame() {
+    let limits = small_limits();
+    let previous = dense_frame(21, 8, 40);
+    let mut next = previous.clone();
+    next.view_revision = 2;
+    next.panes[0].revision = 2;
+    for row in &mut next.panes[0].row_data {
+        row.cells = random_cells(&mut Lcg(u64::from(row.row) + 900), 40);
+    }
+    let patch = patch_transaction(&previous, &next, 10, 2, 1, &limits).unwrap();
+    assert!(chunk_count(&patch) > 1);
+    let mut cache =
+        TransactionAssembler::new(previous.daemon_epoch.clone(), limits.clone()).unwrap();
+    apply(
+        &mut cache,
+        &full_transaction(&previous, 10, 1, &limits).unwrap(),
+    );
+    // Apply every chunk, then a SnapshotEnd with a wrong cell count.
+    let (end, body) = patch.messages.split_last().unwrap();
+    for message in body {
+        assert_eq!(cache.push(message.clone()), Ok(None));
+    }
+    let GridServerMessage::SnapshotEnd(mut end) = end.clone() else {
+        panic!("expected end");
+    };
+    end.cells += 1;
+    assert_eq!(
+        cache.push(GridServerMessage::SnapshotEnd(end)),
+        Err(GridError::MissingChunk)
+    );
+    assert!(cache.is_stale());
+    assert_eq!(&cache.current().unwrap().frame, &previous);
+    assert_wire_cache(&cache);
+    // A fresh full stream recovers, and the cache tracks it.
+    apply(
+        &mut cache,
+        &full_transaction(&next, 11, 1, &limits).unwrap(),
+    );
+    assert_eq!(&cache.current().unwrap().frame, &next);
 }
