@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.17.0
 
 - Desktop: holding Up/Down for shell or agent history no longer lags. Pane output used to
   cost one full-screen frame per update: the hub copied every visible pane's scrollback (up to
