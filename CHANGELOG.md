@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+- Desktop: holding Up/Down for shell or agent history no longer lags. Pane output used to
+  cost one full-screen frame per update: the hub copied every visible pane's scrollback (up to
+  10,000 rows) under its state lock, encoded the frame with a loop whose cost grew with the
+  square of the row count, and validated and fingerprinted it several more times. Now the hub
+  reads only the visible rows in place, the encoder is linear (byte-identical output), each
+  frame is validated once, and a desktop that offers the new optional `patch` capability gets
+  row diffs against the frame it last acknowledged, so a one-line echo is a few KB. Older
+  desktops and older hubs keep receiving full frames; the grid protocol version is unchanged.
+- Desktop: panes with a long scrollback no longer drop the desktop connection. The old capture
+  preflight counted the whole history against the 32 MiB staging budget, so roughly 4,300
+  retained 120-column rows across the visible panes returned `LimitExceeded`, which forced a
+  resync and reconnect. The history page export reads in place too.
+- Desktop: a terminal key that changes nothing on screen yet (no selection to clear, caret
+  already on, view at the live bottom) no longer repaints the window before the echo arrives,
+  and text runs are cached per row, so unchanged rows skip glyph classification. A slow
+  `prepare_frame` (over 5 ms) is logged when `CREWDESK_LOG` is set.
+- CLI: `crewdesk-hub completions <bash|zsh|fish|powershell>` prints a shell completion script.
+  `crewdesk-hub schema [NAME] [--list]` prints JSON Schema (draft 2020-12) for the `--json`
+  output of `status`, `doctor`, `events` and `version`. `ls --json` / `list-sessions --json`
+  give the `session list --json` output, and `help pane list` works like `pane list --help`.
+- MCP: bare `mcp` prints help and exits 0; unknown `mcp` subcommands and flags get the
+  standard usage line, a did-you-mean and exit 2; `mcp config --json` errors use the standard
+  `{"error":{"code","message"}}` shape. The server answers `resources/list`,
+  `resources/templates/list` and `prompts/list` with empty lists (clients that probe them no
+  longer get -32601), rejects an invalid `tools/list` cursor with -32602, and says batches are
+  unsupported. `mcp config --client claude-desktop` prints the Claude Desktop snippet and
+  config path. See [docs/mcp.md](docs/mcp.md).
+- Doctor: new read-only `mcp_registered` check reports whether Claude Code (`~/.claude.json`)
+  or Codex (`~/.codex/config.toml`) has the CrewDesk MCP server for agents started outside
+  CrewDesk panes (panes get it automatically). It never writes config, never echoes config
+  text on parse errors, and is `skip` rather than `warn` when not registered. Doctor gains a
+  `skip` status. NO_COLOR / non-TTY detection is now one shared helper.
+- Code: `agent_inject`, `image_preview` and `net::devices` are split into submodules, and the
+  inline tests of `desktop_acme::{app,terminal,paint}`, `api::agent` and `plugins::agentcmd`
+  moved to their own files, with no behaviour change.
+
 ## 0.16.0
 
 - Terminal: box drawing (light, heavy, double, dashed), block elements, shades and braille are
