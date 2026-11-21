@@ -115,7 +115,7 @@ pub(crate) fn script(shell: &str) -> Option<String> {
                 cases.push_str(&format!("    {group}) words=\"{}\" ;;\n", subs.join(" ")));
             }
             format!(
-                "# bash completion for crewdesk-hub\n_crewdesk_hub() {{\n  local cur words\n  cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [ \"$COMP_CWORD\" -eq 1 ]; then\n    words=\"{words} --help --version\"\n  else\n    case \"${{COMP_WORDS[1]}}\" in\n{cases}    *) words=\"--help\" ;;\n    esac\n  fi\n  COMPREPLY=( $(compgen -W \"$words\" -- \"$cur\") )\n}}\ncomplete -F _crewdesk_hub crewdesk-hub\n"
+                "# bash completion for crewdesk-hub\n_crewdesk_hub() {{\n  local cur words\n  cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [ \"$COMP_CWORD\" -eq 1 ]; then\n    words=\"{words} --help --version\"\n  elif [ \"$COMP_CWORD\" -gt 2 ]; then\n    words=\"--help\"\n  else\n    case \"${{COMP_WORDS[1]}}\" in\n{cases}    *) words=\"--help\" ;;\n    esac\n  fi\n  COMPREPLY=( $(compgen -W \"$words\" -- \"$cur\") )\n}}\ncomplete -F _crewdesk_hub crewdesk-hub\n"
             )
         }
         "zsh" => {
@@ -124,7 +124,7 @@ pub(crate) fn script(shell: &str) -> Option<String> {
                 cases.push_str(&format!("    {group}) compadd -- {} ;;\n", subs.join(" ")));
             }
             format!(
-                "#compdef crewdesk-hub\n# zsh completion for crewdesk-hub\n_crewdesk_hub() {{\n  if (( CURRENT == 2 )); then\n    compadd -- {words} --help --version\n  else\n    case $words[2] in\n{cases}    *) compadd -- --help ;;\n    esac\n  fi\n}}\ncompdef _crewdesk_hub crewdesk-hub\n"
+                "#compdef crewdesk-hub\n# zsh completion for crewdesk-hub\n_crewdesk_hub() {{\n  if (( CURRENT == 2 )); then\n    compadd -- {words} --help --version\n  elif (( CURRENT > 3 )); then\n    compadd -- --help\n  else\n    case $words[2] in\n{cases}    *) compadd -- --help ;;\n    esac\n  fi\n}}\nif [ \"$funcstack[1]\" = \"_crewdesk-hub\" ]; then\n  _crewdesk_hub \"$@\"\nelse\n  compdef _crewdesk_hub crewdesk-hub\nfi\n"
             )
         }
         "fish" => {
@@ -133,7 +133,7 @@ pub(crate) fn script(shell: &str) -> Option<String> {
             );
             for (group, subs) in &groups {
                 out.push_str(&format!(
-                    "complete -c crewdesk-hub -n '__fish_seen_subcommand_from {group}' -a '{}'\n",
+                    "complete -c crewdesk-hub -n '__fish_seen_subcommand_from {group}; and not __fish_seen_subcommand_from {0}' -a '{0}'\n",
                     subs.join(" ")
                 ));
             }
@@ -147,7 +147,7 @@ pub(crate) fn script(shell: &str) -> Option<String> {
             }
             let top: Vec<String> = top.iter().map(|s| format!("'{s}'")).collect();
             format!(
-                "# PowerShell completion for crewdesk-hub\nRegister-ArgumentCompleter -Native -CommandName crewdesk-hub -ScriptBlock {{\n  param($wordToComplete, $commandAst, $cursorPosition)\n  $groups = @{{\n{table}  }}\n  $tokens = @($commandAst.CommandElements | ForEach-Object {{ $_.ToString() }})\n  if ($tokens.Count -le 1 -or ($tokens.Count -eq 2 -and $wordToComplete)) {{\n    $candidates = @({}, '--help', '--version')\n  }} elseif ($groups.ContainsKey($tokens[1])) {{\n    $candidates = $groups[$tokens[1]]\n  }} else {{\n    $candidates = @('--help')\n  }}\n  $candidates | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{\n    [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n  }}\n}}\n",
+                "# PowerShell completion for crewdesk-hub\nRegister-ArgumentCompleter -Native -CommandName crewdesk-hub -ScriptBlock {{\n  param($wordToComplete, $commandAst, $cursorPosition)\n  $groups = @{{\n{table}  }}\n  $tokens = @($commandAst.CommandElements | ForEach-Object {{ $_.ToString() }})\n  $position = if ($wordToComplete) {{ $tokens.Count - 1 }} else {{ $tokens.Count }}\n  if ($position -le 1) {{\n    $candidates = @({}, '--help', '--version')\n  }} elseif ($position -eq 2 -and $groups.ContainsKey($tokens[1])) {{\n    $candidates = $groups[$tokens[1]]\n  }} else {{\n    $candidates = @('--help')\n  }}\n  $candidates | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{\n    [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n  }}\n}}\n",
                 top.join(", ")
             )
         }
@@ -157,8 +157,12 @@ pub(crate) fn script(shell: &str) -> Option<String> {
 
 /// Exit code: 0 printed (or help), usage errors via `Err` (exit 2).
 pub(crate) fn run(args: &[String]) -> Result<i32> {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        println!("{HELP}");
+        return Ok(0);
+    }
     match args {
-        [flag] if matches!(flag.as_str(), "--help" | "-h" | "help") => {
+        [word] if word == "help" => {
             println!("{HELP}");
             Ok(0)
         }
@@ -208,6 +212,16 @@ mod tests {
             assert!(text.is_ascii(), "{shell}");
         }
         assert!(script("tcsh").is_none());
+        let zsh = script("zsh").unwrap();
+        assert!(zsh.starts_with("#compdef crewdesk-hub\n"));
+        assert!(zsh.contains("if [ \"$funcstack[1]\" = \"_crewdesk-hub\" ]; then\n  _crewdesk_hub \"$@\"\nelse\n  compdef _crewdesk_hub crewdesk-hub\nfi"));
+        assert!(script("bash").unwrap().contains("-gt 2"));
+        assert!(
+            script("fish")
+                .unwrap()
+                .contains("; and not __fish_seen_subcommand_from")
+        );
+        assert!(script("powershell").unwrap().contains("$position -eq 2"));
     }
 
     #[test]
@@ -234,6 +248,8 @@ mod tests {
         let hint = run(&a(&["pwsh"])).unwrap_err().to_string();
         assert!(hint.contains("powershell"), "{hint}");
         assert_eq!(run(&a(&["--help"])).unwrap(), 0);
+        assert_eq!(run(&a(&["bash", "--help"])).unwrap(), 0);
+        assert_eq!(run(&a(&["nope", "-h"])).unwrap(), 0);
         assert_eq!(run(&a(&["bash"])).unwrap(), 0);
     }
 }

@@ -32,6 +32,8 @@ impl Fixture {
             .env("CREWDESK_STATE", self.root.join("state.json"))
             .env("CREWDESK_LOG", self.root.join("server.log"))
             .env("CREWDESK_LANG", "en")
+            .env("CLAUDE_CONFIG_DIR", self.root.join("no-claude"))
+            .env("CODEX_HOME", self.root.join("no-codex"))
             .stdin(Stdio::null());
         command
     }
@@ -146,6 +148,14 @@ fn completions_print_for_every_shell_and_reject_the_rest() {
     assert_usage(&fixture.run(&["completions"]));
     assert_usage(&fixture.run(&["completions", "nushell"]));
     assert_usage(&fixture.run(&["completions", "bash", "zsh"]));
+    for args in [
+        &["completions", "bash", "--help"][..],
+        &["help", "completions", "bash"],
+    ] {
+        let output = fixture.run(args);
+        assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+        assert!(stdout(&output).contains("powershell"), "{args:?}");
+    }
     let output = fixture.run(&["completions", "--help"]);
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     assert!(stdout(&output).contains("powershell"));
@@ -246,7 +256,6 @@ fn doctor_reports_mcp_registration_without_writing_anything() {
     let status = |fixture: &Fixture| -> Value {
         let mut command = fixture.command();
         command
-            .env("HOME", &home)
             .env("CLAUDE_CONFIG_DIR", &claude)
             .env("CODEX_HOME", &codex)
             .args(["doctor", "--json"]);
@@ -268,7 +277,14 @@ fn doctor_reports_mcp_registration_without_writing_anything() {
     )
     .unwrap();
     let warn = status(&fixture);
-    assert_eq!(warn["status"], "warn", "{warn}");
+    assert_eq!(warn["status"], "skip", "{warn}");
+    assert!(
+        warn["summary"]
+            .as_str()
+            .unwrap()
+            .contains("outside CrewDesk"),
+        "{warn}"
+    );
     assert!(
         warn["hint"]
             .as_str()

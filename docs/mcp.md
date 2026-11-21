@@ -99,10 +99,15 @@ for using it outside that path.
 
 `crewdesk-hub doctor` includes a read-only `mcp_registered` check. It reads `~/.claude.json` (`mcpServers` and
 `projects.*.mcpServers`, or `$CLAUDE_CONFIG_DIR/.claude.json`) and `~/.codex/config.toml` (`[mcp_servers.*]`, or
-`$CODEX_HOME/config.toml`); `HOME` is honored. A server counts when it is named `crewdesk` or its command is
-`crewdesk-hub ... mcp serve`. Results: `pass` (registered), `warn` (config exists but CrewDesk is not registered;
-the hint is the exact `claude mcp add` command) or `skip` (no config file to inspect). It never fails doctor and
-never edits any file.
+`$CODEX_HOME/config.toml`); the home directory is `USERPROFILE` on Windows and `HOME` elsewhere. Unreadable, non-UTF-8
+or over-64-MiB files are reported as unreadable (never their content), and a Codex entry with `enabled = false`
+does not count. A server counts when it is named `crewdesk` or its command is
+`crewdesk-hub ... mcp serve`. Results: `pass` (registered) or `skip` (nothing to report). Agents started inside a CrewDesk pane get the
+server injected at launch (Claude `--plugin-dir`, Codex `-c mcp_servers.crewdesk.*`), so registering it as well would
+duplicate the tools. The check is therefore only about agents you start **outside** CrewDesk panes: when a config
+exists but does not register CrewDesk, the check is `skip` with the summary "not registered for agents started
+outside CrewDesk (panes get it automatically)" and the exact `claude mcp add` command as a hint. Doctor stays
+green. It never edits any file.
 
 ## Troubleshooting
 
