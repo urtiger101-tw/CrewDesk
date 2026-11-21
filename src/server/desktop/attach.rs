@@ -1,7 +1,6 @@
 //! Native grid attach: registration, the reader and writer loops, and ordered frame delivery.
 use crate::server::desktop::action::action;
 use crate::server::desktop::capture::capture;
-use crate::server::desktop::export::export_pane;
 use crate::server::desktop::target::request_id;
 use crate::server::desktop::*;
 
@@ -193,6 +192,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
         .enabled_capabilities
         .iter()
         .any(|c| c == "image_previews");
+    let patches = welcome.enabled_capabilities.iter().any(|c| c == "patch");
     if connection
         .write(GridServerMessage::Welcome(welcome), limits.frame_bytes)
         .is_err()
@@ -209,9 +209,11 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
     }
     connection.arm(None);
     let reader_thread = spawn_reader(connection.clone(), wake, limits.clone());
+    // At most one transaction is unacknowledged. A patch is always diffed against exactly
+    // the frame the client acknowledged last (`baseline`).
     let mut pending: Option<Pending> = None;
+    let mut baseline: Option<Baseline> = None;
     let mut stream_id = 0u64;
-    let mut acknowledged_fingerprint = None;
     let mut published_controls = None;
     let wants_subagents = welcome_subagents;
     let mut published_subagents = None;
@@ -280,11 +282,18 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
             }
         }
         if pending.is_none() && dirty.swap(false, Ordering::AcqRel) {
+            let started = Instant::now();
             let prepared = prepare_frame(&shared, id, &limits);
+            let elapsed = started.elapsed();
+            if elapsed > SLOW_PREPARE {
+                crate::log!(
+                    "desktop client {id}: preparing a frame took {} ms",
+                    elapsed.as_millis()
+                );
+            }
             let PreparedFrame {
                 frame,
                 targets,
-                fingerprint,
                 controls,
             } = match prepared {
                 Ok(prepared) => prepared,
@@ -309,16 +318,16 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                 published_controls = Some(revision);
                 connection.arm(None);
             }
-            if acknowledged_fingerprint != Some(fingerprint) {
-                let Some(next) = stream_id.checked_add(1) else {
-                    break;
-                };
-                stream_id = next;
-                let transaction = match grid::full_transaction(&frame, stream_id, 1, &limits) {
-                    Ok(transaction) if transaction.wire_bytes <= limits.pending_bytes as usize => {
-                        transaction
-                    }
-                    _ => {
+            // An idle invalidation only bumps the view revision: nothing to send.
+            if !baseline
+                .as_ref()
+                .is_some_and(|baseline| same_content(&baseline.frame, &frame))
+            {
+                let next =
+                    next_transaction(baseline.as_ref(), &frame, patches, &mut stream_id, &limits);
+                let transaction = match next {
+                    Some(transaction) => transaction,
+                    None => {
                         connection.arm(Some(Instant::now() + ACK_TIMEOUT));
                         let _ = connection.write(
                             GridServerMessage::ResyncRequired(GridError::LimitExceeded),
@@ -327,6 +336,8 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                         break;
                     }
                 };
+                let (transaction_stream, transaction_seq) =
+                    (transaction.stream_id, transaction.seq);
                 let deadline = Instant::now() + ACK_TIMEOUT;
                 connection.arm(Some(deadline));
                 // Transaction ownership and serialized buffers live on this worker
@@ -337,10 +348,11 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                     }
                 }
                 pending = Some(Pending {
-                    stream: stream_id,
+                    stream: transaction_stream,
+                    seq: transaction_seq,
                     deadline,
                     targets,
-                    fingerprint,
+                    frame,
                 });
             }
         }
@@ -371,12 +383,15 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                         applied_seq,
                         ..
                     } => {
-                        if pending
-                            .as_ref()
-                            .is_some_and(|pending| pending.stream == stream_id && applied_seq == 1)
-                        {
+                        if pending.as_ref().is_some_and(|pending| {
+                            pending.stream == stream_id && pending.seq == applied_seq
+                        }) {
                             let accepted = pending.take().unwrap();
-                            acknowledged_fingerprint = Some(accepted.fingerprint);
+                            baseline = Some(Baseline {
+                                stream: accepted.stream,
+                                seq: accepted.seq,
+                                frame: accepted.frame,
+                            });
                             let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(client) = state.desktop.clients.get_mut(&id) {
                                 client.acknowledged = accepted.targets;
@@ -388,7 +403,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                     }
                     GridClientMessage::Resync { .. } => {
                         pending = None;
-                        acknowledged_fingerprint = None;
+                        baseline = None;
                         let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(client) = state.desktop.clients.get_mut(&id) {
                             client.acknowledged.clear();
@@ -517,12 +532,91 @@ fn spawn_reader(
     })
 }
 
-/// One complete full-frame transaction, prepared outside the state lock.
+/// A frame preparation slower than this is logged.
+const SLOW_PREPARE: Duration = Duration::from_millis(5);
+
+/// The last frame the client acknowledged, and the transaction that carried it.
+pub(super) struct Baseline {
+    pub(super) stream: u64,
+    pub(super) seq: u64,
+    pub(super) frame: GridFrame,
+}
+
+/// The one written, not yet acknowledged transaction and the frame it leaves the client on.
+struct Pending {
+    stream: u64,
+    seq: u64,
+    deadline: Instant,
+    targets: BTreeMap<usize, PaneVersion>,
+    frame: GridFrame,
+}
+
+/// One complete frame; the panes are exported under the state lock, the rest outside it.
 struct PreparedFrame {
     frame: GridFrame,
     targets: BTreeMap<usize, PaneVersion>,
-    fingerprint: [u8; 32],
     controls: Option<GridControls>,
+}
+
+/// Whether two frames show the same thing. The view revision is ignored: every
+/// invalidation bumps it, including ones that change nothing this client sees.
+pub(super) fn same_content(a: &GridFrame, b: &GridFrame) -> bool {
+    // Destructured so a new frame field cannot be silently left out of the comparison.
+    let GridFrame {
+        daemon_epoch,
+        view_revision: _,
+        viewport,
+        workspaces,
+        tabs,
+        pane_metadata,
+        active_workspace,
+        active_tab,
+        active_pane,
+        focus,
+        layouts,
+        panes,
+    } = a;
+    *daemon_epoch == b.daemon_epoch
+        && *viewport == b.viewport
+        && *active_workspace == b.active_workspace
+        && *active_tab == b.active_tab
+        && *active_pane == b.active_pane
+        && *focus == b.focus
+        && *layouts == b.layouts
+        && *workspaces == b.workspaces
+        && *tabs == b.tabs
+        && *pane_metadata == b.pane_metadata
+        && *panes == b.panes
+}
+
+/// The next transaction toward `frame`. With the `patch` capability and an acknowledged
+/// baseline it is a patch on the baseline's stream at the next sequence. Otherwise, or when
+/// the patch cannot be built or is over the pending budget (a size change without an epoch
+/// bump, for one), it is a Full on a new stream at sequence 1, which replaces every pane.
+/// `None`: not even a Full fits the negotiated limits.
+pub(super) fn next_transaction(
+    baseline: Option<&Baseline>,
+    frame: &GridFrame,
+    patches: bool,
+    stream_id: &mut u64,
+    limits: &GridLimits,
+) -> Option<grid::DisplayTransaction> {
+    let fits = |transaction: &grid::DisplayTransaction| {
+        transaction.wire_bytes <= limits.pending_bytes as usize
+    };
+    if patches
+        && let Some(base) = baseline
+        && let Some(seq) = base.seq.checked_add(1)
+        && let Ok(transaction) =
+            grid::patch_transaction(&base.frame, frame, base.stream, seq, base.seq, limits)
+        && fits(&transaction)
+    {
+        return Some(transaction);
+    }
+    *stream_id = stream_id.checked_add(1)?;
+    grid::full_transaction(frame, *stream_id, 1, limits)
+        .ok()
+        .filter(fits)
 }
 
 fn prepare_frame(
@@ -546,22 +640,11 @@ fn prepare_frame(
         .map(|pane| (pane.id, pane.version))
         .collect();
     let mut frame = capture.frame;
-    frame.panes = capture
-        .panes
-        .into_iter()
-        .map(export_pane)
-        .collect::<Result<_, _>>()?;
+    frame.panes = capture.panes.into_iter().map(|pane| pane.grid).collect();
     frame.validate(limits)?;
-    let revision = frame.view_revision;
-    frame.view_revision = 0;
-    let mut fingerprint = Fingerprint(Sha256::new());
-    serde_json::to_writer(&mut fingerprint, &frame).map_err(|_| GridError::InvalidRequest)?;
-    let fingerprint: [u8; 32] = fingerprint.0.finalize().into();
-    frame.view_revision = revision;
     Ok(PreparedFrame {
         frame,
         targets,
-        fingerprint,
         controls,
     })
 }

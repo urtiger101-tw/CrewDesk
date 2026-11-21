@@ -32,28 +32,30 @@ pub(super) fn history_page(
     if count == 0 || count > limits.max_history_rows {
         return Err(GridError::LimitExceeded);
     }
-    let source = state.panes[&pane].parser.screen();
-    if source.estimated_clone_bytes() > limits.staging_bytes as usize {
-        return Err(GridError::LimitExceeded);
-    }
-    let mut screen = source.clone();
     state.desktop.clients.get_mut(&id).unwrap().focus.last_input = Some(Instant::now());
-    drop(state);
+    // At most `max_history_rows` rows are read in place under the lock; the retained
+    // history is never cloned and the TUI's scrollback offset is never moved.
+    let screen = state.panes[&pane].parser.screen();
     let available_rows =
         u32::try_from(screen.retained_scrollback_rows()).map_err(|_| GridError::LimitExceeded)?;
     let actual_offset = offset_from_live_rows.min(available_rows);
     let count = u32::from(count).min(actual_offset + u32::from(version.size.0));
     let mut rows = Vec::with_capacity(count as usize);
     for row in 0..count {
-        let source = if row < actual_offset {
-            screen.set_scrollback((actual_offset - row) as usize);
-            0
+        let (scrollback, source) = if row < actual_offset {
+            ((actual_offset - row) as usize, 0)
         } else {
-            screen.set_scrollback(0);
-            (row - actual_offset) as u16
+            (0, (row - actual_offset) as u16)
         };
-        rows.push(screen_row(&screen, source, row as u16, version.size.1)?);
+        rows.push(screen_row(
+            screen,
+            scrollback,
+            source,
+            row as u16,
+            version.size.1,
+        )?);
     }
+    drop(state);
     let response = GridServerMessage::HistoryPage(HistoryPage {
         request_id: request,
         pane_id: pane as u64,

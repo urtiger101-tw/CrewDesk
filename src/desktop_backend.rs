@@ -446,6 +446,7 @@ impl Backend {
                 "pane_resize",
                 "clipboard",
                 "subagents",
+                "patch",
             ]
             .map(str::to_owned)
             .to_vec();

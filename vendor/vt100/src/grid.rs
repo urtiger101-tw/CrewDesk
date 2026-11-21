@@ -327,11 +327,18 @@ impl Grid {
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
+        self.visible_rows_at(self.scrollback_offset)
+    }
+
+    /// The rows `visible_rows` would yield with the scrollback offset set to
+    /// `offset` (clamped to the retained history), without changing the offset.
+    pub fn visible_rows_at(&self, offset: usize) -> impl Iterator<Item = &crate::row::Row> {
         let scrollback_len = self.scrollback.len();
+        let offset = offset.min(scrollback_len);
         let rows_len = self.rows.len();
         self.scrollback
             .iter()
-            .skip(scrollback_len - self.scrollback_offset)
+            .skip(scrollback_len - offset)
             // when scrollback_offset > rows_len (e.g. rows = 3,
             // scrollback_len = 10, offset = 9) the skip(10 - 9)
             // will take 9 rows instead of 3. we need to set
@@ -342,8 +349,22 @@ impl Grid {
             .chain(
                 self.rows
                     .iter()
-                    .take(rows_len.saturating_sub(self.scrollback_offset)),
+                    .take(rows_len.saturating_sub(offset)),
             )
+    }
+
+    /// Row `row` of `visible_rows_at(offset)`, found by index instead of a walk.
+    pub fn visible_row_at(&self, offset: usize, row: u16) -> Option<&crate::row::Row> {
+        let scrollback_len = self.scrollback.len();
+        let offset = offset.min(scrollback_len);
+        let row = usize::from(row);
+        if row >= self.rows.len() {
+            None
+        } else if row < offset {
+            self.scrollback.get(scrollback_len - offset + row)
+        } else {
+            self.rows.get(row - offset)
+        }
     }
 
     pub fn drawing_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
