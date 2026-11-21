@@ -1,6 +1,10 @@
 use super::*;
+use crate::api::ApiError;
+use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 fn hex_key(id: usize) -> String {
     format!("{:064x}", id)
