@@ -3,7 +3,8 @@
 //! always fits the pane body that is painted.
 use super::caret::{Caret, CaretCell, CaretState};
 use super::geometry;
-use super::grid::{self, Run};
+use super::grid::Run;
+pub use super::grid::RunCache;
 use super::selection::Selection;
 use crate::desktop_model::ConnectionState;
 use crate::desktop_protocol::{GridFrame, PaneGrid, PaneState};
@@ -100,12 +101,25 @@ fn pane_title(frame: &GridFrame, pane_id: u64) -> (String, PaneState, bool) {
 
 /// `snap` is the pane area size when snap (magnetic) mode is on: frames then grow to
 /// touch each other and the area edges, leaving no empty strip between panes.
+#[cfg(test)]
 pub fn panes(
     frame: &GridFrame,
     cell: (f32, f32),
     on: bool,
     selection: Option<&Selection>,
     snap: Option<(f32, f32)>,
+) -> Vec<PaneView> {
+    panes_cached(frame, cell, on, selection, snap, &mut RunCache::default())
+}
+
+/// [`panes`] reusing the runs of rows that did not change since the last call on `cache`.
+pub fn panes_cached(
+    frame: &GridFrame,
+    cell: (f32, f32),
+    on: bool,
+    selection: Option<&Selection>,
+    snap: Option<(f32, f32)>,
+    cache: &mut RunCache,
 ) -> Vec<PaneView> {
     let rects = tab_rects(frame);
     let lanes = geometry::lanes(&rects);
@@ -134,7 +148,7 @@ pub fn panes(
                 caret,
                 caret_cell,
                 frame: [px, py, pw.max(40.0), ph.max(40.0)],
-                runs: grid::runs(pane),
+                runs: cache.runs(pane),
                 selection: selection
                     .filter(|s| s.pane_id == rect.pane_id)
                     .map(|s| s.spans(pane.cols))
@@ -144,6 +158,7 @@ pub fn panes(
             })
         })
         .collect();
+    cache.retain(|id| views.iter().any(|v| v.pane_id == id));
     if let Some(area) = snap {
         // Only panes that are drawn take part, so the rects and boxes stay aligned.
         let shown: Vec<_> = views

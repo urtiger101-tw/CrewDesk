@@ -33,6 +33,21 @@ impl Host {
         character: Option<&str>,
         (ctrl, alt, shift): (bool, bool, bool),
         repeat: bool,
+    ) -> bool {
+        let before = self.app.visual_state();
+        self.forward_key(key, text, character, (ctrl, alt, shift), repeat);
+        self.app.visual_state() != before
+    }
+
+    /// Send one key to the active pane. Returns nothing; [`Self::terminal_key`] reports
+    /// whether the local view changed.
+    fn forward_key(
+        &mut self,
+        key: PlatformKey,
+        text: Option<&str>,
+        character: Option<&str>,
+        (ctrl, alt, shift): (bool, bool, bool),
+        repeat: bool,
     ) {
         if let Some(named) = Self::named(key) {
             self.app
@@ -133,5 +148,89 @@ impl Host {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop_acme::selection::Selection;
+    use crate::desktop_model::DesktopBackend;
+
+    struct Null;
+
+    impl DesktopBackend for Null {
+        fn poll(&mut self) -> Option<crate::desktop_model::GuiState> {
+            None
+        }
+        fn send(&mut self, _: crate::desktop_model::GuiAction) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn host() -> Host {
+        let mut app = App::new(Box::new(Null), false);
+        app.state.frame = Some(std::sync::Arc::new(
+            super::super::super::snapshot::sample_frame(),
+        ));
+        Host::new(app, Remote::default(), WindowConfig::default())
+    }
+
+    fn press(host: &mut Host, key: PlatformKey) -> bool {
+        host.event(PlatformEvent::Key {
+            window: WindowId(1),
+            key,
+            pressed: true,
+            shift: false,
+            ctrl: false,
+            alt: false,
+            meta: false,
+            repeat: false,
+            text: None,
+            character: None,
+        })
+    }
+
+    #[test]
+    fn a_plain_terminal_key_waits_for_the_echo_frame_to_repaint() {
+        let mut host = host();
+        // The first key starts the blink phase, which is visible.
+        assert!(press(&mut host, PlatformKey::ArrowUp));
+        assert!(host.app.blink.on());
+        assert!(
+            !press(&mut host, PlatformKey::ArrowUp),
+            "nothing visible changed"
+        );
+        assert!(!press(&mut host, PlatformKey::ArrowDown));
+    }
+
+    #[test]
+    fn a_key_that_clears_the_selection_repaints() {
+        let mut host = host();
+        press(&mut host, PlatformKey::ArrowUp);
+        host.app.selection = Some(Selection::start(1, (0, 0)));
+        assert!(press(&mut host, PlatformKey::ArrowUp));
+        assert!(host.app.selection.is_none());
+        assert!(!press(&mut host, PlatformKey::ArrowUp));
+    }
+
+    #[test]
+    fn a_key_that_shows_a_hidden_caret_repaints() {
+        let mut host = host();
+        press(&mut host, PlatformKey::ArrowUp);
+        assert!(host.app.blink.tick(), "the blink turns the caret off");
+        assert!(!host.app.blink.on());
+        assert!(press(&mut host, PlatformKey::ArrowUp));
+        assert!(host.app.blink.on());
+    }
+
+    #[test]
+    fn a_key_that_returns_to_live_history_repaints() {
+        let mut host = host();
+        press(&mut host, PlatformKey::ArrowUp);
+        host.app.scroll_to(1, 5);
+        assert_eq!(host.app.history_offset(1), 5);
+        assert!(press(&mut host, PlatformKey::ArrowUp));
+        assert_eq!(host.app.history_offset(1), 0);
     }
 }
