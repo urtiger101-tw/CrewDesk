@@ -316,7 +316,14 @@ impl Host {
         let on = self.app.blink.on();
         let mut panes: Vec<PaneView> = self.app.state.frame.as_deref().map_or_else(Vec::new, |f| {
             let snap = self.app.snap.then_some((layout.panes[2], layout.panes[3]));
-            view::panes(f, cell, on, self.app.selection.as_ref(), snap)
+            view::panes_cached(
+                f,
+                cell,
+                on,
+                self.app.selection.as_ref(),
+                snap,
+                &mut self.run_cache,
+            )
         });
         for pane in &mut panes {
             pane.history_offset = self.app.history_offset(pane.pane_id);

@@ -26,6 +26,18 @@ pub enum PasteRequest {
     Paths(GridTarget, String),
 }
 
+/// See [`App::visual_state`].
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct VisualState {
+    selection: Option<Selection>,
+    history: HashMap<u64, u32>,
+    caret_on: bool,
+    caret_running: bool,
+    notice: Option<String>,
+    copy: bool,
+    paste: bool,
+}
+
 pub struct App {
     backend: Box<dyn DesktopBackend>,
     pub state: GuiState,
@@ -219,6 +231,20 @@ impl App {
                 rect.pane_id == pane_id && frame.active_tab.is_none_or(|tab| rect.tab_id == tab)
             })
         })
+    }
+
+    /// Everything a terminal key can change on screen locally; compared before and after a
+    /// key to tell whether it needs a repaint of its own (the echo repaints on arrival).
+    pub(super) fn visual_state(&self) -> VisualState {
+        VisualState {
+            selection: self.selection,
+            history: self.history.clone(),
+            caret_on: self.blink.on(),
+            caret_running: self.blink.running(),
+            notice: self.local_notice.clone(),
+            copy: self.copy_request.is_some(),
+            paste: self.paste_request.is_some(),
+        }
     }
 
     /// Whether a pane holds the keyboard, which is what makes the caret blink. A modal
