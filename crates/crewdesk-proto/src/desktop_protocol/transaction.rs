@@ -345,6 +345,37 @@ struct StagedPane {
     seen: Vec<bool>,
     wraps: Vec<Option<bool>>,
     replacement: bool,
+    /// Rows written by this transaction. `None` is an untouched row of a kept pane: it is
+    /// cloned from the applied frame only when a span first touches it, and otherwise
+    /// moved (never cloned) from the applied frame on commit.
+    rows: Vec<Option<GridRow>>,
+    /// Index of this kept pane in the applied frame; `None` for a replacement.
+    old_index: Option<usize>,
+}
+
+/// `validate_pane` for a staged pane whose untouched rows are byte-identical copies of
+/// rows that already passed `validate_pane` (same limits, same index, same width) when
+/// the applied frame was committed, so only written rows need checking.
+fn validate_staged_pane(
+    pane: &PaneGrid,
+    coverage: &StagedPane,
+    limits: &GridLimits,
+) -> Result<(), GridError> {
+    validate_geometry(pane.rows, pane.cols, limits)?;
+    if pane.cursor.row >= pane.rows
+        || pane.cursor.col > pane.cols
+        || coverage.rows.len() != usize::from(pane.rows)
+    {
+        return Err(GridError::InvalidGeometry);
+    }
+    for (index, row) in coverage.rows.iter().enumerate() {
+        let Some(row) = row else { continue };
+        if usize::from(row.row) != index || row.cells.len() != usize::from(pane.cols) {
+            return Err(GridError::InvalidGeometry);
+        }
+        validate_cells(&row.cells, limits)?;
+    }
+    Ok(())
 }
 struct StagedTransaction {
     begin: SnapshotBegin,
@@ -359,6 +390,11 @@ pub struct TransactionAssembler {
     daemon_epoch: String,
     pub(super) limits: GridLimits,
     current: Option<AppliedFrame>,
+    /// Exact compact-JSON size of `current.frame`, so a Patch Begin's staging check needs
+    /// no whole-frame encode. Kept per row (`current_row_wire[pane][row]`) so a commit
+    /// re-measures only the rows it wrote.
+    current_wire: usize,
+    current_row_wire: Vec<Vec<usize>>,
     staged: Option<StagedTransaction>,
     stale: bool,
 }
@@ -371,6 +407,8 @@ impl TransactionAssembler {
             daemon_epoch,
             limits,
             current: None,
+            current_wire: 0,
+            current_row_wire: Vec::new(),
             staged: None,
             stale: true,
         })
@@ -475,12 +513,13 @@ impl TransactionAssembler {
                     }
                 }
                 let memory = frame_memory(&begin.frame)?;
-                let old_wire = if begin.kind == TransactionKind::Patch {
-                    self.current
-                        .as_ref()
-                        .map(|f| encoded_size(&f.frame, self.limits.staging_bytes as usize))
-                        .transpose()?
-                        .unwrap_or(0)
+                // Same value and rejection as encoding the applied frame against
+                // `staging_bytes`, from the size cached when it was committed.
+                let old_wire = if begin.kind == TransactionKind::Patch && self.current.is_some() {
+                    if self.current_wire > self.limits.staging_bytes as usize {
+                        return Err(GridError::LimitExceeded);
+                    }
+                    self.current_wire
                 } else {
                     0
                 };
@@ -492,10 +531,14 @@ impl TransactionAssembler {
                 let mut panes = Vec::with_capacity(begin.frame.panes.len());
                 let mut coverage = Vec::with_capacity(begin.frame.panes.len());
                 for header in &begin.frame.panes {
-                    let old = self
-                        .current
-                        .as_ref()
-                        .and_then(|f| f.frame.panes.iter().find(|p| p.pane_id == header.pane_id));
+                    let old_index = self.current.as_ref().and_then(|f| {
+                        f.frame
+                            .panes
+                            .iter()
+                            .position(|p| p.pane_id == header.pane_id)
+                    });
+                    let old = old_index
+                        .and_then(|index| self.current.as_ref().map(|f| &f.frame.panes[index]));
                     let replacing = replacement.contains(&header.pane_id);
                     if begin.kind == TransactionKind::Patch {
                         if let Some(old) = old {
@@ -512,16 +555,22 @@ impl TransactionAssembler {
                             return Err(GridError::WrongEpoch);
                         }
                     }
-                    let row_data = if replacing {
+                    let rows = if replacing {
                         (0..header.rows)
-                            .map(|row| GridRow {
-                                row,
-                                wrapped: false,
-                                cells: vec![GridCell::default(); usize::from(header.cols)],
+                            .map(|row| {
+                                Some(GridRow {
+                                    row,
+                                    wrapped: false,
+                                    cells: vec![GridCell::default(); usize::from(header.cols)],
+                                })
                             })
                             .collect()
                     } else {
-                        old.ok_or(GridError::WrongBase)?.row_data.clone()
+                        let old = old.ok_or(GridError::WrongBase)?;
+                        if old.row_data.len() != usize::from(header.rows) {
+                            return Err(GridError::WrongBase);
+                        }
+                        vec![None; usize::from(header.rows)]
                     };
                     panes.push(PaneGrid {
                         pane_id: header.pane_id,
@@ -532,12 +581,14 @@ impl TransactionAssembler {
                         cursor: header.cursor,
                         modes: header.modes,
                         history: header.history,
-                        row_data,
+                        row_data: Vec::new(),
                     });
                     coverage.push(StagedPane {
                         seen: vec![false; usize::from(header.rows) * usize::from(header.cols)],
                         wraps: vec![None; usize::from(header.rows)],
                         replacement: replacing,
+                        rows,
+                        old_index: old_index.filter(|_| !replacing),
                     });
                 }
                 let header = &begin.frame;
@@ -567,6 +618,7 @@ impl TransactionAssembler {
             }
             GridServerMessage::SnapshotChunk(chunk) => {
                 let stage = self.staged.as_mut().ok_or(GridError::UnexpectedMessage)?;
+                let current = self.current.as_ref();
                 if chunk.stream_id != stage.begin.stream_id || chunk.seq != stage.begin.seq {
                     return Err(GridError::WrongSequence);
                 }
@@ -585,7 +637,7 @@ impl TransactionAssembler {
                         .iter()
                         .position(|p| p.pane_id == span.pane_id)
                         .ok_or(GridError::StaleTarget)?;
-                    let pane = &mut stage.frame.panes[pane_index];
+                    let pane = &stage.frame.panes[pane_index];
                     let coverage = &mut stage.coverage[pane_index];
                     let start = usize::from(span.col);
                     let end = start
@@ -599,7 +651,17 @@ impl TransactionAssembler {
                         return Err(GridError::InvalidGeometry);
                     }
                     validate_cells(&span.cells, &self.limits)?;
-                    let row = &mut pane.row_data[usize::from(span.row)];
+                    let row = match &mut coverage.rows[usize::from(span.row)] {
+                        Some(row) => row,
+                        slot => {
+                            let old = current
+                                .zip(coverage.old_index)
+                                .and_then(|(f, index)| f.frame.panes.get(index))
+                                .and_then(|p| p.row_data.get(usize::from(span.row)))
+                                .ok_or(GridError::WrongBase)?;
+                            slot.insert(old.clone())
+                        }
+                    };
                     let row_base = usize::from(span.row) * usize::from(pane.cols);
                     if coverage.seen[row_base + start..row_base + end]
                         .iter()
@@ -655,8 +717,65 @@ impl TransactionAssembler {
                         return Err(GridError::MissingChunk);
                     }
                 }
-                for pane in &stage.frame.panes {
-                    validate_pane(pane, &self.limits)?;
+                for (pane, coverage) in stage.frame.panes.iter().zip(&stage.coverage) {
+                    validate_staged_pane(pane, coverage, &self.limits)?;
+                }
+                // Measure only what changed, before touching the applied frame, so every
+                // fallible step happens while the previous frame is still intact.
+                let skeleton = encoded_size(&stage.frame, usize::MAX)?;
+                let mut written = Vec::with_capacity(stage.coverage.len());
+                for coverage in &stage.coverage {
+                    if let Some(index) = coverage.old_index
+                        && (self.current_row_wire.get(index).map(Vec::len)
+                            != Some(coverage.rows.len())
+                            || self
+                                .current
+                                .as_ref()
+                                .and_then(|f| f.frame.panes.get(index))
+                                .map(|p| p.row_data.len())
+                                != Some(coverage.rows.len()))
+                    {
+                        return Err(GridError::WrongBase);
+                    }
+                    written.push(
+                        coverage
+                            .rows
+                            .iter()
+                            .map(|row| row.as_ref().map(|row| encoded_size(row, usize::MAX)))
+                            .map(Option::transpose)
+                            .collect::<Result<Vec<_>, _>>()?,
+                    );
+                }
+                // Infallible from here: move untouched rows out of the applied frame.
+                let mut old = self.current.take();
+                let mut old_row_wire = std::mem::take(&mut self.current_row_wire);
+                let mut frame = stage.frame;
+                let mut total = skeleton;
+                let mut row_wire = Vec::with_capacity(frame.panes.len());
+                for ((pane, coverage), written) in
+                    frame.panes.iter_mut().zip(stage.coverage).zip(written)
+                {
+                    let (old_rows, old_sizes) = match (coverage.old_index, old.as_mut()) {
+                        (Some(index), Some(f)) => (
+                            std::mem::take(&mut f.frame.panes[index].row_data),
+                            std::mem::take(&mut old_row_wire[index]),
+                        ),
+                        _ => (Vec::new(), Vec::new()),
+                    };
+                    let mut old_rows = old_rows.into_iter();
+                    let mut old_sizes = old_sizes.into_iter();
+                    let mut sizes = Vec::with_capacity(coverage.rows.len());
+                    pane.row_data.reserve_exact(coverage.rows.len());
+                    for (slot, size) in coverage.rows.into_iter().zip(written) {
+                        let (old_row, old_size) = (old_rows.next(), old_sizes.next());
+                        if let (Some(row), Some(size)) = (slot.or(old_row), size.or(old_size)) {
+                            pane.row_data.push(row);
+                            sizes.push(size);
+                        }
+                    }
+                    // `"row_data":[]` grows by each row plus the commas between rows.
+                    total += sizes.iter().sum::<usize>() + sizes.len().saturating_sub(1);
+                    row_wire.push(sizes);
                 }
                 let applied = AppliedTransaction {
                     stream_id: end.stream_id,
@@ -665,8 +784,10 @@ impl TransactionAssembler {
                 self.current = Some(AppliedFrame {
                     stream_id: end.stream_id,
                     seq: end.seq,
-                    frame: stage.frame,
+                    frame,
                 });
+                self.current_wire = total;
+                self.current_row_wire = row_wire;
                 self.stale = false;
                 Ok(Some(applied))
             }
