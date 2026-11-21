@@ -1,9 +1,11 @@
 //! Native-grid unit tests.
 use super::action::action;
-use super::attach::{subagents_update, withhold_unfit_subagents};
+use super::attach::{
+    Baseline, next_transaction, same_content, subagents_update, withhold_unfit_subagents,
+};
 use super::capture::capture;
 use super::controls::{control_action, controls, next_attention_target};
-use super::export::export_pane;
+use super::export::{export_pane, export_pane_by_clone};
 use super::resume::resume;
 use super::*;
 
@@ -912,8 +914,7 @@ fn epochs_change_only_for_replacement_and_history_changes_on_output() {
 fn exported_rows(shared: &Shared, client: u64) -> Vec<String> {
     let captured = capture(shared, client).unwrap();
     let pane = captured.panes.into_iter().find(|p| p.id == 9).unwrap();
-    export_pane(pane)
-        .unwrap()
+    pane.grid
         .row_data
         .iter()
         .map(|row| row.cells.iter().map(|cell| cell.text.as_str()).collect())
@@ -986,6 +987,31 @@ fn scrolled_back_view_stays_on_its_content_as_output_adds_history() {
     assert!(now_live.iter().any(|row| row.starts_with("after 4")));
 }
 
+/// Regression: the frame preflight once summed the clone size of every retained history row,
+/// so a visible pane with a long 120-column history failed with LimitExceeded and the
+/// connection was told to resync (and dropped) on every frame.
+#[test]
+fn capture_of_a_pane_with_ten_thousand_rows_of_wide_history_succeeds() {
+    let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+    let pane = state.panes.get_mut(&9).unwrap();
+    pane.parser =
+        crate::server::PaneParser::new_with_callbacks(24, 120, 10_000, Default::default());
+    for line in 0..10_100 {
+        pane.parser.process(format!("{line:0>120}\r\n").as_bytes());
+    }
+    assert_eq!(pane.parser.screen().retained_scrollback_rows(), 10_000);
+    let size = pane.parser.screen().size();
+    state.desktop.pane_changed(9, size, false, false);
+    state.desktop.clients.insert(1, subscription(&[]));
+    let shared = Arc::new(Mutex::new(state));
+    let captured =
+        capture(&shared, 1).expect("retained history must not count against the frame budget");
+    let pane = captured.panes.into_iter().find(|p| p.id == 9).unwrap();
+    let grid = pane.grid;
+    assert_eq!(grid.history.available_rows, 10_000);
+    assert_eq!((grid.rows, grid.cols), (24, 120));
+}
+
 #[test]
 fn scroll_pin_follows_growth_only_within_one_grid_epoch() {
     let mut pin = ScrollPin::new(10, 100, 1);
@@ -1014,18 +1040,180 @@ fn owned_screen_export_does_not_change_tui_offset_and_preserves_wide_cells() {
     parser.process("one\r\ntwo\r\n三a\u{301}\r\nfour".as_bytes());
     parser.screen_mut().set_scrollback(1);
     let before = parser.screen().scrollback();
-    let pane = export_pane(CapturedPane {
-        id: 1,
-        version: PaneVersion::new((3, 10), false),
-        scroll: 0,
-        screen: parser.screen().clone(),
-    })
-    .unwrap();
+    let pane = export_pane(parser.screen(), 1, PaneVersion::new((3, 10), false), 0).unwrap();
     assert_eq!(parser.screen().scrollback(), before);
     assert_eq!(pane.row_data[1].cells[0].text, "三");
     assert_eq!(pane.row_data[1].cells[0].width, 2);
     assert_eq!(pane.row_data[1].cells[1].width, 0);
     assert_eq!(pane.row_data[1].cells[2].text, "a\u{301}");
+}
+
+#[test]
+fn in_place_export_matches_the_clone_based_export_at_every_offset() {
+    let mut parser = vt100::Parser::new(4, 12, 50);
+    // Plain rows, a soft-wrapped row, wide glyphs, combining marks, colours and a hidden cursor.
+    for line in 0..20 {
+        parser.process(format!("line {line}\r\n").as_bytes());
+    }
+    parser.process("\x1b[1;31mwrapping-row-text-that-is-long\x1b[0m\r\n".as_bytes());
+    parser.process("三四a\u{301}\x1b[7mz\x1b[0m\r\n".as_bytes());
+    parser.process(b"tail\x1b[?25l");
+    // The TUI's own offset must neither leak into nor be moved by the native export.
+    parser.screen_mut().set_scrollback(3);
+    let before = parser.screen().scrollback();
+    let available = parser.screen().retained_scrollback_rows() as u32;
+    assert!(available > 8, "the fixture keeps enough history");
+    let version = PaneVersion::new((4, 12), false);
+    for scroll in [
+        0,
+        1,
+        2,
+        5,
+        available - 1,
+        available,
+        available + 7,
+        u32::MAX,
+    ] {
+        let in_place = export_pane(parser.screen(), 4, version, scroll).unwrap();
+        let cloned = export_pane_by_clone(parser.screen().clone(), 4, version, scroll).unwrap();
+        assert_eq!(in_place, cloned, "scroll {scroll}");
+    }
+    assert!(
+        export_pane(parser.screen(), 4, version, 2)
+            .unwrap()
+            .row_data
+            != export_pane(parser.screen(), 4, version, 0)
+                .unwrap()
+                .row_data
+    );
+    assert!(
+        export_pane(parser.screen(), 4, version, 0)
+            .unwrap()
+            .row_data
+            .iter()
+            .any(|row| row.wrapped)
+            || (0..=available).any(|scroll| export_pane(parser.screen(), 4, version, scroll)
+                .unwrap()
+                .row_data
+                .iter()
+                .any(|row| row.wrapped)),
+        "the fixture covers a soft-wrapped row"
+    );
+    assert_eq!(parser.screen().scrollback(), before);
+
+    // The alternate screen has no history: every offset is the live screen.
+    parser.process(b"\x1b[?1049h\x1b[?25halt");
+    for scroll in [0, 3] {
+        let in_place = export_pane(parser.screen(), 4, version, scroll).unwrap();
+        let cloned = export_pane_by_clone(parser.screen().clone(), 4, version, scroll).unwrap();
+        assert_eq!(in_place, cloned, "alternate scroll {scroll}");
+    }
+}
+
+/// A one-pane frame of `screen` at view revision `view`, in grid epoch `epoch`.
+fn single_pane_frame(screen: &vt100::Screen, view: u64, epoch: u64, revision: u64) -> GridFrame {
+    let (rows, cols) = screen.size();
+    let mut version = PaneVersion::new((rows, cols), false);
+    version.grid = epoch;
+    version.revision = revision;
+    GridFrame {
+        daemon_epoch: "epoch".into(),
+        view_revision: view,
+        viewport: Viewport { cols, rows },
+        workspaces: vec![WorkspaceMeta {
+            workspace_id: 1,
+            name: "w".into(),
+        }],
+        tabs: vec![TabMeta {
+            tab_id: 1,
+            workspace_id: 1,
+            title: "t".into(),
+            state: None,
+        }],
+        pane_metadata: Vec::new(),
+        active_workspace: Some(1),
+        active_tab: Some(1),
+        active_pane: Some(4),
+        focus: FocusState::default(),
+        layouts: vec![PaneRect {
+            pane_id: 4,
+            tab_id: 1,
+            row: 0,
+            col: 0,
+            rows,
+            cols,
+        }],
+        panes: vec![export_pane(screen, 4, version, 0).unwrap()],
+    }
+}
+
+#[test]
+fn transactions_patch_the_acknowledged_baseline_and_fall_back_to_a_new_full_stream() {
+    let limits = GridLimits::default();
+    let mut parser = vt100::Parser::new(6, 20, 10);
+    parser.process(b"hello");
+    let first = single_pane_frame(parser.screen(), 3, 1, 1);
+    // Only the view revision moved: nothing to send.
+    assert!(same_content(
+        &first,
+        &single_pane_frame(parser.screen(), 9, 1, 1)
+    ));
+
+    let mut stream = 0;
+    let full = next_transaction(None, &first, true, &mut stream, &limits).unwrap();
+    assert_eq!((full.stream_id, full.seq, stream), (1, 1, 1));
+    let baseline = Baseline {
+        stream: 1,
+        seq: 1,
+        frame: first,
+    };
+
+    parser.process(b"!");
+    let typed = single_pane_frame(parser.screen(), 4, 1, 2);
+    assert!(!same_content(&baseline.frame, &typed));
+    let patch = next_transaction(Some(&baseline), &typed, true, &mut stream, &limits).unwrap();
+    let GridServerMessage::SnapshotBegin(begin) = &patch.messages[0] else {
+        panic!("a transaction starts with its beginning");
+    };
+    assert_eq!(begin.kind, TransactionKind::Patch);
+    assert_eq!(
+        (begin.stream_id, begin.seq, begin.base_seq),
+        (1, 2, Some(1))
+    );
+    assert!(begin.replaced_panes.is_empty());
+    let GridServerMessage::SnapshotEnd(end) = patch.messages.last().unwrap() else {
+        panic!("a transaction ends with its end");
+    };
+    assert!(
+        end.cells < 20,
+        "only the changed cells travel: {}",
+        end.cells
+    );
+    assert_eq!(stream, 1, "a patch does not open a stream");
+
+    // Without the capability the same change is a Full on a new stream.
+    let full = next_transaction(Some(&baseline), &typed, false, &mut stream, &limits).unwrap();
+    assert_eq!((full.stream_id, full.seq, stream), (2, 1, 2));
+
+    // A size change without an epoch bump cannot be patched: a new Full stream instead.
+    parser.screen_mut().set_size(7, 20);
+    let resized = single_pane_frame(parser.screen(), 5, 1, 3);
+    let fallback = next_transaction(Some(&baseline), &resized, true, &mut stream, &limits).unwrap();
+    let GridServerMessage::SnapshotBegin(begin) = &fallback.messages[0] else {
+        panic!("a transaction starts with its beginning");
+    };
+    assert_eq!(begin.kind, TransactionKind::Full);
+    assert_eq!((begin.stream_id, begin.seq, begin.base_seq), (3, 1, None));
+
+    // With the epoch bumped, the resized pane is replaced inside a patch.
+    let replaced = single_pane_frame(parser.screen(), 5, 2, 3);
+    let patch = next_transaction(Some(&baseline), &replaced, true, &mut stream, &limits).unwrap();
+    let GridServerMessage::SnapshotBegin(begin) = &patch.messages[0] else {
+        panic!("a transaction starts with its beginning");
+    };
+    assert_eq!(begin.kind, TransactionKind::Patch);
+    assert_eq!(begin.replaced_panes, vec![4]);
+    assert_eq!(stream, 3);
 }
 
 #[test]

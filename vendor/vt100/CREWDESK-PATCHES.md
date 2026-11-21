@@ -60,6 +60,11 @@ Behaviour:
 API:
 - New `pub(crate) fn Grid::clone_storage_bytes(&self) -> usize`.
 - New `pub(crate) fn Grid::retained_scrollback_rows(&self) -> usize`.
+- New `pub fn Grid::visible_rows_at(&self, offset: usize)`: the rows `visible_rows` yields with
+  the scrollback offset at `offset`, clamped to the retained history like `set_scrollback`.
+  `visible_rows` now delegates to it with the grid's own offset (same rows, no behaviour change).
+- New `pub fn Grid::visible_row_at(&self, offset: usize, row: u16) -> Option<&Row>`: row `row` of
+  `visible_rows_at(offset)`, by index instead of an iterator walk. Neither changes the offset.
 
 Formatting only: trailing commas and rustfmt wrapping in the grid helpers.
 
@@ -78,11 +83,18 @@ API:
 - New `pub fn Screen::estimated_clone_bytes(&self) -> usize`, marked `#[must_use]`. It is a
   conservative heap estimate for cloning both grids, not an RSS measure.
 - New `pub fn Screen::retained_scrollback_rows(&self) -> usize`.
+- New `pub fn Screen::cell_at(&self, scrollback: usize, row: u16, col: u16) -> Option<&Cell>` and
+  `pub fn Screen::row_wrapped_at(&self, scrollback: usize, row: u16) -> bool`, both
+  `#[must_use]`: what `cell` and `row_wrapped` return with the scrollback position at
+  `scrollback` (clamped), read in place without cloning the screen or moving its position. The
+  native desktop export reads a scrolled view through these under the state lock, so the
+  retained history is never copied and the TUI's own offset is untouched. Pure additions.
 
 Formatting only: trailing commas and rustfmt wrapping in the mode and mouse helpers.
 
 ## Re-sync checklist
 
-When upgrading vt100, re-apply every item above. The reflow-on-resize behaviour and the
+When upgrading vt100, re-apply every item above (the offset accessors are pure additions; the
+`src/desktop_snapshot_budget.rs` test compares them with a scrolled clone). The reflow-on-resize behaviour and the
 wide-character soft wrap change what a resize and a redraw produce. Recheck `Grid::reflow` and the
 `Screen::text` wrap condition first.
