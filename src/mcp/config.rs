@@ -2,12 +2,16 @@
 //! Claude Code, Codex or any other stdio MCP client. It never writes a configuration file.
 use serde_json::{Value, json};
 
-const CLIENTS: [&str; 4] = ["claude", "codex", "generic", "all"];
+const CLIENTS: [&str; 5] = ["claude", "claude-desktop", "codex", "generic", "all"];
+const CLIENT_LIST: &str = "claude, claude-desktop, codex, generic or all";
+/// Where Claude Desktop keeps its MCP servers on Windows (macOS: `~/Library/Application
+/// Support/Claude/claude_desktop_config.json`).
+const CLAUDE_DESKTOP_FILE: &str = r"%APPDATA%\Claude\claude_desktop_config.json";
 /// Environment variables Codex must pass through to the server inside a CrewDesk pane.
 const CODEX_ENV_VARS: [&str; 3] = ["CREWDESK_PANE_ID", "CREWDESK_SOCKET", "CREWDESK_HOME"];
 
 pub(crate) const USAGE: &str =
-    "usage: crewdesk-hub mcp config [--client claude|codex|generic|all] [--json]";
+    "usage: crewdesk-hub mcp config [--client claude|claude-desktop|codex|generic|all] [--json]";
 
 struct Options {
     client: String,
@@ -26,18 +30,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--client" => {
                 let value = iter.next().ok_or("--client needs a value")?;
                 if !CLIENTS.contains(&value.as_str()) {
-                    return Err(format!(
-                        "unknown client {value}; use claude, codex, generic or all"
-                    ));
+                    return Err(format!("unknown client {value}; use {CLIENT_LIST}"));
                 }
                 options.client = value.clone();
             }
             other => match other.strip_prefix("--client=") {
                 Some(value) if CLIENTS.contains(&value) => options.client = value.into(),
                 Some(value) => {
-                    return Err(format!(
-                        "unknown client {value}; use claude, codex, generic or all"
-                    ));
+                    return Err(format!("unknown client {value}; use {CLIENT_LIST}"));
                 }
                 None => return Err(format!("unknown argument {other}")),
             },
@@ -54,7 +54,7 @@ fn shell_quote(path: &str) -> String {
     }
 }
 
-fn claude_command(exe: &str) -> String {
+pub(super) fn claude_command(exe: &str) -> String {
     // Forward slashes survive every shell on Windows.
     format!(
         "claude mcp add crewdesk -- {} mcp serve",
@@ -72,6 +72,10 @@ fn codex_toml(exe: &str) -> String {
         crate::agent_inject::toml_str(exe),
         env.join(", ")
     )
+}
+
+fn desktop_json(exe: &str) -> Value {
+    json!({"mcpServers": {"crewdesk": {"command": exe, "args": ["mcp", "serve"]}}})
 }
 
 fn generic_json(exe: &str) -> Value {
@@ -95,6 +99,11 @@ pub(crate) fn render(args: &[String], exe: &str) -> Result<String, String> {
                 json!({"config_file": "~/.codex/config.toml", "toml": codex_toml(exe)}),
             );
         }
+        if want("claude-desktop") {
+            let mut desktop = desktop_json(exe);
+            desktop["config_file"] = json!(CLAUDE_DESKTOP_FILE);
+            out.insert("claude_desktop".into(), desktop);
+        }
         if want("generic") {
             out.insert("generic".into(), generic_json(exe));
         }
@@ -105,6 +114,12 @@ pub(crate) fn render(args: &[String], exe: &str) -> Result<String, String> {
         text.push_str(&format!(
             "# Claude Code (run once in a terminal)\n{}\n\n",
             claude_command(exe)
+        ));
+    }
+    if want("claude-desktop") {
+        text.push_str(&format!(
+            "# Claude Desktop: merge into {CLAUDE_DESKTOP_FILE}, then restart the app\n{}\n\n",
+            serde_json::to_string_pretty(&desktop_json(exe)).unwrap_or_default()
         ));
     }
     if want("codex") {
@@ -125,10 +140,34 @@ pub(crate) fn render(args: &[String], exe: &str) -> Result<String, String> {
     Ok(text)
 }
 
+/// `--help` counts only when it is not the value of `--client`.
+fn wants_help(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return true,
+            "--client" => {
+                iter.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A `--json` caller gets a parseable error on stderr instead of prose.
+pub(crate) fn error_text(args: &[String], message: &str) -> String {
+    if args.iter().any(|a| a == "--json") {
+        json!({"error": {"code": "invalid_argument", "message": message}}).to_string()
+    } else {
+        format!("crewdesk-hub: mcp config: {message}\n{USAGE}")
+    }
+}
+
 pub(crate) fn run(args: &[String]) -> anyhow::Result<i32> {
-    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+    if wants_help(args) {
         println!(
-            "{USAGE}\nPrints setup for CrewDesk's MCP server. It never writes any configuration."
+            "{USAGE}\nPrints setup for CrewDesk's MCP server. It never writes any configuration.\nClients: {CLIENT_LIST}. claude-desktop names the %APPDATA%\\Claude\\claude_desktop_config.json snippet."
         );
         return Ok(0);
     }
@@ -144,7 +183,7 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<i32> {
             Ok(0)
         }
         Err(e) => {
-            eprintln!("crewdesk-hub mcp config: {e}\n{USAGE}");
+            eprintln!("{}", error_text(args, &e));
             Ok(2)
         }
     }

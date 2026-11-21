@@ -88,7 +88,7 @@ fn doctor_without_a_daemon_exits_1_with_hints_and_valid_json() {
         let mcp = list.iter().find(|c| c["id"] == "mcp").unwrap();
         assert_eq!(mcp["status"], "pass", "{mcp}");
         for check in list {
-            assert!(["pass", "warn", "fail"].contains(&check["status"].as_str().unwrap()));
+            assert!(["pass", "warn", "fail", "skip"].contains(&check["status"].as_str().unwrap()));
             assert!(check["summary"].is_string());
         }
     }

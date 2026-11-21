@@ -14,10 +14,12 @@ pub mod automation;
 mod brand;
 mod bridge;
 mod cli_error;
+mod cli_tty;
 mod client;
 mod clipboard;
 mod collab;
 mod commands;
+mod completions;
 mod config;
 mod copy;
 #[cfg(feature = "desktop")]
@@ -66,6 +68,7 @@ pub mod profile;
 mod proto;
 mod remote;
 mod render;
+mod schema_cli;
 mod semantic;
 mod server;
 mod status_cli;
@@ -121,7 +124,10 @@ fn help_args(args: &[String]) -> Option<Vec<String>> {
     if matches!(sub, "orchestrator" | "workflow" | "decision") {
         return None; // Automation parsers own their option/value boundaries.
     }
-    if sub == "status" || sub == "doctor" || sub == "image" {
+    if matches!(
+        sub,
+        "status" | "doctor" | "image" | "completions" | "schema"
+    ) {
         return None; // these print their own help for --help/-h.
     }
     // API option scanners own their value boundaries and the help sentinel.
@@ -144,14 +150,22 @@ fn help_args(args: &[String]) -> Option<Vec<String>> {
     let normalize = || {
         let group = if sub == "--machine" {
             Some("machine")
+        } else if sub == "mcp" {
+            Some("mcp")
         } else if sub == "api" || matches!(sub, "plugin" | "integration" | "machine" | "federation")
         {
             Some(sub)
         } else {
             None
         };
+        // `mcp serve|config --help` keeps its subcommand so it prints that command's help.
+        let sub_word = args
+            .get(1)
+            .map(String::as_str)
+            .filter(|w| sub == "mcp" && matches!(*w, "serve" | "config"));
         group
             .into_iter()
+            .chain(sub_word)
             .chain(std::iter::once("--help"))
             .map(str::to_owned)
             .collect()
@@ -219,6 +233,7 @@ fn help_args(args: &[String]) -> Option<Vec<String>> {
                 | "--limit"
                 | "--prompt"
                 | "--lang"
+                | "--client"
                 | "-t"
         ) || (matches!(sub, "new-window" | "neww") && arg == "-n")
             || (matches!(sub, "new" | "new-session") && arg == "-s")
@@ -240,7 +255,7 @@ fn help_args(args: &[String]) -> Option<Vec<String>> {
 
 /// Top-level command names offered by "did you mean". Only consulted after the tmux-style
 /// fallback parser has rejected the input, so it never shadows a valid command.
-const SUGGESTABLE: &[&str] = &[
+pub(crate) const SUGGESTABLE: &[&str] = &[
     "doctor",
     "status",
     "version",
@@ -277,6 +292,8 @@ const SUGGESTABLE: &[&str] = &[
     "bind-key",
     "set-option",
     "display-message",
+    "completions",
+    "schema",
 ];
 
 fn suggest_command(input: &str) -> Option<&'static str> {
@@ -293,8 +310,14 @@ fn suggest_command(input: &str) -> Option<&'static str> {
 fn rewrite_aliases(mut args: Vec<String>) -> Vec<String> {
     match args.first().map(String::as_str) {
         Some("--doctor") => args[0] = "doctor".into(),
-        Some("help") if args.len() == 2 && !args[1].starts_with('-') => {
-            args = vec![args.remove(1), "--help".into()];
+        // `help pane list` is `pane list --help`.
+        Some("help") if args.len() >= 2 && args.iter().skip(1).all(|a| !a.starts_with('-')) => {
+            args.remove(0);
+            args.push("--help".into());
+        }
+        // `ls --json` is `session list --json`, the structured listing.
+        Some("ls" | "list-sessions") if args[1..] == ["--json"] => {
+            args = ["session", "list", "--json"].map(String::from).to_vec();
         }
         _ => {}
     }
@@ -362,6 +385,14 @@ pub fn run() {
                 }
             }
         }
+        "completions" => match completions::run(&args[1..]) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
+        "schema" => match schema_cli::run(&args[1..]) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
         "status" => match status_cli::run(&args[1..]) {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),
@@ -508,7 +539,7 @@ pub fn run() {
             println!("\n{}", net::cli::HELP);
             println!("\n{}", status_cli::HELP);
             println!(
-                "\nDiagnostics:\n  crewdesk-hub doctor [--json] [--verbose]  health checks, works without a daemon (alias: --doctor)\n  crewdesk-hub help <command>               same as <command> --help\n\nExit codes: 0 ok, 1 runtime error, 2 usage error. Reference: docs/crewdesk-cli.md"
+                "\nDiagnostics:\n  crewdesk-hub doctor [--json] [--verbose]  health checks, works without a daemon (alias: --doctor)\n  crewdesk-hub help <command>               same as <command> --help (also: help pane list)\n  crewdesk-hub completions <bash|zsh|fish|powershell>  print a shell completion script\n  crewdesk-hub schema [NAME] [--list]       JSON Schema of the --json output of status, doctor, events, version\n  NO_COLOR or a non-terminal stdout turns off glyphs and colors in tables\n\nExit codes: 0 ok, 1 runtime error, 2 usage error. Reference: docs/crewdesk-cli.md"
             );
             Ok(())
         }

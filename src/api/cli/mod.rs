@@ -32,6 +32,10 @@ pub const API_COMMANDS: &[&str] = &[
     "guard",
 ];
 
+/// Subcommands of the `pane` and `agent` groups, for shell completion.
+pub(crate) const PANE_WORDS: &[&str] = pane_cmds::PANE_SUBS;
+pub(crate) const AGENT_WORDS: &[&str] = agent_cmds::AGENT_SUBS;
+
 /// Sentinel error returned for every help request (`pane --help`, `pane` alone, ...). The
 /// usage text itself is the `cli.api_help` catalog entry; `main.rs` prints it in the CLI language.
 pub const HELP: &str = "__help__";
