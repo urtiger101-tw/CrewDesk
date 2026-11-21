@@ -9,6 +9,79 @@ use std::time::{Duration, Instant};
 
 mod restart;
 
+/// First wait before reconnecting a dropped local connection.
+const RECONNECT_BASE: Duration = Duration::from_secs(1);
+/// Longest wait between reconnection attempts.
+const RECONNECT_MAX: Duration = Duration::from_secs(15);
+/// A connection that stayed up this long resets the wait to `RECONNECT_BASE`. A hub that
+/// drops every new connection right away therefore backs off instead of looping hot.
+const RECONNECT_STABLE: Duration = Duration::from_secs(30);
+
+/// Automatic reconnection of the local hub connection.
+struct Reconnect {
+    /// Wait before the next attempt.
+    delay: Duration,
+    /// When the scheduled attempt is due; `None` when none is scheduled.
+    due: Option<Instant>,
+    /// When the current connection reached `Connected`.
+    connected_since: Option<Instant>,
+}
+
+impl Default for Reconnect {
+    fn default() -> Self {
+        Self {
+            delay: RECONNECT_BASE,
+            due: None,
+            connected_since: None,
+        }
+    }
+}
+
+/// What the reconnection loop does on one poll.
+#[derive(Debug, PartialEq, Eq)]
+enum ReconnectStep {
+    Idle,
+    /// Wake the window after this wait so the attempt runs on time.
+    Schedule(Duration),
+    Attempt,
+}
+
+impl Reconnect {
+    fn step(&mut self, connection: ConnectionState, blocked: bool, now: Instant) -> ReconnectStep {
+        match connection {
+            ConnectionState::Connected => {
+                self.connected_since.get_or_insert(now);
+                self.due = None;
+                return ReconnectStep::Idle;
+            }
+            // An attempt (or the first connection) is still in flight.
+            ConnectionState::Connecting => return ReconnectStep::Idle,
+            ConnectionState::Disconnected | ConnectionState::Unavailable => {}
+        }
+        if let Some(since) = self.connected_since.take()
+            && now.saturating_duration_since(since) >= RECONNECT_STABLE
+        {
+            self.delay = RECONNECT_BASE;
+        }
+        if blocked {
+            self.due = None;
+            return ReconnectStep::Idle;
+        }
+        match self.due {
+            None => {
+                self.due = Some(now + self.delay);
+                ReconnectStep::Schedule(self.delay)
+            }
+            Some(due) if now < due => ReconnectStep::Idle,
+            Some(_) => {
+                self.due = None;
+                self.delay = (self.delay * 2).min(RECONNECT_MAX);
+                ReconnectStep::Attempt
+            }
+        }
+    }
+}
+
 struct Entry {
     info: HubInfo,
     target: HubTarget,
@@ -28,6 +101,7 @@ pub struct HubSet {
     awaiting_frame: Option<(String, Instant, bool)>,
     restart_status: HubRestartStatus,
     uncertain_epoch: Option<String>,
+    reconnect: Reconnect,
 }
 
 impl HubSet {
@@ -57,6 +131,7 @@ impl HubSet {
             awaiting_frame: None,
             restart_status: HubRestartStatus::Idle,
             uncertain_epoch: None,
+            reconnect: Reconnect::default(),
         };
         if let Err(error) = hubs.refresh() {
             hubs.entries[0].state.notice = Some(error);
@@ -132,6 +207,71 @@ impl HubSet {
         Ok(())
     }
 
+    /// Make `backend` the local hub connection, carrying the recent-session rows over so the
+    /// sidebar does not empty while the new connection starts.
+    fn install_local(&mut self, mut backend: Backend) {
+        let previous = &self.entries[0].state;
+        backend.sessions_handle().publish_snapshot(
+            previous
+                .recent
+                .iter()
+                .cloned()
+                .map(|row| crate::desktop_backend::SessionEntry { row })
+                .collect(),
+            previous.session_index,
+            previous.session_sources.clone(),
+            0,
+        );
+        let index = crate::desktop_index_worker::IndexWorker::start(backend.sessions_handle());
+        backend.set_session_refresh_callback(index.refresh_callback());
+        if let Some(callback) = &self.repaint {
+            backend.set_repaint_callback(callback.clone());
+        }
+        self.index = Some(index);
+        self.entries[0].backend = Some(Box::new(backend));
+        self.entries[0].state.connection = ConnectionState::Connecting;
+        self.changed = true;
+    }
+
+    /// Repaint the window after `delay`, so a poll runs even when nothing else happens.
+    fn wake_after(&self, delay: Duration) {
+        let repaint = self.repaint.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            if let Some(callback) = repaint {
+                callback();
+            }
+        });
+    }
+
+    /// Reconnect a dropped local connection with backoff. A restart owns the connection
+    /// while it runs, so no attempt is made then.
+    fn reconnect_local(&mut self, now: Instant) {
+        let blocked = self.restart.is_some()
+            || self.awaiting_frame.is_some()
+            || matches!(self.restart_status, HubRestartStatus::Restarting);
+        let connection = self.entries[0].state.connection;
+        let mut step = self.reconnect.step(connection, blocked, now);
+        if step == ReconnectStep::Attempt {
+            match Backend::reconnect_local() {
+                Ok(backend) => {
+                    self.install_local(backend);
+                    return;
+                }
+                // Nothing was started; schedule the next attempt right away.
+                Err(_) => step = self.reconnect.step(connection, blocked, now),
+            }
+        }
+        if let ReconnectStep::Schedule(delay) = step {
+            self.entries[0].state.notice = Some(format!(
+                "Desktop connection lost; reconnecting in {} s",
+                delay.as_secs()
+            ));
+            self.changed = true;
+            self.wake_after(delay);
+        }
+    }
+
     fn request_profiles(entry: &mut Entry, repaint: Option<Arc<dyn Fn() + Send + Sync>>) {
         entry.profiles_requested = true;
         let target = entry.target.clone();
@@ -197,42 +337,13 @@ impl DesktopBackend for HubSet {
     fn poll(&mut self) -> Option<GuiState> {
         if let Some((epoch, rx)) = &self.restart {
             match rx.try_recv() {
-                Ok(restart::Outcome::Started(mut backend)) => {
-                    let previous = &self.entries[0].state;
-                    backend.sessions_handle().publish_snapshot(
-                        previous
-                            .recent
-                            .iter()
-                            .cloned()
-                            .map(|row| crate::desktop_backend::SessionEntry { row })
-                            .collect(),
-                        previous.session_index,
-                        previous.session_sources.clone(),
-                        0,
-                    );
-                    let index =
-                        crate::desktop_index_worker::IndexWorker::start(backend.sessions_handle());
-                    backend.set_session_refresh_callback(index.refresh_callback());
-                    if let Some(callback) = &self.repaint {
-                        backend.set_repaint_callback(callback.clone());
-                    }
-                    self.index = Some(index);
-                    self.entries[0].backend = Some(Box::new(backend));
-                    self.entries[0].state.connection = ConnectionState::Connecting;
-                    self.awaiting_frame = Some((
-                        epoch.clone(),
-                        Instant::now() + Duration::from_secs(15),
-                        false,
-                    ));
-                    let repaint = self.repaint.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_secs(15));
-                        if let Some(callback) = repaint {
-                            callback();
-                        }
-                    });
+                Ok(restart::Outcome::Started(backend)) => {
+                    let epoch = epoch.clone();
+                    self.install_local(backend);
+                    self.awaiting_frame =
+                        Some((epoch, Instant::now() + Duration::from_secs(15), false));
+                    self.wake_after(Duration::from_secs(15));
                     self.restart = None;
-                    self.changed = true;
                 }
                 Ok(restart::Outcome::Failed { message, uncertain }) => {
                     if uncertain {
@@ -288,6 +399,7 @@ impl DesktopBackend for HubSet {
                 }
             }
         }
+        self.reconnect_local(Instant::now());
         if let Some((epoch, deadline, timed_out)) = &mut self.awaiting_frame {
             let local = &self.entries[0].state;
             if local.connection == ConnectionState::Connected
@@ -491,6 +603,7 @@ mod tests {
             awaiting_frame: None,
             restart_status: HubRestartStatus::Idle,
             uncertain_epoch: None,
+            reconnect: Reconnect::default(),
         };
         let local = hubs.poll().unwrap();
         assert_eq!(local.active_hub, "local");
@@ -581,6 +694,7 @@ mod tests {
             awaiting_frame: None,
             restart_status: HubRestartStatus::Idle,
             uncertain_epoch: None,
+            reconnect: Reconnect::default(),
         };
         let action = || GuiAction::RestartHub {
             expected_epoch: "current".into(),
@@ -628,5 +742,133 @@ mod tests {
         hubs.uncertain_epoch = Some("current".into());
         assert!(hubs.send(action()).is_err());
         assert_eq!(sent.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn reconnect_waits_then_attempts_with_doubling_capped_backoff() {
+        use ConnectionState::{Connecting, Disconnected, Unavailable};
+        let start = Instant::now();
+        let mut r = Reconnect::default();
+        assert_eq!(
+            r.step(Disconnected, false, start),
+            ReconnectStep::Schedule(Duration::from_secs(1))
+        );
+        // Polls before the due time do nothing and schedule no second wake.
+        assert_eq!(
+            r.step(Disconnected, false, start + Duration::from_millis(500)),
+            ReconnectStep::Idle
+        );
+        let mut now = start + Duration::from_secs(1);
+        assert_eq!(r.step(Disconnected, false, now), ReconnectStep::Attempt);
+        // The attempt is in flight until its connection settles.
+        assert_eq!(r.step(Connecting, false, now), ReconnectStep::Idle);
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            let ReconnectStep::Schedule(wait) = r.step(Unavailable, false, now) else {
+                panic!("a failed attempt schedules the next one");
+            };
+            waits.push(wait.as_secs());
+            now += wait;
+            assert_eq!(r.step(Unavailable, false, now), ReconnectStep::Attempt);
+        }
+        assert_eq!(waits, [2, 4, 8, 15, 15, 15]);
+    }
+
+    #[test]
+    fn reconnect_resets_backoff_only_after_a_stable_connection() {
+        use ConnectionState::{Connected, Disconnected};
+        let mut now = Instant::now();
+        let mut r = Reconnect::default();
+        // Drive the wait up to 4 s.
+        for _ in 0..2 {
+            let ReconnectStep::Schedule(wait) = r.step(Disconnected, false, now) else {
+                panic!("expected a schedule");
+            };
+            now += wait;
+            assert_eq!(r.step(Disconnected, false, now), ReconnectStep::Attempt);
+        }
+        // A connection that drops right away keeps the longer wait: no hot loop.
+        assert_eq!(r.step(Connected, false, now), ReconnectStep::Idle);
+        now += Duration::from_secs(5);
+        assert_eq!(
+            r.step(Disconnected, false, now),
+            ReconnectStep::Schedule(Duration::from_secs(4))
+        );
+        now += Duration::from_secs(4);
+        assert_eq!(r.step(Disconnected, false, now), ReconnectStep::Attempt);
+        // One that stayed up resets it.
+        assert_eq!(r.step(Connected, false, now), ReconnectStep::Idle);
+        now += RECONNECT_STABLE;
+        assert_eq!(
+            r.step(Disconnected, false, now),
+            ReconnectStep::Schedule(RECONNECT_BASE)
+        );
+    }
+
+    #[test]
+    fn reconnect_stands_down_while_a_restart_owns_the_connection() {
+        let now = Instant::now();
+        let mut r = Reconnect::default();
+        assert!(matches!(
+            r.step(ConnectionState::Disconnected, false, now),
+            ReconnectStep::Schedule(_)
+        ));
+        // A restart cancels the scheduled attempt...
+        let later = now + Duration::from_secs(5);
+        assert_eq!(
+            r.step(ConnectionState::Disconnected, true, later),
+            ReconnectStep::Idle
+        );
+        assert_eq!(r.due, None);
+        // ...and once it is over, the loop schedules afresh instead of firing at once.
+        assert!(matches!(
+            r.step(ConnectionState::Disconnected, false, later),
+            ReconnectStep::Schedule(_)
+        ));
+    }
+
+    #[test]
+    fn dropped_local_connection_shows_a_reconnect_notice() {
+        let next = Arc::new(Mutex::new(Some(GuiState {
+            connection: ConnectionState::Disconnected,
+            notice: Some("Private desktop connection unavailable".into()),
+            ..Default::default()
+        })));
+        let mut hubs = HubSet {
+            entries: vec![Entry {
+                info: HubInfo {
+                    id: "local".into(),
+                    label: "Local".into(),
+                    lan: false,
+                    connection: ConnectionState::Connected,
+                    profiles: Vec::new(),
+                },
+                target: HubTarget::Local,
+                backend: Some(Box::new(Fake {
+                    next,
+                    polls: Arc::new(AtomicUsize::new(0)),
+                    sent: Arc::new(AtomicUsize::new(0)),
+                })),
+                state: GuiState::default(),
+                profiles_requested: true,
+                profiles: None,
+            }],
+            active: "local".into(),
+            changed: false,
+            repaint: None,
+            index: None,
+            restart: None,
+            awaiting_frame: None,
+            restart_status: HubRestartStatus::Idle,
+            uncertain_epoch: None,
+            reconnect: Reconnect::default(),
+        };
+        let state = hubs.poll().unwrap();
+        assert_eq!(state.connection, ConnectionState::Disconnected);
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("Desktop connection lost; reconnecting in 1 s")
+        );
+        assert!(hubs.reconnect.due.is_some());
     }
 }

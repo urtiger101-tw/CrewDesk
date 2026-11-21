@@ -8,7 +8,9 @@ use super::selection::Selection;
 /// A caret that has not been touched for this long stops blinking: a full CPU repaint
 /// every half second is not worth it while nobody is typing.
 const BLINK_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
-use crate::desktop_model::{DesktopBackend, GuiAction, GuiState, HubRestartStatus, RenameReply};
+use crate::desktop_model::{
+    ConnectionState, DesktopBackend, GuiAction, GuiState, HubRestartStatus, RenameReply,
+};
 use crate::desktop_protocol::{
     GridTarget, MouseProtocol, PaneGrid, PointerButton, PointerKind, RenameTarget,
 };
@@ -175,6 +177,16 @@ impl App {
                 state.hub_restart,
                 HubRestartStatus::Completed | HubRestartStatus::Failed(_)
             );
+        // A new connection (a reconnect or a Hub restart) starts from the hub's default
+        // viewport, and a resize sent while disconnected was dropped. Forget the last size so
+        // the refit below sends ours again.
+        if self.state.connection != ConnectionState::Connected
+            && state.connection == ConnectionState::Connected
+        {
+            self.viewport = None;
+            self.viewport_area = None;
+            self.viewport_layout = None;
+        }
         self.state = state;
         if let (Some(outcome), Some(tab)) = (&self.state.rename_outcome, self.rename_tab)
             && self.rename_sent
@@ -883,6 +895,13 @@ impl App {
 
     /// The pixel area the panes may use, from the workspace view.
     pub fn area_changed(&mut self, width: f32, height: f32) {
+        // A minimized window has an empty client area. Sizing the PTYs for it would shrink
+        // every pane to the minimum and grow it back on restore; a shell waiting at a prompt
+        // (PSReadLine 2.0 in Windows PowerShell) then echoes typed text at a stale row. Keep
+        // the last real size until the window has room again.
+        if width < 1.0 || height < 1.0 {
+            return;
+        }
         self.area = Some((width.max(0.0), height.max(0.0)));
         self.refit();
     }
