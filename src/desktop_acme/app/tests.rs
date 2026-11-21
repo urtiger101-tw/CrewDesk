@@ -963,6 +963,97 @@ fn next_viewport_handles_area_change_and_monotonicity() {
 }
 
 #[test]
+fn minimizing_the_window_keeps_the_pane_size() {
+    let (mut app, sent) = app();
+    app.cell_changed(10.0, 18.0);
+    app.area_changed(1000.0, 600.0);
+    let normal = app.viewport;
+    assert!(normal.is_some());
+    let resizes = || {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter(|a| matches!(a, GuiAction::Resize { .. }))
+            .count()
+    };
+    let before = resizes();
+    // Minimized: the client area collapses to nothing.
+    app.area_changed(0.0, 0.0);
+    app.area_changed(1000.0, 0.0);
+    assert_eq!(app.viewport, normal, "no shrink to the minimum size");
+    assert_eq!(app.area, Some((1000.0, 600.0)));
+    assert_eq!(resizes(), before, "nothing is sent while minimized");
+    // Restored to the same size: still nothing to send.
+    app.area_changed(1000.0, 600.0);
+    assert_eq!(app.viewport, normal);
+    assert_eq!(resizes(), before);
+}
+
+#[test]
+fn a_reconnected_hub_gets_the_viewport_again() {
+    struct Scripted {
+        sent: Arc<Mutex<Vec<GuiAction>>>,
+        next: Arc<Mutex<Option<GuiState>>>,
+    }
+    impl DesktopBackend for Scripted {
+        fn poll(&mut self) -> Option<GuiState> {
+            self.next.lock().unwrap().take()
+        }
+        fn send(&mut self, action: GuiAction) -> Result<(), String> {
+            self.sent.lock().unwrap().push(action);
+            Ok(())
+        }
+    }
+    let state = |connection| GuiState {
+        connection,
+        ..sample_state()
+    };
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let next = Arc::new(Mutex::new(Some(state(ConnectionState::Connected))));
+    let mut app = App::new(
+        Box::new(Scripted {
+            sent: sent.clone(),
+            next: next.clone(),
+        }),
+        false,
+    );
+    app.cell = Some((10.0, 18.0));
+    app.area = Some((1000.0, 600.0));
+    let resizes = || {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|a| match a {
+                GuiAction::Resize { cols, rows } => Some((*cols, *rows)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(app.poll());
+    let first = resizes();
+    assert_eq!(first.len(), 1, "the first connection gets the viewport");
+
+    // The connection drops, then a new one comes up in the same window area.
+    *next.lock().unwrap() = Some(state(ConnectionState::Disconnected));
+    assert!(app.poll());
+    *next.lock().unwrap() = Some(state(ConnectionState::Connecting));
+    assert!(app.poll());
+    assert_eq!(resizes(), first, "nothing is resent while not connected");
+    *next.lock().unwrap() = Some(state(ConnectionState::Connected));
+    assert!(app.poll());
+    assert_eq!(
+        resizes(),
+        [first[0], first[0]],
+        "the new connection gets the same viewport again"
+    );
+
+    // An ordinary frame on a live connection does not resend it.
+    *next.lock().unwrap() = Some(state(ConnectionState::Connected));
+    assert!(app.poll());
+    assert_eq!(resizes().len(), 2);
+}
+
+#[test]
 fn closing_a_pane_in_the_same_area_grows_the_viewport_again() {
     let (mut app, _sent) = app();
     app.cell = Some((10.0, 18.0));

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Desktop: a dropped local hub connection reconnects by itself. The window used to stay on its
+  last frame with `disconnected` until it was closed and reopened, so tab clicks did nothing.
+  It now retries after 1 s, doubling to at most 15 s, and shows "reconnecting in N s" in the
+  status bar; the wait resets once a connection has stayed up for 30 s, so a hub that drops
+  every new connection is not hammered. A reconnection only attaches to a hub that is already
+  running: it never starts a hub or creates a workspace. A Hub restart started from the window
+  still owns its own reconnection. A new connection (a reconnect or a Hub restart) now gets the
+  window's viewport again; before, the window remembered the size it had sent and the new hub
+  kept its default size.
+- Desktop: minimizing the window no longer resizes every pane to 20×5. The empty client area of a
+  minimized window was taken as the new pane area, so every PTY shrank and grew back on restore.
+  Windows PowerShell's PSReadLine 2.0 keeps the prompt row it saw before such a resize, so text
+  typed afterwards was echoed at a stale row far from the prompt.
+
 ## 0.17.0
 
 - Panes: a startup command for a new pane (`split-window`/`new-window` with a command, a

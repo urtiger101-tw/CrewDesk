@@ -94,6 +94,16 @@ pub struct Backend {
     outgoing: mpsc::SyncSender<Message>,
 }
 
+/// How a connection reaches its hub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attach {
+    /// First connection of a window: start the local hub if needed and make sure a
+    /// workspace exists.
+    Launch,
+    /// Reconnection: attach only to a hub that is already running, change nothing.
+    Existing,
+}
+
 /// A background session index may publish a new, already sanitized snapshot.
 #[derive(Clone)]
 pub struct SessionsHandle {
@@ -353,6 +363,21 @@ impl Backend {
         target: HubTarget,
         source: Option<Arc<dyn SessionSource>>,
     ) -> anyhow::Result<Self> {
+        Self::start(target, source, Attach::Launch)
+    }
+
+    /// Attach again to the local hub after the connection dropped. Unlike `new`, this never
+    /// starts a hub and never creates a workspace: when no hub is running, the attempt ends
+    /// `Unavailable` and the caller may try again later.
+    pub fn reconnect_local() -> anyhow::Result<Self> {
+        Self::start(HubTarget::Local, None, Attach::Existing)
+    }
+
+    fn start(
+        target: HubTarget,
+        source: Option<Arc<dyn SessionSource>>,
+        attach: Attach,
+    ) -> anyhow::Result<Self> {
         crate::brand::paths().map_err(|_| anyhow::anyhow!("Invalid CrewDesk private paths"))?;
         crate::ipc::validate_base_name(&crate::ipc::base_name())
             .map_err(|_| anyhow::anyhow!("Invalid CrewDesk private socket"))?;
@@ -401,12 +426,14 @@ impl Backend {
         }
         std::thread::spawn(move || {
             wake(&worker_shared);
-            if startup(&worker_shared, startup_cwd).is_err() {
+            let launch = attach == Attach::Launch;
+            if launch && startup(&worker_shared, startup_cwd).is_err() {
                 disconnected(&worker_shared, true);
                 return;
             }
             let stream =
-                match crate::client::connect_to(endpoint.as_deref(), true, crate::i18n::Lang::En) {
+                match crate::client::connect_to(endpoint.as_deref(), launch, crate::i18n::Lang::En)
+                {
                     Ok(s) => Arc::new(s),
                     Err(_) => {
                         disconnected(&worker_shared, true);
