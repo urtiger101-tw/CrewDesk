@@ -594,6 +594,9 @@ pub(super) fn same_content(a: &GridFrame, b: &GridFrame) -> bool {
 /// the patch cannot be built or is over the pending budget (a size change without an epoch
 /// bump, for one), it is a Full on a new stream at sequence 1, which replaces every pane.
 /// `None`: not even a Full fits the negotiated limits.
+///
+/// Both `frame` and the baseline's frame come from `prepare_frame`, which already ran
+/// `GridFrame::validate`, so the prevalidated builders skip a second full-frame encode.
 pub(super) fn next_transaction(
     baseline: Option<&Baseline>,
     frame: &GridFrame,
@@ -607,14 +610,20 @@ pub(super) fn next_transaction(
     if patches
         && let Some(base) = baseline
         && let Some(seq) = base.seq.checked_add(1)
-        && let Ok(transaction) =
-            grid::patch_transaction(&base.frame, frame, base.stream, seq, base.seq, limits)
+        && let Ok(transaction) = grid::patch_transaction_prevalidated(
+            &base.frame,
+            frame,
+            base.stream,
+            seq,
+            base.seq,
+            limits,
+        )
         && fits(&transaction)
     {
         return Some(transaction);
     }
     *stream_id = stream_id.checked_add(1)?;
-    grid::full_transaction(frame, *stream_id, 1, limits)
+    grid::full_transaction_prevalidated(frame, *stream_id, 1, limits)
         .ok()
         .filter(fits)
 }
