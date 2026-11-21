@@ -6,7 +6,7 @@
 use crate::api::{Reply, Request};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -14,8 +14,10 @@ pub const HELP: &str = "crewdesk-hub doctor [--json] [--verbose]  Run health che
 
 const DETAIL_HELP: &str = "\
 Checks: daemon, version, paths, config, shim, shim_dir, injection_bundle,
-        agent.claude, agent.codex, agent.agy, mcp, environment.
-Status: pass (ok), warn (works, but worth a look), fail (needs fixing).
+        agent.claude, agent.codex, agent.agy, mcp, mcp_registered, environment.
+mcp_registered only reads ~/.claude.json and ~/.codex/config.toml; it never writes them.
+Colors and glyphs are off when stdout is not a terminal or NO_COLOR is set.
+Status: pass (ok), warn (works, but worth a look), fail (needs fixing), skip (not applicable).
 Options:
   --json         print {\"result\":{\"ok\":bool,\"checks\":[...],...}} on stdout
   --verbose, -v  show per-check details in the text output
@@ -27,6 +29,8 @@ pub enum Status {
     Pass,
     Warn,
     Fail,
+    /// Not applicable here (for example, no agent configuration exists to inspect).
+    Skip,
 }
 
 impl Status {
@@ -35,6 +39,7 @@ impl Status {
             Status::Pass => "pass",
             Status::Warn => "warn",
             Status::Fail => "fail",
+            Status::Skip => "skip",
         }
     }
 }
@@ -536,6 +541,51 @@ pub fn check_mcp(result: Result<(String, usize), String>) -> Check {
     }
 }
 
+/// Whether an agent client is set up to start CrewDesk's MCP server. Read-only: the hint is the
+/// command to run, never something doctor runs itself.
+pub fn check_mcp_registered(found: &crate::mcp::registered::Detection) -> Check {
+    use crate::mcp::registered::Detection;
+    match found {
+        Detection::Registered { places } => Check::new(
+            "mcp_registered",
+            Status::Pass,
+            format!("crewdesk MCP server is registered in {}", places.join(", ")),
+        ),
+        Detection::Missing {
+            claude,
+            codex,
+            checked,
+            unreadable,
+        } => {
+            let exe = std::env::current_exe()
+                .map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string())
+                .unwrap_or_else(|_| "crewdesk-hub".into());
+            let hint = crate::mcp::registered::fix_hint(*claude, *codex, &exe);
+            let mut details: Vec<String> =
+                checked.iter().map(|c| format!("checked: {c}")).collect();
+            details.extend(unreadable.iter().map(|u| format!("unreadable: {u}")));
+            Check::new(
+                "mcp_registered",
+                Status::Warn,
+                "crewdesk MCP server is not registered in your agent client config",
+            )
+            .hint(hint)
+            .details(details)
+        }
+        Detection::NoConfig { unreadable } => Check::new(
+            "mcp_registered",
+            Status::Skip,
+            "no Claude Code or Codex configuration found to inspect",
+        )
+        .details(
+            unreadable
+                .iter()
+                .map(|u| format!("unreadable: {u}"))
+                .collect(),
+        ),
+    }
+}
+
 // ------------------------------------------------------------------ orchestration and output
 
 /// Everything the real run gathers; tests build their own.
@@ -578,6 +628,9 @@ pub fn gather() -> Gathered {
         Some(exe) => check_mcp(mcp_selftest(exe, Duration::from_secs(5))),
         None => check_mcp(Err("cannot locate this executable".into())),
     });
+    checks.push(check_mcp_registered(&crate::mcp::registered::detect(
+        &crate::mcp::registered::Locations::from_env(),
+    )));
     checks.push(check_environment(&snapshot()["environment_hazards"]));
     Gathered { daemon, checks }
 }
@@ -602,9 +655,11 @@ fn marker(status: Status, unicode: bool) -> &'static str {
         (Status::Pass, true) => "\u{2713}",
         (Status::Warn, true) => "!",
         (Status::Fail, true) => "\u{2717}",
+        (Status::Skip, true) => "-",
         (Status::Pass, false) => "[ok]",
         (Status::Warn, false) => "[!!]",
         (Status::Fail, false) => "[xx]",
+        (Status::Skip, false) => "[--]",
     }
 }
 
@@ -619,7 +674,7 @@ pub fn render_table(checks: &[Check], unicode: bool, verbose: bool) -> String {
             check.summary
         ));
         if let Some(hint) = &check.hint
-            && check.status != Status::Pass
+            && !matches!(check.status, Status::Pass | Status::Skip)
         {
             out.push_str(&format!("       {:<width$}  fix: {hint}\n", ""));
         }
@@ -636,13 +691,11 @@ pub fn render_table(checks: &[Check], unicode: bool, verbose: bool) -> String {
         count(Status::Warn),
         count(Status::Fail)
     ));
+    let skipped = count(Status::Skip);
+    if skipped > 0 {
+        out.push_str(&format!("{skipped} skipped\n"));
+    }
     out
-}
-
-fn use_unicode() -> bool {
-    std::io::stdout().is_terminal()
-        && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
-        && std::env::var("TERM").map_or(true, |t| t != "dumb")
 }
 
 fn print_daemon_details(value: &Value) {
@@ -703,7 +756,10 @@ pub fn run(args: &[String]) -> anyhow::Result<i32> {
         println!("{}", json!({"result": result_json(&daemon, &checks)}));
     } else {
         println!("CrewDesk doctor (client {})\n", env!("CARGO_PKG_VERSION"));
-        print!("{}", render_table(&checks, use_unicode(), verbose));
+        print!(
+            "{}",
+            render_table(&checks, crate::cli_tty::use_unicode(), verbose)
+        );
         if let Ok(value) = &daemon {
             println!();
             print_daemon_details(value);
@@ -842,6 +898,33 @@ mod tests {
         assert_eq!(check.details.len(), 2);
         assert!(check.details[0].contains("NO_COLOR is set"));
         assert_eq!(check_environment(&json!([])).status, Status::Pass);
+    }
+
+    #[test]
+    fn mcp_registration_is_pass_warn_or_skip_and_never_fails() {
+        use crate::mcp::registered::Detection;
+        let pass = check_mcp_registered(&Detection::Registered {
+            places: vec!["Codex (x)".into()],
+        });
+        assert_eq!(pass.status, Status::Pass);
+        let warn = check_mcp_registered(&Detection::Missing {
+            claude: true,
+            codex: true,
+            checked: vec!["Claude Code (a)".into()],
+            unreadable: vec![],
+        });
+        assert_eq!(warn.status, Status::Warn);
+        let hint = warn.hint.as_deref().unwrap();
+        assert!(hint.contains("claude mcp add crewdesk --") && hint.contains("--client codex"));
+        let skip = check_mcp_registered(&Detection::NoConfig { unreadable: vec![] });
+        assert_eq!(skip.status, Status::Skip);
+        assert!(ok(&[pass, warn, skip.clone()]));
+        let table = render_table(&[skip], false, false);
+        assert!(
+            table.contains("[--] mcp_registered") && table.contains("1 skipped"),
+            "{table}"
+        );
+        assert!(!table.contains("fix:"));
     }
 
     #[test]
