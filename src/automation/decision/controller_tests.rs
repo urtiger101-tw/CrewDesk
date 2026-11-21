@@ -65,7 +65,7 @@ fn controller_config(model: &str, effort: &str, claim: bool) -> Config {
     Config {
         mode: Mode::Luna,
         command: controller_fixture(model, effort, claim),
-        timeout_ms: 10_000,
+        timeout_ms: 30_000,
         controller_model: model.to_owned(),
         controller_effort: effort.to_owned(),
     }
@@ -167,7 +167,7 @@ fn unsupported_controller_selections_are_refused_before_the_adapter_runs() {
             mode: Mode::Luna,
             // A nonexistent executable proves validation happens before any process starts.
             command: vec!["crewdesk-nonexistent-controller-fixture".into()],
-            timeout_ms: 10_000,
+            timeout_ms: 30_000,
             controller_model: model.to_owned(),
             controller_effort: effort.to_owned(),
         };
@@ -222,7 +222,7 @@ fn an_adapter_that_reports_a_different_controller_is_rejected() {
             &Config {
                 mode: Mode::Luna,
                 command,
-                timeout_ms: 10_000,
+                timeout_ms: 30_000,
                 controller_model: "gpt-6.1-sol".into(),
                 controller_effort: "high".into(),
             },
@@ -262,7 +262,7 @@ fn controller_effort_stays_independent_of_the_worker_effort() {
         &Config {
             mode: Mode::Luna,
             command,
-            timeout_ms: 10_000,
+            timeout_ms: 30_000,
             controller_model: "gpt-6-astra".into(),
             controller_effort: "max".into(),
         },

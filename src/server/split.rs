@@ -17,6 +17,28 @@ pub(crate) enum StartupSource {
     Programmatic,
 }
 
+/// Longest wait for a new pane's shell to draw something before its startup command is typed.
+const STARTUP_OUTPUT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A shell that has drawn nothing yet may not be reading its console input yet: ConPTY can drop
+/// text typed while cmd.exe or a POSIX shell is still starting, so a slow machine lost the
+/// startup command. Wait, without holding the state lock between checks, until the pane shows
+/// any output (normally the prompt), or until `limit`, then type anyway as before. A pane that
+/// is gone ends the wait; the submit then reports it.
+fn wait_for_first_output(shared: &Shared, pid: usize, limit: std::time::Duration) {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        let ready = crate::api::lock(shared)
+            .panes
+            .get(&pid)
+            .is_none_or(|pane| !pane.parser.screen().contents().trim().is_empty());
+        if ready || std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 impl State {
     pub(super) fn split(
         &mut self,
@@ -55,6 +77,7 @@ impl State {
         if !native_startup && let Some(command) = command {
             let shared = shared.clone();
             std::thread::spawn(move || {
+                wait_for_first_output(&shared, pid, STARTUP_OUTPUT_WAIT);
                 let submitted = match source {
                     StartupSource::Human => {
                         crate::api::pane::submit_human(&shared, pid, &command, 30)
