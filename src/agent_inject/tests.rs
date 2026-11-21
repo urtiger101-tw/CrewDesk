@@ -1,5 +1,10 @@
+use super::agy::agy_hooks_json;
+use super::claude::{claude_hooks_json, claude_plugin_json, mcp_json};
+use super::codex::{CODEX_HOOK_EVENTS, codex_args, codex_trust_hash};
+use super::shims::shim_names;
 use super::*;
 use crate::shim_core::{Decision, classify};
+use serde_json::json;
 
 fn opts() -> Options {
     Options {
