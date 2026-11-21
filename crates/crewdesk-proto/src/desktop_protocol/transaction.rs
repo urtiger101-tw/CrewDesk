@@ -9,6 +9,7 @@ pub struct DisplayTransaction {
     pub wire_bytes: usize,
 }
 
+/// Builds the full transaction for `frame` after validating it against `limits`.
 pub fn full_transaction(
     frame: &GridFrame,
     stream_id: u64,
@@ -19,6 +20,29 @@ pub fn full_transaction(
         return Err(GridError::WrongSequence);
     }
     frame.validate(limits)?;
+    full_transaction_prevalidated(frame, stream_id, seq, limits)
+}
+
+/// [`full_transaction`] without re-running [`GridFrame::validate`].
+///
+/// Precondition: `frame.validate(limits)` has already returned `Ok(())` for these same
+/// `limits` (for example while the hub prepared the frame). The output is identical to
+/// [`full_transaction`] for such a frame; for an unvalidated frame it may be a
+/// transaction the receiver rejects, or a panic.
+pub fn full_transaction_prevalidated(
+    frame: &GridFrame,
+    stream_id: u64,
+    seq: u64,
+    limits: &GridLimits,
+) -> Result<DisplayTransaction, GridError> {
+    if seq != 1 || stream_id == 0 {
+        return Err(GridError::WrongSequence);
+    }
+    let (begin, spans) = full_parts(frame, stream_id, seq);
+    transaction_messages(begin, spans, None, limits)
+}
+
+fn full_parts(frame: &GridFrame, stream_id: u64, seq: u64) -> (SnapshotBegin, Vec<GridSpan>) {
     let spans = frame
         .panes
         .iter()
@@ -32,25 +56,22 @@ pub fn full_transaction(
             })
         })
         .collect();
-    transaction_messages(
-        SnapshotBegin {
-            stream_id,
-            seq,
-            base_seq: None,
-            daemon_epoch: frame.daemon_epoch.clone(),
-            view_revision: frame.view_revision,
-            kind: TransactionKind::Full,
-            frame: frame.header(),
-            replaced_panes: frame.panes.iter().map(|p| p.pane_id).collect(),
-            removed_panes: Vec::new(),
-        },
-        spans,
-        None,
-        limits,
-    )
+    let begin = SnapshotBegin {
+        stream_id,
+        seq,
+        base_seq: None,
+        daemon_epoch: frame.daemon_epoch.clone(),
+        view_revision: frame.view_revision,
+        kind: TransactionKind::Full,
+        frame: frame.header(),
+        replaced_panes: frame.panes.iter().map(|p| p.pane_id).collect(),
+        removed_panes: Vec::new(),
+    };
+    (begin, spans)
 }
 
 /// Diff only against the acknowledged baseline; a changed epoch/size is a full pane replacement.
+/// Validates both frames against `limits` first.
 pub fn patch_transaction(
     previous: &GridFrame,
     next: &GridFrame,
@@ -61,6 +82,34 @@ pub fn patch_transaction(
 ) -> Result<DisplayTransaction, GridError> {
     previous.validate(limits)?;
     next.validate(limits)?;
+    patch_transaction_prevalidated(previous, next, stream_id, seq, base_seq, limits)
+}
+
+/// [`patch_transaction`] without re-running [`GridFrame::validate`].
+///
+/// Precondition: both `previous.validate(limits)` and `next.validate(limits)` have
+/// already returned `Ok(())` for these same `limits`. The output is identical to
+/// [`patch_transaction`] for such frames; for unvalidated frames it may be a
+/// transaction the receiver rejects, or a panic.
+pub fn patch_transaction_prevalidated(
+    previous: &GridFrame,
+    next: &GridFrame,
+    stream_id: u64,
+    seq: u64,
+    base_seq: u64,
+    limits: &GridLimits,
+) -> Result<DisplayTransaction, GridError> {
+    let (begin, spans) = patch_parts(previous, next, stream_id, seq, base_seq)?;
+    transaction_messages(begin, spans, Some(previous), limits)
+}
+
+fn patch_parts(
+    previous: &GridFrame,
+    next: &GridFrame,
+    stream_id: u64,
+    seq: u64,
+    base_seq: u64,
+) -> Result<(SnapshotBegin, Vec<GridSpan>), GridError> {
     if stream_id == 0 || base_seq.checked_add(1) != Some(seq) {
         return Err(GridError::WrongSequence);
     }
@@ -147,22 +196,32 @@ pub fn patch_transaction(
         .filter(|old| !next.panes.iter().any(|p| p.pane_id == old.pane_id))
         .map(|p| p.pane_id)
         .collect();
-    transaction_messages(
-        SnapshotBegin {
-            stream_id,
-            seq,
-            base_seq: Some(base_seq),
-            daemon_epoch: next.daemon_epoch.clone(),
-            view_revision: next.view_revision,
-            kind: TransactionKind::Patch,
-            frame: next.header(),
-            replaced_panes,
-            removed_panes,
-        },
-        spans,
-        Some(previous),
-        limits,
-    )
+    let begin = SnapshotBegin {
+        stream_id,
+        seq,
+        base_seq: Some(base_seq),
+        daemon_epoch: next.daemon_epoch.clone(),
+        view_revision: next.view_revision,
+        kind: TransactionKind::Patch,
+        frame: next.header(),
+        replaced_panes,
+        removed_panes,
+    };
+    Ok((begin, spans))
+}
+
+/// Encoded size of the chunk message with no spans. A chunk holding spans `s1..sn`
+/// encodes as `{"type":"snapshot_chunk","data":{...,"spans":[s1,...,sn]}}` in compact
+/// JSON, so its size is this base plus each span's own size plus `n - 1` commas.
+fn empty_chunk_size(stream_id: u64, seq: u64, index: u32) -> Result<usize, GridError> {
+    let empty = GridServerMessage::SnapshotChunk(SnapshotChunk {
+        stream_id,
+        seq,
+        index,
+        spans: Vec::new(),
+    });
+    // Tiny and bounded; a base above the budget simply makes every span fail to fit.
+    encoded_size(&empty, usize::MAX)
 }
 
 fn transaction_messages(
@@ -172,65 +231,72 @@ fn transaction_messages(
     limits: &GridLimits,
 ) -> Result<DisplayTransaction, GridError> {
     let budget = limits.frame_bytes as usize - ENVELOPE_RESERVE;
+    let (stream_id, seq) = (begin.stream_id, begin.seq);
     let mut messages = vec![GridServerMessage::SnapshotBegin(begin.clone())];
     let mut wire_bytes = encoded_size(&messages[0], budget)? + ENVELOPE_RESERVE + 4;
     let mut chunk = SnapshotChunk {
-        stream_id: begin.stream_id,
-        seq: begin.seq,
+        stream_id,
+        seq,
         index: 0,
         spans: Vec::new(),
     };
+    // Running encoded size of `GridServerMessage::SnapshotChunk(chunk)`: each span is
+    // measured once instead of re-serializing the whole chunk per span.
+    let mut chunk_bytes = empty_chunk_size(stream_id, seq, chunk.index)?;
     let mut cells = 0u64;
     // Split a large row at whole-wide-pair boundaries; never assume it fits a frame.
     let mut pending: std::collections::VecDeque<GridSpan> = spans.into();
-    while let Some(span) = pending.pop_front() {
-        chunk.spans.push(span);
-        if encoded_size(&GridServerMessage::SnapshotChunk(chunk.clone()), budget).is_err() {
-            let mut span = chunk.spans.pop().ok_or(GridError::InvalidRequest)?;
-            if !chunk.spans.is_empty() {
-                wire_bytes +=
-                    encoded_size(&GridServerMessage::SnapshotChunk(chunk.clone()), budget)?
-                        + ENVELOPE_RESERVE
-                        + 4;
-                messages.push(GridServerMessage::SnapshotChunk(chunk.clone()));
-                chunk.index = chunk.index.checked_add(1).ok_or(GridError::LimitExceeded)?;
-                chunk.spans.clear();
-                pending.push_front(span);
-            } else {
-                let mut middle = span.cells.len() / 2;
-                let old_row = previous
-                    .and_then(|frame| frame.panes.iter().find(|p| p.pane_id == span.pane_id))
-                    .filter(|_| !begin.replaced_panes.contains(&span.pane_id))
-                    .map(|p| &p.row_data[usize::from(span.row)]);
-                while middle > 0
-                    && (span.cells[middle].width == 0
-                        || old_row.is_some_and(|row| {
-                            row.cells[usize::from(span.col) + middle].width == 0
-                        }))
-                {
-                    middle -= 1;
-                }
-                if middle == 0 {
-                    return Err(GridError::LimitExceeded);
-                }
-                let right = span.cells.split_off(middle);
-                let tail = GridSpan {
-                    pane_id: span.pane_id,
-                    row: span.row,
-                    col: span.col + middle as u16,
-                    wrapped: span.wrapped,
-                    cells: right,
-                };
-                pending.push_front(tail);
-                pending.push_front(span);
-            }
+    while let Some(mut span) = pending.pop_front() {
+        let separator = usize::from(!chunk.spans.is_empty());
+        let grown = encoded_size(&span, budget)
+            .ok()
+            .and_then(|size| chunk_bytes.checked_add(separator)?.checked_add(size))
+            .filter(|size| *size <= budget);
+        if let Some(grown) = grown {
+            cells += span.cells.len() as u64;
+            chunk.spans.push(span);
+            chunk_bytes = grown;
+        } else if !chunk.spans.is_empty() {
+            wire_bytes += chunk_bytes + ENVELOPE_RESERVE + 4;
+            let index = chunk.index.checked_add(1).ok_or(GridError::LimitExceeded)?;
+            let full = std::mem::replace(
+                &mut chunk,
+                SnapshotChunk {
+                    stream_id,
+                    seq,
+                    index,
+                    spans: Vec::new(),
+                },
+            );
+            messages.push(GridServerMessage::SnapshotChunk(full));
+            chunk_bytes = empty_chunk_size(stream_id, seq, index)?;
+            pending.push_front(span);
         } else {
-            cells += chunk
-                .spans
-                .last()
-                .ok_or(GridError::InvalidRequest)?
-                .cells
-                .len() as u64;
+            let mut middle = span.cells.len() / 2;
+            let old_row = previous
+                .and_then(|frame| frame.panes.iter().find(|p| p.pane_id == span.pane_id))
+                .filter(|_| !begin.replaced_panes.contains(&span.pane_id))
+                .map(|p| &p.row_data[usize::from(span.row)]);
+            while middle > 0
+                && (span.cells[middle].width == 0
+                    || old_row
+                        .is_some_and(|row| row.cells[usize::from(span.col) + middle].width == 0))
+            {
+                middle -= 1;
+            }
+            if middle == 0 {
+                return Err(GridError::LimitExceeded);
+            }
+            let right = span.cells.split_off(middle);
+            let tail = GridSpan {
+                pane_id: span.pane_id,
+                row: span.row,
+                col: span.col + middle as u16,
+                wrapped: span.wrapped,
+                cells: right,
+            };
+            pending.push_front(tail);
+            pending.push_front(span);
         }
         if wire_bytes > limits.pending_bytes as usize || wire_bytes > limits.staging_bytes as usize
         {
@@ -238,15 +304,13 @@ fn transaction_messages(
         }
     }
     if !chunk.spans.is_empty() {
-        wire_bytes += encoded_size(&GridServerMessage::SnapshotChunk(chunk.clone()), budget)?
-            + ENVELOPE_RESERVE
-            + 4;
+        wire_bytes += chunk_bytes + ENVELOPE_RESERVE + 4;
         messages.push(GridServerMessage::SnapshotChunk(chunk));
     }
     let chunks = u32::try_from(messages.len() - 1).map_err(|_| GridError::LimitExceeded)?;
     let end = GridServerMessage::SnapshotEnd(SnapshotEnd {
-        stream_id: begin.stream_id,
-        seq: begin.seq,
+        stream_id,
+        seq,
         chunks,
         panes: begin.frame.panes.len() as u16,
         cells,
@@ -257,8 +321,8 @@ fn transaction_messages(
     }
     messages.push(end);
     Ok(DisplayTransaction {
-        stream_id: begin.stream_id,
-        seq: begin.seq,
+        stream_id,
+        seq,
         messages,
         wire_bytes,
     })
@@ -611,3 +675,7 @@ impl TransactionAssembler {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "transaction_tests.rs"]
+mod tests;
