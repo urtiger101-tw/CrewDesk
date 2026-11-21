@@ -214,6 +214,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
     let mut pending: Option<Pending> = None;
     let mut baseline: Option<Baseline> = None;
     let mut stream_id = 0u64;
+    let mut slow_frames = SlowFrames::default();
     let mut published_controls = None;
     let wants_subagents = welcome_subagents;
     let mut published_subagents = None;
@@ -284,11 +285,11 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
         if pending.is_none() && dirty.swap(false, Ordering::AcqRel) {
             let started = Instant::now();
             let prepared = prepare_frame(&shared, id, &limits);
-            let elapsed = started.elapsed();
-            if elapsed > SLOW_PREPARE {
+            if let Some((count, max)) = slow_frames.note(started.elapsed(), Instant::now()) {
                 crate::log!(
-                    "desktop client {id}: preparing a frame took {} ms",
-                    elapsed.as_millis()
+                    "desktop client {id}: {count} frame(s) took over {} ms to prepare since the last report, the slowest {} ms",
+                    SLOW_PREPARE.as_millis(),
+                    max.as_millis()
                 );
             }
             let PreparedFrame {
@@ -387,11 +388,8 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                             pending.stream == stream_id && pending.seq == applied_seq
                         }) {
                             let accepted = pending.take().unwrap();
-                            baseline = Some(Baseline {
-                                stream: accepted.stream,
-                                seq: accepted.seq,
-                                frame: accepted.frame,
-                            });
+                            baseline =
+                                Some(Baseline::new(accepted.stream, accepted.seq, accepted.frame));
                             let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(client) = state.desktop.clients.get_mut(&id) {
                                 client.acknowledged = accepted.targets;
@@ -532,14 +530,92 @@ fn spawn_reader(
     })
 }
 
-/// A frame preparation slower than this is logged.
+/// A frame preparation slower than this is counted as slow.
 const SLOW_PREPARE: Duration = Duration::from_millis(5);
+/// Slow frames are reported at most once per this interval per client worker.
+const SLOW_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Slow frame preparations since the last report, so a pane that is always slow logs one
+/// line per interval instead of one per frame.
+#[derive(Default)]
+pub(super) struct SlowFrames {
+    reported: Option<Instant>,
+    count: u64,
+    max: Duration,
+}
+
+impl SlowFrames {
+    /// Count one preparation. Returns the slow frames since the last report (this one
+    /// included) and the slowest of them when a report is due: on the first slow frame, then
+    /// on the first one at least `SLOW_REPORT_INTERVAL` after the previous report.
+    pub(super) fn note(&mut self, elapsed: Duration, now: Instant) -> Option<(u64, Duration)> {
+        if elapsed <= SLOW_PREPARE {
+            return None;
+        }
+        self.count += 1;
+        self.max = self.max.max(elapsed);
+        if self
+            .reported
+            .is_some_and(|at| now.saturating_duration_since(at) < SLOW_REPORT_INTERVAL)
+        {
+            return None;
+        }
+        self.reported = Some(now);
+        let report = (self.count, self.max);
+        self.count = 0;
+        self.max = Duration::ZERO;
+        Some(report)
+    }
+}
 
 /// The last frame the client acknowledged, and the transaction that carried it.
 pub(super) struct Baseline {
     pub(super) stream: u64,
     pub(super) seq: u64,
     pub(super) frame: GridFrame,
+    /// The frame's JSON size as the client measures its current frame, computed on the
+    /// first patch attempt against it; `None` when it is over the staging budget.
+    encoded: std::cell::OnceCell<Option<usize>>,
+}
+
+impl Baseline {
+    pub(super) fn new(stream: u64, seq: u64, frame: GridFrame) -> Self {
+        Self {
+            stream,
+            seq,
+            frame,
+            encoded: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn encoded_bytes(&self, limit: usize) -> Option<usize> {
+        *self.encoded.get_or_init(|| {
+            let mut counter = ByteCounter { count: 0, limit };
+            serde_json::to_writer(&mut counter, &self.frame)
+                .ok()
+                .map(|()| counter.count)
+        })
+    }
+}
+
+/// Counts serialized bytes, failing once they pass `limit`.
+struct ByteCounter {
+    count: usize,
+    limit: usize,
+}
+
+impl Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.count = self
+            .count
+            .checked_add(bytes.len())
+            .filter(|count| *count <= self.limit)
+            .ok_or_else(|| io::Error::other("over the staging budget"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The one written, not yet acknowledged transaction and the frame it leaves the client on.
@@ -595,6 +671,10 @@ pub(super) fn same_content(a: &GridFrame, b: &GridFrame) -> bool {
 /// bump, for one), it is a Full on a new stream at sequence 1, which replaces every pane.
 /// `None`: not even a Full fits the negotiated limits.
 ///
+/// A patch is also refused when its wire size plus the baseline frame's JSON size is over
+/// `staging_bytes`: the client stages a patch next to a copy of its current frame and counts
+/// both against that budget (`TransactionAssembler`), so it would reject the patch and resync.
+///
 /// Both `frame` and the baseline's frame come from `prepare_frame`, which already ran
 /// `GridFrame::validate`, so the prevalidated builders skip a second full-frame encode.
 pub(super) fn next_transaction(
@@ -604,9 +684,12 @@ pub(super) fn next_transaction(
     stream_id: &mut u64,
     limits: &GridLimits,
 ) -> Option<grid::DisplayTransaction> {
+    debug_assert!(frame.validate(limits).is_ok());
+    debug_assert!(baseline.is_none_or(|base| base.frame.validate(limits).is_ok()));
     let fits = |transaction: &grid::DisplayTransaction| {
         transaction.wire_bytes <= limits.pending_bytes as usize
     };
+    let staging = limits.staging_bytes as usize;
     if patches
         && let Some(base) = baseline
         && let Some(seq) = base.seq.checked_add(1)
@@ -619,6 +702,10 @@ pub(super) fn next_transaction(
             limits,
         )
         && fits(&transaction)
+        && base
+            .encoded_bytes(staging)
+            .and_then(|bytes| bytes.checked_add(transaction.wire_bytes))
+            .is_some_and(|bytes| bytes <= staging)
     {
         return Some(transaction);
     }

@@ -1,7 +1,8 @@
 //! Native-grid unit tests.
 use super::action::action;
 use super::attach::{
-    Baseline, next_transaction, same_content, subagents_update, withhold_unfit_subagents,
+    Baseline, SlowFrames, next_transaction, same_content, subagents_update,
+    withhold_unfit_subagents,
 };
 use super::capture::capture;
 use super::controls::{control_action, controls, next_attention_target};
@@ -1162,11 +1163,7 @@ fn transactions_patch_the_acknowledged_baseline_and_fall_back_to_a_new_full_stre
     let mut stream = 0;
     let full = next_transaction(None, &first, true, &mut stream, &limits).unwrap();
     assert_eq!((full.stream_id, full.seq, stream), (1, 1, 1));
-    let baseline = Baseline {
-        stream: 1,
-        seq: 1,
-        frame: first,
-    };
+    let baseline = Baseline::new(1, 1, first);
 
     parser.process(b"!");
     let typed = single_pane_frame(parser.screen(), 4, 1, 2);
@@ -1214,6 +1211,90 @@ fn transactions_patch_the_acknowledged_baseline_and_fall_back_to_a_new_full_stre
     assert_eq!(begin.kind, TransactionKind::Patch);
     assert_eq!(begin.replaced_panes, vec![4]);
     assert_eq!(stream, 3);
+}
+
+#[test]
+fn a_patch_the_client_could_not_stage_beside_its_frame_falls_back_to_a_full() {
+    let mut parser = vt100::Parser::new(20, 60, 0);
+    for row in 0..20 {
+        parser.process(format!("\x1b[{};1H{}", row + 1, "a".repeat(60)).as_bytes());
+    }
+    let base_frame = single_pane_frame(parser.screen(), 1, 1, 1);
+    // Half of the rows change, so the patch is a sizeable share of the frame.
+    for row in 0..10 {
+        parser.process(format!("\x1b[{};1H{}", row + 1, "b".repeat(60)).as_bytes());
+    }
+    let next = single_pane_frame(parser.screen(), 2, 1, 2);
+    let base_bytes = serde_json::to_vec(&base_frame).unwrap().len();
+    let mut limits = GridLimits {
+        frame_bytes: 4096,
+        pending_bytes: 4 * 1024 * 1024,
+        ..GridLimits::default()
+    };
+    let mut stream = 1;
+    let patch = next_transaction(
+        Some(&Baseline::new(1, 1, base_frame.clone())),
+        &next,
+        true,
+        &mut stream,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(patch.seq, 2, "a patch with the default staging budget");
+    let staged = base_bytes + patch.wire_bytes;
+
+    // Exactly the client's budget: still a patch on the baseline's stream.
+    limits.staging_bytes = u32::try_from(staged).unwrap();
+    limits.validate().unwrap();
+    let patch = next_transaction(
+        Some(&Baseline::new(1, 1, base_frame.clone())),
+        &next,
+        true,
+        &mut stream,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!((patch.stream_id, patch.seq, stream), (1, 2, 1));
+
+    // One byte less and the client would refuse it: a Full on a new stream instead.
+    limits.staging_bytes -= 1;
+    let full = next_transaction(
+        Some(&Baseline::new(1, 1, base_frame)),
+        &next,
+        true,
+        &mut stream,
+        &limits,
+    )
+    .unwrap();
+    let GridServerMessage::SnapshotBegin(begin) = &full.messages[0] else {
+        panic!("a transaction starts with its beginning");
+    };
+    assert_eq!(begin.kind, TransactionKind::Full);
+    assert_eq!((full.stream_id, full.seq, stream), (2, 1, 2));
+    assert!(full.wire_bytes <= limits.staging_bytes as usize);
+}
+
+#[test]
+fn slow_frames_are_reported_once_per_interval_with_their_count_and_maximum() {
+    let mut slow = SlowFrames::default();
+    let start = Instant::now();
+    let ms = Duration::from_millis;
+    assert_eq!(slow.note(ms(4), start), None, "fast frames are not counted");
+    assert_eq!(
+        slow.note(ms(7), start),
+        Some((1, ms(7))),
+        "the first is reported"
+    );
+    assert_eq!(slow.note(ms(30), start + ms(1_000)), None);
+    assert_eq!(slow.note(ms(2), start + ms(2_000)), None);
+    assert_eq!(slow.note(ms(9), start + ms(9_999)), None);
+    assert_eq!(
+        slow.note(ms(6), start + ms(10_000)),
+        Some((3, ms(30))),
+        "the next report counts every slow frame since the last one"
+    );
+    assert_eq!(slow.note(ms(8), start + ms(12_000)), None);
+    assert_eq!(slow.note(ms(6), start + ms(20_000)), Some((2, ms(8))));
 }
 
 #[test]
