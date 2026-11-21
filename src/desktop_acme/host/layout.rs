@@ -371,6 +371,11 @@ impl Host {
             }
             bodies.push((pane.pane_id, body));
         }
+        // The runs are drawn; the next frame reuses the rows that did not change.
+        for pane in &mut panes {
+            self.run_cache
+                .recycle(pane.pane_id, std::mem::take(&mut pane.runs));
+        }
         if panes.is_empty() {
             chrome::empty_panes(&mut canvas, layout.panes, &model);
         }

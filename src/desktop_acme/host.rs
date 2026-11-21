@@ -578,6 +578,7 @@ impl Host {
                 ..
             } => {
                 self.shift = shift;
+                let mut key_redraw = true;
                 if key == PlatformKey::Enter && !repeat {
                     self.restart_enter_held = false;
                 }
@@ -608,7 +609,9 @@ impl Host {
                 } else {
                     // The forwarded key changes nothing on screen by itself; the echo frame
                     // repaints when it arrives. Repaint now only if local state changed.
-                    return self.terminal_key(
+                    // Fall through to the clipboard service below (copy and paste run on
+                    // key-down) and keep `changed`.
+                    key_redraw = self.terminal_key(
                         key,
                         text.as_deref(),
                         character.as_deref(),
@@ -616,7 +619,7 @@ impl Host {
                         repeat,
                     );
                 }
-                true
+                key_redraw
             }
             PlatformEvent::Key { key, shift, .. } => {
                 if key == PlatformKey::Enter {
