@@ -134,7 +134,7 @@ pub struct HistoryPage {
     pub rows: Vec<GridRow>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum GridServerMessage {
     Welcome(GridWelcome),
@@ -153,6 +153,9 @@ pub enum GridServerMessage {
     ImagePreviews(crate::image_preview::Snapshot),
     /// Generated image preview chunk in multi-frame revision stream.
     ImagePreviewPart(crate::image_preview::ImagePreviewFrame),
+    /// Protocol agent sessions of the daemon; sent only to clients that enabled the
+    /// `agent_sessions` capability.
+    AgentSessions(crate::agent_session::Snapshot),
 }
 
 /// An app in a pane copied text with OSC 52. The daemon never writes the system

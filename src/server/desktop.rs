@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 mod action;
+mod agent_sessions;
 mod attach;
 mod capture;
 mod controls;
@@ -55,6 +56,7 @@ const CAPABILITIES: &[&str] = &[
     "subagents",
     "image_previews",
     "patch",
+    "agent_sessions",
 ];
 const METADATA_ITEMS: usize = 256;
 const METADATA_BYTES: usize = 256;
@@ -215,6 +217,20 @@ impl Hub {
                 return false;
             }
             client.dirty.store(true, Ordering::Release);
+            let _ = client.wake.try_send(Wake::Dirty);
+            true
+        });
+    }
+
+    /// Wake every attach worker so it re-checks what it publishes besides the grid (agent
+    /// sessions), without marking any grid dirty or bumping the view revision: no client
+    /// prepares a grid frame because of it. Same cost class as `invalidate`: a
+    /// non-blocking capacity-one send per client.
+    pub(crate) fn wake(&mut self) {
+        self.clients.retain(|_, client| {
+            if client.closed.load(Ordering::Acquire) {
+                return false;
+            }
             let _ = client.wake.try_send(Wake::Dirty);
             true
         });

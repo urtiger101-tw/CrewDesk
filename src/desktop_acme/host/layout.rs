@@ -85,6 +85,7 @@ impl Host {
     }
 
     pub(super) fn set_dialog(&mut self, dialog: Dialog) {
+        self.agent_cards.blur();
         self.cancel_drag();
         self.clear_preedit();
         self.lan_jobs.close();
@@ -337,6 +338,7 @@ impl Host {
         self.floats.sync(&self.app.state);
         self.floats.auto_hide(std::time::Instant::now());
         self.image_floats.sync(&self.app.state);
+        self.agent_cards.sync(&self.app.state, Instant::now());
         self.floats.set_cancellable(self.launches.keys());
         let mut scene = Scene::with_clear(theme::to_color(self.theme.colors.background));
         let mut canvas = Canvas {
@@ -398,6 +400,18 @@ impl Host {
             &frames,
             layout.panes,
         );
+        let focused_pane = self.app.state.frame.as_ref().and_then(|f| f.active_pane);
+        self.agent_cards
+            .track(&frames, focused_pane, Instant::now());
+        // Last of the floats: a permission request must not hide behind another card.
+        let card_ime = agent_session_float::paint(
+            &mut canvas,
+            &self.agent_cards,
+            &self.app.state,
+            &frames,
+            self.app.state.frame.as_ref().and_then(|f| f.active_pane),
+            Instant::now(),
+        );
         if layout.rail.is_some() {
             sidebar::rail_tooltip(&mut canvas, [0.0, 0.0, width, height], rail_hits, &model);
         }
@@ -419,6 +433,11 @@ impl Host {
         // The 1px outline hides the DWM shadow edge of a frameless window; a native frame has its own.
         if model.custom_caption {
             chrome::window_frame(&mut canvas, [0.0, 0.0, width, height], model.maximized);
+        }
+        if let Some(rect) = card_ime
+            && (ime.is_none() || self.agent_cards.typing())
+        {
+            ime = Some(rect);
         }
         self.hits = canvas.hits;
         self.sidebar = metrics;

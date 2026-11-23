@@ -1,0 +1,4 @@
+{"id":20,"method":"item/tool/call","params":{"threadId":"thr_01parent","turnId":"turn_01","callId":"call_1","tool":"lookup","arguments":{"q":"x"}}}
+{"id":"legacy-1","method":"execCommandApproval","params":{"conversationId":"thr_01parent","callId":"call_2","command":["ls"],"cwd":"F:/work/demo","parsedCmd":[]}}
+{"id":21,"method":"account/chatgptAuthTokens/refresh","params":{"reason":"unauthorized"}}
+{"id":22,"method":"mcpServer/elicitation/request","params":{"threadId":"thr_01parent","turnId":"turn_01","serverName":"docs","mode":"url","elicitationId":"el_1","message":"Sign in","url":"https://example.invalid/login"}}

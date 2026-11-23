@@ -4,6 +4,7 @@
 //! painting), `canvas` (chrome widgets + hit regions), `theme` (AcmeUI semantic tokens),
 //! `grid` (cell runs), `palette`, `input` (key mapping), `selection`, `caret`.
 
+mod agent_session_float;
 mod app;
 mod canvas;
 mod caption;

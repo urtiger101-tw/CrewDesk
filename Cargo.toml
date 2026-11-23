@@ -8,8 +8,8 @@ license = "MIT"
 repository = "https://github.com/urtiger101-tw/CrewDesk"
 
 [workspace]
-members = ["crates/crewdesk-sessions", "crates/crewdesk-proto"]
-default-members = [".", "crates/crewdesk-sessions", "crates/crewdesk-proto"]
+members = ["crates/crewdesk-sessions", "crates/crewdesk-proto", "crates/crewdesk-agent-protocol"]
+default-members = [".", "crates/crewdesk-sessions", "crates/crewdesk-proto", "crates/crewdesk-agent-protocol"]
 resolver = "2"
 
 [patch.crates-io]
@@ -58,6 +58,7 @@ toml = "1.1.8"
 unicode-width = "0.2.2"
 vt100 = "0.16.2"
 crewdesk-sessions = { path = "crates/crewdesk-sessions" }
+crewdesk-agent-protocol = { path = "crates/crewdesk-agent-protocol" }
 crewdesk-proto = { path = "crates/crewdesk-proto" }
 
 # LAN transport (r11). TLS uses ring explicitly: rustls' default aws-lc-rs provider

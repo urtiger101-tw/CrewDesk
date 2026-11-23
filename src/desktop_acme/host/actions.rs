@@ -190,6 +190,7 @@ impl Host {
             | UiAction::SubagentPage { .. }
             | UiAction::SubagentExpand(_)
             | UiAction::CancelSubagent(_)
+            | UiAction::AgentSession(_)
             | UiAction::DismissImagePreview { .. }
             | UiAction::ImagePreviewPage { .. }
             | UiAction::ImagePreviewCard { .. }
@@ -205,6 +206,47 @@ impl Host {
             | UiAction::CloseMenu
             | UiAction::SelectMenuItem(_) => {}
         }
+    }
+
+    /// A click on an agent-session card. Every gate is checked again here, against the
+    /// state at the time of the click.
+    pub(super) fn run_card_action(&mut self, action: agent_session_float::CardAction) {
+        use agent_session_float::CardAction;
+        match action {
+            CardAction::Body { .. } => {}
+            CardAction::FocusPrompt(session) => self.agent_cards.focus(&session),
+            CardAction::Latest(session) => self.agent_cards.jump_latest(&session),
+            CardAction::Respond {
+                session,
+                request_id,
+                option_id,
+            } => {
+                self.agent_cards
+                    .answer(&session, &request_id, &option_id, Instant::now());
+            }
+            CardAction::Interrupt(session) => {
+                self.agent_cards.interrupt(&session);
+            }
+            CardAction::Stop(session) => {
+                self.agent_cards.stop(&session);
+            }
+        }
+        self.flush_agent_cards();
+    }
+
+    /// Send what the cards queued, off the UI thread; each answer wakes the window.
+    pub(super) fn flush_agent_cards(&mut self) {
+        let outbox = self.agent_cards.take_outbox();
+        if outbox.is_empty() {
+            return;
+        }
+        let remote = self.remote.clone();
+        agent_session_float::dispatch(
+            outbox,
+            self.agent_cards.transport,
+            &self.agent_cards.done_sender(),
+            move || remote.wake(),
+        );
     }
 
     pub(super) fn open_controller(&mut self) {

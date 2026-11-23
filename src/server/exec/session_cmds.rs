@@ -109,6 +109,7 @@ impl State {
                 while !self.sessions.is_empty() {
                     self.kill_session(0);
                 }
+                crate::agent_session::stop_all(self);
                 std::process::exit(0);
             }
             other => return Ok(Some(other)),

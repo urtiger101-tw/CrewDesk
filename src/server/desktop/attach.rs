@@ -1,5 +1,8 @@
 //! Native grid attach: registration, the reader and writer loops, and ordered frame delivery.
 use crate::server::desktop::action::action;
+use crate::server::desktop::agent_sessions::{
+    Throttle, agent_sessions_update, withhold_unfit_agent_sessions,
+};
 use crate::server::desktop::capture::capture;
 use crate::server::desktop::target::request_id;
 use crate::server::desktop::*;
@@ -12,6 +15,9 @@ fn quit_private_daemon(shared: &Shared) -> ! {
     while !state.sessions.is_empty() {
         state.kill_session(0);
     }
+    // Protocol agents are child processes of this hub; `exit` would leave them running.
+    // `stop_all` only signals them (it never waits), so it is safe under the hub lock.
+    crate::agent_session::stop_all(&mut state);
     std::process::exit(0)
 }
 
@@ -188,6 +194,10 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
         .enabled_capabilities
         .iter()
         .any(|c| c == "subagents");
+    let wants_agent_sessions = welcome
+        .enabled_capabilities
+        .iter()
+        .any(|c| c == "agent_sessions");
     let welcome_image_previews = welcome
         .enabled_capabilities
         .iter()
@@ -218,6 +228,9 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
     let mut published_controls = None;
     let wants_subagents = welcome_subagents;
     let mut published_subagents = None;
+    let mut agent_throttle = Throttle::default();
+    // How long until a throttled agent session revision may be published.
+    let mut agent_retry: Option<Duration>;
     let wants_image_previews = welcome_image_previews;
     let mut published_image_previews = None;
     'connection: loop {
@@ -251,6 +264,29 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                 connection.arm(None);
             }
             published_subagents = Some(revision);
+        }
+        agent_retry = None;
+        if wants_agent_sessions {
+            let update =
+                agent_sessions_update(&shared, &mut agent_throttle, Instant::now(), &limits);
+            agent_retry = update.retry_in;
+            if let Some(snapshot) = update.snapshot {
+                if pending.is_none() {
+                    connection.arm(Some(Instant::now() + ACK_TIMEOUT));
+                }
+                if connection
+                    .write(
+                        GridServerMessage::AgentSessions(snapshot),
+                        limits.frame_bytes,
+                    )
+                    .is_err()
+                {
+                    break;
+                }
+                if pending.is_none() {
+                    connection.arm(None);
+                }
+            }
         }
         if wants_image_previews
             && let Some(messages) =
@@ -362,9 +398,17 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
             .map_or(Duration::from_secs(3600), |pending| {
                 pending.deadline.saturating_duration_since(Instant::now())
             });
+        // A throttled agent session revision wakes the worker when its interval ends.
+        let wait = agent_retry.map_or(wait, |retry| wait.min(retry));
         let event = match receiver.recv_timeout(wait) {
             Ok(event) => event,
-            Err(mpsc::RecvTimeoutError::Timeout) if pending.is_none() => continue,
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if pending
+                    .as_ref()
+                    .is_none_or(|pending| Instant::now() < pending.deadline) =>
+            {
+                continue;
+            }
             Err(_) => break,
         };
         match event {
@@ -469,6 +513,7 @@ fn register(
             grid::negotiate(hello, state.events.epoch(), id, CAPABILITIES).and_then(
                 |mut welcome| {
                     withhold_unfit_subagents(&mut welcome);
+                    withhold_unfit_agent_sessions(&mut welcome);
                     withhold_unfit_image_previews(&mut welcome, local);
                     let workspace = match hello.workspace_id {
                         Some(workspace) => usize::try_from(workspace)

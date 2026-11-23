@@ -163,6 +163,15 @@ impl Host {
             return;
         }
         let action = canvas::hit_at(&self.hits, point).map(|h| h.action.clone());
+        // Any press outside the prompt field takes the keyboard back from it.
+        if !matches!(
+            action,
+            Some(UiAction::AgentSession(
+                agent_session_float::CardAction::FocusPrompt(_)
+            ))
+        ) {
+            self.agent_cards.blur();
+        }
         let over_scrollbar = matches!(action, Some(UiAction::PaneScrollbar(_))) && !self.modal();
         let over_float = matches!(
             action,
@@ -174,6 +183,7 @@ impl Host {
                     | UiAction::CancelSubagent(_)
                     | UiAction::SubagentPage { .. }
                     | UiAction::SubagentExpand(_)
+                    | UiAction::AgentSession(_)
             )
         );
         // Scrollbars own their right gutter, even beside a snapped divider.
@@ -491,6 +501,14 @@ impl Host {
                     self.set_cursor(CursorIcon::Grab);
                     return;
                 }
+                Some(UiAction::AgentSession(agent_session_float::CardAction::FocusPrompt(_))) => {
+                    self.set_cursor(CursorIcon::Text);
+                    return;
+                }
+                Some(UiAction::AgentSession(_)) => {
+                    self.set_cursor(CursorIcon::Default);
+                    return;
+                }
                 Some(
                     UiAction::SubagentCard { .. }
                     | UiAction::SubagentScrollbar { .. }
@@ -615,6 +633,15 @@ impl Host {
                     delta,
                 );
             }
+            Some(UiAction::AgentSession(agent_session_float::CardAction::Body {
+                session,
+                rows,
+                columns,
+            })) => {
+                let delta = self.wheel_lines(delta_y);
+                return delta != 0 && self.agent_cards.scroll(&session, rows, columns, delta);
+            }
+            Some(UiAction::AgentSession(_)) => return false,
             Some(UiAction::SubagentDrag(_)) => return false,
             Some(UiAction::ImagePreviewCard { .. }) => {
                 return false;

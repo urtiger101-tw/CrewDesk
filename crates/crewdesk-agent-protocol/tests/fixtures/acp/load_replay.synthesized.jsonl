@@ -1,0 +1,6 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[{"id":"oauth-personal","name":"Sign in with Google"}]}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-old","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"earlier question"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-old","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"earlier answer"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-old","update":{"sessionUpdate":"tool_call","toolCallId":"call-0","title":"old tool","kind":"read","rawInput":{}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-old","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-0","status":"completed"}}}
+{"jsonrpc":"2.0","id":2,"result":null}

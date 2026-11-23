@@ -57,6 +57,7 @@ pub struct State {
     pub(crate) events: crate::events::Journal,
     pub(crate) metadata: crate::metadata::Store,
     pub(crate) subagents: crate::subagent::Store,
+    pub(crate) agent_sessions: crate::agent_session::Store,
     pub(crate) image_previews: crate::image_preview::Store,
     pub(crate) claude_compact: crate::claude_compact::Store,
     pub(crate) guard: crate::guard::GuardState,
@@ -137,6 +138,7 @@ pub(crate) fn test_state() -> State {
         events: crate::events::Journal::default(),
         metadata: crate::metadata::Store::default(),
         subagents: crate::subagent::Store::default(),
+        agent_sessions: crate::agent_session::Store::default(),
         image_previews: crate::image_preview::Store::default(),
         claude_compact: crate::claude_compact::Store::default(),
         guard: crate::guard::GuardState::default(),
@@ -250,6 +252,7 @@ pub fn run() -> Result<()> {
         events: crate::events::Journal::default(),
         metadata: crate::metadata::Store::default(),
         subagents: crate::subagent::Store::default(),
+        agent_sessions: crate::agent_session::Store::default(),
         image_previews: crate::image_preview::Store::default(),
         claude_compact: crate::claude_compact::Store::default(),
         guard: crate::guard::GuardState::default(),
@@ -374,6 +377,7 @@ pub fn run() -> Result<()> {
                 if st.cfg.persist {
                     crate::persist::clear();
                 }
+                crate::agent_session::stop_all(&mut st);
                 std::process::exit(0);
             }
             if st.cfg.theme.preset == "aurora" {

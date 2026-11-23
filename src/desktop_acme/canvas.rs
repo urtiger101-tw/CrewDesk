@@ -137,6 +137,8 @@ pub enum UiAction {
         pane: u64,
         id: u64,
     },
+    /// A click on an agent-session card (permission answer, prompt, interrupt, stop).
+    AgentSession(super::agent_session_float::CardAction),
     OpenController,
     Controller(super::controller::Action),
     OpenLaunch,

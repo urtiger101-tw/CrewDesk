@@ -302,6 +302,7 @@ fn conn_kill_server(shared: &Shared, mut w: impl Write) {
         st.kill_session(0);
     }
     let _ = write_msg(&mut w, &ServerMsg::Text(String::new()));
+    crate::agent_session::stop_all(&mut st);
     std::process::exit(0);
 }
 
@@ -331,6 +332,7 @@ fn conn_api(shared: &Shared, mut w: impl Write, req: crate::api::Request) {
             while !st.sessions.is_empty() {
                 st.kill_session(0);
             }
+            crate::agent_session::stop_all(&mut st);
             std::process::exit(0);
         }
     } else {
