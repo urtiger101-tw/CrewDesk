@@ -23,6 +23,21 @@ const ANSI: [(u8, u8, u8); 16] = [
     (0xff, 0xff, 0xff),
 ];
 
+/// Backgrounds for ANSI red..cyan (indices 1-6): the same hues at 45 % brightness. The
+/// foreground entries above are light, made for text on the dark pane; used as a background
+/// under default text they leave almost no contrast (blue: 1.7:1). PowerShell 7 paints
+/// directory names in `ls` as bold on ANSI blue (`ESC[44;1m`), which then looked like a
+/// selection. These keep default text at 5:1 or better, close to Windows Terminal, whose
+/// normal colours are dark too.
+const ANSI_BG: [(u8, u8, u8); 6] = [
+    (0x64, 0x30, 0x34),
+    (0x44, 0x57, 0x36),
+    (0x67, 0x56, 0x37),
+    (0x2b, 0x4e, 0x6b),
+    (0x59, 0x36, 0x63),
+    (0x26, 0x51, 0x57),
+];
+
 /// Resolve to RGB, `None` meaning "terminal default".
 pub fn rgb(color: GridColor) -> Option<(u8, u8, u8)> {
     match color {
@@ -35,10 +50,12 @@ pub fn rgb(color: GridColor) -> Option<(u8, u8, u8)> {
 /// Resolve a cell *background*. ANSI black (index 0) is drawn as the terminal background,
 /// as in Windows Terminal's default scheme where black and the background are the same
 /// colour. ConPTY/PSReadLine paint the cursor cell and freshly typed text with an explicit
-/// black background, which otherwise shows as boxes over the input line.
+/// black background, which otherwise shows as boxes over the input line. ANSI red..cyan
+/// use the darker [`ANSI_BG`] so default text stays readable on them.
 pub fn background(color: GridColor) -> Option<(u8, u8, u8)> {
     match color {
         GridColor::Indexed(0) => None,
+        GridColor::Indexed(index @ 1..=6) => Some(ANSI_BG[usize::from(index - 1)]),
         other => rgb(other),
     }
 }
@@ -78,11 +95,44 @@ mod tests {
             None,
             "black is the pane bg"
         );
-        assert_eq!(background(GridColor::Indexed(1)), Some(ANSI[1]));
+        assert_eq!(background(GridColor::Indexed(1)), Some(ANSI_BG[0]));
+        assert_eq!(background(GridColor::Indexed(7)), Some(ANSI[7]));
+        assert_eq!(background(GridColor::Indexed(12)), Some(ANSI[12]));
+        assert_eq!(
+            rgb(GridColor::Indexed(4)),
+            Some(ANSI[4]),
+            "blue text stays light"
+        );
         assert_eq!(
             rgb(GridColor::Indexed(0)),
             Some(ANSI[0]),
             "black text stays black"
         );
+    }
+
+    fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+        let lum = |(r, g, b): (u8, u8, u8)| {
+            let lin = |c: u8| {
+                let c = f64::from(c) / 255.0;
+                if c <= 0.040_45 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn default_text_is_readable_on_every_ansi_background() {
+        // `ls` in PowerShell 7 paints directories as ESC[44;1m: default text on ANSI blue.
+        for index in 1..=6 {
+            let bg = background(GridColor::Indexed(index)).unwrap();
+            let ratio = contrast(DEFAULT_FG, bg);
+            assert!(ratio >= 4.5, "index {index}: {ratio:.2}");
+        }
     }
 }
