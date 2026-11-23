@@ -8,6 +8,8 @@ macro_rules! log {
 
 mod agent_detection;
 mod agent_inject;
+mod agent_protocol_cli;
+mod agent_session;
 mod api;
 mod attention;
 pub mod automation;
@@ -126,7 +128,7 @@ fn help_args(args: &[String]) -> Option<Vec<String>> {
     }
     if matches!(
         sub,
-        "status" | "doctor" | "image" | "completions" | "schema"
+        "status" | "doctor" | "image" | "completions" | "schema" | "agent-protocol"
     ) {
         return None; // these print their own help for --help/-h.
     }
@@ -271,6 +273,7 @@ pub(crate) const SUGGESTABLE: &[&str] = &[
     "kill-session",
     "kill-server",
     "integration",
+    "agent-protocol",
     "mcp",
     "plugin",
     "profile",
@@ -412,6 +415,10 @@ pub fn run() {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),
         },
+        "agent-protocol" => match agent_protocol_cli::run(&args[1..]) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
         "mcp" => match mcp::run(&args[1..]) {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),
@@ -439,7 +446,11 @@ pub fn run() {
             let current = crate::brand::env_var("PANE_ID")
                 .ok()
                 .and_then(|v| api::parse_pane_id(&v));
-            match api::cli::parse(&args, current) {
+            let parsed = api::cli::parse(&args, current).map(|req| match std::env::current_dir() {
+                Ok(here) => agent_session::cli::localize(req, &here),
+                Err(_) => req,
+            });
+            match parsed {
                 Ok(req) => {
                     let result = if g == "guard" && !guard::cli::wants_json(&args) {
                         guard::cli::run_human(req)
@@ -451,17 +462,22 @@ pub fn run() {
                         Err(e) => Err(e),
                     }
                 }
+                Err(help) if help == api::cli::HELP && g == "agent-session" => {
+                    println!("{}", agent_session::HELP);
+                    Ok(())
+                }
                 Err(help) if help == api::cli::HELP => {
                     println!("{}", tr(lang, "cli.api_help"));
                     println!(
-                        "\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                        "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}",
                         workspace::HELP,
                         worktree::HELP,
                         bridge::HELP,
                         metadata::HELP,
                         inbox::cli::HELP,
                         collab::cli::HELP,
-                        guard::HELP
+                        guard::HELP,
+                        agent_session::HELP
                     );
                     Ok(())
                 }

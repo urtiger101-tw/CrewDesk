@@ -1,0 +1,3 @@
+{"id":3,"error":{"code":-32600,"message":"thread is busy"}}
+{"method":"error","params":{"threadId":"thr_01parent","turnId":"turn_01","willRetry":true,"error":{"message":"stream disconnected"}}}
+{"method":"turn/completed","params":{"threadId":"thr_01parent","turn":{"id":"turn_01","items":[],"status":"failed","error":{"message":"usage limit reached"}}}}

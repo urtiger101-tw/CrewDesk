@@ -83,6 +83,8 @@ pub struct GuiState {
     pub subagents: Option<Arc<crate::subagent::Snapshot>>,
     /// Latest generated image previews from this hub; `None` until the hub has sent one.
     pub image_previews: Option<Arc<ImagePreviewSnapshot>>,
+    /// Latest protocol agent sessions from this hub; `None` until the hub has sent one.
+    pub agent_sessions: Option<Arc<crewdesk_proto::agent_session::Snapshot>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +103,47 @@ pub struct ImagePreviewSnapshot {
     pub daemon_epoch: String,
     pub revision: u64,
     pub previews: Vec<DecodedImagePreview>,
+}
+
+/// Whether `new` may replace `current`: within one daemon epoch only the same or a newer
+/// revision does, so a late or repeated frame never rolls the sessions back. A different
+/// epoch is a restarted hub, whose snapshot is authoritative.
+pub fn agent_snapshot_supersedes(
+    current: Option<&crewdesk_proto::agent_session::Snapshot>,
+    new: &crewdesk_proto::agent_session::Snapshot,
+) -> bool {
+    current.is_none_or(|old| old.daemon_epoch != new.daemon_epoch || new.revision >= old.revision)
+}
+
+/// What became of an `AgentSessions` frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentSessionsFrame {
+    /// The hub sent it without the client having negotiated the capability.
+    NotNegotiated,
+    /// It broke the bounds a receiver checks; the previous state stays.
+    Invalid,
+    /// An older revision of the same epoch; the previous state stays.
+    Stale,
+    Applied,
+}
+
+/// Take an `AgentSessions` frame into the state, if it is acceptable.
+pub fn accept_agent_sessions(
+    state: &mut GuiState,
+    negotiated: bool,
+    snapshot: crewdesk_proto::agent_session::Snapshot,
+) -> AgentSessionsFrame {
+    if !negotiated {
+        return AgentSessionsFrame::NotNegotiated;
+    }
+    if !snapshot.validate() {
+        return AgentSessionsFrame::Invalid;
+    }
+    if !agent_snapshot_supersedes(state.agent_sessions.as_deref(), &snapshot) {
+        return AgentSessionsFrame::Stale;
+    }
+    state.agent_sessions = Some(Arc::new(snapshot));
+    AgentSessionsFrame::Applied
 }
 
 pub fn sha256_to_u64(sha256: &str) -> Option<u64> {
@@ -317,6 +360,7 @@ impl Default for GuiState {
             app_clipboard: None,
             subagents: None,
             image_previews: None,
+            agent_sessions: None,
         }
     }
 }

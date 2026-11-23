@@ -1,0 +1,14 @@
+{"id":3,"result":{"turn":{"id":"turn_01","items":[],"status":"inProgress"}}}
+{"method":"turn/started","params":{"threadId":"thr_01parent","turn":{"id":"turn_01","items":[],"status":"inProgress"}}}
+{"method":"item/started","params":{"threadId":"thr_01parent","turnId":"turn_01","startedAtMs":1795000000100,"item":{"type":"reasoning","id":"item_r1","summary":[],"content":[]}}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"thr_01parent","turnId":"turn_01","itemId":"item_r1","summaryIndex":0,"delta":"Checking tests"}}
+{"method":"item/reasoning/textDelta","params":{"threadId":"thr_01parent","turnId":"turn_01","itemId":"item_r1","contentIndex":0,"delta":"raw thought"}}
+{"method":"item/completed","params":{"threadId":"thr_01parent","turnId":"turn_01","completedAtMs":1795000000200,"item":{"type":"reasoning","id":"item_r1","summary":["Checking tests"],"content":[]}}}
+{"method":"item/started","params":{"threadId":"thr_01parent","turnId":"turn_01","startedAtMs":1795000000300,"item":{"type":"commandExecution","id":"item_cmd1","command":"cargo test","commandActions":[],"cwd":"F:/work/demo","status":"inProgress"}}}
+{"method":"item/completed","params":{"threadId":"thr_01parent","turnId":"turn_01","completedAtMs":1795000001100,"item":{"type":"commandExecution","id":"item_cmd1","command":"cargo test","commandActions":[],"cwd":"F:/work/demo","status":"completed","aggregatedOutput":"test result: ok","exitCode":0,"durationMs":812}}}
+{"method":"item/started","params":{"threadId":"thr_01parent","turnId":"turn_01","startedAtMs":1795000001200,"item":{"type":"agentMessage","id":"item_m1","text":""}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_01parent","turnId":"turn_01","itemId":"item_m1","delta":"All "}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_01parent","turnId":"turn_01","itemId":"item_m1","delta":"tests pass."}}
+{"method":"item/completed","params":{"threadId":"thr_01parent","turnId":"turn_01","completedAtMs":1795000001300,"item":{"type":"agentMessage","id":"item_m1","text":"All tests pass."}}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"thr_01parent","turnId":"turn_01","tokenUsage":{"last":{"cachedInputTokens":100,"inputTokens":1200,"outputTokens":80,"reasoningOutputTokens":20,"totalTokens":1280},"total":{"cachedInputTokens":100,"inputTokens":5000,"outputTokens":300,"reasoningOutputTokens":50,"totalTokens":5300},"modelContextWindow":400000}}}
+{"method":"turn/completed","params":{"threadId":"thr_01parent","turn":{"id":"turn_01","items":[],"status":"completed","completedAt":1795000002,"durationMs":2000}}}

@@ -1,0 +1,5 @@
+{"method":"thread/started","params":{"thread":{"cliVersion":"0.171.0","createdAt":1795000000,"cwd":"F:/work/demo","ephemeral":false,"id":"thr_02child","model":"gpt-6.1-sol","modelProvider":"openai","parentThreadId":"thr_01parent","preview":"","projectId":null,"sessionId":"sess_01","source":{"custom":"subagent"},"status":{"type":"idle"},"turns":[],"updatedAt":1795000000}}}
+{"method":"turn/started","params":{"threadId":"thr_02child","turn":{"id":"turn_c1","items":[],"status":"inProgress"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_02child","turnId":"turn_c1","itemId":"item_c1","delta":"child text"}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"thr_02child","turnId":"turn_c1","tokenUsage":{"last":{"cachedInputTokens":0,"inputTokens":9,"outputTokens":9,"reasoningOutputTokens":0,"totalTokens":18},"total":{"cachedInputTokens":0,"inputTokens":9,"outputTokens":9,"reasoningOutputTokens":0,"totalTokens":18}}}}
+{"method":"turn/completed","params":{"threadId":"thr_02child","turn":{"id":"turn_c1","items":[],"status":"completed"}}}

@@ -1,0 +1,9 @@
+{"type":"control_response","response":{"subtype":"success","request_id":"crewdesk-1"}}
+{"type":"system","subtype":"init","session_id":"sess-2","model":"claude-sonnet-5-5"}
+{"type":"assistant","session_id":"sess-2","parent_tool_use_id":null,"message":{"id":"msg_10","content":[{"type":"tool_use","id":"toolu_task","name":"Task","input":{"prompt":"look"}}]}}
+{"type":"stream_event","session_id":"sess-2","parent_tool_use_id":"toolu_task","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"sub delta"}}}
+{"type":"assistant","session_id":"sess-2","parent_tool_use_id":"toolu_task","message":{"id":"msg_sub","content":[{"type":"tool_use","id":"toolu_sub","name":"Read","input":{"file_path":"/x"}}]}}
+{"type":"user","session_id":"sess-2","parent_tool_use_id":"toolu_task","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_sub","content":"x"}]}}
+{"type":"result","subtype":"success","is_error":false,"session_id":"sess-2","parent_tool_use_id":"toolu_task","result":"sub done"}
+{"type":"user","session_id":"sess-2","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_task","content":[{"type":"text","text":"found"},{"type":"text","text":"it"}]}]}}
+{"type":"result","subtype":"error_max_turns","is_error":false,"session_id":"sess-2","total_cost_usd":0.5,"usage":{"input_tokens":1,"output_tokens":2}}

@@ -70,6 +70,36 @@ impl Host {
         }
     }
 
+    /// A key while an agent-session card's prompt field has focus.
+    pub(super) fn card_key(
+        &mut self,
+        key: PlatformKey,
+        text: Option<&str>,
+        character: Option<&str>,
+        ctrl: bool,
+    ) {
+        match key {
+            PlatformKey::Escape => {
+                self.agent_cards.blur();
+            }
+            PlatformKey::Enter => {
+                self.agent_cards.submit_prompt();
+                self.flush_agent_cards();
+            }
+            _ => {
+                let space = (key == PlatformKey::Space).then_some(" ");
+                let typed = if ctrl {
+                    None
+                } else {
+                    text.or(character).or(space)
+                };
+                if let Some(field) = self.agent_cards.field_mut() {
+                    rename_key(field, key, typed);
+                }
+            }
+        }
+    }
+
     pub(super) fn dialog_key(
         &mut self,
         key: PlatformKey,
@@ -198,6 +228,143 @@ mod tests {
             text: None,
             character: character.map(str::to_owned),
         })
+    }
+
+    fn pending_host() -> Host {
+        use crewdesk_proto::agent_session::{
+            OptionKind, OptionView, PermissionView, SessionState, SessionView, Snapshot,
+        };
+        let mut host = host();
+        let session = SessionView {
+            id: "s1".into(),
+            provider: "claude".into(),
+            title: None,
+            pane_id: Some(1),
+            cwd: "C:/w".into(),
+            state: SessionState::Blocked,
+            session_id: None,
+            model: None,
+            enforces_read_only: true,
+            approval: "ask".into(),
+            can_steer: false,
+            can_interrupt: true,
+            entries: vec![],
+            truncated: false,
+            pending: vec![PermissionView {
+                request_id: "r1".into(),
+                tool: "Bash".into(),
+                summary: "ls".into(),
+                detail: "ls".into(),
+                options: vec![OptionView {
+                    id: "a".into(),
+                    label: "Allow".into(),
+                    kind: OptionKind::AllowOnce,
+                }],
+            }],
+            usage: None,
+            last_error: None,
+        };
+        host.app.state.active_hub = "local".into();
+        host.app.state.connection = crate::desktop_model::ConnectionState::Connected;
+        host.app.state.agent_sessions = Some(std::sync::Arc::new(Snapshot {
+            daemon_epoch: "e".into(),
+            revision: 1,
+            sessions: vec![session],
+        }));
+        // Seen long enough ago that its buttons are armed.
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or_else(Instant::now);
+        host.agent_cards.sync(&host.app.state, long_ago);
+        host.agent_cards
+            .track(&[(1, [0.0, 0.0, 900.0, 700.0])], Some(1), long_ago);
+        host
+    }
+
+    static SENT: std::sync::Mutex<Vec<crate::agent_session::Request>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn record(request: crate::agent_session::Request) -> Result<(), String> {
+        SENT.lock().unwrap().push(request);
+        Ok(())
+    }
+
+    #[test]
+    fn no_key_answers_a_permission_request() {
+        let mut host = pending_host();
+        host.agent_cards.transport = |_| panic!("a key must never reach the hub");
+        for key in [
+            PlatformKey::Enter,
+            PlatformKey::Space,
+            PlatformKey::Tab,
+            PlatformKey::Escape,
+            PlatformKey::ArrowDown,
+        ] {
+            press(&mut host, key);
+            assert!(
+                host.agent_cards.take_outbox().is_empty(),
+                "{key:?} queued a request"
+            );
+        }
+        assert!(!host.agent_cards.typing());
+    }
+
+    #[test]
+    fn the_prompt_field_takes_keys_sends_on_enter_and_leaves_on_escape() {
+        let mut host = pending_host();
+        host.agent_cards.transport = record;
+        host.agent_cards.focus("s1");
+        assert!(host.agent_cards.typing());
+        for ch in ["h", "i"] {
+            host.event(PlatformEvent::Key {
+                window: WindowId(1),
+                key: PlatformKey::Other,
+                pressed: true,
+                shift: false,
+                ctrl: false,
+                alt: false,
+                meta: false,
+                repeat: false,
+                text: Some(ch.into()),
+                character: Some(ch.into()),
+            });
+        }
+        press(&mut host, PlatformKey::Space);
+        assert_eq!(host.agent_cards.field_mut().unwrap().text, "hi ");
+        // Enter and Space neither answer the request nor leave the field.
+        assert!(host.agent_cards.typing());
+        press(&mut host, PlatformKey::Enter);
+        let started = Instant::now();
+        loop {
+            let sent = SENT.lock().unwrap().clone();
+            if let Some(request) = sent.first() {
+                assert_eq!(
+                    *request,
+                    crate::agent_session::Request::Prompt {
+                        session: "s1".into(),
+                        text: "hi".into(),
+                        epoch: Some("e".into()),
+                    }
+                );
+                assert_eq!(sent.len(), 1, "only the prompt, never a respond");
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "prompt not sent"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        press(&mut host, PlatformKey::Escape);
+        assert!(!host.agent_cards.typing(), "Esc leaves the field");
+    }
+
+    #[test]
+    fn a_dialog_or_a_press_elsewhere_takes_the_keyboard_from_the_prompt() {
+        let mut host = pending_host();
+        host.agent_cards.focus("s1");
+        host.set_dialog(crate::desktop_acme::model::Dialog::About);
+        assert!(!host.agent_cards.typing());
     }
 
     #[test]

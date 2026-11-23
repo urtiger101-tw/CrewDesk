@@ -480,6 +480,7 @@ impl Backend {
             if is_local {
                 optional_capabilities.push("image_previews".into());
             }
+            optional_capabilities.push("agent_sessions".into());
             let hello = grid::GridHello {
                 optional_capabilities,
                 ..Default::default()

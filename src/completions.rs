@@ -86,6 +86,10 @@ fn groups() -> Vec<(&'static str, Vec<&'static str>)> {
     let mut out: Vec<(&'static str, Vec<&'static str>)> = vec![
         ("pane", crate::api::cli::PANE_WORDS.to_vec()),
         ("agent", crate::api::cli::AGENT_WORDS.to_vec()),
+        (
+            "agent-session",
+            crate::agent_session::cli::SUBCOMMANDS.to_vec(),
+        ),
     ];
     out.extend(fixed.iter().map(|(g, s)| (*g, s.to_vec())));
     out

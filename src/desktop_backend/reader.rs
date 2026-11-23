@@ -302,6 +302,25 @@ pub(super) fn reader(
                     .subagents = Some(Arc::new(snapshot));
                 wake(&shared);
             }
+            grid::GridServerMessage::AgentSessions(snapshot) => {
+                use crate::desktop_model::AgentSessionsFrame;
+                let negotiated = welcome
+                    .enabled_capabilities
+                    .iter()
+                    .any(|value| value == "agent_sessions");
+                // The frame is external input: one that breaks the bounds, or is older
+                // than what is shown, is dropped and the previous state stays.
+                let outcome = crate::desktop_model::accept_agent_sessions(
+                    &mut shared.lock().unwrap_or_else(|e| e.into_inner()).state,
+                    negotiated,
+                    snapshot,
+                );
+                match outcome {
+                    AgentSessionsFrame::NotNegotiated => break,
+                    AgentSessionsFrame::Applied => wake(&shared),
+                    AgentSessionsFrame::Invalid | AgentSessionsFrame::Stale => {}
+                }
+            }
             grid::GridServerMessage::ImagePreviews(snapshot) => {
                 pending_accumulator.reset();
                 if !welcome

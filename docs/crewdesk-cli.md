@@ -36,9 +36,9 @@ Argument errors exit 2 in every command group (an unknown top-level command also
 
 ### Stdout and stderr
 
-- **API groups** (`pane`, `agent`, `api`, `session`, `server`, `workspace`, `tab`, `worktree`, `events`, `peer`, `msg`, `collab`, `task`, `guard`) print `{"result": ...}` on **stdout** on success. Exceptions: `pane read`, `agent read` and similar text replies print raw text; `guard` prints human-readable output by default and `{"result": ...}` with `--json`.
+- **API groups** (`pane`, `agent`, `api`, `session`, `server`, `workspace`, `tab`, `worktree`, `events`, `peer`, `msg`, `collab`, `task`, `guard`, `agent-session`) print `{"result": ...}` on **stdout** on success. Exceptions: `pane read`, `agent read` and similar text replies print raw text; `guard` prints human-readable output by default and `{"result": ...}` with `--json`.
 - **Runtime failures** of the API groups print `{"error":{"code","message"}}` on **stderr**, one line, and exit 1.
-- **Usage errors** of `pane`, `agent`, `api`, `session`, `server`, `workspace`, `tab`, `worktree`, `events` and `guard` are plain text on **stderr** and exit 2: a `crewdesk-hub: <reason>` line, then a hint line ``Run `crewdesk-hub <group> --help` for usage.`` Nothing is printed on stdout.
+- **Usage errors** of `pane`, `agent`, `api`, `session`, `server`, `workspace`, `tab`, `worktree`, `events`, `guard` and `agent-session` are plain text on **stderr** and exit 2: a `crewdesk-hub: <reason>` line, then a hint line ``Run `crewdesk-hub <group> --help` for usage.`` Nothing is printed on stdout.
 - **Usage errors** of `peer`, `msg`, `collab` and `task` stay single-line JSON on stderr (`{"error":{"code":"invalid_argument","message":...}}`) and exit 2, so hooks can parse stderr as one JSON value.
 - `--machine` keeps its JSON error shape (`{"error":{"code":"remote_error",...}}` on stderr); a usage error there exits 2, a remote or transport failure exits 1.
 - Every other human-readable error line from the CLI is prefixed `crewdesk-hub: ` (for example `crewdesk-hub: usage: crewdesk-hub kill-session -t NAME`). Read the exit code first, then stderr.
@@ -212,6 +212,28 @@ Text output is an aligned table with `✓`, `!`, `✗` and `-` (skipped) markers
 - The guard is checked again under the lock that performs each write, so a hold or pause-all that lands between a paste and its delayed Enter stops the Enter (the pasted text is left uncommitted; `pane submit` reports `unconfirmed` / `guard_blocked_before_enter`). `pane resume` is refused like other input.
 - `--command` on `pane split`, `workspace create`, `tab create` and the legacy `split-window` / `new-window` is refused during pause-all and rule-checked before anything is created. The legacy CLI `send-keys` obeys hold and pause-all (no command rules). Human input is never guarded: terminal and desktop typing, and the human `:` prompt, including `:` `new-window` / `split-window` with a command.
 - Journal events: `guard.hold`, `guard.release`, `guard.pause_all`, `guard.resume_all`, `guard.blocked` (`{pane, rule}` — never the command text). `pane get` / `pane list` include `"held": {"reason", "since_ms"} | null`.
+
+### 4.5b Agent sessions (`agent-session`)
+
+| Command | Purpose |
+|---|---|
+| `agent-session start claude\|codex\|agy\|gemini [--cwd DIR] [--model NAME] [--approval read-only\|ask] [--allow-unenforced] [--pane pN] [--prompt TEXT]` | Start a structured protocol agent owned by the hub; returns `{"session":"sN"}` at once. |
+| `agent-session list` | Snapshot of all sessions (`daemon_epoch`, `revision`, `sessions` with the transcript tail). |
+| `agent-session read sN` | One session with every kept transcript entry. |
+| `agent-session prompt sN TEXT [--epoch E]` | Start a turn; replies once the session is `working`. |
+| `agent-session steer sN TEXT [--epoch E]` | Add input to the running turn (Codex only; others `unsupported`). |
+| `agent-session respond sN REQUEST_ID (--option ID \| --deny [--message TEXT] \| --cancel) [--epoch E]` | Answer a pending permission request. |
+| `agent-session interrupt sN [--epoch E]` | Interrupt the running turn. |
+| `agent-session stop sN [--epoch E]` | Stop a live session; remove an ended one. |
+| `agent-session wait sN [--state S]... [--timeout MS]` | Wait for `idle`, `blocked`, `exited` or `failed` (default all four; 300000 ms). |
+
+- Output is always `{"result": ...}`; `--json` is accepted and changes nothing.
+- Error codes: `session_not_found`, `session_ended`, `stale_epoch`, `read_only_unenforced`,
+  `too_many_sessions`, `program_not_found`, `unknown_request`, `unknown_option`, `not_ready`,
+  `agent_busy`, `unsupported`, `agent_unresponsive`, `outcome_unknown`, `agent_write_failed`,
+  `timeout`, plus the
+  guard's `guard_paused` / `pane_held` for `prompt`, `steer`, `respond --option` and
+  `start --prompt`. See [automation.md](automation.md#hub-owned-agent-sessions).
 
 ### 4.6 Profiles
 

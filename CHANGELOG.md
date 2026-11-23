@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- New `crewdesk-agent-protocol` crate and `crewdesk-hub agent-protocol capabilities|probe`:
+  independent adapters for each provider's structured stdio interface (Claude Code stream-json,
+  Codex `app-server`, ACP for `agy acp` and Gemini). Each adapter maps its protocol to one shared
+  event model (text, tool calls, permission requests, turn end with usage). It never approves a
+  permission by itself and never reports a turn as done unless the agent did.
+  `probe` runs only the handshake unless `--prompt` is given, asks for read-only mode, and denies
+  every permission request. See `docs/design/agent-protocol-adapters.md`.
+- New `crewdesk-hub agent-session start|list|read|prompt|steer|respond|interrupt|stop|wait`: the
+  hub runs a Claude Code, Codex or ACP (agy, Gemini) agent through its structured protocol
+  instead of a terminal pane. Its state (starting, idle, working, blocked, exited, failed) comes
+  only from protocol events, never from screen silence, and `wait` lets scripts and other agents
+  drive it. Sessions start read-only; agy and Gemini cannot be held read-only, so starting one
+  needs `--allow-unenforced`. Every permission request waits for an explicit answer, and deny,
+  cancel, interrupt and stop always work, also while `guard pause-all` or a hold applies. Each
+  agent runs in a Windows job object, so stopping a session, closing its pane or shutting the hub
+  down ends the agent and every tool it started. Sessions live in hub memory only.
+- Desktop: an agent session started for a pane shows as a card over that pane, with the
+  transcript, a prompt field, Interrupt and Stop, and the pending permission request with its full
+  detail. Only "allow once" and "reject once" are offered as buttons. No button is the default,
+  no key presses one, and each is disabled for 300 ms after a request appears and while the
+  prompt field has focus. "Allow once" is withheld when the detail does not fit on the card. On a
+  LAN hub the card is read-only. Older desktops and hubs are unaffected (new optional
+  `agent_sessions` capability).
 - Desktop: a dropped local hub connection reconnects by itself. The window used to stay on its
   last frame with `disconnected` until it was closed and reopened, so tab clicks did nothing.
   It now retries after 1 s, doubling to at most 15 s, and shows "reconnecting in N s" in the

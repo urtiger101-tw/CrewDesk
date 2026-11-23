@@ -168,6 +168,55 @@ or release fails the old wait. Prompt checks the same identity while pasting and
 Enter. If the occupant changes or becomes blocked between these steps, Enter is cancelled.
 Text already pasted cannot be recalled. Use one prompt producer per agent.
 
+## Hub-owned agent sessions
+
+`agent-session` runs a coding agent through its structured stdio protocol (Claude
+stream-json, Codex app-server, ACP for agy and gemini) instead of a terminal pane. The hub
+owns the process; its state comes from protocol events, never from output going quiet.
+
+```sh
+crewdesk-hub agent-session start codex --cwd /path/to/repo --pane p3
+crewdesk-hub agent-session wait s1 --state idle --timeout 60000
+crewdesk-hub agent-session prompt s1 "Summarize the failing test"
+crewdesk-hub agent-session wait s1 --state idle --state blocked
+crewdesk-hub agent-session respond s1 REQUEST_ID --deny --message "not now"
+crewdesk-hub agent-session read s1
+crewdesk-hub agent-session stop s1
+```
+
+- `start` returns `{"session":"sN"}` at once; the handshake continues in the hub. Ids are never
+  reused within one hub run. Without `--cwd` the CLI sends its own working directory (a
+  relative `--cwd` is taken from it); the hub requires an existing absolute directory.
+  `--prompt` is sent once the handshake finishes; the session stays `starting` until then.
+- States: `starting`, `idle`, `working`, `blocked` (a permission request is pending), `exited`,
+  `failed`. `wait` polls without holding the hub lock and returns the session (the transcript
+  tail) once it is in one of the `--state` values (default idle, blocked, exited or failed);
+  `timeout` after `--timeout` (default 300000 ms, 0 checks once); `session_ended` when the
+  session ended in another state. `prompt` replies only after the session is `working`, so a
+  `wait --state idle` sent right after it cannot see the previous idle.
+- Approval defaults to `read-only` (Codex read-only sandbox, Claude plan mode). ACP agents
+  cannot enforce it: `start agy|gemini` fails with `read_only_unenforced` unless
+  `--allow-unenforced` is given, and the session then shows `enforces_read_only: false`.
+- `respond --option ID` must name an option of a request that is pending now
+  (`unknown_request`, `unknown_option`). `prompt`, `steer` and `respond --option` are refused
+  while `guard pause-all` or a hold on the session's pane applies (`start --prompt` too);
+  `respond --deny`, `respond --cancel`, `interrupt` and `stop` always work.
+- Actions take `--epoch E` (the `daemon_epoch` of `list`); a different hub run fails with
+  `stale_epoch`. A command the session's pump does not pick up within 5 s is withdrawn and
+  fails with `agent_unresponsive` (it is never applied later). One the pump already started
+  but that does not finish within a further 25 s fails with `outcome_unknown`: read the
+  session before retrying.
+- `stop` ends a live session's process tree; on an ended session it removes it from the list.
+  Closing the session's pane stops it; hub shutdown stops all. At most 16 sessions: `start`
+  drops the oldest ended one, else fails with `too_many_sessions`.
+- `list` is the snapshot the desktop gets (the last 80 entries per session, about 256 KiB in
+  all, `truncated` set); `read sN` returns every kept entry (400 entries, 512 KiB of text).
+- Journal events carry identity and outcome only, never transcript text:
+  `agent_session.started`, `agent_session.state` (`{session, state}`),
+  `agent_session.permission` (`{session, request_id, tool}`),
+  `agent_session.permission_answered` (`{session, request_id, decision}`),
+  `agent_session.turn` (`{session, outcome}`), `agent_session.ended`.
+
 ## JSON lines
 
 Launch `crewdesk-hub api serve` as a subprocess. Write one JSON object per line to stdin, and read

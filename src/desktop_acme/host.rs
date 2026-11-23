@@ -11,6 +11,7 @@ mod resize;
 #[cfg(test)]
 mod tests;
 
+use super::agent_session_float;
 use super::app::{App, PasteRequest, tab_pane_key};
 use super::canvas::{self, Canvas, Direction, Hit, Pointer, UiAction};
 use super::chrome;
@@ -220,6 +221,7 @@ pub struct Host {
     /// CrewDesk owns the caption and resize edges (true on Windows, `custom_caption`).
     own_caption: bool,
     floats: subagent_float::Floats,
+    agent_cards: agent_session_float::Cards,
     image_floats: image_float::ImageFloats,
     controller_jobs: controller::Jobs,
     /// The controller dialog's state while it is closed; a run continues behind it.
@@ -284,6 +286,7 @@ impl Host {
             title_clicks: frame::TitleClicks::default(),
             own_caption: cfg!(windows),
             floats: subagent_float::Floats::default(),
+            agent_cards: agent_session_float::Cards::default(),
             image_floats: image_float::ImageFloats::default(),
             controller_jobs: controller::Jobs::default(),
             controller_panel: None,
@@ -437,8 +440,13 @@ impl Application for Host {
         } else if matches!(self.dialog, Dialog::Lan(_)) {
             Some(Duration::from_secs(1))
         } else {
-            (self.agent_timer_running() || self.floats.auto_hide_pending())
-                .then_some(Duration::from_secs(1))
+            if self.agent_cards.arming_pending(Instant::now()) {
+                // Permission buttons arm after a short delay; repaint when it ends.
+                Some(Duration::from_millis(100))
+            } else {
+                (self.agent_timer_running() || self.floats.auto_hide_pending())
+                    .then_some(Duration::from_secs(1))
+            }
         }
     }
 
@@ -453,7 +461,8 @@ impl Application for Host {
             .lan_jobs
             .tick(&mut self.dialog, self.remote.clone(), self.app.zh);
         let folded = self.floats.auto_hide(Instant::now());
-        caret || agents || lan_changed || folded
+        let arming = self.agent_cards.arming_pending(Instant::now());
+        caret || agents || lan_changed || folded || arming
     }
 
     fn frame(&mut self, context: FrameContext) -> Scene {
@@ -520,6 +529,7 @@ impl Host {
                 .as_mut()
                 .is_some_and(|panel| self.controller_jobs.poll(panel, zh)),
         };
+        changed |= self.agent_cards.poll();
         let (launched, notice) = self.launches.poll(zh);
         changed |= launched;
         if notice.is_some() {
@@ -606,6 +616,10 @@ impl Host {
                         self.restart_enter_held = true;
                     }
                     self.dialog_key(key, text.as_deref(), character.as_deref(), ctrl);
+                } else if self.agent_cards.typing() {
+                    // The prompt field of an agent-session card has the keyboard. Enter
+                    // sends the prompt; nothing here can answer a permission request.
+                    self.card_key(key, text.as_deref(), character.as_deref(), ctrl);
                 } else {
                     // The forwarded key changes nothing on screen by itself; the echo frame
                     // repaints when it arrives. Repaint now only if local state changed.
@@ -638,6 +652,11 @@ impl Host {
                         panel.field_mut().preedit = text;
                     }
                     Dialog::Launch(state) => state.field.preedit = text,
+                    Dialog::None if self.agent_cards.typing() => {
+                        if let Some(field) = self.agent_cards.field_mut() {
+                            field.preedit = text;
+                        }
+                    }
                     Dialog::None => {
                         // Tell the daemon while a composition is open, so AutoFocus does
                         // not move the pane away mid-word.
@@ -670,6 +689,12 @@ impl Host {
                     Dialog::Launch(state) => {
                         state.field.preedit.clear();
                         insert(&mut state.field, &text);
+                    }
+                    Dialog::None if self.agent_cards.typing() => {
+                        if let Some(field) = self.agent_cards.field_mut() {
+                            field.preedit.clear();
+                            insert(field, &text);
+                        }
                     }
                     Dialog::None => {
                         if !self.preedit.is_empty() {
@@ -857,6 +882,7 @@ impl Host {
             UiAction::SubagentCard { .. }
             | UiAction::SubagentDrag(_)
             | UiAction::SubagentScrollbar { .. } => {}
+            UiAction::AgentSession(action) => self.run_card_action(action),
             UiAction::DismissImagePreview { pane, id, revision } => {
                 self.image_floats
                     .dismiss(&self.app.state.active_hub, pane, id, revision);

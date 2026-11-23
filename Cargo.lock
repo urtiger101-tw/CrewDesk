@@ -548,6 +548,7 @@ dependencies = [
  "acme-text",
  "acme-theme",
  "anyhow",
+ "crewdesk-agent-protocol",
  "crewdesk-proto",
  "crewdesk-sessions",
  "crossterm",
@@ -568,6 +569,15 @@ dependencies = [
  "toml",
  "unicode-width",
  "vt100",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "crewdesk-agent-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 

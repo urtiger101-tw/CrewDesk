@@ -1,0 +1,2 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false},"authMethods":[{"id":"oauth-personal","name":"Sign in with Google"},{"id":"gemini-api-key","name":"Gemini API key"}]}}
+{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required. Sign in first."}}

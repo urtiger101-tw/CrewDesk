@@ -106,6 +106,16 @@ impl GuardState {
         Ok(())
     }
 
+    /// [`GuardState::refuse`] for input whose pane is optional (a hub-owned protocol agent
+    /// session): pause-all always applies, a hold only when there is a pane.
+    pub fn refuse_for(&self, pane: Option<usize>) -> Result<(), ApiError> {
+        match (pane, &self.paused_all) {
+            (Some(pane), _) => self.refuse(pane),
+            (None, Some(pause)) => Err(paused_error(pause)),
+            (None, None) => Ok(()),
+        }
+    }
+
     /// [`GuardState::refuse`] as a plain `code: message` string for the legacy CLI command
     /// path (`exec_global`), which reports errors as untyped text. The message keeps the
     /// stable `guard_paused` / `pane_held` code so scripts can still read it.

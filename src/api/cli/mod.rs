@@ -30,6 +30,7 @@ pub const API_COMMANDS: &[&str] = &[
     "task",
     "profile",
     "guard",
+    "agent-session",
 ];
 
 /// Subcommands of the `pane` and `agent` groups, for shell completion.
@@ -125,6 +126,16 @@ fn dispatch(
         "peer" | "msg" => crate::inbox::cli::parse(group, sub, rest, current),
         "collab" | "task" => crate::collab::cli::parse(group, sub, rest, current),
         "guard" => crate::guard::cli::parse(sub, rest, current),
+        // Pure here: the local CLI fills in its own directory (`agent_session::cli::localize`).
+        "agent-session" => crate::agent_session::cli::parse(sub, rest, "")
+            .map(Request::AgentSession)
+            .map_err(|e| {
+                if e.code == crate::agent_session::cli::HELP_CODE {
+                    HELP.to_string()
+                } else {
+                    e.message
+                }
+            }),
         "pane" => pane_cmds::dispatch(sub, rest, current),
         "agent" => agent_cmds::dispatch(sub, rest),
         "api" => api(sub, rest),
