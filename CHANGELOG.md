@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `ls` in PowerShell 7 reads normally: directory names (bold on ANSI blue) showed as light
+  text on a light-blue band that looked like a selection. ANSI red to cyan backgrounds now use
+  darker shades of the same hues, so default text keeps at least 5:1 contrast on them, as in
+  Windows Terminal; text colours are unchanged. On Windows, new panes default to PowerShell 7
+  (`pwsh -NoLogo`) when it is installed: Windows PowerShell 5.1 counts a CJK character as one
+  cell on a UTF-8 console, so `ls` rows with 下午 timestamps overflowed and wrapped into blank
+  rows. A `shell` set in the config still wins.
 - New `crewdesk-agent-protocol` crate and `crewdesk-hub agent-protocol capabilities|probe`:
   independent adapters for each provider's structured stdio interface (Claude Code stream-json,
   Codex `app-server`, ACP for `agy acp` and Gemini). Each adapter maps its protocol to one shared

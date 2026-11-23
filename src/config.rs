@@ -307,7 +307,7 @@ impl Config {
             return s.clone();
         }
         if cfg!(windows) {
-            "powershell.exe -NoLogo".into()
+            windows_default_shell().into()
         } else {
             std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
         }
@@ -475,6 +475,29 @@ impl Config {
     }
 }
 
+const WINDOWS_POWERSHELL: &str = "powershell.exe -NoLogo";
+const POWERSHELL_7: &str = "pwsh -NoLogo";
+
+/// Prefer PowerShell 7 when it is installed. Windows PowerShell 5.1 counts each CJK character
+/// as one cell whenever the console output code page is UTF-8 (which UTF-8 panes set), so the
+/// table rows it pads to the pane width overflow by the extra cells and wrap into blank rows
+/// (`ls` in a folder with 下午 timestamps). PowerShell 7 measures them as two cells.
+fn windows_default_shell() -> &'static str {
+    static SHELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    SHELL.get_or_init(|| {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        pick_windows_shell(!crate::doctor::find_on_path("pwsh", &path, None).is_empty())
+    })
+}
+
+fn pick_windows_shell(has_pwsh: bool) -> &'static str {
+    if has_pwsh {
+        POWERSHELL_7
+    } else {
+        WINDOWS_POWERSHELL
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,11 +527,18 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn default_shell_suppresses_powershell_banner() {
-        assert_eq!(Config::default().default_shell(), "powershell.exe -NoLogo");
-        assert_eq!(
-            load_text("").unwrap().default_shell(),
-            "powershell.exe -NoLogo"
+        let shell = Config::default().default_shell();
+        assert!(
+            shell == "powershell.exe -NoLogo" || shell == "pwsh -NoLogo",
+            "{shell}"
         );
+        assert_eq!(load_text("").unwrap().default_shell(), shell);
+    }
+
+    #[test]
+    fn windows_default_prefers_powershell_7() {
+        assert_eq!(pick_windows_shell(true), "pwsh -NoLogo");
+        assert_eq!(pick_windows_shell(false), "powershell.exe -NoLogo");
     }
 
     #[test]
