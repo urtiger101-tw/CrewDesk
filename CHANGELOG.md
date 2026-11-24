@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.18.0
 
 - `ls` in PowerShell 7 reads normally: directory names (bold on ANSI blue) showed as light
   text on a light-blue band that looked like a selection. ANSI red to cyan backgrounds now use
