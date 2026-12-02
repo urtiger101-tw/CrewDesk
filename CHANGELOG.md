@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.19.0
 
 - Image links are shown by themselves: when a link to a PNG or JPEG (an `http://` or `https://`
   URL, or a local path) appears on a pane's screen, the image opens in that pane's floating card
