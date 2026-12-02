@@ -130,6 +130,10 @@ pub struct Config {
     /// Minimum quiet milliseconds before the prompt heuristic classifies a pane (clamped to >= busy_secs).
     #[serde(alias = "attention-quiet-ms")]
     pub attention_quiet_ms: u64,
+    /// Show image links that appear on a pane's screen in its image card: all (URLs and local
+    /// paths, default) | local (local paths only, no network) | off.
+    #[serde(alias = "image-links")]
+    pub image_links: crate::image_preview::ImageLinks,
     /// Sensitive-command guard on API shell input: block (default) | off.
     #[serde(alias = "guard-commands")]
     pub guard_commands: crate::guard::CommandPolicy,
@@ -185,6 +189,7 @@ impl Default for Config {
             agent_detection: true,
             attention_heuristic: true,
             attention_quiet_ms: 3000,
+            image_links: crate::image_preview::ImageLinks::All,
             guard_commands: crate::guard::CommandPolicy::Block,
             theme: crate::theme::ThemeCfg::default(),
             lang: "auto".into(),
@@ -415,6 +420,7 @@ impl Config {
                     .parse()
                     .map_err(|_| "attention-quiet-ms: expected milliseconds")?
             }
+            "image-links" => self.image_links = val.parse()?,
             "guard-commands" => {
                 self.guard_commands = match val.trim().to_ascii_lowercase().as_str() {
                     "block" => crate::guard::CommandPolicy::Block,
@@ -849,5 +855,56 @@ sidebar_pane_segments = ["$workspace", {template="$task", fg="#abc", bold=false,
         assert_eq!(cfg.attention_quiet_ms, 0);
         assert!(cfg.set("attention-quiet-ms", "-1").is_err());
         assert!(cfg.set("attention-quiet-ms", "abc").is_err());
+    }
+
+    #[test]
+    fn image_links_config_defaults_toml_and_set() {
+        use crate::image_preview::ImageLinks;
+        assert_eq!(Config::default().image_links, ImageLinks::All);
+        assert_eq!(load_text("").unwrap().image_links, ImageLinks::All);
+
+        let snake = load_text(
+            "image_links = 'local'
+",
+        )
+        .unwrap();
+        assert_eq!(snake.image_links, ImageLinks::Local);
+        let kebab = load_text(
+            "image-links = 'off'
+",
+        )
+        .unwrap();
+        assert_eq!(kebab.image_links, ImageLinks::Off);
+        let all = load_text(
+            "image-links = 'all'
+",
+        )
+        .unwrap();
+        assert_eq!(all.image_links, ImageLinks::All);
+        assert!(
+            load_text(
+                "image-links = 'some'
+"
+            )
+            .is_err()
+        );
+        assert!(
+            load_text(
+                "image_links = true
+"
+            )
+            .is_err()
+        );
+
+        let mut cfg = Config::default();
+        cfg.set("image-links", "off").unwrap();
+        assert_eq!(cfg.image_links, ImageLinks::Off);
+        cfg.set("image_links", "local").unwrap();
+        assert_eq!(cfg.image_links, ImageLinks::Local);
+        cfg.set("image-links", " ALL ").unwrap();
+        assert_eq!(cfg.image_links, ImageLinks::All);
+        let err = cfg.set("image-links", "maybe").unwrap_err();
+        assert!(err.contains("expected all|local|off"), "{err}");
+        assert_eq!(cfg.image_links, ImageLinks::All);
     }
 }

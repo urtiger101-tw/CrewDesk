@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Image links are shown by themselves: when a link to a PNG or JPEG (an `http://` or `https://`
+  URL, or a local path) appears on a pane's screen, the image opens in that pane's floating card
+  with no command needed. Set `image_links` (also `image-links`) in the config to `all` (the
+  default: URLs and local paths), `local` (local paths only, no network request) or `off`. JPEG
+  is now supported by `crewdesk-hub image show` as well. The hub downloads only from public
+  internet addresses, over http or https only, with no proxy, cookies or credentials, at most 3
+  redirects, 16 MiB and 15 seconds, and the response must be a real PNG or JPEG. With `all`,
+  printed text can make the hub send a GET request to a public server, which then learns the
+  machine's IP address; use `image_links = "local"` or `"off"` to avoid that. See
+  `docs/image-preview.md`.
+
 ## 0.18.0
 
 - `ls` in PowerShell 7 reads normally: directory names (bold on ANSI blue) showed as light

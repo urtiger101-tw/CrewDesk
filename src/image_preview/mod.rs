@@ -1,6 +1,9 @@
 //! Daemon store, validation, and CLI helpers for Sigma generated image preview floats.
+pub(crate) mod auto;
 mod cli;
 mod codec;
+mod fetch;
+mod link;
 mod show;
 mod store;
 
@@ -9,14 +12,17 @@ pub use crewdesk_proto::image_preview::{
     MIN_FRAME_BYTES, Snapshot,
 };
 
+pub use auto::ImageLinks;
 pub use cli::{
     ImagePreviewCliSpec, SendPreviewError, SentPreview, parse_cli, run_cli, send_preview,
 };
 pub use codec::{
-    PreparedPreview, box_downscale_rgba8, clean_title, decode_to_rgba8, encode_rgba8_to_png,
-    encode_rgba8_to_png_titled, note_png_title, png_title, prepare_preview, prepare_preview_capped,
-    prepare_preview_titled, title_of,
+    PreparedPreview, box_downscale_rgba8, clean_title, decode_image_to_rgba8, decode_to_rgba8,
+    encode_rgba8_to_png, encode_rgba8_to_png_titled, note_png_title, png_title, prepare_preview,
+    prepare_preview_bytes, prepare_preview_capped, prepare_preview_titled, title_of,
 };
+pub use fetch::{MAX_DOWNLOAD_BYTES, fetch_image};
+pub use link::{ImageLink, find_image_links, resolve_local};
 pub use show::{
     ImageShowSpec, default_title, parse_show_cli, run_show_cli, show_for_pane, show_spec,
 };

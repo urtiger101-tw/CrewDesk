@@ -56,6 +56,7 @@ impl State {
         self.agent_sessions.pane_removed(pid);
         crate::agent_session::flush(self);
         self.image_previews.pane_removed(pid);
+        self.image_links.pane_removed(pid);
         self.desktop.pane_removed(pid);
         self.guard.pane_removed(pid);
         self.events

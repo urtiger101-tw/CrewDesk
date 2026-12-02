@@ -4,7 +4,7 @@ use super::{
     MAX_TOTAL_STORE_BYTES, Snapshot,
 };
 use crate::api::{ApiError, ApiResult, Reply, lock, pane_id_str};
-use crate::server::Shared;
+use crate::server::{Shared, State};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
@@ -211,6 +211,30 @@ pub fn validate_image_payload(
     Ok(())
 }
 
+/// Store an already validated preview for a live `pane` and wake the desktop clients. Shared by
+/// the `image-preview` request handler and the automatic image-link previews.
+pub(crate) fn store_validated(
+    state: &mut State,
+    pane: usize,
+    key: String,
+    png: Vec<u8>,
+    width: u32,
+    height: u32,
+    sha256: String,
+) -> Result<(u64, u64), ApiError> {
+    if !state.panes.contains_key(&pane) {
+        return Err(ApiError::new(
+            "not_found",
+            format!("pane {} does not exist", pane_id_str(pane)),
+        ));
+    }
+    let stored = state
+        .image_previews
+        .upsert(pane, key, png, width, height, sha256)?;
+    state.desktop.invalidate();
+    Ok(stored)
+}
+
 pub fn handle(
     shared: &Shared,
     pane: usize,
@@ -222,17 +246,8 @@ pub fn handle(
 ) -> ApiResult {
     validate_image_payload(&png, width, height, &sha256)?;
     let mut state = lock(shared);
-    if !state.panes.contains_key(&pane) {
-        return Err(ApiError::new(
-            "not_found",
-            format!("pane {} does not exist", pane_id_str(pane)),
-        ));
-    }
     let (id, revision) =
-        state
-            .image_previews
-            .upsert(pane, key, png, width, height, sha256.clone())?;
-    state.desktop.invalidate();
+        store_validated(&mut state, pane, key, png, width, height, sha256.clone())?;
     Ok(Reply::Json(json!({
         "accepted": true,
         "pane": pane_id_str(pane),
