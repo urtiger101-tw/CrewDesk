@@ -222,6 +222,43 @@ impl Hub {
         });
     }
 
+    /// Whether an open desktop client receives image previews. Remote and undersized clients
+    /// have the capability withheld at registration, so this means a local desktop GUI.
+    /// O(clients), no I/O; cheap enough for the housekeeping loop.
+    pub(crate) fn wants_image_previews(&self) -> bool {
+        self.clients.values().any(|client| {
+            !client.closed.load(Ordering::Acquire)
+                && client.capabilities.iter().any(|c| c == "image_previews")
+        })
+    }
+
+    /// Register a subscription with `capabilities` that is never written to (tests only).
+    #[cfg(test)]
+    pub(crate) fn insert_test_client(&mut self, capabilities: &[&str]) -> u64 {
+        let (wake, _) = mpsc::sync_channel(1);
+        self.next_client += 1;
+        let id = self.next_client;
+        self.clients.insert(
+            id,
+            Subscription {
+                workspace: 1,
+                viewport: Viewport { cols: 80, rows: 24 },
+                limits: GridLimits::default(),
+                capabilities: capabilities.iter().map(|c| (*c).to_string()).collect(),
+                dirty: Arc::new(AtomicBool::new(false)),
+                clipboard: Arc::new(Mutex::new(None)),
+                closed: Arc::new(AtomicBool::new(false)),
+                wake,
+                acknowledged: BTreeMap::new(),
+                scroll: HashMap::new(),
+                composition: None,
+                input: InputSequence::default(),
+                focus: ClientFocus::default(),
+            },
+        );
+        id
+    }
+
     /// Wake every attach worker so it re-checks what it publishes besides the grid (agent
     /// sessions), without marking any grid dirty or bumping the view revision: no client
     /// prepares a grid frame because of it. Same cost class as `invalidate`: a

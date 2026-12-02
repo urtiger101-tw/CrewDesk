@@ -59,6 +59,8 @@ pub struct State {
     pub(crate) subagents: crate::subagent::Store,
     pub(crate) agent_sessions: crate::agent_session::Store,
     pub(crate) image_previews: crate::image_preview::Store,
+    /// Automatic previews of image links seen on pane screens (`image-links`).
+    pub(crate) image_links: crate::image_preview::auto::Auto,
     pub(crate) claude_compact: crate::claude_compact::Store,
     pub(crate) guard: crate::guard::GuardState,
     /// Canonical checkouts reserved by an in-flight removal; pane creation shares this lock.
@@ -140,6 +142,7 @@ pub(crate) fn test_state() -> State {
         subagents: crate::subagent::Store::default(),
         agent_sessions: crate::agent_session::Store::default(),
         image_previews: crate::image_preview::Store::default(),
+        image_links: Default::default(),
         claude_compact: crate::claude_compact::Store::default(),
         guard: crate::guard::GuardState::default(),
         removing_worktrees: Default::default(),
@@ -254,6 +257,7 @@ pub fn run() -> Result<()> {
         subagents: crate::subagent::Store::default(),
         agent_sessions: crate::agent_session::Store::default(),
         image_previews: crate::image_preview::Store::default(),
+        image_links: Default::default(),
         claude_compact: crate::claude_compact::Store::default(),
         guard: crate::guard::GuardState::default(),
         removing_worktrees: Default::default(),
@@ -313,6 +317,8 @@ pub fn run() -> Result<()> {
                 crate::collab::tick(&sh);
             }
             let mut st = crate::api::lock(&sh);
+            // Queue a link scan for panes whose output went quiet; the work runs off the lock.
+            crate::image_preview::auto::scan(&sh, &mut st, Instant::now());
             let tick = last_tick.elapsed() > Duration::from_millis(500);
             if tick {
                 last_tick = Instant::now();

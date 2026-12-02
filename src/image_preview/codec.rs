@@ -1,4 +1,4 @@
-//! PNG decode, box downscale, titled re-encode and the GUI-side title cache.
+//! PNG/JPEG decode, box downscale, titled re-encode and the GUI-side title cache.
 use super::{
     CANDIDATE_EDGES, MAX_FILE_BYTES, MAX_PNG_BYTES, MAX_PREVIEW_DIMENSION, MAX_RAW_DIMENSION,
     MAX_TITLE_CHARS,
@@ -69,6 +69,61 @@ pub fn decode_to_rgba8(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> 
         _ => return Err("unsupported color type after expansion".into()),
     };
     Ok((width, height, rgba))
+}
+
+/// Decode a PNG or JPEG (sniffed from the magic bytes) to RGBA8. Dimension limits are checked
+/// from the header before any pixel buffer is allocated. JPEG EXIF orientation is not applied.
+pub fn decode_image_to_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        decode_jpeg_to_rgba8(bytes)
+    } else {
+        // PNG, or neither: `decode_to_rgba8` reports the signature error.
+        decode_to_rgba8(bytes)
+    }
+}
+
+fn decode_jpeg_to_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    use zune_jpeg::JpegDecoder;
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+
+    // The decoder is fed untrusted data: turn any internal panic into an error.
+    std::panic::catch_unwind(|| {
+        let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+        decoder
+            .decode_headers()
+            .map_err(|e| format!("invalid JPEG: {e:?}"))?;
+        let info = decoder
+            .info()
+            .ok_or_else(|| "invalid JPEG: no header".to_string())?;
+        let (width, height) = (u32::from(info.width), u32::from(info.height));
+        if width == 0 || height == 0 {
+            return Err("image dimensions must be non-zero".to_string());
+        }
+        if width > MAX_RAW_DIMENSION || height > MAX_RAW_DIMENSION {
+            return Err(format!(
+                "image dimensions {width}x{height} exceed {MAX_RAW_DIMENSION} limit"
+            ));
+        }
+        let size = decoder
+            .output_buffer_size()
+            .ok_or_else(|| "cannot calculate buffer size".to_string())?;
+        if size != (width as usize) * (height as usize) * 4 {
+            return Err("unsupported JPEG color space".to_string());
+        }
+        let mut rgba = vec![0u8; size];
+        decoder
+            .decode_into(&mut rgba)
+            .map_err(|e| format!("invalid JPEG: {e:?}"))?;
+        // Opaque: whatever the decoder wrote in the alpha slot, JPEG has no alpha.
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        Ok((width, height, rgba))
+    })
+    .unwrap_or_else(|_| Err("invalid JPEG: decoder failed".to_string()))
 }
 
 pub fn box_downscale_rgba8(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
@@ -232,10 +287,6 @@ pub fn prepare_preview_capped(
     let canonical = path
         .canonicalize()
         .map_err(|e| format!("cannot canonicalize {}: {e}", path.display()))?;
-    let key = format!(
-        "{:x}",
-        Sha256::digest(canonical.to_string_lossy().as_bytes())
-    );
 
     let mut file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let mut bytes = Vec::new();
@@ -246,8 +297,20 @@ pub fn prepare_preview_capped(
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err("file exceeds 32 MiB limit".into());
     }
+    prepare_preview_bytes(&canonical.to_string_lossy(), &bytes, title, max_edge)
+}
 
-    let (src_w, src_h, rgba) = decode_to_rgba8(&bytes)?;
+/// Decode PNG/JPEG `bytes`, downscale until the re-encoded PNG fits the wire limits and embed
+/// `title`. `key` is the lowercase hex SHA-256 of `key_source` (a canonical path for files, the
+/// URL for downloads), so the same source always maps to the same preview slot.
+pub fn prepare_preview_bytes(
+    key_source: &str,
+    bytes: &[u8],
+    title: Option<&str>,
+    max_edge: u32,
+) -> Result<PreparedPreview, String> {
+    let key = format!("{:x}", Sha256::digest(key_source.as_bytes()));
+    let (src_w, src_h, rgba) = decode_image_to_rgba8(bytes)?;
     let mut tried = Vec::new();
     for edge in CANDIDATE_EDGES {
         let edge = edge.min(MAX_PREVIEW_DIMENSION).min(max_edge);
