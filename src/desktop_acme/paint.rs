@@ -5,8 +5,8 @@ use acme_core::{
     TextPrimitive,
 };
 use acme_text::{
-    AtlasFormat, FontSystem, GlyphAtlas, GlyphAtlasConfig, TextConstraints, TextLayout, TextStyle,
-    TextWrap,
+    AtlasFormat, FontSystem, GlyphAtlas, GlyphAtlasConfig, PreparedGlyph, TextConstraints,
+    TextLayout, TextStyle, TextWrap,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -590,7 +590,7 @@ impl Painter {
             return 0.0;
         }
         let layout = self.layout(text, spec);
-        self.push_layout(scene, &layout, (x, y + layout.baseline), color);
+        self.push_layout(scene, &layout, (x, y + layout.baseline), color, None);
         layout.width
     }
 
@@ -610,8 +610,45 @@ impl Painter {
             return 0.0;
         }
         let layout = self.layout(text, spec);
-        self.push_layout(scene, &layout, (x, baseline), color);
+        self.push_layout(scene, &layout, (x, baseline), color, None);
         layout.width
+    }
+
+    /// Paint terminal ink at a shared baseline, bounded by the run's column edges.
+    /// Standalone cells use the advance of the entire shaped cluster for centering.
+    pub(super) fn text_in_cells(
+        &mut self,
+        scene: &mut Scene,
+        text: &str,
+        spec: TextSpec,
+        (left, right, baseline): (f32, f32, f32),
+        centered: bool,
+        color: Color,
+    ) {
+        // Offsets in the rasterized run are physical pixels relative to its snapped origin.
+        let scale = self.scale;
+        let px = |v: f32| (v * scale).round() as i32;
+        let (first, end) = (px(left), px(right));
+        let span = (end - first) as f32 / scale;
+        let mut layout = self.layout(text, spec);
+        if centered
+            && matches!(spec.face, Face::Symbol | Face::Emoji)
+            && span > 0.0
+            && layout.width - span >= 1.0 / scale
+        {
+            // A variation selector can make a font draw a full emoji in a single terminal
+            // column. Fit that glyph before clipping so both halves of its shape survive.
+            let size = (spec.size * span / layout.width).max(1.0);
+            layout = self.layout(text, TextSpec { size, ..spec });
+        }
+        let x = if centered {
+            left + ((right - left - layout.width) / 2.0).max(0.0)
+        } else {
+            left
+        };
+        let origin = px(x);
+        let bounds = (first - origin, end - origin);
+        self.push_layout(scene, &layout, (x, baseline), color, Some(bounds));
     }
 
     /// Rasterize `layout` and push it with its baseline origin snapped to a physical pixel
@@ -622,6 +659,7 @@ impl Painter {
         layout: &TextLayout,
         (x, baseline): (f32, f32),
         color: Color,
+        column_bounds: Option<(i32, i32)>,
     ) {
         let prepared = self.fonts.prepare(layout, &mut self.atlas);
         if self.fonts.diagnostics().atlas_full_glyphs > 0 {
@@ -645,20 +683,26 @@ impl Painter {
         self.frame_uploads.extend(uploads.iter().cloned());
         // Glyph offsets and sizes are physical pixels (as both AcmeUI renderers expect);
         // only the origin is logical.
-        let glyphs = prepared
-            .glyphs
-            .iter()
-            .map(|g| GlyphDraw {
-                x: g.x as f32,
-                y: g.y as f32,
-                width: g.width as f32,
-                height: g.height as f32,
-                atlas_x: g.atlas_x,
-                atlas_y: g.atlas_y,
-                atlas_page: g.atlas_page,
-                format: format(g.format),
-            })
-            .collect();
+        let mut glyphs = Vec::with_capacity(prepared.glyphs.len());
+        glyphs.extend(
+            prepared
+                .glyphs
+                .into_iter()
+                .filter_map(|g| match column_bounds {
+                    Some((left, right)) => clip_glyph_to_columns(g, left, right),
+                    None => Some(g),
+                })
+                .map(|g| GlyphDraw {
+                    x: g.x as f32,
+                    y: g.y as f32,
+                    width: g.width as f32,
+                    height: g.height as f32,
+                    atlas_x: g.atlas_x,
+                    atlas_y: g.atlas_y,
+                    atlas_page: g.atlas_page,
+                    format: format(g.format),
+                }),
+        );
         scene.push(DrawCommand::Text(TextPrimitive {
             origin: Point::new(self.snap(x), self.snap(baseline)),
             color,
@@ -689,6 +733,19 @@ impl Painter {
             }
         }
     }
+}
+
+/// Clip the rendered rectangle and sample the matching texels in the existing atlas.
+fn clip_glyph_to_columns(mut glyph: PreparedGlyph, left: i32, right: i32) -> Option<PreparedGlyph> {
+    let first = glyph.x.max(left);
+    let end = (glyph.x + glyph.width as i32).min(right);
+    if first >= end {
+        return None;
+    }
+    glyph.atlas_x += (first - glyph.x) as u32;
+    glyph.x = first;
+    glyph.width = (end - first) as u32;
+    Some(glyph)
 }
 
 /// `v` rounded to the nearest physical pixel at `scale` (non-positive scales act as 1).

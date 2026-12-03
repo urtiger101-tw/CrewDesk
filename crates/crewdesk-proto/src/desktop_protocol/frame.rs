@@ -205,6 +205,12 @@ pub(super) fn validate_pane(pane: &PaneGrid, limits: &GridLimits) -> Result<(), 
 
 impl GridFrame {
     pub fn validate(&self, limits: &GridLimits) -> Result<(), GridError> {
+        self.validate_with_encoded_size(limits).map(|_| ())
+    }
+
+    /// Validate the frame and return its exact JSON size, excluding the wire envelope.
+    /// The hub reuses this size to budget patches alongside the acknowledged frame.
+    pub fn validate_with_encoded_size(&self, limits: &GridLimits) -> Result<usize, GridError> {
         limits.validate()?;
         let header = self.header();
         validate_header(&header, limits)?;
@@ -212,11 +218,13 @@ impl GridFrame {
         for pane in &self.panes {
             validate_pane(pane, limits)?;
         }
-        frame_memory(&header)?
-            .checked_add(encoded_size(self, limits.staging_bytes as usize)?)
+        let memory = frame_memory(&header)?;
+        let encoded = encoded_size(self, limits.staging_bytes as usize)?;
+        memory
+            .checked_add(encoded)
             .filter(|size| *size <= limits.staging_bytes as usize)
             .ok_or(GridError::LimitExceeded)?;
-        Ok(())
+        Ok(encoded)
     }
 
     pub(super) fn header(&self) -> FrameHeader {

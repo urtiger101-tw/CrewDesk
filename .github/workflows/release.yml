@@ -1,8 +1,8 @@
 name: CrewDesk release
 
 # Pushing a tag such as v0.14.0 first runs fmt, clippy, the library tests and the CLI
-# contract tests on Windows, then builds the Windows portable package and a source
-# archive, then publishes a GitHub Release with SHA256SUMS and generated notes.
+# contract tests on Windows, then builds the Windows portable package, installer,
+# and source archive before publishing the release with checksums and notes.
 # Pushing a v* tag is the owner's explicit choice to spend hosted runner minutes.
 # Re-running the workflow for the same tag re-uploads the assets (--clobber).
 on:
@@ -124,7 +124,7 @@ jobs:
           done
 
   windows:
-    name: Windows portable package
+    name: Windows portable package and installer
     needs: [metadata, verify]
     runs-on: windows-2025
     timeout-minutes: 60
@@ -142,32 +142,18 @@ jobs:
           # Static CRT: the portable zip runs without the VC++ redistributable.
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo "+$RUST_TOOLCHAIN-x86_64-pc-windows-msvc" build --release --locked --bins
-      - name: Package
+      - name: Package portable ZIP and installer
         shell: pwsh
         env:
           VERSION: ${{ needs.metadata.outputs.version }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $name = "crewdesk-$env:VERSION"
-          $stage = Join-Path 'dist' $name
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          foreach ($exe in 'crewdesk.exe', 'crewdesk-hub.exe', 'crewdesk-cli.exe', 'crewdesk-shim.exe', 'crew.exe') {
-            Copy-Item -LiteralPath (Join-Path 'target/release' $exe) -Destination $stage
-          }
-          Copy-Item -LiteralPath LICENSE, README.md, README.en.md, CHANGELOG.md -Destination $stage
-          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'notices') | Out-Null
-          Copy-Item -Recurse -LiteralPath notices/crewdesk -Destination (Join-Path $stage 'notices')
-          # Smoke test: the packaged CLI runs and reports the tagged version.
-          $reported = (& "$stage/crewdesk-hub.exe" --version | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0) { throw "crewdesk-hub.exe --version failed with exit $LASTEXITCODE" }
-          if ($reported -ne "crewdesk-hub $env:VERSION") { throw "crewdesk-hub.exe reports '$reported', expected 'crewdesk-hub $env:VERSION'" }
-          $zip = "dist/$name-windows-x86_64-portable.zip"
-          Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal
+        run: ./scripts/stage_crewdesk_windows_release.ps1 -Version $env:VERSION -BinaryDirectory target/release -OutputDirectory dist
       - name: Upload package
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: release-windows
-          path: dist/*.zip
+          path: |
+            dist/*-windows-x86_64-portable.zip
+            dist/*-windows-x64-setup.exe
           if-no-files-found: error
           retention-days: 7
 

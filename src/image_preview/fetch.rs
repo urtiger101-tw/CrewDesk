@@ -353,14 +353,21 @@ pub(crate) fn fetch_with(url: &str, policy: &Policy) -> Result<Vec<u8>, String> 
             if Instant::now() >= deadline {
                 return Err("timed out".into());
             }
-            let n = reader.read(&mut chunk).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::TimedOut {
-                    "timed out".to_string()
-                } else {
-                    "read failed".to_string()
+            let n = reader.read(&mut chunk).map_err(|error| {
+                // BodyReader wraps ureq timeouts in io::ErrorKind::Other. Recover the
+                // typed error so a real read failure keeps its own diagnostic.
+                match UreqError::from(error) {
+                    UreqError::Timeout(_) => "timed out",
+                    UreqError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                        "timed out"
+                    }
+                    _ => "read failed",
                 }
             })?;
             if n == 0 {
+                if Instant::now() >= deadline {
+                    return Err("timed out".into());
+                }
                 break;
             }
             bytes.extend_from_slice(&chunk[..n]);

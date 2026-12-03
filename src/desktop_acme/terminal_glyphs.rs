@@ -109,7 +109,7 @@ pub fn draw(
     let scale = finite(scale);
     let strokes = Strokes::for_cell((cell.0 * scale, cell.1 * scale));
     let rect = cell_px(left, top, right, bottom, scale);
-    for piece in pieces(c, rect, strokes) {
+    visit_pieces(c, rect, strokes, |piece| {
         let r = piece.rect;
         let logical = [
             r.x0 as f32 / scale,
@@ -122,29 +122,38 @@ pub fn draw(
             ..color
         };
         paint::quad(scene, logical, color, 0.0);
-    }
+    });
     true
 }
 
 /// The pieces of `c` in `cell`; empty when `c` is not procedural or the cell is empty.
-pub fn pieces(c: char, cell: PxRect, strokes: Strokes) -> Vec<Piece> {
-    let mut out = Vec::new();
+#[cfg(test)]
+fn pieces(c: char, cell: PxRect, strokes: Strokes) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    visit_pieces(c, cell, strokes, |piece| pieces.push(piece));
+    pieces
+}
+
+fn visit_pieces(c: char, cell: PxRect, strokes: Strokes, mut visit: impl FnMut(Piece)) {
     if cell.is_empty() {
-        return out;
+        return;
     }
+    let mut emit = |piece: Piece| {
+        if !piece.rect.is_empty() {
+            visit(piece);
+        }
+    };
     let code = c as u32;
     match code {
         0x2500..=0x256C | 0x2574..=0x257F => {
             if let Some(lines) = box_lines(code) {
-                draw_lines(&mut out, cell, strokes, lines);
+                draw_lines(&mut emit, cell, strokes, lines);
             }
         }
-        0x2580..=0x259F => block(&mut out, cell, code),
-        0x2800..=0x28FF => braille(&mut out, cell, strokes, (code - 0x2800) as u8),
+        0x2580..=0x259F => block(&mut emit, cell, code),
+        0x2800..=0x28FF => braille(&mut emit, cell, strokes, (code - 0x2800) as u8),
         _ => {}
     }
-    out.retain(|p| !p.rect.is_empty());
-    out
 }
 
 // ── Box drawing ─────────────────────────────────────────────────────────────────────────
@@ -187,14 +196,15 @@ fn box_lines(code: u32) -> Option<Lines> {
         0x2574..=0x257F => (BOX_2574, 0x2574),
         _ => return None,
     };
-    let entry = table.split_whitespace().nth((code - base) as usize)?;
+    // Four direction digits and one separator per entry.
+    let offset = (code - base) as usize * 5;
+    let b = table.as_bytes().get(offset..offset + 4)?;
     let weight = |b: u8| match b {
         b'1' => Weight::Light,
         b'2' => Weight::Heavy,
         b'3' => Weight::Double,
         _ => Weight::None,
     };
-    let b = entry.as_bytes();
     let dashes = match code {
         0x2504..=0x2507 => 3,
         0x2508..=0x250B => 4,
@@ -275,9 +285,9 @@ impl Lines {
     }
 }
 
-fn draw_lines(out: &mut Vec<Piece>, cell: PxRect, s: Strokes, lines: Lines) {
+fn draw_lines(emit: &mut impl FnMut(Piece), cell: PxRect, s: Strokes, lines: Lines) {
     if lines.dashes > 0 {
-        dashed(out, cell, s, lines);
+        dashed(emit, cell, s, lines);
         return;
     }
     for d in [Dir::Up, Dir::Right, Dir::Down, Dir::Left] {
@@ -321,7 +331,7 @@ fn draw_lines(out: &mut Vec<Piece>, cell: PxRect, s: Strokes, lines: Lines) {
             } else {
                 PxRect::new(c0, a0, c1, a1)
             };
-            out.push(Piece { rect, alpha: 1.0 });
+            emit(Piece { rect, alpha: 1.0 });
         };
         if w == Weight::Double {
             let (b0, b1) = centred(across0, across_len, 3 * s.light);
@@ -348,7 +358,7 @@ fn draw_lines(out: &mut Vec<Piece>, cell: PxRect, s: Strokes, lines: Lines) {
 
 /// Dashed straight lines (U+2504–250B, U+254C–254F): `dashes` equal slots along the cell,
 /// each with a gap split around it so the pattern repeats evenly across cells.
-fn dashed(out: &mut Vec<Piece>, cell: PxRect, s: Strokes, lines: Lines) {
+fn dashed(emit: &mut impl FnMut(Piece), cell: PxRect, s: Strokes, lines: Lines) {
     let horizontal = lines.left != Weight::None;
     let weight = if horizontal { lines.left } else { lines.up };
     let t = thickness(weight, s);
@@ -369,7 +379,7 @@ fn dashed(out: &mut Vec<Piece>, cell: PxRect, s: Strokes, lines: Lines) {
         } else {
             PxRect::new(across.0, d0, across.1, d1)
         };
-        out.push(Piece { rect, alpha: 1.0 });
+        emit(Piece { rect, alpha: 1.0 });
     }
 }
 
@@ -380,11 +390,11 @@ fn eighth(a: i32, len: i32, k: i32) -> i32 {
     a + (len * k + 4).div_euclid(8)
 }
 
-fn block(out: &mut Vec<Piece>, cell: PxRect, code: u32) {
+fn block(emit: &mut impl FnMut(Piece), cell: PxRect, code: u32) {
     let PxRect { x0, y0, x1, y1 } = cell;
     let ex = |k: i32| eighth(x0, cell.width(), k);
     let ey = |k: i32| eighth(y0, cell.height(), k);
-    let mut fill = |rect: PxRect, alpha: f32| out.push(Piece { rect, alpha });
+    let mut fill = |rect: PxRect, alpha: f32| emit(Piece { rect, alpha });
     match code {
         0x2580 => fill(PxRect::new(x0, y0, x1, ey(4)), 1.0),
         // Lower one eighth (▁) to lower seven eighths (▇), and the full block (█).
@@ -438,7 +448,7 @@ fn block(out: &mut Vec<Piece>, cell: PxRect, code: u32) {
 
 /// Braille dots: bit 0..=5 are dots 1–6 (two columns of three), bits 6 and 7 dots 7 and 8
 /// (the fourth row). Each dot is a square centred in its eighth of the cell.
-fn braille(out: &mut Vec<Piece>, cell: PxRect, s: Strokes, bits: u8) {
+fn braille(emit: &mut impl FnMut(Piece), cell: PxRect, s: Strokes, bits: u8) {
     const DOTS: [(i32, i32); 8] = [
         (0, 0),
         (0, 1),
@@ -460,7 +470,7 @@ fn braille(out: &mut Vec<Piece>, cell: PxRect, s: Strokes, bits: u8) {
         let d = s.dot.min(cx1 - cx0).min(ry1 - ry0).max(1);
         let (x, _) = centred(cx0, cx1 - cx0, d);
         let (y, _) = centred(ry0, ry1 - ry0, d);
-        out.push(Piece {
+        emit(Piece {
             rect: PxRect::new(x, y, x + d, y + d),
             alpha: 1.0,
         });

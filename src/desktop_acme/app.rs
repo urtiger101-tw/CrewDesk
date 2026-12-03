@@ -16,6 +16,7 @@ use crate::desktop_protocol::{
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// A clipboard read the UI must perform; the controller cannot touch the clipboard itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +102,8 @@ pub struct App {
     viewport_area: Option<(f32, f32)>,
     /// The active tab and pane set for which the viewport was last requested.
     viewport_layout: Option<(Option<u64>, Vec<u64>)>,
+    #[cfg(test)]
+    viewport_fits: usize,
 }
 
 impl App {
@@ -137,6 +140,8 @@ impl App {
             snap: true,
             viewport_area: None,
             viewport_layout: None,
+            #[cfg(test)]
+            viewport_fits: 0,
         }
     }
 
@@ -145,10 +150,19 @@ impl App {
         let Some(state) = self.backend.poll() else {
             return false;
         };
-        if self.state.active_hub != state.active_hub
-            || self.state.frame.as_ref().map(|f| &f.daemon_epoch)
-                != state.frame.as_ref().map(|f| &f.daemon_epoch)
-        {
+        let previous_frame = self.state.frame.as_ref();
+        let next_frame = state.frame.as_ref();
+        let scope_changed = self.state.active_hub != state.active_hub
+            || previous_frame.map(|f| &f.daemon_epoch) != next_frame.map(|f| &f.daemon_epoch);
+        let layout_changed = match (previous_frame, next_frame) {
+            (Some(previous), Some(next)) => {
+                !Arc::ptr_eq(previous, next)
+                    && (previous.active_tab != next.active_tab || previous.layouts != next.layouts)
+            }
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if scope_changed {
             self.history.clear();
             self.history_seen.clear();
             self.selection = None;
@@ -177,12 +191,15 @@ impl App {
                 state.hub_restart,
                 HubRestartStatus::Completed | HubRestartStatus::Failed(_)
             );
-        // A new connection (a reconnect or a Hub restart) starts from the hub's default
-        // viewport, and a resize sent while disconnected was dropped. Forget the last size so
-        // the refit below sends ours again.
-        if self.state.connection != ConnectionState::Connected
-            && state.connection == ConnectionState::Connected
-        {
+        // The remembered size belongs to one connection and hub. A reconnect or
+        // change of hub/epoch must reapply it even when the rectangles look identical.
+        let reset_viewport = scope_changed
+            || (self.state.connection != ConnectionState::Connected
+                && state.connection == ConnectionState::Connected);
+        let refit_after_restart = self.state.active_hub == "local"
+            && self.state.hub_restart == HubRestartStatus::Restarting
+            && state.hub_restart != HubRestartStatus::Restarting;
+        if reset_viewport {
             self.viewport = None;
             self.viewport_area = None;
             self.viewport_layout = None;
@@ -204,8 +221,11 @@ impl App {
             }
         }
         self.take_app_clipboard();
-        // A new frame can change the layout, so re-derive the viewport before painting.
-        self.refit_if_needed();
+        // Area, font metrics and snap changes refit at their own entry points.
+        // Output-only publications do not change any input to the geometry solver.
+        if layout_changed || reset_viewport || refit_after_restart {
+            self.refit_if_needed();
+        }
         if restart_finished {
             self.local_notice = None;
         }
@@ -259,22 +279,27 @@ impl App {
         }
     }
 
-    /// Whether a pane holds the keyboard, which is what makes the caret blink. A modal
-    /// dialog owns the keyboard while it is open, so the caret stops then.
-    fn focused(&self) -> bool {
-        let Some(frame) = self.state.frame.as_ref() else {
+    /// The timer can change what is drawn only for a visible, live, focused caret.
+    fn should_blink(&self) -> bool {
+        if self.modal || !self.window_focused || self.last_input.elapsed() >= BLINK_IDLE {
             return false;
-        };
-        !self.modal
-            && frame.active_pane.is_some()
-            && self.window_focused
-            && self.last_input.elapsed() < BLINK_IDLE
+        }
+        self.state.frame.as_ref().is_some_and(|frame| {
+            frame.active_pane.is_some_and(|id| {
+                self.pane_on_screen(id)
+                    && frame.panes.iter().any(|pane| {
+                        pane.pane_id == id
+                            && pane.cursor.visible
+                            && self.pane_history_offset(pane) == 0
+                    })
+            })
+        })
     }
 
     /// One caret blink tick from the UI timer. Returns true when a repaint is needed.
     pub fn caret_tick(&mut self) -> bool {
         // Idle or unfocused: stop the phase (steady caret) so the window stops repainting.
-        if !self.focused() {
+        if !self.should_blink() {
             return self.blink.set_running(false);
         }
         self.blink.tick()
@@ -284,13 +309,13 @@ impl App {
     pub fn wake_caret(&mut self) -> bool {
         self.last_input = std::time::Instant::now();
         let started = self.sync_caret();
-        self.blink.restart() || started
+        (self.blink.running() && self.blink.restart()) || started
     }
 
-    /// Start or stop the blink to match the current focus.
+    /// Start or stop the blink to match focus and cursor visibility.
     pub fn sync_caret(&mut self) -> bool {
-        let focused = self.focused();
-        self.blink.set_running(focused)
+        let running = self.should_blink();
+        self.blink.set_running(running)
     }
 
     pub fn send(&mut self, action: GuiAction) {
@@ -305,8 +330,9 @@ impl App {
         self.local_notice = self.backend.send(action).err();
         if self.local_notice.is_none()
             && let Some(pane_id) = input_pane
+            && self.history.remove(&pane_id).is_some()
         {
-            self.history.remove(&pane_id);
+            self.sync_caret();
         }
     }
 
@@ -840,38 +866,49 @@ impl App {
     }
 
     pub(super) fn history_offset(&self, pane_id: u64) -> u32 {
-        self.pane(pane_id).map_or(0, |(_, pane)| {
-            if pane.modes.alternate_screen {
-                return 0;
-            }
-            self.history
-                .get(&pane_id)
-                .copied()
-                .unwrap_or(0)
-                .min(pane.history.available_rows)
-        })
+        self.state
+            .frame
+            .as_ref()
+            .and_then(|frame| frame.panes.iter().find(|p| p.pane_id == pane_id))
+            .map_or(0, |pane| self.pane_history_offset(pane))
+    }
+
+    fn pane_history_offset(&self, pane: &PaneGrid) -> u32 {
+        if pane.modes.alternate_screen {
+            return 0;
+        }
+        self.history
+            .get(&pane.pane_id)
+            .copied()
+            .unwrap_or(0)
+            .min(pane.history.available_rows)
     }
 
     /// Absolute scrollback navigation, including when the application captures the wheel.
-    pub(super) fn scroll_to(&mut self, pane_id: u64, offset: u32) {
+    /// The return value reports whether the offset, selection or status notice changed.
+    pub(super) fn scroll_to(&mut self, pane_id: u64, offset: u32) -> bool {
         let Some((target, pane)) = self.pane(pane_id) else {
-            return;
+            return false;
         };
         if pane.modes.alternate_screen {
-            return;
+            return false;
         }
         let next = offset.min(pane.history.available_rows);
-        if next == self.history_offset(pane_id) {
-            return;
+        if next == self.pane_history_offset(pane) {
+            return false;
         }
+        let previous_notice = self.local_notice.take();
         self.send(GuiAction::History {
             target,
             offset: next,
         });
-        if self.local_notice.is_none() {
-            self.history.insert(pane_id, next);
-            self.selection = None;
+        if self.local_notice.is_some() {
+            return self.local_notice != previous_notice;
         }
+        self.history.insert(pane_id, next);
+        self.selection = None;
+        self.sync_caret();
+        true
     }
 
     pub fn viewport(&mut self, cols: i32, rows: i32) {
@@ -915,14 +952,18 @@ impl App {
             return false;
         }
         let (Some(area), Some(cell), Some(frame)) =
-            (self.area, self.cell, self.state.frame.clone())
+            (self.area, self.cell, self.state.frame.as_deref())
         else {
             return false;
         };
-        let layout_key = tab_pane_key(&frame);
+        #[cfg(test)]
+        {
+            self.viewport_fits += 1;
+        }
+        let layout_key = tab_pane_key(frame);
         let area_or_layout_changed =
             self.viewport_area != Some(area) || self.viewport_layout.as_ref() != Some(&layout_key);
-        let candidate = super::view::viewport(&frame, area, cell, self.snap);
+        let candidate = super::view::viewport(frame, area, cell, self.snap);
         let Some(target) = next_viewport(self.viewport, candidate, area_or_layout_changed) else {
             return false;
         };

@@ -90,6 +90,27 @@ fn quad_count(scene: &Scene) -> usize {
         .count()
 }
 
+fn render_runs(view: &PaneView, grid: [f32; 4], cell: (f32, f32), scale: f32) -> (Scene, Painter) {
+    let mut scene = Scene::new();
+    let mut painter = Painter::new(Fonts::platform(false));
+    painter.begin_frame(scale);
+    let theme = theme::theme();
+    draw_runs(
+        &mut Canvas {
+            scene: &mut scene,
+            painter: &mut painter,
+            theme: &theme,
+            pointer: Pointer::default(),
+            zh: false,
+            hits: Vec::new(),
+        },
+        grid,
+        view,
+        cell,
+    );
+    (scene, painter)
+}
+
 fn run_at(row: u16, col: u16, bg: Option<(u8, u8, u8)>) -> Run {
     Run {
         row,
@@ -367,6 +388,144 @@ fn a_run_with_a_background_adds_a_quad() {
     let (tinted_scene, _) = painted(&tinted, ORIGIN, None);
     assert_eq!(quad_count(&tinted_scene), quad_count(&plain_scene) + 1);
     assert!(tinted_scene.validate().is_ok());
+}
+
+#[test]
+fn styled_spaces_keep_background_and_underline_without_submitting_text() {
+    let mut view = focused_view();
+    view.runs.clear();
+    let (empty, _) = painted(&view, ORIGIN, None);
+
+    view.runs.push(Run {
+        cols: 3,
+        text: "   ".into(),
+        underline: true,
+        ..run_at(1, 2, Some((75, 95, 120)))
+    });
+    let (styled, _) = painted(&view, ORIGIN, None);
+
+    assert_eq!(quad_count(&styled), quad_count(&empty) + 2);
+    assert_eq!(styled.commands().len(), empty.commands().len() + 2);
+    let body = body_rect(frame_of(&view), &view, CELL);
+    let (x, y) = cell_origin(body, CELL, 1, 2);
+    let wanted = [
+        paint::rect([x, y, CELL.0 * 3.0, CELL.1]),
+        paint::rect([x, y + CELL.1 - 2.0, CELL.0 * 3.0, 1.0]),
+    ];
+    for rect in wanted {
+        assert!(
+            styled
+                .commands()
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCommand::Quad(q) if q.rect == rect)),
+            "{rect:?}"
+        );
+    }
+    assert!(styled.validate().is_ok());
+}
+
+#[test]
+fn standalone_clusters_center_on_their_grid_spans_at_fractional_scale() {
+    let mut view = focused_view();
+    view.runs = vec![
+        Run {
+            text: "e\u{301}".into(),
+            ..run_at(0, 0, None)
+        },
+        Run {
+            text: "\u{4f60}\u{fe00}".into(),
+            cols: 2,
+            wide: true,
+            ..run_at(0, 1, None)
+        },
+        Run {
+            text: "RS".into(),
+            cols: 2,
+            ..run_at(0, 3, None)
+        },
+    ];
+    let cell = (27.75, 23.0);
+    let grid = [31.3, 15.7, 5.0 * cell.0, cell.1];
+    let (scene, mut painter) = render_runs(&view, grid, cell, 1.25);
+    let placements: Vec<_> = scene
+        .commands()
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCommand::Text(prim) => Some(prim),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(placements.len(), 3);
+    let width = |painter: &mut Painter, text: &str, face| {
+        let size = painter.mono_size;
+        painter
+            .measure(
+                text,
+                TextSpec {
+                    face,
+                    ..TextSpec::mono(size)
+                },
+            )
+            .width
+    };
+    for (placement, run, face) in [
+        (placements[0], &view.runs[0], Face::Mono),
+        (placements[1], &view.runs[1], Face::Cjk),
+    ] {
+        let (left, _) = cell_origin(grid, cell, run.row, run.col);
+        let used = width(&mut painter, &run.text, face);
+        let offset = (f32::from(run.cols) * cell.0 - used) / 2.0;
+        assert!(used > 0.0 && offset > 1.0, "{run:?}: advance {used}");
+        assert!(near(placement.origin.x.get(), painter.snap(left + offset)));
+    }
+    let (left, _) = cell_origin(grid, cell, 0, 3);
+    assert_eq!(placements[2].origin.x.get(), painter.snap(left));
+    assert!(
+        placements
+            .iter()
+            .all(|p| p.origin.y == placements[0].origin.y)
+    );
+    assert!(scene.validate().is_ok());
+}
+
+#[test]
+fn adjacent_runs_keep_ink_within_their_snapped_columns() {
+    let mut view = focused_view();
+    view.runs = vec![
+        Run {
+            text: "W".into(),
+            italic: true,
+            ..run_at(0, 0, None)
+        },
+        Run {
+            text: "W".into(),
+            ..run_at(0, 1, Some((75, 95, 120)))
+        },
+    ];
+    // Use intentionally small cells to exercise overflowing glyph bitmaps with real fonts.
+    let cell = (4.2, 23.0);
+    let grid = [31.3, 15.7, 2.0 * cell.0, cell.1];
+    let scale = 1.5;
+    let (scene, _) = render_runs(&view, grid, cell, scale);
+    let mut text_count = 0;
+    for cmd in scene.commands() {
+        let DrawCommand::Text(prim) = cmd else {
+            continue;
+        };
+        let (left, _) = cell_origin(grid, cell, 0, text_count);
+        let (right, _) = cell_origin(grid, cell, 0, text_count + 1);
+        let left = (left * scale).round();
+        let right = (right * scale).round();
+        assert!(!prim.glyphs.is_empty());
+        for glyph in &prim.glyphs {
+            let origin = (prim.origin.x.get() * scale).round() + glyph.x;
+            assert!(origin >= left);
+            assert!(origin + glyph.width <= right);
+        }
+        text_count += 1;
+    }
+    assert_eq!(text_count, 2);
+    assert!(scene.validate().is_ok());
 }
 
 #[test]

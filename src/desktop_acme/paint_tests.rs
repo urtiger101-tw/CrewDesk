@@ -381,3 +381,82 @@ fn shapes_and_rasterizes_bopomofo_italic_cjk_and_bold_italic_symbols() {
         );
     }
 }
+
+#[test]
+fn clipping_glyph_edges_moves_the_atlas_source_only_on_the_left() {
+    for format in [AtlasFormat::Alpha8, AtlasFormat::Rgba8] {
+        let glyph = PreparedGlyph {
+            atlas_id: 1,
+            x: -2,
+            y: -9,
+            width: 14,
+            height: 10,
+            atlas_x: 30,
+            atlas_y: 60,
+            atlas_page: 1,
+            format,
+        };
+        let clipped = clip_glyph_to_columns(glyph, 0, 8).unwrap();
+        assert_eq!(
+            clipped,
+            PreparedGlyph {
+                x: 0,
+                width: 8,
+                atlas_x: 32,
+                ..glyph
+            },
+        );
+        assert_eq!(clip_glyph_to_columns(glyph, -2, 12), Some(glyph));
+        assert_eq!(clip_glyph_to_columns(glyph, 12, 20), None);
+        assert_eq!(clip_glyph_to_columns(glyph, -20, -2), None);
+        assert_eq!(clip_glyph_to_columns(glyph, 5, 5), None);
+    }
+}
+
+#[test]
+fn overwide_heart_variations_fit_instead_of_losing_half_the_glyph() {
+    if !cfg!(windows) {
+        return;
+    }
+    let mut painter = Painter::new(Fonts::platform(false));
+    let scale = 1.25;
+    painter.begin_frame(scale);
+    let color = Color::rgba(1.0, 1.0, 1.0, 1.0);
+    for (text, face) in [
+        ("\u{2764}\u{fe0e}", Face::Symbol),
+        ("\u{2764}\u{fe0f}", Face::Emoji),
+    ] {
+        let spec = TextSpec {
+            face,
+            ..TextSpec::mono(16.0)
+        };
+        let (left, baseline) = (13.3, 24.0);
+        let right = left + 9.6;
+        let mut natural = Scene::new();
+        painter.text_on_baseline(&mut natural, text, spec, (left, baseline), color);
+        let mut fitted = Scene::new();
+        painter.text_in_cells(
+            &mut fitted,
+            text,
+            spec,
+            (left, right, baseline),
+            true,
+            color,
+        );
+        let (DrawCommand::Text(natural), DrawCommand::Text(fitted)) =
+            (&natural.commands()[0], &fitted.commands()[0])
+        else {
+            panic!("expected glyph paint for {text:?}");
+        };
+
+        let fitted_glyph = fitted.glyphs.first().expect("fitted symbol has ink");
+        assert!(
+            fitted_glyph.height < natural.glyphs[0].height,
+            "{text:?} fits by resizing its glyph before cropping"
+        );
+        assert_eq!(fitted_glyph.format, natural.glyphs[0].format);
+        let origin = (fitted.origin.x.get() * scale).round() + fitted_glyph.x;
+        assert!(origin >= (left * scale).round());
+        assert!(origin + fitted_glyph.width <= (right * scale).round());
+    }
+}
