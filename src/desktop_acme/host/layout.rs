@@ -1,5 +1,6 @@
 //! Window chrome, preferences, dialogs and painting of the desktop host.
 use super::*;
+use crate::desktop_acme::caret::Caret;
 
 impl Host {
     /// CrewDesk draws its own caption buttons, resize edges and titlebar drag only on Windows,
@@ -313,8 +314,9 @@ impl Host {
         let cell = self.sync_cell();
         let layout = chrome::layout(width, height, self.sidebar_mode);
         self.sync_area(layout.panes);
-        // A stopped phase reads "on": idle and unfocused carets are steady, not dimmed.
-        let on = self.app.blink.on();
+        // An idle caret stays solid even before the blink timer has started.
+        let blink = self.app.blink;
+        let on = !blink.running() || blink.on();
         let mut panes: Vec<PaneView> = self.app.state.frame.as_deref().map_or_else(Vec::new, |f| {
             let snap = self.app.snap.then_some((layout.panes[2], layout.panes[3]));
             view::panes_cached(
@@ -328,6 +330,9 @@ impl Host {
         });
         for pane in &mut panes {
             pane.history_offset = self.app.history_offset(pane.pane_id);
+            if pane.history_offset != 0 {
+                pane.caret = Caret::Hidden;
+            }
         }
         if let Some(drag) = self.header_drag() {
             for pane in &mut panes {

@@ -392,12 +392,19 @@ fn draw_body_background(canvas: &mut Canvas<'_>, frame: [f32; 4]) {
 
 /// Cell runs, each with an optional background, its glyphs and an optional underline.
 fn draw_runs(canvas: &mut Canvas<'_>, grid: [f32; 4], view: &PaneView, cell: (f32, f32)) {
+    let mut baseline_offset = None;
     for run in &view.runs {
-        draw_run(canvas, grid, run, cell);
+        draw_run(canvas, grid, run, cell, &mut baseline_offset);
     }
 }
 
-fn draw_run(canvas: &mut Canvas<'_>, grid: [f32; 4], run: &Run, cell: (f32, f32)) {
+fn draw_run(
+    canvas: &mut Canvas<'_>,
+    grid: [f32; 4],
+    run: &Run,
+    cell: (f32, f32),
+    baseline_offset: &mut Option<f32>,
+) {
     let (x, y) = cell_origin(grid, cell, run.row, run.col);
     // The far edges come from the next cell's origin, so a run ends exactly where its
     // neighbour starts (the same float expression, rounded the same way).
@@ -419,42 +426,38 @@ fn draw_run(canvas: &mut Canvas<'_>, grid: [f32; 4], run: &Run, cell: (f32, f32)
         // Box drawing, blocks and braille fill the cell on whole device pixels.
         let scale = canvas.painter.scale;
         glyphs::draw(canvas.scene, c, [x, y, right, bottom], cell, scale, fg);
-        if run.underline {
-            let rect = underline_rect(canvas, x, y, width, cell);
-            paint::quad(canvas.scene, rect, fg, 0.0);
-        }
-        return;
+    } else if !run.text.bytes().all(|b| b == b' ') {
+        // Styled spaces have background and underline but no ink. Keep their decorations
+        // without shaping, rasterizing or creating an empty text primitive.
+        let face = if run.emoji {
+            Face::Emoji
+        } else if run.symbol {
+            Face::Symbol
+        } else if run.wide {
+            Face::Cjk
+        } else {
+            Face::Mono
+        };
+        let spec = TextSpec {
+            face,
+            size: canvas.painter.mono_size,
+            bold: run.bold,
+            italic: run.italic,
+        };
+        let baseline =
+            y + *baseline_offset.get_or_insert_with(|| row_baseline_offset(canvas, cell));
+        // A one-cell run can contain a base plus marks, while a wide run is one cell
+        // spanning two columns. Position by the grid's cells, not the scalar count.
+        let centered = run.cols == 1 || run.wide;
+        canvas.painter.text_in_cells(
+            canvas.scene,
+            &run.text,
+            spec,
+            (x, right, baseline),
+            centered,
+            fg,
+        );
     }
-    let face = if run.emoji {
-        Face::Emoji
-    } else if run.symbol {
-        Face::Symbol
-    } else if run.wide {
-        Face::Cjk
-    } else {
-        Face::Mono
-    };
-    let spec = TextSpec {
-        face,
-        size: canvas.painter.mono_size,
-        bold: run.bold,
-        italic: run.italic,
-    };
-    let baseline = row_baseline(canvas, y, cell);
-    // A lone glyph (wide CJK, a symbol, a fallback punctuation mark) is centred in its
-    // cells rather than hugging their left edge. Joined runs keep their left edge, so a
-    // narrower fallback glyph inside one cannot shift the whole run off the column grid.
-    let mut chars = run.text.chars();
-    let lone = chars.next().is_some() && chars.next().is_none();
-    let dx = if lone {
-        let natural = canvas.painter.measure(&run.text, spec).width;
-        ((width - natural) / 2.0).max(0.0)
-    } else {
-        0.0
-    };
-    canvas
-        .painter
-        .text_on_baseline(canvas.scene, &run.text, spec, (x + dx, baseline), fg);
     if run.underline {
         let rect = underline_rect(canvas, x, y, width, cell);
         paint::quad(canvas.scene, rect, fg, 0.0);
@@ -488,15 +491,13 @@ fn underline_rect(canvas: &Canvas<'_>, x: f32, y: f32, width: f32, cell: (f32, f
     [left, top, w, stroke(canvas, 1.0)]
 }
 
-/// The baseline every run of a row shares: the regular mono face's own baseline, with
-/// its line box centred in the cell. Using one baseline per row (instead of centring each
-/// run by its own font's line height) keeps CJK and symbol fallbacks from bobbing up and
-/// down against Latin text on the same line.
-fn row_baseline(canvas: &mut Canvas<'_>, row_top: f32, cell: (f32, f32)) -> f32 {
+/// The shared baseline offset from each row top. Centre the regular mono face's line
+/// box so fallbacks align vertically with Latin text on the same line.
+fn row_baseline_offset(canvas: &mut Canvas<'_>, cell: (f32, f32)) -> f32 {
     let mono = canvas
         .painter
         .measure("M", TextSpec::mono(canvas.painter.mono_size));
-    row_top + (cell.1 - mono.height) / 2.0 + mono.baseline
+    (cell.1 - mono.height) / 2.0 + mono.baseline
 }
 
 /// Selection spans, drawn over the glyphs so they read on any cell background.
@@ -609,7 +610,7 @@ fn draw_preedit(
     }
     let ink = canvas.color(colors.foreground);
     let accent = canvas.color(colors.accent);
-    let baseline = row_baseline(canvas, y, cell);
+    let baseline = y + row_baseline_offset(canvas, cell);
     canvas
         .painter
         .text_on_baseline(canvas.scene, text, spec, (x, baseline), ink);

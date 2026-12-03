@@ -65,6 +65,28 @@ fn procedural_set_leaves_arcs_diagonals_and_powerline_on_the_font() {
 }
 
 #[test]
+fn box_table_indexes_each_codepoint_with_the_same_arms_as_the_text_table() {
+    let weight = |digit| match digit {
+        b'0' => Weight::None,
+        b'1' => Weight::Light,
+        b'2' => Weight::Heavy,
+        b'3' => Weight::Double,
+        _ => unreachable!(),
+    };
+    for (table, codes) in [(BOX_2500, 0x2500..=0x256C), (BOX_2574, 0x2574..=0x257F)] {
+        assert_eq!(table.split_whitespace().count(), codes.clone().count());
+        for (code, entry) in codes.zip(table.split_whitespace()) {
+            let lines = box_lines(code).unwrap();
+            let digits: [u8; 4] = entry.as_bytes().try_into().unwrap();
+            assert_eq!(
+                [lines.up, lines.right, lines.down, lines.left],
+                digits.map(weight)
+            );
+        }
+    }
+}
+
+#[test]
 fn every_procedural_char_stays_inside_its_cell_and_draws_something() {
     for scale in SCALES {
         let cell = cell_at(3, 2, scale);

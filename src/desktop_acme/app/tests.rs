@@ -929,6 +929,163 @@ fn saved_image_pastes_a_quoted_path_and_right_click_pastes() {
 }
 
 #[test]
+fn host_work_output_frames_do_not_recalculate_viewport() {
+    let (mut app, sent) = app();
+    app.cell_changed(8.0, 18.0);
+    app.area_changed(1000.0, 600.0);
+    let before = app.viewport_fits;
+    let size = app.viewport;
+    sent.lock().unwrap().clear();
+    for revision in 2..=257 {
+        let mut state = app.state.clone();
+        let frame = Arc::make_mut(state.frame.as_mut().unwrap());
+        frame.view_revision = revision;
+        let pane = &mut frame.panes[0];
+        pane.revision = revision;
+        pane.row_data[0].cells[0].text = (revision % 10).to_string();
+        feed(&mut app, &sent, state);
+    }
+    let last = app.state.frame.as_ref().unwrap();
+    assert_eq!(last.view_revision, 257);
+    assert_eq!(last.panes[0].row_data[0].cells[0].text, "7");
+    assert_eq!(app.viewport, size);
+    assert!(sent.lock().unwrap().is_empty());
+    let fits = app.viewport_fits - before;
+    eprintln!("256 output publications: {fits} viewport fits");
+    assert_eq!(fits, 0);
+}
+
+#[test]
+fn host_work_only_a_drawn_caret_requests_blink_frames() {
+    let (mut app, sent) = app();
+    app.wake_caret();
+    assert!(app.caret_tick(), "a visible focused caret blinks");
+
+    let mut hidden = app.state.clone();
+    Arc::make_mut(hidden.frame.as_mut().unwrap()).panes[0]
+        .cursor
+        .visible = false;
+    feed(&mut app, &sent, hidden);
+    let hidden_ticks = (0..12).filter(|_| app.caret_tick()).count();
+
+    let mut visible = app.state.clone();
+    Arc::make_mut(visible.frame.as_mut().unwrap()).panes[0]
+        .cursor
+        .visible = true;
+    feed(&mut app, &sent, visible);
+    assert!(app.caret_tick(), "the visible cursor resumes blinking");
+    app.scroll_to(1, 5);
+    assert_eq!(app.history_offset(1), 5);
+    let scrolled_ticks = (0..12).filter(|_| app.caret_tick()).count();
+    assert_eq!(app.history_offset(1), 5);
+    app.scroll_to(1, 0);
+    assert!(app.caret_tick(), "returning to live output resumes blink");
+
+    eprintln!("12 ticks per state: hidden redrew {hidden_ticks}, scrolled redrew {scrolled_ticks}");
+    assert_eq!((hidden_ticks, scrolled_ticks), (0, 0));
+}
+
+#[test]
+fn viewport_refits_for_moved_split_and_new_hub() {
+    let (mut app, sent) = app();
+    app.snap = false;
+    app.cell_changed(8.0, 18.0);
+    app.area_changed(1000.0, 600.0);
+    let old = app.viewport.unwrap();
+
+    let mut state = app.state.clone();
+    let frame = Arc::make_mut(state.frame.as_mut().unwrap());
+    frame.layouts[0].rows = frame.panes[0].rows;
+    frame.layouts[1].rows = frame.panes[1].rows;
+    frame.layouts[1].col = 0;
+    frame.layouts[1].row = frame.layouts[0].rows;
+    frame.viewport.rows = frame.layouts[0].rows + frame.layouts[1].rows;
+    for pane in &mut frame.panes {
+        let first_blank_row = u16::try_from(pane.row_data.len()).unwrap();
+        for row in first_blank_row..pane.rows {
+            pane.row_data.push(crate::desktop_protocol::GridRow {
+                row,
+                wrapped: false,
+                cells: Vec::new(),
+            });
+        }
+        for row in &mut pane.row_data {
+            row.cells
+                .resize_with(usize::from(pane.cols), Default::default);
+        }
+    }
+    frame.validate(&Default::default()).unwrap();
+    feed(&mut app, &sent, state);
+    let moved = app.viewport.unwrap();
+    assert_eq!(moved.0, old.0, "the same panel set can only shrink");
+    assert!(moved.1 < old.1, "vertical stacking reserves another header");
+
+    let state = GuiState {
+        active_hub: "remote".into(),
+        ..app.state.clone()
+    };
+    sent.lock().unwrap().clear();
+    feed(&mut app, &sent, state);
+    assert!(matches!(
+        sent.lock().unwrap().as_slice(),
+        [GuiAction::Resize { cols, rows }] if *cols > moved.0 && *rows == moved.1
+    ));
+}
+
+#[test]
+fn viewport_refits_window_changes_deferred_during_restart() {
+    let (mut app, sent) = app();
+    app.cell_changed(8.0, 18.0);
+    app.area_changed(1000.0, 600.0);
+    let old = app.viewport.unwrap();
+
+    let restarting = GuiState {
+        hub_restart: HubRestartStatus::Restarting,
+        ..app.state.clone()
+    };
+    feed(&mut app, &sent, restarting);
+    sent.lock().unwrap().clear();
+    app.area_changed(1000.0, 480.0);
+    assert!(sent.lock().unwrap().is_empty());
+
+    let failed = GuiState {
+        hub_restart: HubRestartStatus::Failed("did not stop".into()),
+        ..app.state.clone()
+    };
+    feed(&mut app, &sent, failed);
+    assert!(matches!(
+        sent.lock().unwrap().as_slice(),
+        [GuiAction::Resize { cols, rows }] if *cols == old.0 && *rows < old.1
+    ));
+}
+
+#[test]
+fn scrollbar_redraws_when_a_send_error_first_becomes_visible() {
+    struct RefusesHistory;
+    impl DesktopBackend for RefusesHistory {
+        fn poll(&mut self) -> Option<GuiState> {
+            None
+        }
+        fn send(&mut self, action: GuiAction) -> Result<(), String> {
+            assert!(matches!(action, GuiAction::History { .. }));
+            Err("history request could not be sent".into())
+        }
+    }
+
+    let mut app = App::new(Box::new(RefusesHistory), false);
+    app.state = sample_state();
+    app.selection = Some(Selection::start(1, (0, 0)));
+    assert!(app.scroll_to(1, 10));
+    assert_eq!(
+        app.local_notice.as_deref(),
+        Some("history request could not be sent")
+    );
+    assert_eq!(app.history_offset(1), 0);
+    assert!(app.selection.is_some());
+    assert!(!app.scroll_to(1, 10));
+}
+
+#[test]
 fn next_viewport_handles_area_change_and_monotonicity() {
     // Area changed -> candidate is requested
     assert_eq!(

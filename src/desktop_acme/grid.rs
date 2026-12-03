@@ -137,10 +137,13 @@ pub fn row_runs(row: &GridRow, out: &mut Vec<Run>) {
             let procedural = procedural_char(text).is_some();
             let emoji = !procedural && is_emoji(text, cell.width);
             let symbol = !procedural && !emoji && needs_symbol_font(text);
-            let standalone =
-                width == 2 || procedural || emoji || needs_standalone_cell(text, symbol);
-            // Standalone cells (wide CJK, symbols, tone marks, proportional punctuation) get
-            // their own run so fallback font advances never shift subsequent columns.
+            // Keep fixed-width cells that need fallback or cluster shaping anchored to
+            // their own columns. A terminal cell can contain several Unicode scalars.
+            let standalone = width == 2
+                || procedural
+                || emoji
+                || needs_standalone_cell(text, symbol)
+                || text.chars().nth(1).is_some();
             let joinable = !blank && !standalone;
             match &mut current {
                 Some((run, rs))
@@ -331,6 +334,33 @@ mod tests {
         assert_eq!((r[0].col, r[0].cols, r[0].text.as_str()), (0, 2, "ab"));
         assert_eq!((r[1].col, r[1].cols, r[1].text.as_str()), (3, 2, "你"));
         assert_eq!((r[2].col, r[2].text.as_str()), (5, "c"));
+    }
+
+    #[test]
+    fn cells_with_multiple_scalars_keep_their_column_spans() {
+        let fg = GridColor::Default;
+        let p = pane(vec![
+            cell("L", 1, fg),
+            cell("e\u{301}", 1, fg),
+            cell("\u{4f60}\u{fe00}", 2, fg),
+            cell("", 0, fg),
+            cell("R", 1, fg),
+            cell("S", 1, fg),
+        ]);
+        let runs = runs(&p);
+        let spans: Vec<_> = runs
+            .iter()
+            .map(|run| (run.col, run.cols, run.text.as_str()))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (0, 1, "L"),
+                (1, 1, "e\u{301}"),
+                (2, 2, "\u{4f60}\u{fe00}"),
+                (4, 2, "RS")
+            ]
+        );
     }
 
     #[test]

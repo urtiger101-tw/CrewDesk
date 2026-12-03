@@ -407,19 +407,18 @@ impl Host {
             return true;
         }
         if let Some(Press::Scrollbar { target, bar, grab }) = &self.press {
-            let (target, bar, grab) = (target.clone(), *bar, *grab);
             if self.modal()
                 || !self
                     .app
                     .pane(target.pane_id)
-                    .is_some_and(|(current, _)| current == target)
+                    .is_some_and(|(current, _)| current == *target)
             {
-                self.cancel_drag();
-            } else {
-                self.app
-                    .scroll_to(target.pane_id, bar.offset_at(point.1, grab));
+                return self.cancel_drag();
             }
-            return true;
+            let offset = bar.offset_at(point.1, *grab);
+            let changed = self.app.scroll_to(target.pane_id, offset);
+            // The scrollbar still needs to repaint when the pointer crosses its track.
+            return changed || before != self.hovered();
         }
         if let Some(Press::Caption(press)) = self.press {
             self.caption_moved(press, point);
@@ -614,8 +613,7 @@ impl Host {
                 }
                 let current = self.app.history_offset(pane_id);
                 let next = current.saturating_add_signed(lines);
-                self.app.scroll_to(pane_id, next);
-                return true;
+                return self.app.scroll_to(pane_id, next);
             }
             Some(UiAction::SubagentCard { key, rows, columns })
             | Some(UiAction::SubagentScrollbar {
