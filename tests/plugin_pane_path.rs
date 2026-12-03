@@ -185,13 +185,38 @@ impl Server {
         let paths: Vec<_> = std::env::split_paths(value.trim_start_matches('\u{feff}')).collect();
         let package = Path::new(env!("CARGO_BIN_EXE_crewdesk-hub"))
             .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let active: Value = serde_json::from_slice(
+            &fs::read(self.root.join("integrations/active.json"))
+                .expect("fixture hub did not materialise its agent injection"),
+        )
+        .unwrap();
+        let shim = Path::new(active["shim_dir"].as_str().expect("active shim directory"))
+            .canonicalize()
             .unwrap();
         assert_eq!(
-            paths.first().unwrap().canonicalize().unwrap(),
-            package.canonicalize().unwrap()
+            shim.parent(),
+            Some(self.root.join("shims").canonicalize().unwrap().as_path()),
+            "shim must be under the fixture's CrewDesk home"
         );
-        // Existing plugin ordering assertions apply after the mandatory trusted package dir.
-        paths.into_iter().skip(1).collect()
+        assert!(shim.join(".crewdesk-shims").is_file());
+
+        // The Windows UTF-8 bootstrap puts the trusted package back in front of the shim.
+        let expected_prefix = if cfg!(windows) {
+            [package, shim]
+        } else {
+            [shim, package]
+        };
+        let actual_prefix = paths
+            .iter()
+            .take(expected_prefix.len())
+            .map(fs::canonicalize)
+            .collect::<std::io::Result<Vec<_>>>()
+            .expect("pane PATH prefix must contain existing directories");
+        assert_eq!(actual_prefix, expected_prefix, "{pane} {tag} PATH prefix");
+        paths.into_iter().skip(expected_prefix.len()).collect()
     }
 
     fn has_command(&self, pane: &str, name: &str, tag: &str) -> bool {
