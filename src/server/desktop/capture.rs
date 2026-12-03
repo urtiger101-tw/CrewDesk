@@ -3,7 +3,24 @@ use crate::server::desktop::controls::{bounded_metadata, controls};
 use crate::server::desktop::export::export_pane;
 use crate::server::desktop::*;
 
-pub(super) fn capture(shared: &Shared, id: u64) -> Result<Capture, GridError> {
+/// Screen content and mode changes advance the pane version; the offset is viewer-local.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PaneView {
+    pub(super) id: usize,
+    pub(super) version: PaneVersion,
+    scroll: u32,
+}
+
+pub(super) struct Capture {
+    pub(super) grid: Option<(GridFrame, Vec<PaneView>)>,
+    pub(super) controls: Option<GridControls>,
+}
+
+pub(super) fn capture(
+    shared: &Shared,
+    id: u64,
+    acknowledged: Option<(&GridFrame, &[PaneView])>,
+) -> Result<Capture, GridError> {
     let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
     let controls = capture_controls(&state, id)?;
     let autofocus_enabled = state.cfg.auto_focus != autofocus::Mode::Off;
@@ -89,7 +106,7 @@ pub(super) fn capture(shared: &Shared, id: u64) -> Result<Capture, GridError> {
         client.composition = None;
     }
     let mut layouts = Vec::with_capacity(visible.len());
-    let mut captured = Vec::with_capacity(visible.len());
+    let mut pane_views = Vec::with_capacity(visible.len());
     for pane in visible {
         let source = &panes[&pane];
         let rect = source.rect;
@@ -106,53 +123,110 @@ pub(super) fn capture(shared: &Shared, id: u64) -> Result<Capture, GridError> {
         let scroll = client.scroll.get_mut(&pane).map_or(0, |pin| {
             pin.follow(screen.retained_scrollback_rows(), version.grid)
         });
-        captured.push(CapturedPane {
+        pane_views.push(PaneView {
             id: pane,
             version,
-            grid: export_pane(screen, pane, version, scroll)?,
+            scroll,
         });
     }
-    Ok(Capture {
-        frame: GridFrame {
-            daemon_epoch: events.epoch().into(),
-            view_revision: desktop.view_revision,
-            viewport: Viewport {
-                cols: session.cols,
-                rows: session.rows,
-            },
-            workspaces: sessions
-                .iter()
-                .map(|s| WorkspaceMeta {
-                    workspace_id: s.id as u64,
-                    name: bounded_metadata(&s.name),
-                })
-                .collect(),
-            tabs: sessions
-                .iter()
-                .flat_map(|s| {
-                    let tab_states = &tab_states;
-                    s.windows.iter().map(move |w| TabMeta {
-                        tab_id: w.id as u64,
-                        workspace_id: s.id as u64,
-                        title: bounded_metadata(&w.name),
-                        state: tab_states.get(&w.id).copied().flatten(),
-                    })
-                })
-                .collect(),
-            active_workspace: Some(session.id as u64),
-            active_tab: Some(window.id as u64),
-            active_pane: Some(window.active as u64),
-            focus: FocusState {
-                autofocus: autofocus_enabled,
-                composition_pane: client.composition.as_ref().map(|target| target.pane_id),
-            },
-            layouts,
-            panes: Vec::new(),
-            pane_metadata,
+    let mut frame = GridFrame {
+        daemon_epoch: events.epoch().into(),
+        view_revision: desktop.view_revision,
+        viewport: Viewport {
+            cols: session.cols,
+            rows: session.rows,
         },
-        panes: captured,
+        workspaces: sessions
+            .iter()
+            .map(|s| WorkspaceMeta {
+                workspace_id: s.id as u64,
+                name: bounded_metadata(&s.name),
+            })
+            .collect(),
+        tabs: sessions
+            .iter()
+            .flat_map(|s| {
+                let tab_states = &tab_states;
+                s.windows.iter().map(move |w| TabMeta {
+                    tab_id: w.id as u64,
+                    workspace_id: s.id as u64,
+                    title: bounded_metadata(&w.name),
+                    state: tab_states.get(&w.id).copied().flatten(),
+                })
+            })
+            .collect(),
+        active_workspace: Some(session.id as u64),
+        active_tab: Some(window.id as u64),
+        active_pane: Some(window.active as u64),
+        focus: FocusState {
+            autofocus: autofocus_enabled,
+            composition_pane: client.composition.as_ref().map(|target| target.pane_id),
+        },
+        layouts,
+        panes: Vec::new(),
+        pane_metadata,
+    };
+
+    // Shared invalidations can be for an entirely different viewer. Recheck chrome and
+    // viewer-local scroll first; an exact match needs no grid export or wire transaction.
+    // A saturated revision can no longer prove that the screen stayed unchanged.
+    if acknowledged.is_some_and(|(previous, views)| {
+        views == pane_views
+            && pane_views
+                .iter()
+                .all(|pane| pane.version.revision != u64::MAX)
+            && same_view_metadata(previous, &frame)
+    }) {
+        return Ok(Capture {
+            grid: None,
+            controls,
+        });
+    }
+
+    frame.panes = pane_views
+        .iter()
+        .map(|view| {
+            export_pane(
+                panes[&view.id].parser.screen(),
+                view.id,
+                view.version,
+                view.scroll,
+            )
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Capture {
+        grid: Some((frame, pane_views)),
         controls,
     })
+}
+
+/// Compare metadata and layout, ignoring the revision bumped by each shared invalidation.
+pub(super) fn same_view_metadata(a: &GridFrame, b: &GridFrame) -> bool {
+    // Keep this exhaustive so a new field cannot be silently skipped.
+    let GridFrame {
+        daemon_epoch,
+        view_revision: _,
+        viewport,
+        workspaces,
+        tabs,
+        pane_metadata,
+        active_workspace,
+        active_tab,
+        active_pane,
+        focus,
+        layouts,
+        panes: _,
+    } = a;
+    *daemon_epoch == b.daemon_epoch
+        && *viewport == b.viewport
+        && *active_workspace == b.active_workspace
+        && *active_tab == b.active_tab
+        && *active_pane == b.active_pane
+        && *focus == b.focus
+        && *layouts == b.layouts
+        && *workspaces == b.workspaces
+        && *tabs == b.tabs
+        && *pane_metadata == b.pane_metadata
 }
 
 /// Controls model for a client that asked for it; `None` otherwise.

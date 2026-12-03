@@ -1,12 +1,44 @@
 use super::*;
 use std::collections::BTreeSet;
 
+const MESSAGE_WIRE_OVERHEAD: usize = ENVELOPE_RESERVE + 4;
+
 #[derive(Clone, Debug)]
 pub struct DisplayTransaction {
     pub stream_id: u64,
     pub seq: u64,
     pub messages: Vec<GridServerMessage>,
     pub wire_bytes: usize,
+}
+
+impl DisplayTransaction {
+    /// Bytes charged by the receiver while staging these messages.
+    ///
+    /// Transaction builders count compact message JSON plus a fixed allowance per message.
+    /// The assembler counts the compact JSON, declared frame memory, and (for a patch)
+    /// the acknowledged frame's JSON size.
+    pub fn staging_bytes(&self, applied_frame_bytes: usize) -> Result<usize, GridError> {
+        let Some(GridServerMessage::SnapshotBegin(begin)) = self.messages.first() else {
+            return Err(GridError::InvalidRequest);
+        };
+        let overhead = self
+            .messages
+            .len()
+            .checked_mul(MESSAGE_WIRE_OVERHEAD)
+            .ok_or(GridError::LimitExceeded)?;
+        let payload = self
+            .wire_bytes
+            .checked_sub(overhead)
+            .ok_or(GridError::LimitExceeded)?;
+        let applied = match begin.kind {
+            TransactionKind::Patch => applied_frame_bytes,
+            TransactionKind::Full => 0,
+        };
+        frame_memory(&begin.frame)?
+            .checked_add(applied)
+            .and_then(|bytes| bytes.checked_add(payload))
+            .ok_or(GridError::LimitExceeded)
+    }
 }
 
 /// Builds the full transaction for `frame` after validating it against `limits`.
@@ -233,7 +265,7 @@ fn transaction_messages(
     let budget = limits.frame_bytes as usize - ENVELOPE_RESERVE;
     let (stream_id, seq) = (begin.stream_id, begin.seq);
     let mut messages = vec![GridServerMessage::SnapshotBegin(begin.clone())];
-    let mut wire_bytes = encoded_size(&messages[0], budget)? + ENVELOPE_RESERVE + 4;
+    let mut wire_bytes = encoded_size(&messages[0], budget)? + MESSAGE_WIRE_OVERHEAD;
     let mut chunk = SnapshotChunk {
         stream_id,
         seq,
@@ -257,7 +289,7 @@ fn transaction_messages(
             chunk.spans.push(span);
             chunk_bytes = grown;
         } else if !chunk.spans.is_empty() {
-            wire_bytes += chunk_bytes + ENVELOPE_RESERVE + 4;
+            wire_bytes += chunk_bytes + MESSAGE_WIRE_OVERHEAD;
             let index = chunk.index.checked_add(1).ok_or(GridError::LimitExceeded)?;
             let full = std::mem::replace(
                 &mut chunk,
@@ -304,7 +336,7 @@ fn transaction_messages(
         }
     }
     if !chunk.spans.is_empty() {
-        wire_bytes += chunk_bytes + ENVELOPE_RESERVE + 4;
+        wire_bytes += chunk_bytes + MESSAGE_WIRE_OVERHEAD;
         messages.push(GridServerMessage::SnapshotChunk(chunk));
     }
     let chunks = u32::try_from(messages.len() - 1).map_err(|_| GridError::LimitExceeded)?;
@@ -315,7 +347,7 @@ fn transaction_messages(
         panes: begin.frame.panes.len() as u16,
         cells,
     });
-    wire_bytes += encoded_size(&end, budget)? + ENVELOPE_RESERVE + 4;
+    wire_bytes += encoded_size(&end, budget)? + MESSAGE_WIRE_OVERHEAD;
     if wire_bytes > limits.pending_bytes as usize || wire_bytes > limits.staging_bytes as usize {
         return Err(GridError::LimitExceeded);
     }

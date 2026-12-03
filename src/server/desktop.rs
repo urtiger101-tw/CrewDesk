@@ -663,19 +663,6 @@ fn watch_deadline(connection: Arc<Connection>) {
     }
 }
 
-/// One visible pane, exported under the state lock.
-struct CapturedPane {
-    id: usize,
-    version: PaneVersion,
-    grid: PaneGrid,
-}
-
-struct Capture {
-    frame: GridFrame,
-    panes: Vec<CapturedPane>,
-    controls: Option<GridControls>,
-}
-
 struct Fingerprint(Sha256);
 impl Write for Fingerprint {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {

@@ -913,10 +913,13 @@ fn epochs_change_only_for_replacement_and_history_changes_on_output() {
 
 /// Each visible row of pane 9 as this client's next frame would export it.
 fn exported_rows(shared: &Shared, client: u64) -> Vec<String> {
-    let captured = capture(shared, client).unwrap();
-    let pane = captured.panes.into_iter().find(|p| p.id == 9).unwrap();
-    pane.grid
-        .row_data
+    let (frame, _) = capture(shared, client, None).unwrap().grid.unwrap();
+    let pane = frame
+        .panes
+        .into_iter()
+        .find(|pane| pane.pane_id == 9)
+        .unwrap();
+    pane.row_data
         .iter()
         .map(|row| row.cells.iter().map(|cell| cell.text.as_str()).collect())
         .collect()
@@ -1005,10 +1008,11 @@ fn capture_of_a_pane_with_ten_thousand_rows_of_wide_history_succeeds() {
     state.desktop.pane_changed(9, size, false, false);
     state.desktop.clients.insert(1, subscription(&[]));
     let shared = Arc::new(Mutex::new(state));
-    let captured =
-        capture(&shared, 1).expect("retained history must not count against the frame budget");
-    let pane = captured.panes.into_iter().find(|p| p.id == 9).unwrap();
-    let grid = pane.grid;
+    let (frame, _) = capture(&shared, 1, None)
+        .expect("retained history must not count against the frame budget")
+        .grid
+        .unwrap();
+    let grid = frame.panes.iter().find(|pane| pane.pane_id == 9).unwrap();
     assert_eq!(grid.history.available_rows, 10_000);
     assert_eq!((grid.rows, grid.cols), (24, 120));
 }
@@ -1163,7 +1167,7 @@ fn transactions_patch_the_acknowledged_baseline_and_fall_back_to_a_new_full_stre
     let mut stream = 0;
     let full = next_transaction(None, &first, true, &mut stream, &limits).unwrap();
     assert_eq!((full.stream_id, full.seq, stream), (1, 1, 1));
-    let baseline = Baseline::new(1, 1, first);
+    let baseline = Baseline::new(1, 1, first, &limits);
 
     parser.process(b"!");
     let typed = single_pane_frame(parser.screen(), 4, 1, 2);
@@ -1226,6 +1230,10 @@ fn a_patch_the_client_could_not_stage_beside_its_frame_falls_back_to_a_full() {
     }
     let next = single_pane_frame(parser.screen(), 2, 1, 2);
     let base_bytes = serde_json::to_vec(&base_frame).unwrap().len();
+    assert_eq!(
+        base_frame.validate_with_encoded_size(&GridLimits::default()),
+        Ok(base_bytes)
+    );
     let mut limits = GridLimits {
         frame_bytes: 4096,
         pending_bytes: 4 * 1024 * 1024,
@@ -1233,7 +1241,7 @@ fn a_patch_the_client_could_not_stage_beside_its_frame_falls_back_to_a_full() {
     };
     let mut stream = 1;
     let patch = next_transaction(
-        Some(&Baseline::new(1, 1, base_frame.clone())),
+        Some(&Baseline::new(1, 1, base_frame.clone(), &limits)),
         &next,
         true,
         &mut stream,
@@ -1241,25 +1249,48 @@ fn a_patch_the_client_could_not_stage_beside_its_frame_falls_back_to_a_full() {
     )
     .unwrap();
     assert_eq!(patch.seq, 2, "a patch with the default staging budget");
-    let staged = base_bytes + patch.wire_bytes;
+    let staged = patch.staging_bytes(base_bytes).unwrap();
+    let apply = |assembler: &mut TransactionAssembler, transaction: grid::DisplayTransaction| {
+        for message in transaction.messages {
+            assembler.push(message)?;
+        }
+        Ok::<_, GridError>(())
+    };
+    let starting_client = |limits: &GridLimits| {
+        let first = grid::full_transaction(&base_frame, 1, 1, limits).unwrap();
+        let mut assembler =
+            TransactionAssembler::new(base_frame.daemon_epoch.clone(), limits.clone()).unwrap();
+        apply(&mut assembler, first).unwrap();
+        assert_eq!(assembler.current().unwrap().frame, base_frame);
+        assembler
+    };
 
-    // Exactly the client's budget: still a patch on the baseline's stream.
+    // Exactly what the receiver needs: the patch applies on the baseline's stream.
     limits.staging_bytes = u32::try_from(staged).unwrap();
-    limits.validate().unwrap();
-    let patch = next_transaction(
-        Some(&Baseline::new(1, 1, base_frame.clone())),
+    let mut exact_client = starting_client(&limits);
+    let exact_patch = next_transaction(
+        Some(&Baseline::new(1, 1, base_frame.clone(), &limits)),
         &next,
         true,
         &mut stream,
         &limits,
     )
     .unwrap();
-    assert_eq!((patch.stream_id, patch.seq, stream), (1, 2, 1));
+    assert_eq!((exact_patch.stream_id, exact_patch.seq, stream), (1, 2, 1));
+    apply(&mut exact_client, exact_patch).unwrap();
+    assert_eq!(exact_client.current().unwrap().frame, next);
 
-    // One byte less and the client would refuse it: a Full on a new stream instead.
+    // One byte less makes the same raw patch fail in the assembler. The hub instead
+    // selects a Full that applies under those same limits.
     limits.staging_bytes -= 1;
+    let mut tight_client = starting_client(&limits);
+    assert_eq!(
+        apply(&mut tight_client, patch),
+        Err(GridError::LimitExceeded)
+    );
+    assert_eq!(tight_client.current().unwrap().frame, base_frame);
     let full = next_transaction(
-        Some(&Baseline::new(1, 1, base_frame)),
+        Some(&Baseline::new(1, 1, base_frame.clone(), &limits)),
         &next,
         true,
         &mut stream,
@@ -1271,7 +1302,26 @@ fn a_patch_the_client_could_not_stage_beside_its_frame_falls_back_to_a_full() {
     };
     assert_eq!(begin.kind, TransactionKind::Full);
     assert_eq!((full.stream_id, full.seq, stream), (2, 1, 2));
-    assert!(full.wire_bytes <= limits.staging_bytes as usize);
+    let full_budget = full.staging_bytes(0).unwrap();
+    apply(&mut tight_client, full).unwrap();
+    assert_eq!(tight_client.current().unwrap().frame, next);
+
+    // With one byte less than even the Full requires, neither transaction can stage.
+    assert!(full_budget < staged);
+    limits.staging_bytes = u32::try_from(full_budget - 1).unwrap();
+    assert!(base_frame.validate(&limits).is_ok());
+    assert!(next.validate(&limits).is_ok());
+    let mut stream = 1;
+    assert!(
+        next_transaction(
+            Some(&Baseline::new(1, 1, base_frame, &limits)),
+            &next,
+            true,
+            &mut stream,
+            &limits,
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -2089,30 +2139,19 @@ fn next_status_capture_includes_hidden_tab_states_and_cli_attention() {
     );
     state.desktop.clients.insert(1, subscription(&["controls"]));
     let shared = Arc::new(Mutex::new(state));
-    let capture = capture(&shared, 1).unwrap();
+    let capture = capture(&shared, 1, None).unwrap();
+    let (frame, _) = capture.grid.unwrap();
     assert_eq!(
-        capture.frame.pane_metadata.len(),
+        frame.pane_metadata.len(),
         1,
         "zoomed transcript stays bounded"
     );
     assert_eq!(
-        capture
-            .frame
-            .tabs
-            .iter()
-            .find(|t| t.tab_id == 1)
-            .unwrap()
-            .state,
+        frame.tabs.iter().find(|t| t.tab_id == 1).unwrap().state,
         Some(PaneState::Blocked)
     );
     assert_eq!(
-        capture
-            .frame
-            .tabs
-            .iter()
-            .find(|t| t.tab_id == 2)
-            .unwrap()
-            .state,
+        frame.tabs.iter().find(|t| t.tab_id == 2).unwrap().state,
         Some(PaneState::Done)
     );
     let model = capture.controls.unwrap();
@@ -3069,8 +3108,8 @@ fn stale_grid_epoch_rejects_pointer_and_history_but_delivers_text_key_paste_and_
         .is_ok()
     );
     // Capture keeps the active composition across a grid_epoch advance on the same pane.
-    let captured = capture(&shared, 1).unwrap();
-    assert_eq!(captured.frame.focus.composition_pane, Some(9));
+    let (frame, _) = capture(&shared, 1, None).unwrap().grid.unwrap();
+    assert_eq!(frame.focus.composition_pane, Some(9));
 
     let commit = |target: GridTarget, seq: u64, text: &str| GridClientMessage::TextCommit {
         request_id: 10 + seq,
@@ -3462,4 +3501,81 @@ fn a_viewer_reattaching_on_another_workspace_keeps_following() {
         state.desktop.clients[&2].workspace, 1,
         "composition viewer stays"
     );
+}
+
+#[test]
+fn unchanged_capture_skips_grid_but_rechecks_viewer_scroll_and_metadata() {
+    let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+    for pane in state.panes.values_mut() {
+        pane.last_output = Instant::now() - Duration::from_secs(30);
+    }
+    let live_id = state.desktop.insert_test_client(&["controls"]);
+    let scrolled_id = state.desktop.insert_test_client(&["scroll"]);
+    let shared = Arc::new(Mutex::new(state));
+    let capture = |client, previous| capture(&shared, client, previous).unwrap();
+    let first = capture(live_id, None);
+    let controls_revision = first.controls.unwrap().revision;
+    let (live_frame, live_views) = first.grid.unwrap();
+    let (other_frame, other_views) = capture(scrolled_id, None).grid.unwrap();
+    let live = Some((&live_frame, live_views.as_slice()));
+    let other = Some((&other_frame, other_views.as_slice()));
+
+    {
+        let mut state = shared.lock().unwrap();
+        let hidden = state.panes.get_mut(&3).unwrap();
+        hidden.parser.process(b"new output in a hidden pane");
+        let size = hidden.parser.screen().size();
+        state.desktop.pane_changed(3, size, false, false);
+    }
+    let unchanged = capture(live_id, live);
+    assert!(unchanged.grid.is_none());
+    assert_eq!(unchanged.controls.unwrap().revision, controls_revision);
+
+    {
+        let mut state = shared.lock().unwrap();
+        state.cfg.toolbar = !state.cfg.toolbar;
+        state.desktop.invalidate();
+    }
+    let controls_only = capture(live_id, live);
+    assert!(controls_only.grid.is_none());
+    assert_ne!(controls_only.controls.unwrap().revision, controls_revision);
+
+    {
+        let mut state = shared.lock().unwrap();
+        let rows = state.panes[&9].parser.screen().retained_scrollback_rows();
+        let grid = state.desktop.panes[&9].grid;
+        state
+            .desktop
+            .clients
+            .get_mut(&scrolled_id)
+            .unwrap()
+            .scroll
+            .insert(9, ScrollPin::new(7, rows, grid));
+        state.desktop.invalidate();
+    }
+    let (scrolled, _) = capture(scrolled_id, other).grid.unwrap();
+    assert!(!scrolled.panes[0].cursor.visible);
+    assert!(capture(live_id, live).grid.is_none());
+
+    {
+        let mut state = shared.lock().unwrap();
+        state.sessions[0].windows[0].name = "重新命名".into();
+        state.desktop.invalidate();
+    }
+    let (renamed, _) = capture(live_id, live).grid.unwrap();
+    assert_eq!(renamed.tabs[0].title, "重新命名");
+    assert_eq!(renamed.panes, live_frame.panes);
+
+    {
+        let mut state = shared.lock().unwrap();
+        let pane = state.panes.get_mut(&9).unwrap();
+        pane.parser.process(b"\x1b[?1049halternate");
+        let size = pane.parser.screen().size();
+        state.desktop.pane_changed(9, size, true, false);
+    }
+    let (alternate, _) = capture(live_id, Some((&renamed, live_views.as_slice())))
+        .grid
+        .unwrap();
+    assert!(alternate.panes[0].modes.alternate_screen);
+    assert_ne!(alternate.panes[0].grid_epoch, renamed.panes[0].grid_epoch);
 }

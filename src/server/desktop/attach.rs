@@ -3,7 +3,7 @@ use crate::server::desktop::action::action;
 use crate::server::desktop::agent_sessions::{
     Throttle, agent_sessions_update, withhold_unfit_agent_sessions,
 };
-use crate::server::desktop::capture::capture;
+use crate::server::desktop::capture::{PaneView, capture, same_view_metadata};
 use crate::server::desktop::target::request_id;
 use crate::server::desktop::*;
 
@@ -320,7 +320,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
         }
         if pending.is_none() && dirty.swap(false, Ordering::AcqRel) {
             let started = Instant::now();
-            let prepared = prepare_frame(&shared, id, &limits);
+            let prepared = prepare_frame(&shared, id, &limits, baseline.as_ref());
             if let Some((count, max)) = slow_frames.note(started.elapsed(), Instant::now()) {
                 crate::log!(
                     "desktop client {id}: {count} frame(s) took over {} ms to prepare since the last report, the slowest {} ms",
@@ -328,11 +328,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                     max.as_millis()
                 );
             }
-            let PreparedFrame {
-                frame,
-                targets,
-                controls,
-            } = match prepared {
+            let PreparedFrame { grid, controls } = match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     connection.arm(Some(Instant::now() + ACK_TIMEOUT));
@@ -355,13 +351,18 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                 published_controls = Some(revision);
                 connection.arm(None);
             }
-            // An idle invalidation only bumps the view revision: nothing to send.
-            if !baseline
-                .as_ref()
-                .is_some_and(|baseline| same_content(&baseline.frame, &frame))
+            if let Some(grid) = grid
+                && !baseline
+                    .as_ref()
+                    .is_some_and(|baseline| same_content(&baseline.frame, &grid.frame))
             {
-                let next =
-                    next_transaction(baseline.as_ref(), &frame, patches, &mut stream_id, &limits);
+                let next = next_transaction(
+                    baseline.as_ref(),
+                    &grid.frame,
+                    patches,
+                    &mut stream_id,
+                    &limits,
+                );
                 let transaction = match next {
                     Some(transaction) => transaction,
                     None => {
@@ -388,8 +389,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                     stream: transaction_stream,
                     seq: transaction_seq,
                     deadline,
-                    targets,
-                    frame,
+                    grid,
                 });
             }
         }
@@ -432,11 +432,20 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                             pending.stream == stream_id && pending.seq == applied_seq
                         }) {
                             let accepted = pending.take().unwrap();
-                            baseline =
-                                Some(Baseline::new(accepted.stream, accepted.seq, accepted.frame));
+                            let targets = accepted
+                                .grid
+                                .pane_views
+                                .iter()
+                                .map(|pane| (pane.id, pane.version))
+                                .collect();
+                            baseline = Some(Baseline::acknowledge(
+                                accepted.stream,
+                                accepted.seq,
+                                accepted.grid,
+                            ));
                             let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(client) = state.desktop.clients.get_mut(&id) {
-                                client.acknowledged = accepted.targets;
+                                client.acknowledged = targets;
                             }
                             connection.arm(None);
                             continue;
@@ -618,48 +627,32 @@ pub(super) struct Baseline {
     pub(super) stream: u64,
     pub(super) seq: u64,
     pub(super) frame: GridFrame,
-    /// The frame's JSON size as the client measures its current frame, computed on the
-    /// first patch attempt against it; `None` when it is over the staging budget.
-    encoded: std::cell::OnceCell<Option<usize>>,
+    pane_views: Vec<PaneView>,
+    /// Exact JSON bytes from validating this frame before sending it.
+    encoded_bytes: usize,
 }
 
 impl Baseline {
-    pub(super) fn new(stream: u64, seq: u64, frame: GridFrame) -> Self {
+    fn acknowledge(stream: u64, seq: u64, grid: PreparedGrid) -> Self {
+        Self {
+            stream,
+            seq,
+            frame: grid.frame,
+            pane_views: grid.pane_views,
+            encoded_bytes: grid.encoded_bytes,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(stream: u64, seq: u64, frame: GridFrame, limits: &GridLimits) -> Self {
+        let encoded_bytes = frame.validate_with_encoded_size(limits).unwrap();
         Self {
             stream,
             seq,
             frame,
-            encoded: std::cell::OnceCell::new(),
+            pane_views: Vec::new(),
+            encoded_bytes,
         }
-    }
-
-    fn encoded_bytes(&self, limit: usize) -> Option<usize> {
-        *self.encoded.get_or_init(|| {
-            let mut counter = ByteCounter { count: 0, limit };
-            serde_json::to_writer(&mut counter, &self.frame)
-                .ok()
-                .map(|()| counter.count)
-        })
-    }
-}
-
-/// Counts serialized bytes, failing once they pass `limit`.
-struct ByteCounter {
-    count: usize,
-    limit: usize,
-}
-
-impl Write for ByteCounter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.count = self
-            .count
-            .checked_add(bytes.len())
-            .filter(|count| *count <= self.limit)
-            .ok_or_else(|| io::Error::other("over the staging budget"))?;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -668,46 +661,25 @@ struct Pending {
     stream: u64,
     seq: u64,
     deadline: Instant,
-    targets: BTreeMap<usize, PaneVersion>,
-    frame: GridFrame,
+    grid: PreparedGrid,
 }
 
-/// One complete frame; the panes are exported under the state lock, the rest outside it.
-struct PreparedFrame {
+/// Capture under the hub lock, then validate the exported frame outside the lock.
+struct PreparedGrid {
     frame: GridFrame,
-    targets: BTreeMap<usize, PaneVersion>,
+    pane_views: Vec<PaneView>,
+    encoded_bytes: usize,
+}
+
+struct PreparedFrame {
+    grid: Option<PreparedGrid>,
     controls: Option<GridControls>,
 }
 
 /// Whether two frames show the same thing. The view revision is ignored: every
 /// invalidation bumps it, including ones that change nothing this client sees.
 pub(super) fn same_content(a: &GridFrame, b: &GridFrame) -> bool {
-    // Destructured so a new frame field cannot be silently left out of the comparison.
-    let GridFrame {
-        daemon_epoch,
-        view_revision: _,
-        viewport,
-        workspaces,
-        tabs,
-        pane_metadata,
-        active_workspace,
-        active_tab,
-        active_pane,
-        focus,
-        layouts,
-        panes,
-    } = a;
-    *daemon_epoch == b.daemon_epoch
-        && *viewport == b.viewport
-        && *active_workspace == b.active_workspace
-        && *active_tab == b.active_tab
-        && *active_pane == b.active_pane
-        && *focus == b.focus
-        && *layouts == b.layouts
-        && *workspaces == b.workspaces
-        && *tabs == b.tabs
-        && *pane_metadata == b.pane_metadata
-        && *panes == b.panes
+    same_view_metadata(a, b) && a.panes == b.panes
 }
 
 /// The next transaction toward `frame`. With the `patch` capability and an acknowledged
@@ -716,9 +688,8 @@ pub(super) fn same_content(a: &GridFrame, b: &GridFrame) -> bool {
 /// bump, for one), it is a Full on a new stream at sequence 1, which replaces every pane.
 /// `None`: not even a Full fits the negotiated limits.
 ///
-/// A patch is also refused when its wire size plus the baseline frame's JSON size is over
-/// `staging_bytes`: the client stages a patch next to a copy of its current frame and counts
-/// both against that budget (`TransactionAssembler`), so it would reject the patch and resync.
+/// Use the assembler's staging cost: the new grid's memory and message payloads, and
+/// for a patch the acknowledged frame's JSON size as well.
 ///
 /// Both `frame` and the baseline's frame come from `prepare_frame`, which already ran
 /// `GridFrame::validate`, so the prevalidated builders skip a second full-frame encode.
@@ -731,10 +702,12 @@ pub(super) fn next_transaction(
 ) -> Option<grid::DisplayTransaction> {
     debug_assert!(frame.validate(limits).is_ok());
     debug_assert!(baseline.is_none_or(|base| base.frame.validate(limits).is_ok()));
-    let fits = |transaction: &grid::DisplayTransaction| {
+    let fits = |transaction: &grid::DisplayTransaction, applied_frame_bytes| {
         transaction.wire_bytes <= limits.pending_bytes as usize
+            && transaction
+                .staging_bytes(applied_frame_bytes)
+                .is_ok_and(|bytes| bytes <= limits.staging_bytes as usize)
     };
-    let staging = limits.staging_bytes as usize;
     if patches
         && let Some(base) = baseline
         && let Some(seq) = base.seq.checked_add(1)
@@ -746,26 +719,24 @@ pub(super) fn next_transaction(
             base.seq,
             limits,
         )
-        && fits(&transaction)
-        && base
-            .encoded_bytes(staging)
-            .and_then(|bytes| bytes.checked_add(transaction.wire_bytes))
-            .is_some_and(|bytes| bytes <= staging)
+        && fits(&transaction, base.encoded_bytes)
     {
         return Some(transaction);
     }
     *stream_id = stream_id.checked_add(1)?;
     grid::full_transaction_prevalidated(frame, *stream_id, 1, limits)
         .ok()
-        .filter(fits)
+        .filter(|transaction| fits(transaction, 0))
 }
 
 fn prepare_frame(
     shared: &Shared,
     id: u64,
     limits: &GridLimits,
+    baseline: Option<&Baseline>,
 ) -> Result<PreparedFrame, GridError> {
-    let capture = capture(shared, id)?;
+    let acknowledged = baseline.map(|base| (&base.frame, base.pane_views.as_slice()));
+    let capture = capture(shared, id, acknowledged)?;
     let controls = capture.controls;
     if let Some(model) = &controls {
         grid::write_frame(
@@ -775,17 +746,149 @@ fn prepare_frame(
         )
         .map_err(|_| GridError::LimitExceeded)?;
     }
-    let targets = capture
-        .panes
-        .iter()
-        .map(|pane| (pane.id, pane.version))
-        .collect();
-    let mut frame = capture.frame;
-    frame.panes = capture.panes.into_iter().map(|pane| pane.grid).collect();
-    frame.validate(limits)?;
-    Ok(PreparedFrame {
-        frame,
-        targets,
-        controls,
-    })
+    let grid = capture
+        .grid
+        .map(|(frame, pane_views)| {
+            let encoded_bytes = frame.validate_with_encoded_size(limits)?;
+            Ok(PreparedGrid {
+                frame,
+                pane_views,
+                encoded_bytes,
+            })
+        })
+        .transpose()?;
+    Ok(PreparedFrame { grid, controls })
+}
+
+#[cfg(test)]
+mod capture_bench {
+    use super::*;
+    use std::hint::black_box;
+
+    #[test]
+    #[ignore = "opt-in release timing; use --release --ignored --nocapture"]
+    fn repeated_desktop_capture_timing() {
+        let (mut state, _, _) = crate::server::arrangements::tests::mock_pane_state();
+        let (rows, cols) = (50, 160);
+        let session = &mut state.sessions[0];
+        session.rows = rows;
+        session.cols = cols;
+        let pane = state.panes.get_mut(&9).unwrap();
+        pane.parser.screen_mut().set_size(rows, cols);
+        let fill = format!(
+            "{}\x1b[1;31m{}界a\u{301}\x1b[0m",
+            "text ".repeat(17),
+            "中".repeat(5)
+        );
+        for _ in 0..250 {
+            pane.parser.process(fill.as_bytes());
+            pane.parser.process(b"\r\n");
+        }
+        state.desktop.pane_changed(9, (rows, cols), false, false);
+        let id = state.desktop.insert_test_client(&[]);
+        let shared = Arc::new(Mutex::new(state));
+        let limits = GridLimits::default();
+        let first = prepare_frame(&shared, id, &limits, None)
+            .unwrap()
+            .grid
+            .unwrap();
+        let first_frame = first.frame.clone();
+        let first_encoded = first.encoded_bytes;
+        let baseline = Baseline::acknowledge(1, 1, first);
+
+        sample("idle-check", 100, || {
+            shared.lock().unwrap().desktop.invalidate();
+            let prepared = prepare_frame(black_box(&shared), id, &limits, Some(&baseline)).unwrap();
+            assert!(black_box(prepared).grid.is_none());
+        });
+
+        {
+            let mut state = shared.lock().unwrap();
+            let pane = state.panes.get_mut(&9).unwrap();
+            pane.parser.process(b"\x1b[24;15Htyped!");
+            state.desktop.pane_changed(9, (rows, cols), false, false);
+        }
+        let next = prepare_frame(&shared, id, &limits, Some(&baseline))
+            .unwrap()
+            .grid
+            .unwrap()
+            .frame;
+        let patch_inputs = (0..100).map(|_| first_frame.clone()).collect::<Vec<_>>();
+        sample_batched("first-patch-after-ack", &patch_inputs, |frame| {
+            let baseline = Baseline {
+                frame,
+                stream: 1,
+                seq: 1,
+                pane_views: Vec::new(),
+                encoded_bytes: first_encoded,
+            };
+            let mut stream = 1;
+            let tx = next_transaction(
+                Some(&baseline),
+                black_box(&next),
+                true,
+                &mut stream,
+                &limits,
+            )
+            .unwrap();
+            assert_eq!(black_box(tx).seq, 2);
+            baseline
+        });
+
+        let state = shared.lock().unwrap();
+        let screen = state.panes[&9].parser.screen();
+        let version = state.desktop.panes[&9];
+        for (label, scroll) in [("live-export", 0), ("history-export", 85)] {
+            sample(label, 200, || {
+                black_box(
+                    super::super::export::export_pane(black_box(screen), 9, version, scroll)
+                        .unwrap(),
+                );
+            });
+        }
+    }
+
+    fn sample(label: &str, iterations: usize, mut run: impl FnMut()) {
+        let mut samples = Vec::with_capacity(7);
+        for round in 0..8 {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                run();
+            }
+            let elapsed = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+            if round > 0 {
+                samples.push(elapsed);
+            }
+        }
+        report(label, samples);
+    }
+
+    fn sample_batched(
+        label: &str,
+        inputs: &[GridFrame],
+        mut run: impl FnMut(GridFrame) -> Baseline,
+    ) {
+        let mut samples = Vec::with_capacity(7);
+        for round in 0..8 {
+            let fresh = inputs.to_vec();
+            let mut outputs = Vec::with_capacity(inputs.len());
+            let start = Instant::now();
+            for input in fresh {
+                outputs.push(black_box(run(black_box(input))));
+            }
+            let elapsed = start.elapsed().as_secs_f64() * 1e6 / inputs.len() as f64;
+            if round > 0 {
+                samples.push(elapsed);
+            }
+        }
+        report(label, samples);
+    }
+
+    fn report(label: &str, mut samples: Vec<f64>) {
+        samples.sort_by(f64::total_cmp);
+        eprintln!(
+            "{label}: median {:.2} us/op, samples {samples:.2?}",
+            samples[samples.len() / 2]
+        );
+    }
 }
