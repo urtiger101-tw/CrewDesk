@@ -270,6 +270,59 @@ fn slow_body_hits_the_deadline() {
 }
 
 #[test]
+fn stalled_body_times_out_before_the_peer_closes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (started, body_started) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        assert_ne!(stream.read(&mut buf).unwrap(), 0);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n\x89PNG\r\n\x1a\n")
+            .unwrap();
+        started.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(4)).is_ok()
+    });
+
+    let policy = Policy {
+        total_timeout: Duration::from_millis(600),
+        ..loopback_policy()
+    };
+    let start = Instant::now();
+    let got = fetch_with(&format!("http://127.0.0.1:{port}/a.png"), &policy);
+    let elapsed = start.elapsed();
+    body_started
+        .try_recv()
+        .expect("peer sent headers and a partial body");
+    let _ = release.send(());
+    assert!(
+        server.join().unwrap(),
+        "client returned after the stall ended"
+    );
+    assert_eq!(got.unwrap_err(), "timed out");
+    assert!(
+        elapsed >= policy.total_timeout / 2 && elapsed < Duration::from_secs(3),
+        "{elapsed:?}"
+    );
+}
+
+#[test]
+fn prematurely_closed_body_is_a_read_failure() {
+    let port = serve(|_, _| {
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 100\r\n\r\n\x89PNG\r\n\x1a\n"
+            .to_vec()
+    });
+    let err = fetch_with(
+        &format!("http://127.0.0.1:{port}/a.png"),
+        &loopback_policy(),
+    )
+    .unwrap_err();
+    assert_eq!(err, "read failed");
+}
+
+#[test]
 fn https_to_http_redirect_is_refused() {
     // Exercised on the pure redirect decision: a hop from https to http never connects.
     let from: Uri = "https://example.com/a".parse().unwrap();
