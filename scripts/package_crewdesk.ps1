@@ -161,6 +161,51 @@ writes provider configuration). Keep all five exes together.
 crewdesk-cli 為 crewdesk-hub 的舊版別名，不保證版本相容。crewdesk-shim.exe 為窗格代理程式 shim
 （只在 CrewDesk 自己的目錄使用，不修改 claude/codex/agy 設定）。五支 exe 必須放在同一目錄。
 
+Update on Windows
+Save your work. If Setup lists CrewDesk files in use, leave Setup at Retry.
+Closing the GUI leaves the Hub and its panes running. Once pane work is
+finished, close the GUI and open PowerShell in the installed CrewDesk folder.
+Run .\crewdesk-hub.exe doctor --json and verify the daemon executable and socket
+belong to this installation. Use the same CREWDESK_HOME and CREWDESK_SOCKET
+settings as your Hub if customized. Then run .\crewdesk-hub.exe server stop for
+that local Hub and choose Retry after it and other listed programs have exited.
+Server stop ends the panes and saves the layout when persistence is enabled.
+The GUI's Quit all sessions command clears the saved layout.
+An unattended update can use /VERYSILENT /NORESTART /LOG="path-to-update.log".
+If Setup exits unsuccessfully because files are in use, close them and run Setup again.
+
+Switching from a portable or local copy in the default install folder
+After the Hub and GUI have exited, rename the existing CrewDesk folder under
+%LOCALAPPDATA%\Programs to CrewDesk-backup or another unused sibling name.
+Keep that entire folder, then choose Retry to install into a new CrewDesk folder.
+The default app data folder is separate. If customized config or state resides
+inside the old program folder, the rename moves it into the backup; decide
+where to keep that data and update its configured path before launching again.
+To roll back the installation files, finish jobs and exit CrewDesk, then
+uninstall the new registered installation. If a CrewDesk folder remains,
+rename it to another unused sibling name before renaming the old backup
+to CrewDesk. Keep your separate CrewDesk data directory in place.
+
+Windows 更新
+請先儲存工作。如果安裝程式列出占用中的檔案，請保留「重試」對話框。
+關閉視窗後，Hub 和窗格仍會執行。窗格工作完成後，關閉視窗，在目前安裝目錄
+開啟 PowerShell。執行 .\crewdesk-hub.exe doctor --json，核對 daemon 的
+executable 和 socket。若有自訂 CREWDESK_HOME 或 CREWDESK_SOCKET，沿用該
+Hub 的設定。接著執行 .\crewdesk-hub.exe server stop。等本機 Hub 和其他
+占用程式退出後按「重試」。server stop 會結束窗格，啟用持久化時會先儲存
+版面配置。GUI 的「結束全部工作階段」會清除已儲存的版面。
+無人值守可用 /VERYSILENT /NORESTART /LOG="path-to-update.log"。若因檔案仍在
+使用而失敗，先正常關閉占用程式，再執行安裝程式。
+
+從預設安裝位置的可攜版或本機編譯版遷移
+確認 GUI 和 Hub 已結束後，把 %LOCALAPPDATA%\Programs 下的 CrewDesk 整個
+資料夾重新命名為 CrewDesk-backup 或同層未使用的名稱。保留備份，再按「重試」
+安裝到新的 CrewDesk 資料夾。預設資料目錄獨立存放。若把自訂設定或狀態放在
+舊程式資料夾內，改名會把它一併移到備份。再次啟動前請確認資料放置的位置，
+並更新自訂路徑。若要還原安裝檔，請先正常退出 CrewDesk，再解除
+安裝新版本。若 CrewDesk 資料夾仍存在，把它改為同層另一個未使用的名稱，再將舊
+備份改回 CrewDesk。獨立的 CrewDesk 資料目錄留在原處。
+
 LAN access is off by default. The installer never changes Windows Firewall.
 Enable a TLS hub on an address and subnet you choose, for example:
   crewdesk-hub lan enable --listen 192.168.1.20:7420 --allow-cidr 192.168.1.0/24
