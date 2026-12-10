@@ -1,11 +1,11 @@
 //! Runtime objects owned by the multiplexer server.
+use crate::api::Status;
 use crate::config::Config;
 use crate::copy::CopyState;
 use crate::layout::{Node, Rect};
 use crate::render::Frame;
 use portable_pty::{Child, MasterPty};
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::time::{Duration, Instant};
 
 /// Explicit launch overrides and transient resolved profile defaults.
@@ -39,9 +39,229 @@ pub struct ShellMark {
 /// Cap pending `pane.command_finished` events buffered between reader drains.
 const OSC133_MAX_PENDING: usize = 32;
 
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ProgramStatus {
+    pub state: Status,
+    pub agent: Option<String>,
+}
+
+const PROGRAM_PREFIX: &[u8] = b"\x1b]7501;";
+const PROGRAM_PAYLOAD_LIMIT: usize = 4096 - PROGRAM_PREFIX.len() - 2;
+
+fn program_label(value: &str) -> Option<String> {
+    let label: String = value
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .flat_map(char::to_lowercase)
+        .collect();
+    let name = label.trim();
+    let stem = name.strip_suffix(".exe").unwrap_or(name);
+    // Follow the process detector's executable kinds. An unknown app is a label
+    // in its own right, even if its name happens to end in ".exe".
+    let name = match stem {
+        "cursor-agent" => "cursor",
+        "kiro-cli" => "kiro",
+        "claude" | "codex" | "sigma" | "opencode" | "gemini" | "agy" | "grok" | "copilot"
+        | "pi" | "omp" | "mastracode" | "droid" | "hermes" | "kilo" | "kimi" | "amp" | "qwen"
+        | "letta" | "maki" | "muse" | "aider" => stem,
+        _ => name,
+    };
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+pub(super) enum PaneOutput<'a> {
+    Terminal(&'a [u8]),
+    ProgramStart,
+    Report(Option<ProgramStatus>),
+    Query(&'static [u8]),
+}
+
+fn program_message(payload: &[u8], terminator: &'static [u8]) -> Option<PaneOutput<'static>> {
+    if payload == b"?" {
+        return Some(PaneOutput::Query(terminator));
+    }
+    let mut state = None;
+    let mut app = None;
+    for pair in std::str::from_utf8(payload).ok()?.split(':') {
+        if let Some((key, value)) = pair.split_once('=') {
+            let value = value.trim();
+            match key.trim() {
+                key if key.len() > 16 => return None,
+                "id" if !value.is_empty() => return None,
+                "app" if value.len() > 32 => return None,
+                "app" => app = Some(value),
+                "state" => state = Some(value),
+                _ => {}
+            }
+        }
+    }
+    let state = match state? {
+        "working" => Status::Working,
+        "blocked" => Status::Blocked,
+        "done" | "error" | "idle" => Status::Idle,
+        "clear" => return Some(PaneOutput::Report(None)),
+        _ => return None,
+    };
+    Some(PaneOutput::Report(Some(ProgramStatus {
+        state,
+        agent: app.and_then(program_label),
+    })))
+}
+
+#[derive(Default)]
+enum OscFrame {
+    #[default]
+    Text,
+    Prefix(usize),
+    Payload,
+    Invalid,
+    Terminator(bool),
+    // Forward other control strings verbatim, including embedded escape sequences.
+    Other {
+        osc: bool,
+        escape: bool,
+    },
+}
+
+impl OscFrame {
+    fn after_escape(byte: u8, terminal: &mut Vec<u8>) -> Self {
+        match byte {
+            b']' => Self::Prefix(2),
+            0x1b => {
+                terminal.push(0x1b);
+                Self::Prefix(1)
+            }
+            _ => {
+                terminal.extend_from_slice(&[0x1b, byte]);
+                if matches!(byte, b'P' | b'X' | b'^' | b'_') {
+                    Self::Other {
+                        osc: false,
+                        escape: false,
+                    }
+                } else {
+                    Self::Text
+                }
+            }
+        }
+    }
+}
+
+/// vt100 discards the OSC terminator and some control bytes before its callback.
+/// Frame 7501 at the PTY boundary so validation sees the original bytes (including
+/// every semicolon), and an unterminated report cannot grow the VT parser's buffer.
+#[derive(Default)]
+pub(super) struct ProgramOsc {
+    frame: OscFrame,
+    payload: Vec<u8>,
+}
+
+impl ProgramOsc {
+    pub fn process(&mut self, bytes: &[u8], mut emit: impl FnMut(PaneOutput<'_>)) {
+        // Ordinary text and CSI traffic can go straight to vt100 in one borrowed slice.
+        if matches!(self.frame, OscFrame::Text)
+            && !bytes
+                .split(|&b| b == 0x1b)
+                .skip(1)
+                .any(|tail| matches!(tail.first(), None | Some(b']' | b'P' | b'X' | b'^' | b'_')))
+        {
+            emit(PaneOutput::Terminal(bytes));
+            return;
+        }
+        let mut terminal = Vec::new();
+        for &byte in bytes {
+            self.frame = match self.frame {
+                OscFrame::Text if byte == 0x1b => OscFrame::Prefix(1),
+                OscFrame::Text => {
+                    terminal.push(byte);
+                    OscFrame::Text
+                }
+                OscFrame::Prefix(1) => OscFrame::after_escape(byte, &mut terminal),
+                OscFrame::Prefix(n) if byte == PROGRAM_PREFIX[n] => {
+                    if n + 1 == PROGRAM_PREFIX.len() {
+                        if !terminal.is_empty() {
+                            emit(PaneOutput::Terminal(&terminal));
+                            terminal.clear();
+                        }
+                        self.payload.clear();
+                        emit(PaneOutput::ProgramStart);
+                        OscFrame::Payload
+                    } else {
+                        OscFrame::Prefix(n + 1)
+                    }
+                }
+                OscFrame::Prefix(n) => {
+                    terminal.extend_from_slice(&PROGRAM_PREFIX[..n]);
+                    terminal.push(byte);
+                    if matches!(byte, 7 | 0x18 | 0x1a) {
+                        OscFrame::Text
+                    } else {
+                        OscFrame::Other {
+                            osc: true,
+                            escape: byte == 0x1b,
+                        }
+                    }
+                }
+                OscFrame::Other { osc, escape } => {
+                    terminal.push(byte);
+                    if (escape && byte == b'\\')
+                        || (osc && byte == 7)
+                        || matches!(byte, 0x18 | 0x1a)
+                    {
+                        OscFrame::Text
+                    } else {
+                        OscFrame::Other {
+                            osc,
+                            escape: byte == 0x1b,
+                        }
+                    }
+                }
+                OscFrame::Payload | OscFrame::Invalid => {
+                    let valid = matches!(self.frame, OscFrame::Payload);
+                    match byte {
+                        7 => {
+                            if valid && let Some(message) = program_message(&self.payload, b"\x07")
+                            {
+                                emit(message);
+                            }
+                            OscFrame::Text
+                        }
+                        0x1b => OscFrame::Terminator(valid),
+                        0x18 | 0x1a => OscFrame::Text,
+                        _ if !valid
+                            || byte.is_ascii_control()
+                            || self.payload.len() == PROGRAM_PAYLOAD_LIMIT =>
+                        {
+                            OscFrame::Invalid
+                        }
+                        _ => {
+                            self.payload.push(byte);
+                            OscFrame::Payload
+                        }
+                    }
+                }
+                OscFrame::Terminator(valid) if byte == b'\\' => {
+                    if valid && let Some(message) = program_message(&self.payload, b"\x1b\\") {
+                        emit(message);
+                    }
+                    OscFrame::Text
+                }
+                // An ESC followed by anything except '\' aborts the report and
+                // starts a new VT sequence. Preserve the output following it.
+                OscFrame::Terminator(_) => OscFrame::after_escape(byte, &mut terminal),
+            };
+        }
+        if !terminal.is_empty() {
+            emit(PaneOutput::Terminal(&terminal));
+        }
+    }
+}
+
 /// Terminal titles are untrusted display hints, not agent identity or lifecycle reports.
 #[derive(Default)]
 pub struct PaneCallbacks {
+    pub(super) program_status: Option<ProgramStatus>,
     pub terminal_title: Option<String>,
     /// Latest OSC 52 clipboard write from the app, waiting for the server to deliver it.
     pub clipboard: Option<String>,
@@ -192,10 +412,33 @@ pub struct Pane {
 }
 
 impl Pane {
+    pub(crate) fn program_status(&self) -> Option<&ProgramStatus> {
+        if self.root_exited.is_some() || self.host_lost.is_some() {
+            return None;
+        }
+        self.parser.callbacks().program_status.as_ref()
+    }
+
+    /// Display kind and its source. Only `agent` carries an instance or sequence.
+    pub(crate) fn effective_agent_kind(&self) -> Option<(&str, &'static str)> {
+        if let Some(agent) = &self.agent {
+            Some((&agent.agent, "explicit-report"))
+        } else if let Some(label) = self.program_status().and_then(|s| s.agent.as_deref()) {
+            Some((label, "program-status"))
+        } else {
+            self.detected_agent
+                .as_ref()
+                .map(|d| (d.agent.as_str(), "process-detection"))
+        }
+    }
+
     /// Run a vt100 operation on this pane, containing its panics (see [`contain_vt`]).
     pub fn vt<R>(&mut self, scrollback: usize, f: impl FnOnce(&mut PaneParser) -> R) -> Option<R> {
         let (rows, cols) = (self.rect.h, self.rect.w);
+        // A screen reset must not discard the root program's last report.
+        let program = self.parser.callbacks_mut().program_status.take();
         let r = contain_vt(&mut self.parser, rows, cols, scrollback, f);
+        self.parser.callbacks_mut().program_status = program;
         if r.is_none() {
             self.copy = None;
         }
@@ -209,7 +452,11 @@ impl Pane {
     /// Valid tier-3 prompt heuristic rule for this pane, or `None` when disabled,
     /// superseded by an explicit report, missing a detected agent, or invalidated by newer output.
     pub fn active_prompt_hint(&self, cfg: &Config) -> Option<&'static str> {
-        if !cfg.attention_heuristic || self.agent.is_some() || self.detected_agent.is_none() {
+        if !cfg.attention_heuristic
+            || self.agent.is_some()
+            || self.program_status().is_some()
+            || self.detected_agent.is_none()
+        {
             return None;
         }
         self.prompt_hint
@@ -406,7 +653,7 @@ pub enum Drag {
 pub struct Client {
     pub focus: super::autofocus::ClientFocus,
     pub session: String,
-    pub sender: Box<dyn Write + Send>,
+    pub(crate) sender: Box<dyn super::client_outbox::ClientSender>,
     pub prefix: bool,
     pub frame: Frame,
     pub prompt: Option<Prompt>,

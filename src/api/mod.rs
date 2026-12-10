@@ -411,7 +411,24 @@ pub fn pane_json(st: &State, pid: usize) -> Option<Value> {
             "resume": a.resume,
         })
     });
-    Some(json!({
+    let mut display = crate::metadata::display::pane(st, pid, crate::i18n::Lang::En);
+    if let Some((label, "program-status")) = p.effective_agent_kind()
+        && let Some(display) = &mut display
+    {
+        display.presentation = st.metadata.presentation(
+            crate::metadata::Key::Pane(pid),
+            std::time::Instant::now(),
+            Some(label),
+            None,
+        );
+        display.agent = display
+            .presentation
+            .display_agent
+            .clone()
+            .or_else(|| Some(label.to_owned()));
+        display.kind_source = "program-status";
+    }
+    let mut pane = json!({
         "pane_id": pane_id_str(pid),
         "root_process_id": p.child.process_id(),
         "workspace_id": crate::workspace::workspace_id_str(s.id),
@@ -442,9 +459,13 @@ pub fn pane_json(st: &State, pid: usize) -> Option<Value> {
             "processes": crate::server::host::processes_json(&l.survivors),
         })),
         "process_detection": {"enabled": st.cfg.agent_detection, "backend": crate::agent_detection::backend(), "kind_only": true},
-        "display": crate::metadata::display::pane(st, pid, crate::i18n::Lang::En),
+        "display": display,
         "tokens": st.metadata.values(crate::metadata::Key::Pane(pid), std::time::Instant::now()),
-    }))
+    });
+    if let Some(program) = p.program_status() {
+        pane["program_status"] = json!(program);
+    }
+    Some(pane)
 }
 
 /// Server entry point for every API request. Long waits must not hold the lock.

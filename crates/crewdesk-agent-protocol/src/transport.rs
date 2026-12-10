@@ -1,5 +1,6 @@
 //! A child agent process spoken to over stdio, one JSON value per line.
 use crate::event::{Codec, Event, LaunchOptions};
+use crate::grapheme::ClusterState;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -34,7 +35,7 @@ pub struct Transport {
     killer: Killer,
     stdin: Option<ChildStdin>,
     rx: Receiver<Incoming>,
-    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<StderrTail>>,
     eof: bool,
 }
 
@@ -78,7 +79,7 @@ impl Transport {
         let stderr_pipe = child.stderr.take().expect("piped stderr");
         let (tx, rx) = mpsc::sync_channel(LINE_QUEUE);
         std::thread::spawn(move || read_lines(BufReader::new(stdout), MAX_LINE, &tx));
-        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let stderr = Arc::new(Mutex::new(StderrTail::default()));
         let sink = Arc::clone(&stderr);
         std::thread::spawn(move || keep_tail(stderr_pipe, &sink, STDERR_TAIL));
         Ok(Self {
@@ -121,8 +122,10 @@ impl Transport {
     }
 
     pub fn stderr_tail(&self) -> String {
-        let bytes = self.stderr.lock().map(|b| b.clone()).unwrap_or_default();
-        String::from_utf8_lossy(&bytes).into_owned()
+        self.stderr
+            .lock()
+            .map(|tail| tail.text())
+            .unwrap_or_default()
     }
 
     /// A handle that ends this agent's process tree from any thread, without blocking.
@@ -305,7 +308,6 @@ fn read_lines(mut reader: impl BufRead, max: usize, tx: &mpsc::SyncSender<Incomi
                     return;
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -321,7 +323,10 @@ fn read_bounded_line(
 ) -> io::Result<Option<usize>> {
     let mut total = 0usize;
     loop {
-        let chunk = reader.fill_buf()?;
+        let chunk = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if chunk.is_empty() {
             return Ok((total > 0).then_some(total));
         }
@@ -331,7 +336,7 @@ fn read_bounded_line(
         };
         let room = max.saturating_sub(buf.len());
         buf.extend_from_slice(&chunk[..take.min(room)]);
-        total += take;
+        total = total.saturating_add(take);
         reader.consume(take);
         if done {
             return Ok(Some(total));
@@ -339,18 +344,63 @@ fn read_bounded_line(
     }
 }
 
-fn keep_tail(mut pipe: impl Read, sink: &Mutex<Vec<u8>>, limit: usize) {
+#[derive(Default)]
+struct StderrTail {
+    bytes: Vec<u8>,
+    // State just before the retained bytes, even if one cluster outgrows the entire tail.
+    discarded: Option<ClusterState>,
+}
+
+impl StderrTail {
+    fn append(&mut self, chunk: &[u8], limit: usize) {
+        self.bytes.extend_from_slice(chunk);
+        let cut = self.bytes.len().saturating_sub(limit);
+        if cut == 0 {
+            return;
+        }
+        let removed = ceil_lossy_char_boundary(&self.bytes, cut);
+        self.discarded
+            .get_or_insert_default()
+            .discard(&self.bytes[..removed]);
+        self.bytes.drain(..removed);
+    }
+
+    fn text(&self) -> String {
+        let text = String::from_utf8_lossy(&self.bytes);
+        let Some(mut state) = self.discarded else {
+            return text.into_owned();
+        };
+        let start = text
+            .char_indices()
+            .find(|&(_, ch)| state.starts_cluster(ch));
+        start.map_or_else(String::new, |(offset, _)| text[offset..].to_owned())
+    }
+}
+
+/// Round up to the end of a scalar or a single lossy UTF-8 replacement. A scalar crossing
+/// the cut can start or finish at most three bytes away.
+fn ceil_lossy_char_boundary(bytes: &[u8], cut: usize) -> usize {
+    let mut offset = cut.saturating_sub(3);
+    for chunk in bytes[offset..bytes.len().min(cut + 3)].utf8_chunks() {
+        if offset + chunk.valid().len() >= cut {
+            return offset + chunk.valid().ceil_char_boundary(cut - offset);
+        }
+        offset += chunk.valid().len() + chunk.invalid().len();
+        if offset >= cut {
+            return offset;
+        }
+    }
+    cut
+}
+
+fn keep_tail(mut pipe: impl Read, sink: &Mutex<StderrTail>, limit: usize) {
     let mut buf = [0u8; 8192];
     loop {
         match pipe.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 if let Ok(mut kept) = sink.lock() {
-                    kept.extend_from_slice(&buf[..n]);
-                    if kept.len() > limit {
-                        let cut = kept.len() - limit;
-                        kept.drain(..cut);
-                    }
+                    kept.append(&buf[..n], limit);
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -421,13 +471,12 @@ impl Session {
         let line = match self.transport.recv_timeout(timeout) {
             Err(_) => return Step::Timeout,
             Ok(Incoming::Eof) => return Step::Exited(self.codec.on_eof()),
-            // A skipped line may have been a request the agent now waits on forever.
             Ok(Incoming::Overlong { bytes }) => {
                 return Step::Events(vec![Event::Error {
                     message: format!(
-                        "agent wrote a {bytes}-byte line over the {MAX_LINE}-byte limit"
+                        "skipped a {bytes}-byte stdout line over the {MAX_LINE}-byte limit"
                     ),
-                    fatal: true,
+                    fatal: false,
                 }]);
             }
             Ok(Incoming::NotUtf8) => {
@@ -491,10 +540,139 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_read_keeps_the_overlong_line_boundary() {
+        struct InterruptOnce(bool);
+        impl Read for InterruptOnce {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(0)
+            }
+        }
+        let input = b"banner: "
+            .as_slice()
+            .chain(InterruptOnce(true))
+            .chain(b"{}\nok\n".as_slice());
+        let (tx, rx) = mpsc::sync_channel(8);
+        read_lines(BufReader::new(input), 8, &tx);
+        drop(tx);
+        assert_eq!(
+            rx.into_iter().collect::<Vec<_>>(),
+            [
+                Incoming::Overlong { bytes: 11 },
+                Incoming::Line("ok".into()),
+                Incoming::Eof
+            ]
+        );
+    }
+
+    #[test]
+    fn session_recovers_after_overlong_and_invalid_stdout() {
+        let mut input =
+            b"{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\"}\n".to_vec();
+        input.extend(std::iter::repeat_n(b'x', MAX_LINE));
+        input.extend_from_slice(
+            b"\n\xff\n\n{\"type\":\"assistant\",\"message\":{\"content\":\"next\"}}\n",
+        );
+        let (tx, rx) = mpsc::sync_channel(8);
+        read_lines(BufReader::new(input.as_slice()), MAX_LINE, &tx);
+        // Replay the reader's frames through the public step API, with no provider installed.
+        let mut transport = Transport::spawn(
+            Path::new("rustc"),
+            &["--version".into()],
+            &std::env::temp_dir(),
+        )
+        .unwrap();
+        transport.rx = rx;
+        let mut session = Session {
+            codec: Box::new(crate::claude::ClaudeCodec::new()),
+            transport,
+            record: None,
+        };
+        let mut step = || session.step(Duration::ZERO);
+        assert_eq!(
+            step(),
+            Step::Events(vec![Event::SessionStarted {
+                session_id: "s".into(),
+                model: None,
+            }])
+        );
+        for message in [
+            format!(
+                "skipped a {}-byte stdout line over the {MAX_LINE}-byte limit",
+                MAX_LINE + 1
+            ),
+            "skipped a stdout line that is not UTF-8".into(),
+        ] {
+            assert_eq!(
+                step(),
+                Step::Events(vec![Event::Error {
+                    message,
+                    fatal: false
+                }])
+            );
+        }
+        assert_eq!(
+            step(),
+            Step::Events(vec![Event::AssistantText {
+                item_id: None,
+                text: "next".into(),
+                delta: false,
+            }])
+        );
+        assert!(matches!(step(), Step::Exited(_)));
+    }
+
+    #[test]
     fn stderr_tail_keeps_the_end() {
-        let sink = Mutex::new(Vec::new());
+        let sink = Mutex::new(StderrTail::default());
         keep_tail(io::Cursor::new(b"0123456789".to_vec()), &sink, 4);
-        assert_eq!(sink.lock().unwrap().as_slice(), b"6789");
+        let tail = sink.lock().unwrap();
+        assert_eq!(tail.bytes.as_slice(), b"6789");
+        assert_eq!(tail.text(), "6789");
+    }
+
+    #[test]
+    fn stderr_cuts_respect_lossy_utf8_units() {
+        let input = b"a\xe2\x82\xf0\x9f\x98\x80\xff\xf0\x9f\x91z";
+        // The lossy decoder sees a, replacement, emoji, replacement, replacement, z.
+        let boundaries = [0, 1, 3, 3, 7, 7, 7, 7, 8, 11, 11, 11, 12];
+        for (cut, expected) in boundaries.into_iter().enumerate() {
+            assert_eq!(ceil_lossy_char_boundary(input, cut), expected);
+        }
+    }
+
+    #[test]
+    fn stderr_tail_skips_partial_clusters_across_pipe_reads() {
+        for cluster in ["e\u{301}", "👩‍👩‍👧‍👦", "🇹🇼", "1\u{fe0f}\u{20e3}", "👍🏽"]
+        {
+            let input = format!("x{cluster}tail");
+            for cut in 1..=1 + cluster.len() {
+                let limit = input.len() - cut;
+                for size in [1, input.len()] {
+                    let mut tail = StderrTail::default();
+                    for chunk in input.as_bytes().chunks(size) {
+                        tail.append(chunk, limit);
+                        assert!(tail.bytes.len() <= limit);
+                    }
+                    let expected = if cut == 1 { &input[1..] } else { "tail" };
+                    assert_eq!(
+                        tail.text(),
+                        expected,
+                        "{cluster:?}, cut {cut}, chunk {size}"
+                    );
+                }
+            }
+        }
+        let mut tail = StderrTail::default();
+        for chunk in "🇹🇼🇯🇵tail".as_bytes().chunks(2) {
+            tail.append(chunk, 13);
+        }
+        assert_eq!(tail.text(), "🇯🇵tail");
+        let mut tail = StderrTail::default();
+        tail.append(b"abc\xffxyz", 4);
+        assert_eq!(tail.text(), "�xyz");
     }
 
     #[test]

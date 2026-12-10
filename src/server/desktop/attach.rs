@@ -16,9 +16,9 @@ fn quit_private_daemon(shared: &Shared) -> ! {
         state.kill_session(0);
     }
     // Protocol agents are child processes of this hub; `exit` would leave them running.
-    // `stop_all` only signals them (it never waits), so it is safe under the hub lock.
-    crate::agent_session::stop_all(&mut state);
-    std::process::exit(0)
+    // `finish_shutdown` signals them (it never waits on them) and flushes queued ANSI
+    // `Exit` messages within a bounded deadline before the process ends.
+    state.finish_shutdown()
 }
 
 /// A snapshot when the store moved past `published`. Read by each client's own worker, so

@@ -106,9 +106,9 @@ impl State {
                 });
                 continue;
             }
-            if let Some(mut c) = self.clients.remove(&id) {
+            if let Some(c) = self.clients.remove(&id) {
                 let text = commands::localize(lang, reason);
-                let _ = write_msg(&mut c.sender, &ServerMsg::Exit(text));
+                self.exit_ansi_client(c, text);
             }
         }
     }

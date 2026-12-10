@@ -73,8 +73,8 @@ Appearing, exiting, replacing, disabling or clearing a detected process cannot
 finish or replace an explicit `agent wait`. Restored reports retain existing
 restored-report semantics; a hint does not upgrade a restored state.
 
-Without a report, detection supplies a name in the sidebar/title and includes the
-pane in `agent list`. Status uses Crew's PTY activity heuristic, plus an optional
+Without an explicit report, detection supplies a name in the sidebar/title and includes the
+pane in `agent list`. Without a program status, Crew uses PTY activity plus an optional
 tier-3 prompt heuristic (`attention-heuristic = on|off`, default `on`, quiet window
 `attention-quiet-ms = 3000`, clamped to at least `busy-secs`). When a pane has no
 explicit report, has a `detected_agent`, and has been quiet for at least the quiet
@@ -93,6 +93,25 @@ completed. Commands that need an
 agent instance, including `agent wait` and `agent prompt`, still require an
 explicit report. Use `pane` commands for an inferred-only terminal and generic
 integration hooks for reliable lifecycle reporting.
+
+## Program status (OSC 7501)
+
+A pane program can report its state through a PTY that forwards OSC sequences.
+For example, a POSIX shell can send `printf '\033]7501;state=blocked:app=codex\007'`.
+`pane get` and `pane list` then include `"program_status":{"state":"blocked","agent":"codex"}`.
+The label is optional. An explicit `pane report-agent` takes priority. Otherwise,
+the program state takes priority over PTY activity and prompt hints. Changes to
+the effective status from a program report emit `agent.status` with source `osc7501`.
+
+Use `working`, `blocked`, or `idle`. Both `done` and `error` map to `idle`.
+`state=clear` removes the report. A nonempty `id` identifies a child report,
+which CrewDesk ignores. Program status ends with the root process. A new pane
+or a restarted server starts without it. Agent waits and prompts require an
+explicit agent instance.
+
+To query support, send `ESC ] 7501 ; ?` followed by BEL or ST (`ESC \`).
+The reply uses the same terminator and carries
+`7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth`.
 
 ## Tier-2 OSC 133 shell marks (advisory)
 
@@ -125,8 +144,8 @@ Pane API snapshots expose these separate fields:
 ```
 
 Only the basename is exposed, not process arguments, environment variables or
-full paths. `display.kind_source` is `explicit-report`, `process-detection`, or
-`none`. With an explicit report, `detected_agent` can still show secondary process
+full paths. In pane JSON, `display.kind_source` is `explicit-report`, `program-status`,
+`process-detection`, or `none`. With an explicit report, `detected_agent` can still show secondary process
 evidence while `display` uses explicit identity. `agent.detected` events carry a
 changed hint or `null` when it disappears. They do not emit `agent.status` or
 `agent.released` lifecycle transitions.

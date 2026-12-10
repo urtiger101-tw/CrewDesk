@@ -109,8 +109,8 @@ impl State {
                 while !self.sessions.is_empty() {
                     self.kill_session(0);
                 }
-                crate::agent_session::stop_all(self);
-                std::process::exit(0);
+                // Flush queued ANSI `Exit` messages before the process ends.
+                self.finish_shutdown();
             }
             other => return Ok(Some(other)),
         }

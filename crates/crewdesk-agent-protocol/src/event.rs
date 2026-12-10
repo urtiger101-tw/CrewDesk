@@ -330,15 +330,17 @@ pub trait Codec {
     fn interrupt(&mut self) -> Result<Vec<String>, CodecError>;
 }
 
-/// Shorten `text` to one display line of at most `max` chars.
+/// Keep up to `max` scalar values from the first display line, plus an ellipsis if shortened.
 pub fn one_line(text: &str, max: usize) -> String {
+    let text = text.trim();
     let line = text
         .split(['\r', '\n'])
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .trim();
-    let mut out: String = line.chars().take(max).collect();
-    if line.chars().count() > max || text.trim().lines().count() > 1 {
+        .next()
+        .unwrap_or_default()
+        .trim_end();
+    let prefix = crate::grapheme::display_prefix(line, max);
+    let mut out = prefix.to_owned();
+    if prefix.len() < text.len() {
         out.push('…');
     }
     out
@@ -352,8 +354,33 @@ mod tests {
     fn one_line_trims_and_marks_cuts() {
         assert_eq!(one_line("ls -la", 80), "ls -la");
         assert_eq!(one_line("\n  cargo test\nmore", 80), "cargo test…");
+        assert_eq!(one_line("first\rsecond", 80), "first…");
         assert_eq!(one_line("abcdef", 3), "abc…");
         assert_eq!(one_line("", 3), "");
+    }
+
+    #[test]
+    fn one_line_keeps_whole_clusters_at_every_cut() {
+        for cluster in [
+            "e\u{301}",
+            "ש\u{05b8}",
+            "का",
+            "👩‍👩‍👧‍👦",
+            "🇹🇼",
+            "1\u{fe0f}\u{20e3}",
+            "👍🏽",
+            "漢\u{e0100}",
+        ] {
+            let text = format!("a{cluster}z");
+            let end = 1 + cluster.chars().count();
+            for max in 1..end {
+                assert_eq!(one_line(&text, max), "a…", "{cluster:?} at {max}");
+            }
+            assert_eq!(one_line(&text, end), format!("a{cluster}…"));
+            assert_eq!(one_line(&text, end + 1), text);
+        }
+        assert_eq!(one_line("🇹🇼🇯🇵x", 3), "🇹🇼…");
+        assert_eq!(one_line("x", 0), "…");
     }
 
     #[test]

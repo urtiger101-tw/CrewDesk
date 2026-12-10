@@ -77,6 +77,121 @@ fn classify_line(line: &str) -> Option<&'static str> {
     None
 }
 
+/// A Copilot selection needs a question or highlighted choice above its key hints.
+/// A newer progress banner ends the previous prompt, even if it is still visible.
+fn classify_copilot(lines: &[&str]) -> Option<&'static str> {
+    let start = lines
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, row)| !row.trim().is_empty())
+        .nth(TAIL_NON_EMPTY_ROWS - 1)
+        .map_or(0, |(i, _)| i);
+    let mut tail = &lines[start..];
+    if let Some(i) = tail.iter().rposition(|line| copilot_working(line)) {
+        tail = &tail[i + 1..];
+    }
+    if let Some(rule) = classify(tail) {
+        return Some(rule);
+    }
+    let body = tail.iter().position(|line| {
+        let row = copilot_row(line);
+        row.ends_with('?')
+            || row.eq_ignore_ascii_case("Permission required")
+            || row.eq_ignore_ascii_case("Permission request")
+            || row
+                .strip_prefix(['❯', '›', '>'])
+                .is_some_and(|s| s.starts_with(' ') && !s.trim().is_empty())
+    })?;
+    // A narrow pane can wrap either key name mid-word. Try only contiguous
+    // footer rows below the body, keeping unrelated text out of the pair.
+    for start in body + 1..tail.len() {
+        let mut footer = String::new();
+        for row in &tail[start..] {
+            let row = copilot_row(row);
+            if row.is_empty() {
+                break;
+            }
+            // A bordered footer can resume with a complete key on a fresh row.
+            if row.split_whitespace().next().is_some_and(|key| {
+                key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("esc")
+            }) {
+                footer.push('|');
+            }
+            footer.extend(
+                row.chars()
+                    .filter(|c| !c.is_whitespace())
+                    .map(|c| c.to_ascii_lowercase()),
+            );
+            if copilot_footer(&footer) {
+                return Some("copilot-selection");
+            }
+        }
+    }
+    None
+}
+
+fn copilot_row(line: &str) -> &str {
+    line.trim_matches(|c: char| c.is_whitespace() || matches!(c, '│' | '║' | '|'))
+}
+
+fn copilot_working(line: &str) -> bool {
+    let lower = copilot_row(line).to_ascii_lowercase();
+    let activity = lower.split('·').find_map(|part| {
+        part.trim_start()
+            .strip_prefix(|c| matches!(c, '◎' | '◉' | '●' | '○' | '⠁'..='⣿'))
+    });
+    let footer = lower.trim_end_matches(')');
+    let interrupt = [
+        "ctrl+c interrupt",
+        "esc esc interrupt",
+        "esc interrupt",
+        "esc again to cancel",
+    ];
+    let last_hint = footer.rsplit(['·', '(']).next().unwrap_or(footer).trim();
+    interrupt.contains(&last_hint)
+        || activity.is_some_and(|s| {
+            s.trim_start().starts_with("waiting for background agents")
+                || footer.ends_with("esc to cancel")
+                || footer.ends_with("esc cancel")
+                || interrupt.iter().any(|hint| footer.ends_with(hint))
+        })
+}
+
+fn copilot_footer(compact: &str) -> bool {
+    const ACCEPT: [&str; 5] = [
+        "enterselect",
+        "entertoselect",
+        "entertoconfirm",
+        "entertosubmit",
+        "enteraccept",
+    ];
+    const CANCEL: [&str; 2] = ["esccancel", "esctocancel"];
+    let mut accept = false;
+    let mut cancel = false;
+    for mut part in compact.split(['·', '•', ',', '|']) {
+        let arrow_action = part.trim_start_matches(['↑', '↓', '↕', '/']);
+        if (arrow_action != part
+            && matches!(arrow_action, "navigate" | "tonavigate" | "move" | "tomove"))
+            || matches!(part, "tabnext" | "tabtoswitch" | "shift+tabprevious")
+        {
+            continue;
+        }
+        while !part.is_empty() {
+            if let Some(rest) = ACCEPT.iter().find_map(|key| part.strip_prefix(key)) {
+                accept = true;
+                part = rest;
+            } else if let Some(rest) = CANCEL.iter().find_map(|key| part.strip_prefix(key)) {
+                cancel = true;
+                part = rest;
+            } else {
+                return false;
+            }
+        }
+    }
+    accept && cancel
+}
+
 /// True when `needle` appears in `haystack` without an ASCII letter immediately before it.
 fn contains_word_start(haystack: &str, needle: &str) -> bool {
     let mut start = 0;
@@ -135,7 +250,12 @@ fn visible_rows(vt: &mut PaneParser) -> Vec<String> {
 /// Sample quiet detected-agent panes under the state lock, classify outside the lock,
 /// then write hints and edge-triggered `pane.attention` events back under the lock.
 pub fn refresh(shared: &Shared) {
-    let samples: Vec<(usize, Instant, Vec<String>)> = {
+    let is_copilot = |pane: &crate::server::Pane| {
+        pane.detected_agent
+            .as_ref()
+            .is_some_and(|d| d.agent == "copilot")
+    };
+    let samples = {
         let mut st = lock(shared);
         if !st.cfg.attention_heuristic {
             Vec::new()
@@ -156,19 +276,25 @@ pub fn refresh(shared: &Shared) {
                     continue;
                 }
                 let mark = p.last_output;
+                let copilot = is_copilot(p);
                 if let Some(rows) = p.vt(scrollback, visible_rows) {
-                    out.push((id, mark, rows));
+                    out.push((id, mark, copilot, rows));
                 }
             }
             out
         }
     };
 
-    let classified: HashMap<usize, (Instant, Option<&'static str>)> = samples
+    let classified: HashMap<_, _> = samples
         .into_iter()
-        .map(|(id, mark, rows)| {
+        .map(|(id, mark, copilot, rows)| {
             let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
-            (id, (mark, classify(&refs)))
+            let rule = if copilot {
+                classify_copilot(&refs)
+            } else {
+                classify(&refs)
+            };
+            (id, (mark, copilot, rule))
         })
         .collect();
 
@@ -191,8 +317,8 @@ pub fn refresh(shared: &Shared) {
             || now.saturating_duration_since(p.last_output) < quiet
         {
             None
-        } else if let Some(&(mark, rule)) = classified.get(&id) {
-            if mark == p.last_output {
+        } else if let Some(&(mark, copilot, rule)) = classified.get(&id) {
+            if mark == p.last_output && copilot == is_copilot(p) {
                 rule.map(|rule| PromptHint {
                     rule,
                     output_mark: mark,

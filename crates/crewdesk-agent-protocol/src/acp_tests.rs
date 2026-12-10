@@ -1077,6 +1077,30 @@ fn non_auth_handshake_error_is_fatal_without_auth_methods() {
 }
 
 #[test]
+fn stray_stdout_preserves_pending_session_new() {
+    let mut codec = AcpCodec::new(AcpFlavor::Agy);
+    codec.start(&opts(None));
+    assert_eq!(codec.decode(&init_result(false)).replies.len(), 1);
+    for stray in [
+        "debug: starting agent",
+        "",
+        r#"{"jsonrpc":"2.0","id":2}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{},"error":{}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":7,"result":{}}"#,
+    ] {
+        let d = codec.decode(stray);
+        assert!(
+            matches!(&d.events[..], [Event::Error { fatal: false, .. }]),
+            "{stray}: {d:?}"
+        );
+        assert!(d.replies.is_empty());
+    }
+    assert!(matches!(&codec.decode(&session_new_result("s")).events[..],
+        [Event::SessionStarted { session_id, .. }] if session_id == "s"));
+    assert!(codec.ready());
+}
+
+#[test]
 fn malformed_lines_are_non_fatal_errors() {
     let mut codec = ready_codec();
     for bad in [

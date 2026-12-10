@@ -1,7 +1,7 @@
 //! Agent state model, reports, waits and prompts. OWNER: worker H3.
 //!
 //! Status precedence: a reported agent state wins (a reported idle with unseen output reads as
-//! `Done`); without a report the output heuristic decides. Handlers lock `Shared` only for each
+//! `Done`); next comes the root program's status, then output heuristics. Handlers lock `Shared` for each
 //! check. Waits poll every [`POLL_INTERVAL`] and never sleep while holding the lock.
 use super::pane as pane_api;
 use super::{
@@ -78,6 +78,11 @@ fn missing_agent(pane: usize) -> ApiError {
 
 /// Effective status of a pane.
 pub fn status(p: &Pane, cfg: &Config) -> Status {
+    if p.agent.is_none()
+        && let Some(program) = p.program_status()
+    {
+        return program.state;
+    }
     derive_status(
         p.agent.as_ref().map(|a| a.state),
         p.busy(cfg),
@@ -100,6 +105,26 @@ pub fn derive_status(
         None if prompt => Status::Blocked,
         None if attention => Status::Done,
         None => Status::Idle,
+    }
+}
+
+pub(crate) fn record_program_change(
+    p: &Pane,
+    cfg: &Config,
+    events: &mut crate::events::Journal,
+    pid: usize,
+    before: Status,
+) {
+    let state = status(p, cfg);
+    if state != before {
+        events.record(
+            "agent.status",
+            Some(pid),
+            json!({
+                "source": "osc7501", "state": state.as_str(),
+                "agent": p.effective_agent_kind().map(|(kind, _)| kind)
+            }),
+        );
     }
 }
 
@@ -356,7 +381,8 @@ fn release_agent(
     seq: Option<u64>,
 ) -> Result<Value, ApiError> {
     let agent = normalize_label(agent)?;
-    let mut st = lock(shared);
+    let mut guard = lock(shared);
+    let st = &mut *guard;
     let p = st
         .panes
         .get_mut(&pid)
@@ -375,9 +401,13 @@ fn release_agent(
         .as_ref()
         .map(|a| json!({"instance": a.instance, "source": a.source, "agent": a.agent}))
         .unwrap_or_default();
+    let before = status(p, &st.cfg);
     p.agent = None;
     p.done_since = None;
     st.events.record("agent.released", Some(pid), event);
+    if p.program_status().is_some() {
+        record_program_change(p, &st.cfg, &mut st.events, pid, before);
+    }
     if st.subagents.parent_ended(pid) {
         st.desktop.invalidate();
     }

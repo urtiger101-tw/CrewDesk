@@ -21,6 +21,7 @@ mod arrangements;
 pub(crate) use arrangements::tests::mock_pane_state;
 pub(crate) mod autofocus;
 pub(crate) mod chrome;
+mod client_outbox;
 pub(crate) mod desktop;
 pub(crate) mod host;
 pub(crate) mod input_writer;
@@ -73,6 +74,7 @@ pub struct State {
     pub(crate) panes: HashMap<usize, Pane>,
     pub(crate) sessions: Vec<Session>,
     pub(crate) clients: HashMap<usize, Client>,
+    closing_ansi: Vec<client_outbox::Closing>,
     pub(crate) next_id: usize,
     /// Last allocated stable workspace/tab ids; also persisted after deletions.
     pub(crate) next_workspace_id: usize,
@@ -153,6 +155,7 @@ pub(crate) fn test_state() -> State {
         panes: HashMap::new(),
         sessions: Vec::new(),
         clients: HashMap::new(),
+        closing_ansi: Vec::new(),
         next_id: 0,
         next_workspace_id: 0,
         next_tab_id: 0,
@@ -268,6 +271,7 @@ pub fn run() -> Result<()> {
         panes: HashMap::new(),
         sessions: vec![],
         clients: HashMap::new(),
+        closing_ansi: Vec::new(),
         next_id: 0,
         next_workspace_id: 0,
         next_tab_id: 0,
@@ -376,15 +380,15 @@ pub fn run() -> Result<()> {
                     }
                 }
             }
+            st.closing_ansi.retain(|exit| exit.pending());
             if !st.sessions.is_empty() {
                 ever_had_session = true;
-            } else if ever_had_session {
+            } else if ever_had_session && st.closing_ansi.is_empty() {
                 // every session was closed by the user: nothing to restore next time
                 if st.cfg.persist {
                     crate::persist::clear();
                 }
-                crate::agent_session::stop_all(&mut st);
-                std::process::exit(0);
+                st.finish_shutdown();
             }
             if st.cfg.theme.preset == "aurora" {
                 let mut directories = Vec::new();
@@ -428,20 +432,7 @@ pub fn run() -> Result<()> {
                     p.done_since = None;
                 }
             }
-            let mut clients = std::mem::take(&mut st.clients);
-            let mut gone = vec![];
-            for (id, c) in clients.iter_mut() {
-                if let Some(out) = render_client(&st, c)
-                    && !out.is_empty()
-                    && write_msg(&mut c.sender, &ServerMsg::Output(out)).is_err()
-                {
-                    gone.push(*id);
-                }
-            }
-            for id in gone {
-                clients.remove(&id);
-            }
-            st.clients = clients;
+            st.render_ansi_clients();
         }
     });
 

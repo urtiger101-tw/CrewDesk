@@ -32,6 +32,27 @@ Crew 演進自 commit `12be9e307e47a56d3bfd669ab7bddb1ee7466e09`；0.5.0 以
 | 單個 pane 跨 workspace 搬移、批次 workspace move_block | 尚未對齊 | 本版跨 workspace 搬移的單位是整個 tab；不新增單 pane／批次 workspace 交易 |
 | 原生系統通知、歷史畫面、不中斷 server handoff | 尚未對齊 | 本版停止 server 仍會結束程序 |
 
+## 2026-12-10 對齊（herdr `47171967`、t3code nightly 20261210）
+
+查核 Herdr 0.9.5 之後 master 的 24 個 commit，以及 t3code 對 agent session 的近期修正。
+實作者為 GPT-6.2 Astra（high），由 Claude Code 監督與整合；行為獨立實作，未搬入上游原始碼。
+
+| 上游變更 | CrewDesk 狀態 | 說明 |
+|---|---|---|
+| herdr `3e31b84e` OSC 7501 program status | 本版新增 | pane 程式以 `ESC]7501;state=...:app=...` 回報 working／blocked／idle（done、error 視為 idle）／clear；`ESC]7501;?` 回覆支援清單。於 PTY 邊界分框、payload 上限約 4 KiB、非空 `id` 忽略；不持久化，根程序結束即清除 |
+| herdr `275f864a` 回報者擁有身分與狀態 | 本版新增 | 優先序：`pane report-agent` > OSC 7501 > 程序偵測與畫面啟發式；`pane get` 的 `display.kind_source` 新增 `program-status` |
+| herdr `48987295` 不為停讀的 client 累積舊畫面 | 本版修正 | ANSI attach client 改由各自的 writer thread 與有界 outbox 寫出；hub 不再持鎖寫 socket，落後的 client 只保留最新全畫面，控制訊息有上限、溢位即斷線。原生桌面 client 已有合併通知，無需變更 |
+| herdr `e1f538ce`、`47171967` Copilot CLI 狀態 | 本版新增 | 偵測為 `copilot` 的安靜 pane 出現權限或選擇提示時判為 Blocked；進度橫幅與單獨的 footer 提示不算提示 |
+| herdr `ff5881ef` 慢速 server 的 socket 不視為過期 | 既有 | `src/ipc.rs` 探測逾時即視為存活 |
+| herdr `6b526626`、`e8d7d970`、`de8503c1` 等 Linux／handoff 修正 | 不適用 | CrewDesk 尚無 server handoff；Linux 剪貼簿 helper 不在範圍 |
+| t3code `194c4ca3` 雜訊 stdout 不中斷連線 | 本版強化 | 三個 codec 遇到非協定行後仍處理下一筆；超過 4 MiB 的行改為非致命錯誤；不完整的回覆封包不會消耗等待中的 handshake |
+| t3code `c385c9f1` 無 phase 與重複訊息 | 既有，補測試 | Codex 無 `phase` 的訊息照常串流；相同文字、不同 item ID 的回覆都保留 |
+| t3code `cc8599f9` 截斷保留完整字素 | 本版新增 | 摘要與 stderr 尾端截斷不切開組合字元、ZWJ 序列、國旗與 keycap（無新依賴的 Unicode 17 範圍表） |
+| t3code `1d11acd0` 一題一答 | 尚未對齊 | Codex 多題 `requestUserInput` 目前回 `-32601`（安全失敗），Claude `AskUserQuestion` 未逐題作答；需同時修改 `Decision`、CLI 與 hub，列為後續工作 |
+
+已知限制：根程序結束但子程序仍保留 pane 時，`pane get` 已回到一般狀態，但訂閱者可能漏收
+狀態事件；標題與側欄的 agent 名稱仍取自程序偵測，尚未採用 OSC 7501 的 `app` 標籤。
+
 ## 行為邊界
 
 - Workspace/tab ID 跨重啟保留；pane ID 需重新查詢。

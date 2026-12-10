@@ -615,6 +615,55 @@ fn interrupt_denies_pending_permissions_once() {
 }
 
 #[test]
+fn stray_stdout_preserves_pending_initialize() {
+    let mut c = started_codec();
+    let init = r#"{"type":"system","subtype":"init","session_id":"s"}"#;
+    assert!(matches!(
+        &c.decode(init).events[..],
+        [Event::SessionStarted { .. }]
+    ));
+    for stray in [
+        "loading...",
+        "",
+        r#"{"unexpected":true}"#,
+        r#"{"type":"control_response","response":{"request_id":"crewdesk-1"}}"#,
+    ] {
+        let d = c.decode(stray);
+        assert!(
+            matches!(&d.events[..], [Event::Error { fatal: false, .. }]),
+            "{stray}: {d:?}"
+        );
+        assert!(d.replies.is_empty());
+    }
+    assert_eq!(
+        c.decode(FULL_TURN.lines().next().unwrap()),
+        Decoded::default()
+    );
+    assert!(c.ready());
+}
+
+#[test]
+fn repeated_assistant_text_keeps_both_message_ids() {
+    let mut c = ready_codec();
+    c.prompt("go").unwrap();
+    for id in ["first", "second"] {
+        let frame = json!({"type": "assistant", "message": {
+            "id": id, "content": [{"type": "text", "text": "same"}]
+        }});
+        assert_eq!(
+            text_of(&c.decode(&frame.to_string()).events),
+            [(Some(id.into()), "same".into(), false)]
+        );
+        let stray = c.decode(r#"{"type":"result"}"#);
+        assert!(matches!(
+            &stray.events[..],
+            [Event::Error { fatal: false, .. }]
+        ));
+        assert!(c.turn_running());
+    }
+}
+
+#[test]
 fn malformed_lines_and_unknown_types() {
     let mut c = ready_codec();
     for bad in ["not json", "[1,2]", r#"{"no_type":1}"#, ""] {

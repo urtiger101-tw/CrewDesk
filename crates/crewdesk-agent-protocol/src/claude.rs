@@ -134,12 +134,16 @@ impl ClaudeCodec {
             return error_event("control_response without `response`".into());
         };
         let id = resp.get("request_id").and_then(Value::as_str).unwrap_or("");
+        let ok = match resp.get("subtype").and_then(Value::as_str) {
+            Some("success") => true,
+            Some("error") => false,
+            _ => return error_event("control_response without a success or error subtype".into()),
+        };
         let Some(kind) = self.own_requests.remove(id) else {
             return Decoded::event(Event::Unknown {
                 raw_type: "control_response".into(),
             });
         };
-        let ok = resp.get("subtype").and_then(Value::as_str) == Some("success");
         match (kind, ok) {
             (CtlKind::Initialize, true) => {
                 self.ready = true;
@@ -426,6 +430,13 @@ impl ClaudeCodec {
                 raw_type: "result/without_turn".into(),
             });
         }
+        let Some(subtype) = obj
+            .get("subtype")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return error_event("result without a subtype".into());
+        };
         let mut events = Vec::new();
         if self.session_id.is_none()
             && let Some(id) = obj.get("session_id").and_then(Value::as_str)
@@ -438,7 +449,6 @@ impl ClaudeCodec {
             });
         }
         self.resolve_all(&mut events);
-        let subtype = obj.get("subtype").and_then(Value::as_str).unwrap_or("");
         let is_error = obj.get("is_error").and_then(Value::as_bool) == Some(true);
         let detail = || {
             if let Some(text) = obj.get("result").and_then(Value::as_str)
@@ -452,18 +462,14 @@ impl ClaudeCodec {
                     return joined.join("; ");
                 }
             }
-            if subtype.is_empty() {
-                "turn failed".to_owned()
-            } else {
-                subtype.to_owned()
-            }
+            subtype.to_owned()
         };
         let mut outcome = match subtype {
             "success" if is_error => TurnOutcome::Failed { message: detail() },
             "success" => TurnOutcome::Completed,
             "error_during_execution" => TurnOutcome::Failed { message: detail() },
             other => TurnOutcome::Stopped {
-                reason: if other.is_empty() { "unknown" } else { other }.to_owned(),
+                reason: other.to_owned(),
             },
         };
         // GUESS: an interrupted turn ends with an error result; report it as Interrupted when

@@ -524,17 +524,18 @@ impl Codec for AcpCodec {
             events.push(event_error("message has no jsonrpc 2.0 field", false));
             return Decoded { events, replies };
         }
-        let params = obj.get("params").cloned().unwrap_or(Value::Null);
-        let (mut new_events, mut new_replies) =
-            match (obj.get("method").and_then(Value::as_str), obj.get("id")) {
-                (Some(method), Some(id)) => self.on_request(id, method, &params),
-                (Some(method), None) => (self.on_notification(method, &params), Vec::new()),
-                (None, Some(id)) => self.on_response(id, obj),
-                (None, None) => (
-                    vec![event_error("message has neither method nor id", false)],
-                    Vec::new(),
-                ),
-            };
+        let params = obj.get("params").unwrap_or(&Value::Null);
+        let (mut new_events, mut new_replies) = match (obj.get("method"), obj.get("id")) {
+            (Some(Value::String(method)), Some(id)) => self.on_request(id, method, params),
+            (Some(Value::String(method)), None) => {
+                (self.on_notification(method, params), Vec::new())
+            }
+            (None, Some(id)) if crate::has_reply_payload(obj) => self.on_response(id, obj),
+            _ => (
+                vec![event_error("invalid JSON-RPC message", false)],
+                Vec::new(),
+            ),
+        };
         events.append(&mut new_events);
         replies.append(&mut new_replies);
         Decoded { events, replies }
