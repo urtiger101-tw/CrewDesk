@@ -212,6 +212,13 @@ impl Host {
     /// state at the time of the click.
     pub(super) fn run_card_action(&mut self, action: agent_session_float::CardAction) {
         use agent_session_float::CardAction;
+        // A backend wake may publish a new request after these hits were painted.
+        if matches!(
+            action,
+            CardAction::Respond { .. } | CardAction::AnswerQuestion { .. }
+        ) {
+            self.agent_cards.sync(&self.app.state, Instant::now());
+        }
         match action {
             CardAction::Body { .. } => {}
             CardAction::FocusPrompt(session) => self.agent_cards.focus(&session),
@@ -220,10 +227,27 @@ impl Host {
                 session,
                 request_id,
                 option_id,
+                ..
             } => {
                 self.agent_cards
                     .answer(&session, &request_id, &option_id, Instant::now());
             }
+            CardAction::AnswerQuestion {
+                session,
+                request_id,
+                question_id,
+                label,
+                ..
+            } => {
+                self.agent_cards.answer_question(
+                    &session,
+                    &request_id,
+                    &question_id,
+                    &label,
+                    Instant::now(),
+                );
+            }
+            CardAction::CopyAnswerCommand(command) => self.app.copy_request = Some(command),
             CardAction::Interrupt(session) => {
                 self.agent_cards.interrupt(&session);
             }

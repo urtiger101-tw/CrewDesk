@@ -84,6 +84,86 @@ fn permission_line(id: &str, suggestions: bool) -> String {
     json!({"type": "control_request", "request_id": id, "request": req}).to_string()
 }
 
+fn ask_line(input: &Value) -> String {
+    json!({"type":"control_request","request_id":72,"request":{
+        "subtype":"can_use_tool","tool_name":"AskUserQuestion","input":input
+    }})
+    .to_string()
+}
+
+#[test]
+fn question_answers_preserve_input_and_use_question_text_as_provider_keys() {
+    let mut c = ready_codec();
+    let mut input = json!({"metadata":{"source":"plans"}, "questions":[
+        {"question":"Which color?","header":"Color","options":[{"label":"Red","description":"Warm"}],"multiSelect":false},
+        {"question":"Which sizes?","header":"Size","options":[],"multiSelect":true}
+    ]});
+    let d = c.decode(&ask_line(&input));
+    let [Event::PermissionRequest(p)] = &d.events[..] else {
+        panic!("missing question request");
+    };
+    assert_eq!(p.questions[0].id, "q1");
+    assert_eq!(p.questions[1].id, "q2");
+    assert!(p.questions[0].allow_other && p.questions[1].multi_select);
+    assert!(matches!(
+        c.respond_permission(
+            &p.request_id,
+            &Decision::Select {
+                option_id: "allow_once".into()
+            }
+        ),
+        Err(CodecError::InvalidAnswer(_))
+    ));
+    let decision = Decision::Answer {
+        answers: serde_json::from_value(json!({"q1":["purple"],"q2":["S","M"]})).unwrap(),
+    };
+    let replies = c.respond_permission(&p.request_id, &decision).unwrap();
+    input["answers"] = json!({"Which color?":"purple","Which sizes?":"S, M"});
+    assert_eq!(
+        v(&replies[0]),
+        json!({"type":"control_response","response":{
+            "subtype":"success","request_id":72,"response":{"behavior":"allow","updatedInput":input}
+        }})
+    );
+}
+
+#[test]
+fn malformed_question_tool_stays_an_ordinary_permission() {
+    let mut c = ready_codec();
+    for input in [
+        json!({"questions":[]}),
+        json!({"questions":[{"question":"One?"},{"header":"missing text"}]}),
+        json!({"questions":[{"question":"A?"},{"question":"A?"}]}),
+    ] {
+        let d = c.decode(&ask_line(&input));
+        let [Event::PermissionRequest(p)] = &d.events[..] else {
+            panic!("missing permission");
+        };
+        assert!(p.questions.is_empty());
+        assert!(matches!(
+            c.respond_permission(
+                &p.request_id,
+                &Decision::Answer {
+                    answers: Default::default()
+                }
+            ),
+            Err(CodecError::InvalidAnswer(_))
+        ));
+        let replies = c
+            .respond_permission(
+                &p.request_id,
+                &Decision::Select {
+                    option_id: "allow_once".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            v(&replies[0])["response"]["response"]["updatedInput"],
+            input
+        );
+    }
+}
+
 fn running_with_permission(suggestions: bool) -> (ClaudeCodec, String) {
     let mut c = ready_codec();
     c.prompt("go").unwrap();

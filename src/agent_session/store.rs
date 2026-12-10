@@ -6,12 +6,14 @@ use super::pump::Queued;
 use super::text::{append_capped, cap_bytes, field, line, text};
 use crewdesk_agent_protocol::transport::Killer;
 use crewdesk_agent_protocol::{
-    Event, PermissionKind, PermissionRequest, Provider, ToolStatus, TurnOutcome, Usage,
+    Decision, Event, PermissionKind, PermissionRequest, Provider, Question, ToolStatus,
+    TurnOutcome, Usage,
 };
 use crewdesk_proto::agent_session::{
     Entry, EntryKind, MAX_DETAIL_BYTES, MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_LABEL_CHARS,
     MAX_OPTION_ID_BYTES, MAX_OPTIONS, MAX_PENDING, MAX_SESSION_BYTES, MAX_TITLE_CHARS, OptionKind,
-    OptionView, PermissionView, SessionState, SessionView, UsageView,
+    OptionView, PermissionView, QuestionOptionView, QuestionView, SessionState, SessionView,
+    UsageView,
 };
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -68,6 +70,47 @@ pub(super) struct Effects {
     pub(super) deny: Vec<String>,
 }
 
+pub(super) struct PendingPermission {
+    pub(super) request_id: String,
+    tool: String,
+    summary: String,
+    detail: String,
+    pub(super) options: Vec<OptionView>,
+    pub(super) questions: Vec<Question>,
+}
+
+impl PendingPermission {
+    fn view(&self) -> PermissionView {
+        PermissionView {
+            request_id: self.request_id.clone(),
+            tool: self.tool.clone(),
+            summary: self.summary.clone(),
+            detail: self.detail.clone(),
+            options: self.options.clone(),
+            questions: self
+                .questions
+                .iter()
+                .map(|q| QuestionView {
+                    id: q.id.clone(),
+                    header: q.header.clone(),
+                    question: q.question.clone(),
+                    multi_select: q.multi_select,
+                    allow_other: q.allow_other,
+                    secret: q.secret,
+                    options: q
+                        .options
+                        .iter()
+                        .map(|o| QuestionOptionView {
+                            label: o.label.clone(),
+                            description: o.description.clone(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+}
+
 pub(super) struct Record {
     pub(super) id: u64,
     pub(super) provider: Provider,
@@ -86,7 +129,7 @@ pub(super) struct Record {
     truncated: bool,
     next_seq: u64,
     partials: Vec<(EntryKind, Option<String>, u64)>,
-    pub(super) pending: Vec<PermissionView>,
+    pub(super) pending: Vec<PendingPermission>,
     usage: Option<UsageView>,
     pub(super) last_error: Option<String>,
     turn_id: Option<String>,
@@ -234,13 +277,44 @@ impl Record {
     }
 
     /// The pump answered `request_id`; `decision` is the journal label.
-    pub(super) fn answered(&mut self, request_id: &str, decision: &str) {
-        self.pending.retain(|p| p.request_id != request_id);
-        set_entry_status(&mut self.entries, request_id, decision);
-        self.journal.push((
-            "agent_session.permission_answered",
-            json!({"session": self.name(), "request_id": request_id, "decision": decision}),
-        ));
+    pub(super) fn answered(&mut self, request_id: &str, label: &str, decision: &Decision) {
+        let mut data = json!({"session": self.name(), "request_id": request_id, "decision": label});
+        set_entry_status(&mut self.entries, request_id, label);
+        if let Some(index) = self.pending.iter().position(|p| p.request_id == request_id) {
+            let pending = self.pending.remove(index);
+            if let Decision::Answer { answers } = decision {
+                let lines = pending
+                    .questions
+                    .iter()
+                    .map(|q| {
+                        let header = if q.header.is_empty() {
+                            &q.id
+                        } else {
+                            &q.header
+                        };
+                        let value = if q.secret {
+                            "(hidden)".into()
+                        } else {
+                            answers[&q.id].join(", ")
+                        };
+                        format!("{header}: {value}")
+                    })
+                    .collect::<Vec<_>>();
+                let body = text(&lines.join("\n"), MAX_ENTRY_BYTES);
+                data["text"] = json!(body);
+                self.push(Entry {
+                    seq: 0,
+                    kind: EntryKind::Permission,
+                    ref_id: Some(request_id.into()),
+                    name: Some(pending.tool),
+                    text: body,
+                    status: Some(label.into()),
+                    partial: false,
+                });
+            }
+        }
+        self.journal
+            .push(("agent_session.permission_answered", data));
         self.unblock();
     }
 
@@ -409,14 +483,24 @@ impl Record {
         }
     }
 
-    fn permission(&mut self, request: PermissionRequest, effects: &mut Effects) {
+    fn permission(&mut self, mut request: PermissionRequest, effects: &mut Effects) {
         let tool = line(&request.tool, MAX_LABEL_CHARS);
         let summary = line(&request.summary, MAX_LABEL_CHARS);
         let unusable = request.request_id.len() > crewdesk_proto::agent_session::MAX_FIELD_BYTES;
-        if unusable || self.pending.len() >= MAX_PENDING {
+        // IDs and selectable labels round-trip verbatim. Refuse keys we cannot display safely.
+        let unsafe_key = request.questions.iter().any(|q| {
+            text(&q.id, q.id.len()) != q.id
+                || q.id.contains(['\n', '\t'])
+                || q.options
+                    .iter()
+                    .any(|o| text(&o.label, o.label.len()) != o.label)
+        });
+        if unusable || unsafe_key || self.pending.len() >= MAX_PENDING {
             effects.deny.push(request.request_id);
             let why = if unusable {
                 "its request id is too long"
+            } else if unsafe_key {
+                "a question id or label contains unsupported control characters"
             } else {
                 "too many permission requests are pending"
             };
@@ -451,12 +535,20 @@ impl Record {
             "agent_session.permission",
             json!({"session": self.name(), "request_id": request.request_id, "tool": tool}),
         ));
-        self.pending.push(PermissionView {
+        for q in &mut request.questions {
+            q.header = text(&q.header, q.header.len());
+            q.question = text(&q.question, q.question.len());
+            for option in &mut q.options {
+                option.description = text(&option.description, option.description.len());
+            }
+        }
+        self.pending.push(PendingPermission {
             request_id: request.request_id,
             tool,
             summary,
             detail: detail(&request.input),
             options,
+            questions: request.questions,
         });
         self.set_state(SessionState::Blocked);
     }
@@ -581,7 +673,7 @@ impl Record {
             can_interrupt: self.can_interrupt,
             entries: self.entries.iter().skip(skip).cloned().collect(),
             truncated: self.truncated || skip > 0,
-            pending: self.pending.clone(),
+            pending: self.pending.iter().map(PendingPermission::view).collect(),
             usage: self.usage.clone(),
             last_error: self.last_error.clone(),
         }

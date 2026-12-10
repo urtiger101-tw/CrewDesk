@@ -52,7 +52,7 @@ Rules every codec follows (the binding text is the `Codec` doc comment in `event
    message (`result`, `turn/completed`, the `session/prompt` response), an error response to the
    codec's own turn request, or the agent's stdout closing (`on_eof`).
 2. Never auto-approve. A permission request becomes an `Event::PermissionRequest`; only an
-   explicit `Decision` (`Select { option_id }`, `Deny`, `Cancel`) from the caller produces a
+   explicit `Decision` (`Select { option_id }`, `Answer { answers }`, `Deny`, `Cancel`) from the caller produces a
    reply. Requests that end without the caller (withdrawn, turn over) get `PermissionResolved`.
 3. Answer every server-to-client JSON-RPC request, echoing its id verbatim. Requests the codec
    does not support get a JSON-RPC error (`-32601`), never silence, so the agent does not hang.
@@ -85,7 +85,10 @@ queued, not merged.
 Map `system/init` → session started, `assistant` content blocks → text / tool call, `user`
 `tool_result` blocks → tool result, `stream_event` deltas → text deltas, `result` → turn completed
 with `total_cost_usd` and usage. `control_request` `can_use_tool` → permission request; reply
-`control_response` with `behavior: allow|deny`. Interrupt: `control_request` `interrupt`.
+`control_response` with `behavior: allow|deny`. Valid `AskUserQuestion` inputs use positional
+IDs (`q1`, `q2`, ...). An answer preserves the input and adds `updatedInput.answers`, keyed by
+question text. Multiple selections are joined with a comma and a space.
+Interrupt: `control_request` `interrupt`.
 
 **Codex** (`codex.rs`). Launch: `app-server`. Frames carry no `jsonrpc` member. Handshake:
 `initialize` (with `clientInfo`) → on response send the `initialized` notification and
@@ -97,7 +100,10 @@ carries `willRetry`). Usage is not in `turn/completed`: it comes from `thread/to
 and is attached to the turn end. Server requests `item/commandExecution/requestApproval`,
 `item/fileChange/requestApproval` and `item/permissions/requestApproval` → permission request;
 file-change approvals carry no paths, so the codec builds the summary from the cached
-`item/started` item. `serverRequest/resolved` → permission resolved. MCP elicitation is
+`item/started` item. `item/tool/requestUserInput` maps each native question ID to its own
+answer array. Deny returns an RPC error. Cancel also interrupts the request's turn.
+The optional recording masks secret answer fields in the outgoing reply.
+`serverRequest/resolved` → permission resolved. MCP elicitation is
 declined; the legacy `execCommandApproval` / `applyPatchApproval` and every other server request
 get `-32601`. Field names come from the generated schema.
 
@@ -205,9 +211,13 @@ Rules from the design review (binding for the implementation):
 - **Read-only.** `ReadOnly` is the default. ACP agents cannot enforce it, so starting one needs
   `--allow-unenforced`; without it `start` fails with `read_only_unenforced`.
 - **Answers.** `respond --option` must name an option of the request that is pending now.
-  Deny, Cancel, Interrupt and Stop are always allowed; prompt, steer and Select are refused
-  while pause-all or a hold applies. Each answer is journalled as
-  `agent_session.permission_answered` (`{session, request_id, decision}`, no text).
+  For questions, `respond --answer` must cover every question ID. A validation error leaves
+  the request pending. Each request accepts up to 16 questions, 32 options per question,
+  16 KiB of question fields combined and 16 KiB of answer values combined.
+  Deny, Cancel, Interrupt and Stop remain available during a hold. A hold or pause-all blocks
+  prompt, steer, Select and Answer. The `agent_session.permission_answered` journal event carries
+  the session ID, request ID and decision. For an answer it also carries the visible answers
+  by header, with `(hidden)` for each secret question.
 - **Codex refusal.** Deny sends `decline` (the turn continues) even when `availableDecisions`
   lists only `cancel`: codex 0.171 accepts it (round 2 recording). Cancel sends `cancel`.
 - **Lost commands.** A command the pump has not picked up within 5 s is withdrawn

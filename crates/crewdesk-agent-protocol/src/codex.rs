@@ -5,6 +5,7 @@
 //! types, `ServerRequest.json`, `ServerNotification.json`). Wire frames carry no `jsonrpc`
 //! member; inbound frames are accepted with or without it.
 use crate::event::*;
+use crate::questions::{QuestionFormat, parse_questions};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
@@ -37,6 +38,7 @@ enum ApprovalKind {
     Command,
     FileChange,
     Permissions,
+    Questions,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +48,7 @@ struct PendingApproval {
     rpc_id: Value,
     kind: ApprovalKind,
     options: Vec<PermissionOption>,
+    questions: Vec<Question>,
     /// Parallel to `options`: the exact `decision` value each option replies with. An object
     /// entry of `availableDecisions` is sent back as the same object.
     wire: Vec<Value>,
@@ -289,6 +292,7 @@ impl CodexCodec {
             "item/commandExecution/requestApproval" => ApprovalKind::Command,
             "item/fileChange/requestApproval" => ApprovalKind::FileChange,
             "item/permissions/requestApproval" => ApprovalKind::Permissions,
+            "item/tool/requestUserInput" => ApprovalKind::Questions,
             "mcpServer/elicitation/request" => {
                 let reply = json!({"id": id, "result": {"action": "decline"}});
                 return Decoded {
@@ -311,7 +315,36 @@ impl CodexCodec {
             }
         };
         let item = str_at(params, "itemId").and_then(|i| self.items.get(i));
+        let mut questions = Vec::new();
         let (tool, summary, entries) = match kind {
+            ApprovalKind::Questions => {
+                let Some(parsed) = parse_questions(params, QuestionFormat::Codex) else {
+                    let message = "invalid or oversized requestUserInput questions";
+                    return Decoded {
+                        events: vec![Event::Error {
+                            message: message.into(),
+                            fatal: false,
+                        }],
+                        replies: vec![
+                            json!({"id":id,"error":{"code":-32602,"message":message}}).to_string(),
+                        ],
+                    };
+                };
+                questions = parsed;
+                let summary = if questions.len() == 1 {
+                    questions[0].question.clone()
+                } else {
+                    format!("{} questions", questions.len())
+                };
+                (
+                    "requestUserInput",
+                    summary,
+                    vec![(
+                        option("decline", "Decline", PermissionKind::RejectOnce),
+                        Value::Null,
+                    )],
+                )
+            }
             ApprovalKind::Command => {
                 let summary = str_at(params, "command")
                     .or_else(|| item.and_then(|i| str_at(i, "command")))
@@ -352,6 +385,7 @@ impl CodexCodec {
             rpc_id: id,
             kind,
             options: options.clone(),
+            questions: questions.clone(),
             wire,
             requested: params.get("permissions").cloned().unwrap_or(json!({})),
             thread_id: str_at(params, "threadId").map(str::to_owned),
@@ -362,6 +396,7 @@ impl CodexCodec {
             tool: tool.into(),
             summary,
             input: params.clone(),
+            questions,
             options,
         }))
     }
@@ -744,9 +779,19 @@ impl Codec for CodexCodec {
             return Err(CodecError::UnknownRequest(request_id.into()));
         };
         let pending = &self.pending[index];
+        decision.validate_questions(&pending.questions)?;
         let position = |id: &str| pending.options.iter().position(|o| o.id == id);
         // The option id (for permissions, the choice name) and the exact wire value to send.
         let (choice, wire) = match decision {
+            Decision::Answer { answers } => {
+                let answers: Map<_, _> = answers
+                    .iter()
+                    .map(|(id, values)| (id.clone(), json!({"answers": values})))
+                    .collect();
+                let reply = json!({"id": pending.rpc_id, "result": {"answers": answers}});
+                self.pending.remove(index);
+                return Ok(vec![reply.to_string()]);
+            }
             Decision::Select { option_id } => match position(option_id) {
                 Some(i) => (option_id.clone(), pending.wire[i].clone()),
                 None => return Err(CodecError::UnknownRequest(option_id.clone())),
@@ -764,17 +809,25 @@ impl Codec for CodexCodec {
             },
         };
         let p = self.pending.remove(index);
-        let result = match p.kind {
-            ApprovalKind::Command | ApprovalKind::FileChange => json!({"decision": wire}),
-            ApprovalKind::Permissions => match choice.as_str() {
-                "accept" => json!({"permissions": p.requested, "scope": "turn"}),
-                "acceptForSession" => json!({"permissions": p.requested, "scope": "session"}),
-                // Grant nothing. The schema has no cancel; Cancel also interrupts below.
-                _ => json!({"permissions": {}}),
-            },
+        let reply = match p.kind {
+            ApprovalKind::Questions => {
+                json!({"id":p.rpc_id, "error":{"code":-32000,"message":"user declined to answer"}})
+            }
+            ApprovalKind::Command | ApprovalKind::FileChange => {
+                json!({"id":p.rpc_id,"result":{"decision": wire}})
+            }
+            ApprovalKind::Permissions => {
+                let result = match choice.as_str() {
+                    "accept" => json!({"permissions": p.requested, "scope": "turn"}),
+                    "acceptForSession" => json!({"permissions": p.requested, "scope": "session"}),
+                    // Grant nothing. The schema has no cancel; Cancel also interrupts below.
+                    _ => json!({"permissions": {}}),
+                };
+                json!({"id":p.rpc_id,"result":result})
+            }
         };
-        let mut lines = vec![json!({"id": p.rpc_id, "result": result}).to_string()];
-        if p.kind == ApprovalKind::Permissions
+        let mut lines = vec![reply.to_string()];
+        if matches!(p.kind, ApprovalKind::Permissions | ApprovalKind::Questions)
             && choice == "cancel"
             && let (Some(thread_id), Some(turn_id)) = (p.thread_id, p.turn_id)
         {

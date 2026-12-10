@@ -14,6 +14,7 @@
 //!   delivered at the front of the next `decode` / `on_eof` result.
 //! - Inbound request ids are echoed back verbatim in replies (they may be strings or numbers).
 use crate::event::*;
+use crate::questions::{QuestionFormat, parse_questions};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
@@ -39,6 +40,7 @@ struct PendingPermission {
     raw_id: Value,
     input: Value,
     suggestions: Option<Value>,
+    questions: Vec<Question>,
     /// A deny reply was already written (by `interrupt`); it is only waiting to be resolved.
     answered: bool,
     /// Only deny is allowed (plan mode must not be left through ExitPlanMode).
@@ -200,6 +202,11 @@ impl ClaudeCodec {
             .filter(|v| !v.is_null() && !read_only)
             .cloned();
         let deny_only = read_only && tool == "ExitPlanMode";
+        let questions = if tool == "AskUserQuestion" {
+            parse_questions(&input, QuestionFormat::Claude).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let summary = summarize(&tool, &input);
         // A re-sent id replaces the old entry rather than duplicating it.
         self.pending.retain(|p| p.key != key);
@@ -208,6 +215,7 @@ impl ClaudeCodec {
             raw_id: raw_id.clone(),
             input: input.clone(),
             suggestions,
+            questions: questions.clone(),
             answered: false,
             deny_only,
         });
@@ -221,7 +229,7 @@ impl ClaudeCodec {
             option("allow_always", "Always allow", PermissionKind::AllowAlways),
             option("deny", "Deny", PermissionKind::RejectOnce),
         ];
-        if deny_only {
+        if deny_only || !questions.is_empty() {
             options.retain(|o| o.kind == PermissionKind::RejectOnce);
         }
         Decoded::event(Event::PermissionRequest(PermissionRequest {
@@ -229,6 +237,7 @@ impl ClaudeCodec {
             tool,
             summary,
             input,
+            questions,
             options,
         }))
     }
@@ -686,8 +695,18 @@ impl Codec for ClaudeCodec {
             Allow { always: bool },
             Deny(Option<String>),
             Cancel,
+            Answer(Value),
         }
+        decision.validate_questions(&self.pending[pos].questions)?;
         let action = match decision {
+            Decision::Answer { answers } => {
+                let by_text: Map<_, _> = self.pending[pos]
+                    .questions
+                    .iter()
+                    .map(|q| (q.question.clone(), Value::String(answers[&q.id].join(", "))))
+                    .collect();
+                Action::Answer(Value::Object(by_text))
+            }
             Decision::Select { option_id } => match option_id.as_str() {
                 "allow_once" => Action::Allow { always: false },
                 "allow_always" => Action::Allow { always: true },
@@ -708,6 +727,11 @@ impl Codec for ClaudeCodec {
         let p = self.pending.remove(pos);
         let mut lines = Vec::new();
         let body = match action {
+            Action::Answer(answers) => {
+                let mut input = p.input;
+                input["answers"] = answers;
+                json!({"behavior":"allow","updatedInput":input})
+            }
             Action::Allow { always } => {
                 let mut body = json!({"behavior": "allow", "updatedInput": p.input});
                 if always && let Some(s) = p.suggestions {

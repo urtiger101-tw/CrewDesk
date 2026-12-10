@@ -15,6 +15,7 @@
 //! (sanitizing), `cli` (argv parsing), `tests` and `pump_tests`.
 use crate::api::ApiResult;
 use crate::server::{Shared, State};
+pub use crewdesk_proto::agent_session::RespondDecision;
 use crewdesk_proto::agent_session::{SessionState, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,7 +39,7 @@ pub const HELP: &str = "Agent sessions (structured protocol agents owned by the 
   crewdesk-hub agent-session read sN
   crewdesk-hub agent-session prompt sN TEXT
   crewdesk-hub agent-session steer sN TEXT
-  crewdesk-hub agent-session respond sN REQUEST_ID (--option ID | --deny [--message TEXT] | --cancel)
+  crewdesk-hub agent-session respond sN REQUEST_ID (--option ID | --answer [ID=]VALUE ... | --deny [--message TEXT] | --cancel)
   crewdesk-hub agent-session interrupt sN
   crewdesk-hub agent-session stop sN
   crewdesk-hub agent-session wait sN [--state STATE ...] [--timeout MS]
@@ -55,14 +56,6 @@ pub enum Approval {
     #[default]
     ReadOnly,
     Ask,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RespondDecision {
-    Select { option_id: String },
-    Deny { message: Option<String> },
-    Cancel,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -106,6 +99,14 @@ pub enum Request {
         session: String,
         request_id: String,
         decision: RespondDecision,
+        #[serde(default)]
+        epoch: Option<String>,
+    },
+    /// CLI spelling; the hub resolves optional id prefixes against this epoch's pending request.
+    RespondAnswers {
+        session: String,
+        request_id: String,
+        values: Vec<String>,
         #[serde(default)]
         epoch: Option<String>,
     },

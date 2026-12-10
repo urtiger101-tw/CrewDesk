@@ -429,6 +429,7 @@ impl AcpCodec {
                 summary,
                 input,
                 options,
+                questions: Vec::new(),
             })],
             Vec::new(),
         )
@@ -607,6 +608,11 @@ impl Codec for AcpCodec {
             .ok_or_else(|| CodecError::UnknownRequest(request_id.into()))?;
         let open = &self.permissions[index];
         let outcome = match decision {
+            Decision::Answer { .. } => {
+                return Err(CodecError::InvalidAnswer(
+                    "ACP permission requests have no questions".into(),
+                ));
+            }
             Decision::Select { option_id } => {
                 if !open.options.iter().any(|option| option.id == *option_id) {
                     return Err(CodecError::UnknownRequest(option_id.clone()));

@@ -79,6 +79,7 @@ impl Codec for FakeCodec {
     fn respond_permission(&mut self, id: &str, d: &Decision) -> Result<Vec<String>, CodecError> {
         let tag = match d {
             Decision::Select { option_id } => format!("select={option_id}"),
+            Decision::Answer { answers } => format!("answer={}", json!(answers)),
             Decision::Deny { .. } => "deny".into(),
             Decision::Cancel => "cancel".into(),
         };
@@ -437,6 +438,118 @@ fn permission_answers_are_validated_guarded_and_journalled() {
             .code,
         "unknown_request"
     );
+}
+
+#[test]
+fn question_answer_retry_is_guarded_and_secret_values_stay_out_of_history() {
+    let hub = Hub::new();
+    let s = hub.start("codex", None).unwrap();
+    hub.ready_idle(&s);
+    hub.prompt(&s, "go").unwrap();
+    let wire = json!({"id":"rpc-3","method":"item/tool/requestUserInput","params":{
+        "threadId":"t","turnId":"u","itemId":"i","isBlocking":true,
+        "questions":[{"id":"color","header":"Color","question":"Which color?","options":[{"label":"Blue","description":"Cool"}]},
+        {"id":"token","header":"Token","question":"Enter token","isSecret":true}]
+    }});
+    let mut provider = crewdesk_agent_protocol::codec(Provider::Codex);
+    hub.push(provider.decode(&wire.to_string()).events);
+    let view = hub.wait(&s, &[SessionState::Blocked]).unwrap();
+    let pending = &view["pending"][0];
+    let id = pending["request_id"].as_str().unwrap();
+    let qs = &pending["questions"];
+    assert_eq!(qs[0]["id"], "color");
+    assert_eq!(qs[0]["question"], "Which color?");
+    assert_eq!(qs[0]["options"][0]["description"], "Cool");
+    assert_eq!(qs[1]["secret"], true);
+    assert_eq!(hub.read(&s).unwrap()["pending"][0]["questions"], *qs);
+    assert_eq!(
+        hub.call(Request::List).unwrap()["sessions"][0]["pending"][0]["questions"],
+        *qs
+    );
+    let answer = |map| RespondDecision::Answer {
+        answers: serde_json::from_value(map).unwrap(),
+    };
+    for (map, issue) in [
+        (
+            json!({"unknown":["x"]}),
+            "missing ids: [color, token]; unknown ids: [unknown]",
+        ),
+        (
+            json!({"color":["Red"],"token":["sensitive-fixture-value"]}),
+            "offered label",
+        ),
+        (
+            json!({"color":["Blue"],"token":["a","b"]}),
+            "number of answers",
+        ),
+    ] {
+        let err = hub.respond(&s, id, answer(map)).unwrap_err();
+        assert_eq!(err.code, "invalid_argument");
+        assert!(
+            err.message.contains(issue)
+                && err
+                    .message
+                    .contains("expected question ids: [color, token]")
+        );
+        assert!(!err.message.contains("sensitive-fixture-value"));
+    }
+    assert_eq!(
+        hub.respond(&s, id, select("decline")).unwrap_err().code,
+        "invalid_argument"
+    );
+    let from_cli = |epoch: &str| {
+        super::cli::parse(
+            "respond",
+            &[
+                s.clone(),
+                id.into(),
+                "--answer=color=Blue".into(),
+                "--answer".into(),
+                "token=sensitive-fixture-value".into(),
+                "--epoch".into(),
+                epoch.into(),
+            ],
+            "",
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        hub.call(from_cli("old-epoch")).unwrap_err().code,
+        "stale_epoch"
+    );
+    lock(&hub.shared).guard.held.insert(9, hold());
+    assert_eq!(
+        hub.call(from_cli(&hub.epoch())).unwrap_err().code,
+        "pane_held"
+    );
+    assert!(hub.journal("agent_session.permission_answered").is_empty());
+    assert_eq!(&hub.read(&s).unwrap()["pending"][0], pending);
+    lock(&hub.shared).guard.held.clear();
+    let ack = hub.call(from_cli(&hub.epoch())).unwrap();
+    assert_eq!(ack["decision"], "answer");
+    let sent = hub.script().sent.last().unwrap().clone();
+    assert_eq!(
+        sent,
+        format!(
+            "respond:{id}:answer={}",
+            json!({"color":["Blue"],"token":["sensitive-fixture-value"]})
+        )
+    );
+    let read = hub.read(&s).unwrap();
+    let snapshot = hub.call(Request::List).unwrap();
+    let journal = hub.journal("agent_session.permission_answered");
+    assert_eq!(journal[0]["text"], "Color: Blue\nToken: (hidden)");
+    assert!(read["pending"].as_array().unwrap().is_empty());
+    assert!(
+        read["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["status"] == "answer" && e["text"] == journal[0]["text"])
+    );
+    for output in [ack, read, snapshot, json!(journal)] {
+        assert!(!output.to_string().contains("sensitive-fixture-value"));
+    }
 }
 
 #[test]
