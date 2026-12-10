@@ -459,7 +459,7 @@ fn native_program_status_transport() {
     }.iter().map(|s| s.to_string()).collect();
     let st = Arc::new(Mutex::new(test_state()));
     let id = api::lock(&st)
-        .spawn_pane_with_shell(&st, 16, 100, None, &BTreeMap::new(), Some(&command))
+        .spawn_pane_with_shell(&st, 16, 100, None, &BTreeMap::new(), Some(&command), None)
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let observed = loop {

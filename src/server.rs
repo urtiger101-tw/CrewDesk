@@ -116,6 +116,10 @@ pub(crate) struct SplitOptions {
     pub env: BTreeMap<String, String>,
     pub profile: Option<String>,
     pub profile_env: Option<BTreeMap<String, String>>,
+    /// Explicit account; `None` inherits the source pane's account unless `no_account`.
+    pub account: Option<String>,
+    /// Start the new pane without the source pane's account.
+    pub no_account: bool,
     pub ratio: Option<f32>,
     pub cwd: Option<String>,
     pub focus: bool,

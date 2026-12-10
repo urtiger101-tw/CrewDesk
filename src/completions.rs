@@ -41,6 +41,7 @@ fn groups() -> Vec<(&'static str, Vec<&'static str>)> {
             ],
         ),
         ("profile", &["list", "add", "remove"]),
+        ("account", &["list", "add", "remove"]),
         ("mcp", &["serve", "config"]),
         (
             "plugin",

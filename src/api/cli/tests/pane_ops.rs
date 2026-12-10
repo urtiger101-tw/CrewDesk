@@ -45,6 +45,68 @@ fn split_profile_flag_is_forwarded_and_command_conflicts() {
 }
 
 #[test]
+fn split_account_flags_combine_with_profile_and_command_but_not_each_other() {
+    let request = run(&[
+        "pane",
+        "split",
+        "--direction",
+        "right",
+        "--account",
+        "work",
+        "--profile",
+        "codex",
+    ])
+    .unwrap();
+    assert!(
+        matches!(request, Request::PaneSplit { profile: Some(p), account: Some(a), no_account: false, .. } if p == "codex" && a == "work")
+    );
+    let request = run(&[
+        "pane",
+        "split",
+        "--direction",
+        "right",
+        "--account",
+        "work",
+        "--command",
+        "echo x",
+    ])
+    .unwrap();
+    assert!(
+        matches!(request, Request::PaneSplit { command: Some(_), account: Some(a), .. } if a == "work")
+    );
+    let request = run(&["pane", "split", "--direction", "right", "--no-account"]).unwrap();
+    assert!(matches!(
+        request,
+        Request::PaneSplit {
+            account: None,
+            no_account: true,
+            ..
+        }
+    ));
+    let request = run(&["pane", "split", "--direction", "right"]).unwrap();
+    assert!(matches!(
+        request,
+        Request::PaneSplit {
+            account: None,
+            no_account: false,
+            ..
+        }
+    ));
+    assert!(
+        run(&[
+            "pane",
+            "split",
+            "--direction",
+            "right",
+            "--account",
+            "work",
+            "--no-account"
+        ])
+        .is_err()
+    );
+}
+
+#[test]
 fn pane_layout_validates_names_and_window_session_targets() {
     for layout in crate::layout::Preset::ALL {
         let request = run_at(
@@ -120,6 +182,8 @@ fn split_defaults_and_all_options() {
             focus: false,
             command: None,
             profile: None,
+            account: None,
+            no_account: false,
         })
     );
     assert_eq!(
@@ -132,6 +196,8 @@ fn split_defaults_and_all_options() {
             focus: false,
             command: None,
             profile: None,
+            account: None,
+            no_account: false,
         })
     );
     assert_eq!(
@@ -155,6 +221,8 @@ fn split_defaults_and_all_options() {
             focus: true,
             command: Some("echo 'a b'".into()),
             profile: None,
+            account: None,
+            no_account: false,
         })
     );
     assert_eq!(
@@ -175,6 +243,8 @@ fn split_defaults_and_all_options() {
             focus: false,
             command: None,
             profile: None,
+            account: None,
+            no_account: false,
         })
     );
 }

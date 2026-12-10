@@ -18,19 +18,21 @@ use std::time::Instant;
 
 pub const HELP: &str = r#"WORKSPACES AND TABS (stable wN / tN identifiers):
   crewdesk-hub workspace list|get [ID|NAME]
-  crewdesk-hub workspace create [NAME] [--cwd PATH] [--env KEY=VALUE] [--command TEXT|--profile NAME] [--focus]
+  crewdesk-hub workspace create [NAME] [--cwd PATH] [--env KEY=VALUE] [--command TEXT|--profile NAME]
+                  [--account NAME] [--focus]
   crewdesk-hub workspace rename ID|NAME NEW_NAME
   crewdesk-hub workspace move ID|NAME --index N
   crewdesk-hub workspace focus|close ID|NAME
   crewdesk-hub tab list|get [ID|NAME] [--workspace ID|NAME]
   crewdesk-hub tab create [NAME] [--workspace ID|NAME] [--cwd PATH] [--env KEY=VALUE]
-                  [--command TEXT|--profile NAME] [--focus|--no-focus]
+                  [--command TEXT|--profile NAME] [--account NAME] [--focus|--no-focus]
   crewdesk-hub tab rename ID|NAME NEW_NAME [--workspace ID|NAME]
   crewdesk-hub tab move ID|NAME --index N [--workspace ID|NAME]
   crewdesk-hub tab move ID|NAME --to-workspace ID|NAME [--index N] [--workspace ID|NAME]
   crewdesk-hub tab focus|close ID|NAME [--workspace ID|NAME]
 Creation defaults to --no-focus. A workspace defaults to the caller's current directory;
 a tab inherits its workspace's directory and environment. --env can be repeated.
+--account runs the new pane under a registered account (crewdesk-hub account add NAME).
 IDs survive rename, unrelated deletion and restart. Processes do not survive a restart.
 Names are exact, including periods and colons. Use name:NAME for legacy ID-shaped names.
 Move uses insertion slots 0..count in the original list; count appends. Adjacent slots
@@ -53,6 +55,8 @@ pub enum Request {
         command: Option<String>,
         #[serde(default)]
         profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
         focus: bool,
     },
     WorkspaceRename {
@@ -86,6 +90,8 @@ pub enum Request {
         command: Option<String>,
         #[serde(default)]
         profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
         focus: bool,
         current: Option<usize>,
     },
@@ -193,6 +199,7 @@ pub(crate) fn validate_env(env: &BTreeMap<String, String>) -> Result<(), ApiErro
                     | "CREWDESK_SOCKET"
                     | "CREWDESK_SERVER_PID"
                     | "CREWDESK_HOME"
+                    | "CREWDESK_ACCOUNT"
             )
         {
             return Err(ApiError::invalid(format!(
@@ -503,6 +510,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
             env,
             command,
             profile,
+            account,
             focus,
         } => {
             if let Some(name) = &name {
@@ -510,6 +518,9 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
             }
             validate_env(&env)?;
             check_command(command.as_deref())?;
+            if let Some(name) = account.as_deref() {
+                crate::account::require(name)?;
+            }
             let mut cwd = checked_cwd(cwd)?;
             let mut command = command;
             let mut profile_env = None;
@@ -558,6 +569,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
                             shell,
                             profile,
                             profile_env,
+                            account,
                         },
                         focus,
                     )
@@ -587,6 +599,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
             env,
             command,
             profile,
+            account,
             focus,
             current,
         } => {
@@ -595,6 +608,9 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
             }
             validate_env(&env)?;
             check_command(command.as_deref())?;
+            if let Some(name) = account.as_deref() {
+                crate::account::require(name)?;
+            }
             let mut cwd = checked_cwd(cwd)?;
             let mut command = command;
             let mut profile_env = None;
@@ -652,6 +668,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
                             shell,
                             profile,
                             profile_env,
+                            account,
                         },
                         focus,
                     )

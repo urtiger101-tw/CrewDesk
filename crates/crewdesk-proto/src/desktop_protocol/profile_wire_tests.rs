@@ -7,6 +7,7 @@ fn profile_none_preserves_legacy_new_pane_and_tab_bytes() {
             GridAction::NewPane {
                 pane_id: 3,
                 profile: None,
+                account: None,
             },
             r#"{"type":"new_pane","pane_id":3}"#,
         ),
@@ -14,6 +15,7 @@ fn profile_none_preserves_legacy_new_pane_and_tab_bytes() {
             GridAction::NewTab {
                 workspace_id: 1,
                 profile: None,
+                account: None,
             },
             r#"{"type":"new_tab","workspace_id":1}"#,
         ),
@@ -24,6 +26,7 @@ fn profile_none_preserves_legacy_new_pane_and_tab_bytes() {
     let action = GridAction::NewPane {
         pane_id: 3,
         profile: Some("work".into()),
+        account: None,
     };
     let json = serde_json::to_string(&action).unwrap();
     assert!(json.contains("\"profile\":\"work\""));

@@ -28,7 +28,7 @@ impl State {
         cols: u16,
         cwd: Option<&str>,
     ) -> Result<usize> {
-        self.spawn_pane_with_env(shared, rows, cols, cwd, &BTreeMap::new())
+        self.spawn_pane_with_env(shared, rows, cols, cwd, &BTreeMap::new(), None)
     }
 
     pub(crate) fn spawn_pane_with_env(
@@ -38,10 +38,12 @@ impl State {
         cols: u16,
         cwd: Option<&str>,
         env: &BTreeMap<String, String>,
+        account: Option<&str>,
     ) -> Result<usize> {
-        self.spawn_pane_with_shell(shared, rows, cols, cwd, env, None)
+        self.spawn_pane_with_shell(shared, rows, cols, cwd, env, None, account)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_pane_with_shell(
         &mut self,
         shared: &Shared,
@@ -50,7 +52,11 @@ impl State {
         cwd: Option<&str>,
         env: &BTreeMap<String, String>,
         startup_shell: Option<&[String]>,
+        account: Option<&str>,
     ) -> Result<usize> {
+        // Resolved before anything is allocated: an unregistered account never falls back to
+        // the default login.
+        let account_env = account.map(crate::account::resolve).transpose()?;
         let id = self.id();
         let pty = native_pty_system();
         let size = PtySize {
@@ -100,6 +106,7 @@ impl State {
             }
         }
         cmd.env("PATH", child_path);
+        apply_account_env(&mut cmd, account_env.as_ref());
         cmd.env("CREW_SOCKET", ipc::guard_base_name());
         cmd.env("CREWDESK", format!("{id}"));
         cmd.env("CREWDESK_PANE_ID", crate::api::pane_id_str(id));
@@ -181,6 +188,7 @@ impl State {
             resume_requested: false,
             restored_shell: false,
             profile: None,
+            account: account.map(str::to_owned),
             detected_agent: None,
             prompt_hint: None,
             label: None,
@@ -239,7 +247,30 @@ fn apply_pane_env(cmd: &mut CommandBuilder, env: &BTreeMap<String, String>) {
             cmd.env_remove(&key);
         }
     }
+    strip_inherited_account_env(cmd, std::env::var_os(crate::account::MARKER_ENV).is_some());
     for (key, value) in pane_user_env(env) {
+        cmd.env(key, value);
+    }
+}
+
+/// A hub started from inside an account pane inherits that account's tool homes. Without this,
+/// every plain pane would silently use that login while claiming none. Only the inherited
+/// layer is cleared, and only then: user layers applied afterwards still win, and a hub whose
+/// own environment carries no marker keeps passing globally set tool homes through as before.
+fn strip_inherited_account_env(cmd: &mut CommandBuilder, hub_has_account: bool) {
+    if hub_has_account {
+        for key in crate::account::ENV_KEYS {
+            cmd.env_remove(key);
+        }
+    }
+}
+
+/// The account's tool homes win over every user layer (hub, profile, workspace and explicit
+/// `--env`), so the account a pane shows is the account in effect. A pane without an account
+/// never inherits the marker from the hub's own environment.
+fn apply_account_env(cmd: &mut CommandBuilder, account_env: Option<&BTreeMap<String, String>>) {
+    cmd.env_remove(crate::account::MARKER_ENV);
+    for (key, value) in account_env.into_iter().flatten() {
         cmd.env(key, value);
     }
 }
@@ -410,6 +441,104 @@ mod osc7501_tests;
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn account_env_beats_explicit_and_profile_values_and_marker_never_leaks() {
+        let home = Path::new(if cfg!(windows) {
+            r"C:\crew-home"
+        } else {
+            "/crew-home"
+        });
+        let account = crate::account::env_for_in(home, "work");
+        // The user layers as the create paths merge them: profile env, then explicit --env.
+        let profile_env = BTreeMap::from([
+            ("CODEX_HOME".to_string(), "PROFILE_CODEX".to_string()),
+            ("PROFILE_ONLY".to_string(), "kept".to_string()),
+        ]);
+        let explicit = BTreeMap::from([
+            ("CODEX_HOME".to_string(), "EXPLICIT_CODEX".to_string()),
+            (
+                "CLAUDE_CONFIG_DIR".to_string(),
+                "EXPLICIT_CLAUDE".to_string(),
+            ),
+        ]);
+        let env = crate::workspace::merged_env(&profile_env, explicit);
+        assert_eq!(env["CODEX_HOME"], "EXPLICIT_CODEX");
+        let mut cmd = CommandBuilder::new("sh");
+        apply_pane_env(&mut cmd, &env);
+        apply_account_env(&mut cmd, Some(&account));
+        for (key, value) in &account {
+            assert_eq!(cmd.get_env(key), Some(std::ffi::OsStr::new(value)), "{key}");
+        }
+        assert_eq!(
+            cmd.get_env("PROFILE_ONLY"),
+            Some(std::ffi::OsStr::new("kept"))
+        );
+        // A differently cased user key cannot shadow the account on Windows either.
+        if cfg!(windows) {
+            let mut cmd = CommandBuilder::new("sh");
+            let lower = BTreeMap::from([("codex_home".to_string(), "LOWER".to_string())]);
+            apply_pane_env(&mut cmd, &lower);
+            apply_account_env(&mut cmd, Some(&account));
+            assert_eq!(
+                cmd.get_env("CODEX_HOME"),
+                Some(std::ffi::OsStr::new(&account["CODEX_HOME"]))
+            );
+        }
+        // Without an account the user's values stay as they were, and an inherited marker
+        // is removed so a plain pane never claims an account.
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.env(crate::account::MARKER_ENV, "inherited");
+        apply_pane_env(&mut cmd, &env);
+        apply_account_env(&mut cmd, None);
+        assert_eq!(cmd.get_env(crate::account::MARKER_ENV), None);
+        assert_eq!(
+            cmd.get_env("CODEX_HOME"),
+            Some(std::ffi::OsStr::new("EXPLICIT_CODEX"))
+        );
+    }
+
+    #[test]
+    fn plain_panes_of_a_hub_started_in_an_account_pane_drop_its_tool_homes() {
+        let inherit = |cmd: &mut CommandBuilder| {
+            for key in crate::account::ENV_KEYS {
+                cmd.env(key, format!("HUB_{key}"));
+            }
+        };
+        // The hub carries an account: the inherited homes go, user layers still apply.
+        let mut cmd = CommandBuilder::new("sh");
+        inherit(&mut cmd);
+        strip_inherited_account_env(&mut cmd, true);
+        for (key, value) in pane_user_env(&BTreeMap::from([(
+            "CODEX_HOME".to_string(),
+            "USER_CODEX".to_string(),
+        )])) {
+            cmd.env(key, value);
+        }
+        apply_account_env(&mut cmd, None);
+        for key in crate::account::ENV_KEYS {
+            let expected = (key == "CODEX_HOME").then(|| std::ffi::OsStr::new("USER_CODEX"));
+            assert_eq!(cmd.get_env(key), expected, "{key}");
+        }
+        // A hub without an account keeps globally set tool homes exactly as before.
+        let mut cmd = CommandBuilder::new("sh");
+        inherit(&mut cmd);
+        strip_inherited_account_env(&mut cmd, false);
+        apply_account_env(&mut cmd, None);
+        for key in crate::account::ENV_KEYS {
+            let expected = format!("HUB_{key}");
+            assert_eq!(cmd.get_env(key), Some(std::ffi::OsStr::new(&expected)));
+        }
+        // An account pane of such a hub gets its own homes regardless.
+        let account = crate::account::env_for_in(Path::new("/h"), "work");
+        let mut cmd = CommandBuilder::new("sh");
+        inherit(&mut cmd);
+        strip_inherited_account_env(&mut cmd, true);
+        apply_account_env(&mut cmd, Some(&account));
+        for key in crate::account::ENV_KEYS {
+            assert_eq!(cmd.get_env(key), Some(std::ffi::OsStr::new(&account[key])));
+        }
+    }
 
     #[test]
     fn inherited_value_is_replaced_by_resolved_path() {

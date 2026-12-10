@@ -100,6 +100,7 @@ pub struct WaitSpec {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Request {
     ProfileList,
+    AccountList,
     Workspace(crate::workspace::Request),
     Worktree(crate::worktree::Request),
     Events(crate::events::Request),
@@ -151,6 +152,12 @@ pub enum Request {
         command: Option<String>,
         #[serde(default)]
         profile: Option<String>,
+        /// Explicit account; omitted inherits the source pane's account.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        /// Start the new pane without the source pane's account.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_account: bool,
     },
     PaneFocus {
         pane: usize,
@@ -439,6 +446,7 @@ pub fn pane_json(st: &State, pid: usize) -> Option<Value> {
         "focused": s.active == wi && w.active == pid,
         "zoomed": w.zoomed && w.active == pid,
         "label": p.label,
+        "account": p.account,
         "cwd": p.cwd.as_deref().map(display_cwd),
         "auto_focus": !p.auto_focus_disabled,
         "plugin_path_dirs": p.plugin_path_dirs,
@@ -473,6 +481,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
     crate::guard::admit(shared, &req)?;
     match req {
         Request::ProfileList => crate::profile::summaries(&lock(shared)).map(Reply::Json),
+        Request::AccountList => crate::account::summaries().map(Reply::Json),
         Request::Workspace(req) => crate::workspace::handle(shared, req),
         Request::Worktree(req) => crate::worktree::handle(shared, req),
         Request::Events(req) => crate::events::handle(shared, req),

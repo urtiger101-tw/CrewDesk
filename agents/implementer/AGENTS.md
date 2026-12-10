@@ -35,5 +35,5 @@ You read this after the root `AGENTS.md`. The primary implementer is Antigravity
   - Keep `ask` rules for git operations that move other agents' uncommitted work.
   - Scripted: `agy -p "<task>" --output-format json`, then `--conversation <id>` to continue. Permissions that are not pre-approved are soft-denied in print mode.
 - Sigma:
-  - Interactive: `sigma --provider token-plan -m deepseek-v4.1-flash-1017 --effort high --cwd D:\CrewDesk`.
+  - Interactive: `sigma --provider token-plan -m deepseek-v4.1-flash-1017 --effort high --cwd F:\CrewDesk`.
   - One shot: add `--non-interactive --no-stdin -p "<task>"`.

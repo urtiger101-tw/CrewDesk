@@ -597,11 +597,35 @@ fn build_windows(
             } else {
                 (explicit_env, false)
             };
+            // A saved account that cannot be used (unregistered, or an unreadable or invalid
+            // accounts.toml) restores as a bare shell without any account, marked, never as
+            // the default login under the same title. It never costs the rest of the layout.
+            let (account, missing_account) = match leaf.account.as_deref() {
+                Some(name) => match crate::account::require(name) {
+                    Ok(()) => (Some(name), false),
+                    Err(error) => {
+                        crate::log!("restore: account {name:?} unavailable: {}", error.message);
+                        (None, true)
+                    }
+                },
+                None => (None, false),
+            };
             let id = st
-                .spawn_pane_with_env(shared, rows, cols, leaf.cwd.as_deref(), &env)
+                .spawn_pane_with_env(shared, rows, cols, leaf.cwd.as_deref(), &env, account)
                 .map_err(|e| format!("spawn pane: {e}"))?;
             spawned.push(id);
-            apply_leaf(st, id, leaf, names);
+            if missing_account {
+                // The saved agent would resume under the default login: restore a bare shell.
+                let bare = LeafSnap {
+                    agent: None,
+                    agent_name: None,
+                    resume: Vec::new(),
+                    ..leaf.clone()
+                };
+                apply_leaf(st, id, &bare, names);
+            } else {
+                apply_leaf(st, id, leaf, names);
+            }
             if let Some(pane) = st.panes.get_mut(&id) {
                 pane.profile = leaf.profile.clone();
                 if pane.profile.is_some() {
@@ -610,6 +634,10 @@ fn build_windows(
                 if missing_profile {
                     let label = pane.label.as_deref().unwrap_or("shell");
                     pane.label = Some(format!("{label} [profile unavailable]"));
+                }
+                if missing_account {
+                    let label = pane.label.as_deref().unwrap_or("shell");
+                    pane.label = Some(format!("{label} [account unavailable]"));
                 }
             }
             Ok(id)

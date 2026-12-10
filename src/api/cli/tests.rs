@@ -32,6 +32,13 @@ fn remote_profile_list_routes_without_exposing_management_commands() {
     );
     assert!(run(&["profile", "add", "work"]).is_err());
     assert!(run(&["profile", "remove", "work"]).is_err());
+    assert_eq!(run(&["account", "list"]), Ok(Request::AccountList));
+    assert_eq!(
+        run(&["account", "list", "--json"]),
+        Ok(Request::AccountList)
+    );
+    assert!(run(&["account", "add", "work"]).is_err());
+    assert!(run(&["account", "remove", "work", "--purge"]).is_err());
 }
 
 #[test]

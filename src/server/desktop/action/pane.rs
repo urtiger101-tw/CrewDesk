@@ -10,6 +10,7 @@ pub(super) fn new_pane(
     limits: &GridLimits,
     pane_id: u64,
     profile: Option<String>,
+    account: Option<String>,
 ) -> Result<Option<u64>, GridError> {
     let pane = usize::try_from(pane_id).map_err(|_| GridError::StaleTarget)?;
     let (si, wi) = state.locate(pane).ok_or(GridError::StaleTarget)?;
@@ -26,6 +27,9 @@ pub(super) fn new_pane(
         .map(|name| crate::profile::resolve(state, name, Default::default(), None, None))
         .transpose()
         .map_err(|_| GridError::InvalidRequest)?;
+    if let Some(name) = account.as_deref() {
+        crate::account::require(name).map_err(|_| GridError::InvalidRequest)?;
+    }
     let command = resolved.as_ref().map(|p| p.command.clone());
     let shell = crate::workspace::startup_shell(state, command.as_deref())
         .map_err(|_| GridError::SpawnFailed)?;
@@ -40,6 +44,7 @@ pub(super) fn new_pane(
                 cwd: resolved.as_ref().and_then(|p| p.cwd.clone()),
                 profile,
                 profile_env: resolved.map(|p| p.env),
+                account,
                 shell,
                 ..Default::default()
             },

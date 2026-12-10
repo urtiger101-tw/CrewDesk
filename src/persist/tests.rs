@@ -18,6 +18,7 @@ fn lookup(id: usize) -> LeafSnap {
         LeafSnap {
             auto_focus_disabled: false,
             profile: None,
+            account: None,
             cwd: Some("/work/api".into()),
             env: Default::default(),
             label: Some("api".into()),
@@ -157,6 +158,47 @@ fn pane_auto_focus_optout_roundtrips_and_old_snapshots_default_enabled() {
     assert_eq!(serde_json::from_str::<LeafSnap>(&json).unwrap(), leaf);
     let snap = snapshot_of(&[three_pane_session()], &|_| leaf.clone());
     assert_eq!(parse_snapshot(&serialize(&snap).unwrap()).unwrap(), snap);
+}
+
+#[test]
+fn pane_account_roundtrips_by_name_and_old_snapshots_load_without_one() {
+    // A leaf saved before accounts existed has no `account` key and still loads unchanged.
+    let old = r#"{"cwd":"/work/1","env":{"PROFILE_VALUE":"x"},"label":null,"agent":null,"agent_name":null,"resume":[]}"#;
+    let leaf: LeafSnap = serde_json::from_str(old).unwrap();
+    assert_eq!(leaf.account, None);
+    assert_eq!(serde_json::to_string(&leaf).unwrap(), old);
+    let leaf = LeafSnap {
+        profile: Some("codex".into()),
+        account: Some("work".into()),
+        ..plain_leaf(1)
+    };
+    let json = serde_json::to_string(&leaf).unwrap();
+    assert!(json.contains("\"account\":\"work\""));
+    // Only the name is kept: no account path or tool home reaches the state file.
+    for derived in [
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "GH_CONFIG_DIR",
+        "accounts",
+    ] {
+        assert!(!json.contains(derived), "{derived} in {json}");
+    }
+    assert_eq!(serde_json::from_str::<LeafSnap>(&json).unwrap(), leaf);
+    let snap = snapshot_of(&[three_pane_session()], &|_| leaf.clone());
+    validate(&snap).unwrap();
+    assert_eq!(parse_snapshot(&serialize(&snap).unwrap()).unwrap(), snap);
+}
+
+#[test]
+fn validate_rejects_an_invalid_saved_account_name() {
+    for name in ["../escape", "Work", ""] {
+        let bad = LeafSnap {
+            account: Some(name.into()),
+            ..plain_leaf(1)
+        };
+        let snap = snapshot_of(&[three_pane_session()], &|_| bad.clone());
+        assert!(validate(&snap).is_err(), "{name:?} accepted");
+    }
 }
 
 #[test]
