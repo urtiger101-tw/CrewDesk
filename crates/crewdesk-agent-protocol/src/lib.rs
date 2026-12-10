@@ -9,6 +9,7 @@ pub mod claude;
 pub mod codex;
 pub mod event;
 mod grapheme;
+mod questions;
 pub mod transport;
 
 pub use event::*;

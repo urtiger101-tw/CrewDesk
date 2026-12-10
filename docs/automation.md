@@ -197,8 +197,11 @@ crewdesk-hub agent-session stop s1
 - Approval defaults to `read-only` (Codex read-only sandbox, Claude plan mode). ACP agents
   cannot enforce it: `start agy|gemini` fails with `read_only_unenforced` unless
   `--allow-unenforced` is given, and the session then shows `enforces_read_only: false`.
-- `respond --option ID` must name an option of a request that is pending now
-  (`unknown_request`, `unknown_option`). `prompt`, `steer` and `respond --option` are refused
+- `respond --option ID` must name an option of a pending approval. For a question request,
+  use the IDs from `pending[].questions`, for example
+  `respond s1 REQUEST_ID --answer color=blue --answer size=large`.
+  Repeat an ID for multiple selections. A single question also accepts `--answer VALUE`.
+  An invalid answer set leaves the request pending. `prompt`, `steer` and both positive responses are refused
   while `guard pause-all` or a hold on the session's pane applies (`start --prompt` too);
   `respond --deny`, `respond --cancel`, `interrupt` and `stop` always work.
 - Actions take `--epoch E` (the `daemon_epoch` of `list`); a different hub run fails with
@@ -211,10 +214,11 @@ crewdesk-hub agent-session stop s1
   drops the oldest ended one, else fails with `too_many_sessions`.
 - `list` is the snapshot the desktop gets (the last 80 entries per session, about 256 KiB in
   all, `truncated` set); `read sN` returns every kept entry (400 entries, 512 KiB of text).
-- Journal events carry identity and outcome only, never transcript text:
+- Journal events include
   `agent_session.started`, `agent_session.state` (`{session, state}`),
   `agent_session.permission` (`{session, request_id, tool}`),
-  `agent_session.permission_answered` (`{session, request_id, decision}`),
+  `agent_session.permission_answered` (session, request ID and decision, with an additional
+  `text` field for question answers that shows `(hidden)` for secret questions),
   `agent_session.turn` (`{session, outcome}`), `agent_session.ended`.
 
 ## JSON lines

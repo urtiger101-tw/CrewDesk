@@ -1,6 +1,7 @@
 //! Shared event model and the codec contract every provider adapter implements.
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// ACP agents differ only in how they are launched.
@@ -98,6 +99,23 @@ pub struct PermissionOption {
     pub kind: PermissionKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Question {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub options: Vec<QuestionOption>,
+    pub multi_select: bool,
+    pub allow_other: bool,
+    pub secret: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PermissionRequest {
     /// Codec-issued key passed back to [`Codec::respond_permission`]. Unique per session.
@@ -108,8 +126,11 @@ pub struct PermissionRequest {
     pub summary: String,
     /// The provider's raw input/params for display.
     pub input: Value,
-    /// Always at least one allow and one reject option.
+    /// For questions, answer with `Decision::Answer`; options hold only reject choices.
+    /// Ordinary approvals advertise the choices the provider can honor.
     pub options: Vec<PermissionOption>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<Question>,
 }
 
 /// A caller's explicit answer to a permission request.
@@ -118,6 +139,10 @@ pub struct PermissionRequest {
 pub enum Decision {
     /// Choose one of the request's [`PermissionOption`]s by id.
     Select { option_id: String },
+    /// One entry per question, keyed by the advertised id.
+    Answer {
+        answers: BTreeMap<String, Vec<String>>,
+    },
     /// Refuse; the turn continues (Codex `decline`, Claude `deny`, ACP the reject-once option).
     Deny { message: Option<String> },
     /// Refuse and end the turn (Codex `cancel`, ACP `cancelled`, Claude deny + interrupt).
@@ -262,6 +287,7 @@ pub enum CodecError {
     /// `respond_permission` got a key that is not pending, or an option id the request did not
     /// offer.
     UnknownRequest(String),
+    InvalidAnswer(String),
     /// The protocol has no such operation.
     Unsupported(&'static str),
 }
@@ -272,6 +298,7 @@ impl std::fmt::Display for CodecError {
             CodecError::NotReady => write!(f, "agent session is not ready"),
             CodecError::Busy => write!(f, "a turn is running"),
             CodecError::UnknownRequest(id) => write!(f, "no pending permission request {id}"),
+            CodecError::InvalidAnswer(message) => f.write_str(message),
             CodecError::Unsupported(what) => write!(f, "not supported by this protocol: {what}"),
         }
     }

@@ -48,7 +48,7 @@ Crew 演進自 commit `12be9e307e47a56d3bfd669ab7bddb1ee7466e09`；0.5.0 以
 | t3code `194c4ca3` 雜訊 stdout 不中斷連線 | 本版強化 | 三個 codec 遇到非協定行後仍處理下一筆；超過 4 MiB 的行改為非致命錯誤；不完整的回覆封包不會消耗等待中的 handshake |
 | t3code `c385c9f1` 無 phase 與重複訊息 | 既有，補測試 | Codex 無 `phase` 的訊息照常串流；相同文字、不同 item ID 的回覆都保留 |
 | t3code `cc8599f9` 截斷保留完整字素 | 本版新增 | 摘要與 stderr 尾端截斷不切開組合字元、ZWJ 序列、國旗與 keycap（無新依賴的 Unicode 17 範圍表） |
-| t3code `1d11acd0` 一題一答 | 尚未對齊 | Codex 多題 `requestUserInput` 目前回 `-32601`（安全失敗），Claude `AskUserQuestion` 未逐題作答；需同時修改 `Decision`、CLI 與 hub，列為後續工作 |
+| t3code `1d11acd0` 一題一答 | 本版新增 | Codex `requestUserInput` 與 Claude `AskUserQuestion` 以題目 ID 逐題作答（`respond --answer ID=VALUE`）；多題時不接受未指定 ID 的答案；答錯時請求保留可重試；機密答案不進 journal、transcript 與錄製；桌面卡片可一鍵回答單一非機密單選題，其餘顯示可複製的命令 |
 
 已知限制：根程序結束但子程序仍保留 pane 時，`pane get` 已回到一般狀態，但訂閱者可能漏收
 狀態事件；標題與側欄的 agent 名稱仍取自程序偵測，尚未採用 OSC 7501 的 `app` 標籤。

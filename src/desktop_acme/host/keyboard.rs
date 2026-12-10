@@ -230,9 +230,10 @@ mod tests {
         })
     }
 
-    fn pending_host() -> Host {
+    fn pending_host(question: bool) -> Host {
         use crewdesk_proto::agent_session::{
-            OptionKind, OptionView, PermissionView, SessionState, SessionView, Snapshot,
+            OptionKind, OptionView, PermissionView, QuestionOptionView, QuestionView, SessionState,
+            SessionView, Snapshot,
         };
         let mut host = host();
         let session = SessionView {
@@ -252,13 +253,33 @@ mod tests {
             truncated: false,
             pending: vec![PermissionView {
                 request_id: "r1".into(),
+                questions: if question {
+                    vec![QuestionView {
+                        id: "color".into(),
+                        header: "Color".into(),
+                        question: "Which color?".into(),
+                        options: vec![QuestionOptionView {
+                            label: "Blue".into(),
+                            description: String::new(),
+                        }],
+                        multi_select: false,
+                        allow_other: false,
+                        secret: false,
+                    }]
+                } else {
+                    vec![]
+                },
                 tool: "Bash".into(),
                 summary: "ls".into(),
                 detail: "ls".into(),
                 options: vec![OptionView {
-                    id: "a".into(),
-                    label: "Allow".into(),
-                    kind: OptionKind::AllowOnce,
+                    id: if question { "r" } else { "a" }.into(),
+                    label: if question { "Reject" } else { "Allow" }.into(),
+                    kind: if question {
+                        OptionKind::RejectOnce
+                    } else {
+                        OptionKind::AllowOnce
+                    },
                 }],
             }],
             usage: None,
@@ -289,29 +310,131 @@ mod tests {
         Ok(())
     }
 
+    fn armed_host(question: bool) -> Host {
+        let mut host = pending_host(question);
+        host.paint(1600.0, 1000.0);
+        host.paint(1600.0, 1000.0);
+        std::thread::sleep(agent_session_float::ARM_DELAY);
+        host.paint(1600.0, 1000.0);
+        host
+    }
+
     #[test]
-    fn no_key_answers_a_permission_request() {
-        let mut host = pending_host();
-        host.agent_cards.transport = |_| panic!("a key must never reach the hub");
-        for key in [
-            PlatformKey::Enter,
-            PlatformKey::Space,
-            PlatformKey::Tab,
-            PlatformKey::Escape,
-            PlatformKey::ArrowDown,
-        ] {
-            press(&mut host, key);
-            assert!(
-                host.agent_cards.take_outbox().is_empty(),
-                "{key:?} queued a request"
-            );
+    fn no_key_answers_a_permission_or_question_request() {
+        for question in [false, true] {
+            let mut host = armed_host(question);
+            host.agent_cards.transport = |_| panic!("a key must never reach the hub");
+            assert!(host.hits.iter().any(|hit| matches!(&hit.action,
+            UiAction::AgentSession(agent_session_float::CardAction::AnswerQuestion { .. }) if question)
+            || matches!(&hit.action, UiAction::AgentSession(agent_session_float::CardAction::Respond { option_id, .. }) if !question && option_id == "a")));
+            for key in [
+                PlatformKey::Enter,
+                PlatformKey::Space,
+                PlatformKey::Tab,
+                PlatformKey::Escape,
+                PlatformKey::ArrowDown,
+            ] {
+                press(&mut host, key);
+                assert!(
+                    host.agent_cards.take_outbox().is_empty(),
+                    "{key:?} queued a request"
+                );
+            }
+            assert!(!host.agent_cards.typing());
+            // Even an answer already flushed out of the outbox would still be in flight.
+            let now = Instant::now();
+            assert!(if question {
+                host.agent_cards
+                    .answer_question("s1", "r1", "color", "Blue", now)
+            } else {
+                host.agent_cards.answer("s1", "r1", "a", now)
+            });
         }
-        assert!(!host.agent_cards.typing());
+    }
+
+    #[test]
+    fn a_question_click_checks_the_latest_host_snapshot_before_repaint() {
+        let mut host = armed_host(true);
+        host.agent_cards.transport = |_| Ok(());
+        let hit = host
+            .hits
+            .iter()
+            .find(|h| {
+                matches!(
+                    &h.action,
+                    UiAction::AgentSession(agent_session_float::CardAction::AnswerQuestion { .. })
+                )
+            })
+            .expect("armed answer hit");
+        let [x, y, w, h] = hit.rect;
+        let point = (x + w / 2.0, y + h / 2.0);
+        host.pointer_button(true, point, 0);
+        let snapshot = std::sync::Arc::make_mut(host.app.state.agent_sessions.as_mut().unwrap());
+        snapshot.revision += 1;
+        snapshot.sessions[0].pending[0].questions[0].question = "Remove this color?".into();
+        host.pointer_button(false, point, 0);
+        assert!(
+            !host.agent_cards.armed("s1", "r1", Instant::now()),
+            "stale hit must be disarmed at dispatch"
+        );
+    }
+
+    #[test]
+    fn clicking_the_card_sends_the_answer_and_clicking_the_hint_only_copies() {
+        use crate::agent_session::{Request, RespondDecision};
+        static TX: std::sync::OnceLock<std::sync::mpsc::Sender<Request>> =
+            std::sync::OnceLock::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        TX.set(tx).unwrap();
+        let mut host = armed_host(true);
+        host.agent_cards.transport = |r| TX.get().unwrap().send(r).map_err(|e| e.to_string());
+        let click = |host: &mut Host, wanted: fn(&agent_session_float::CardAction) -> bool| {
+            let hit = host
+                .hits
+                .iter()
+                .find(|h| matches!(&h.action, UiAction::AgentSession(a) if wanted(a)))
+                .unwrap();
+            let [x, y, w, h] = hit.rect;
+            let point = (x + w / 2.0, y + h / 2.0);
+            host.pointer_button(true, point, 0);
+            host.pointer_button(false, point, 0);
+        };
+        click(&mut host, |a| {
+            matches!(a, agent_session_float::CardAction::AnswerQuestion { .. })
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Request::Respond {
+                session: "s1".into(),
+                request_id: "r1".into(),
+                epoch: Some("e".into()),
+                decision: RespondDecision::Answer {
+                    answers: std::collections::BTreeMap::from([(
+                        "color".into(),
+                        vec!["Blue".into()]
+                    )])
+                },
+            }
+        );
+        let snapshot = std::sync::Arc::make_mut(host.app.state.agent_sessions.as_mut().unwrap());
+        snapshot.revision += 1;
+        let request = &mut snapshot.sessions[0].pending[0];
+        request.request_id = "r2".into();
+        request.questions[0].secret = true;
+        host.paint(1600.0, 1000.0);
+        click(&mut host, |a| {
+            matches!(a, agent_session_float::CardAction::CopyAnswerCommand(_))
+        });
+        assert_eq!(
+            host.app.copy_request.as_deref(),
+            Some("crewdesk-hub agent-session respond s1 r2 --answer ID=VALUE")
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
     fn the_prompt_field_takes_keys_sends_on_enter_and_leaves_on_escape() {
-        let mut host = pending_host();
+        let mut host = pending_host(false);
         host.agent_cards.transport = record;
         host.agent_cards.focus("s1");
         assert!(host.agent_cards.typing());
@@ -361,7 +484,7 @@ mod tests {
 
     #[test]
     fn a_dialog_or_a_press_elsewhere_takes_the_keyboard_from_the_prompt() {
-        let mut host = pending_host();
+        let mut host = pending_host(false);
         host.agent_cards.focus("s1");
         host.set_dialog(crate::desktop_acme::model::Dialog::About);
         assert!(!host.agent_cards.typing());

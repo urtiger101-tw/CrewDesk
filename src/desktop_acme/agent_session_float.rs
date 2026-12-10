@@ -5,8 +5,8 @@
 //! The card shows the transcript tail the hub published and lets the operator answer
 //! permission requests, send a prompt, interrupt and stop. The safety rules are deliberate:
 //!
-//! - Only the one-time options (allow once, reject once) become buttons. "Always" options
-//!   exist in the protocol but are answered from the CLI, never by one click.
+//! - Buttons offer one-time permissions or the fully visible choices of one non-secret,
+//!   single-select question. All other answers go through the CLI.
 //! - No button is a default and no key activates one: answering takes a pointer click.
 //! - The buttons are disabled while the prompt field has focus (typing must not end in an
 //!   approval) and for [`ARM_DELAY`] after a request first appears (a click aimed at
@@ -21,8 +21,10 @@ use super::paint::{self, TextSpec};
 use crate::agent_session::{Request, RespondDecision};
 use crate::desktop_model::{ConnectionState, GuiState};
 use crewdesk_proto::agent_session::{
-    Entry, EntryKind, OptionKind, OptionView, PermissionView, SessionState, SessionView, Snapshot,
+    Entry, EntryKind, OptionKind, OptionView, PermissionView, QuestionView, SessionState,
+    SessionView, Snapshot,
 };
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -312,13 +314,28 @@ pub fn answer_options(request: &PermissionView) -> Vec<&OptionView> {
     request
         .options
         .iter()
-        .filter(|o| matches!(o.kind, OptionKind::AllowOnce | OptionKind::RejectOnce))
+        .filter(|o| {
+            o.kind == OptionKind::RejectOnce
+                || (request.questions.is_empty() && o.kind == OptionKind::AllowOnce)
+        })
         .collect()
+}
+
+fn simple_question(request: &PermissionView) -> Option<&QuestionView> {
+    match request.questions.as_slice() {
+        [q] if !q.secret && !q.multi_select && !q.options.is_empty() => Some(q),
+        _ => None,
+    }
 }
 
 /// The request the card shows: the newest pending one.
 pub fn shown_request(session: &SessionView) -> Option<&PermissionView> {
     session.pending.last()
+}
+
+fn shown_question_request<'a>(snapshot: &'a Snapshot, session: &str) -> Option<&'a PermissionView> {
+    let pending = shown_request(snapshot.sessions.iter().find(|s| s.id == session)?)?;
+    (!pending.questions.is_empty()).then_some(pending)
 }
 
 /// The buttons of a request can be clicked only when nothing can turn the click into a
@@ -353,7 +370,17 @@ pub enum CardAction {
         session: String,
         request_id: String,
         option_id: String,
+        /// Pointer-down and pointer-up must belong to the same armed display.
+        shown_since: Instant,
     },
+    AnswerQuestion {
+        session: String,
+        request_id: String,
+        question_id: String,
+        label: String,
+        shown_since: Instant,
+    },
+    CopyAnswerCommand(String),
     Interrupt(String),
     Stop(String),
     /// Back to the newest rows.
@@ -363,7 +390,7 @@ pub enum CardAction {
 /// What an action sent to the hub was, to settle its answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Job {
-    Respond(String),
+    Respond(Arc<str>),
     Prompt,
     Interrupt,
     Stop,
@@ -390,8 +417,8 @@ struct CardState {
     prompt: RenameField,
     /// A prompt is on its way to the hub.
     prompt_busy: bool,
-    /// The request id whose answer is on its way.
-    answering: Option<String>,
+    /// Shared only with this send job, even if the provider reuses its request id.
+    answering: Option<Arc<str>>,
     /// The last action's failure, shown inline.
     error: Option<String>,
 }
@@ -452,9 +479,11 @@ pub struct Cards {
     shown: BTreeMap<String, Shown>,
     /// Sessions whose card was painted on the previous frame.
     painted: BTreeSet<String>,
-    /// (session, request id) whose detail the card could not show in full; their
-    /// allow-once option is withheld. Written by painting, read when an answer is made.
+    /// Requests whose positive choices are withheld. A question stays here until a
+    /// paint confirms that its text and buttons fit.
     cut: Mutex<BTreeSet<(String, String)>>,
+    /// Keep the host ticking until it has painted the newly armed question hits.
+    question_needs_repaint: Cell<bool>,
     focus: Option<String>,
     outbox: Vec<Outgoing>,
     done: (Sender<Done>, Receiver<Done>),
@@ -471,6 +500,7 @@ impl Default for Cards {
             shown: BTreeMap::new(),
             painted: BTreeSet::new(),
             cut: Mutex::new(BTreeSet::new()),
+            question_needs_repaint: Cell::new(false),
             focus: None,
             outbox: Vec::new(),
             done: channel(),
@@ -501,7 +531,19 @@ impl Cards {
         if !same_epoch {
             self.reset();
         }
-        if self.seen.as_ref() != Some(&key) {
+        if self
+            .snapshot
+            .as_ref()
+            .is_none_or(|previous| !Arc::ptr_eq(previous, snapshot))
+        {
+            // A provider may replace a pending question while reusing its request id.
+            // Invalidate old hits even between sync and the next layout/paint.
+            self.shown.retain(|id, _| {
+                self.snapshot
+                    .as_deref()
+                    .and_then(|s| shown_question_request(s, id))
+                    == shown_question_request(snapshot, id)
+            });
             self.seen = Some(key);
             self.snapshot = Some(snapshot.clone());
             self.settle(snapshot);
@@ -512,12 +554,17 @@ impl Cards {
     }
 
     fn reset(&mut self) {
+        if self.seen.is_some() {
+            // Old hub jobs can finish after the next epoch has reused the same ids.
+            self.done = channel();
+        }
         self.seen = None;
         self.snapshot = None;
         self.states.clear();
         self.shown.clear();
         self.painted.clear();
         self.cut_set().clear();
+        self.question_needs_repaint.set(false);
         self.focus = None;
         self.outbox.clear();
     }
@@ -539,7 +586,7 @@ impl Cards {
                     .sessions
                     .iter()
                     .filter(|s| s.id == *id)
-                    .any(|s| s.pending.iter().any(|p| p.request_id == *answering))
+                    .any(|s| s.pending.iter().any(|p| p.request_id == answering.as_ref()))
             {
                 card.answering = None;
             }
@@ -614,13 +661,22 @@ impl Cards {
                 let Some(request) = shown_request(session) else {
                     continue;
                 };
+                let rect = rect.map(|v| v.round() as i32);
+                let key = (session.id.clone(), request.request_id.clone());
+                let mut cut = self.cut_set();
+                if !request.questions.is_empty()
+                    && !self.shown.get(&session.id).is_some_and(|s| {
+                        s.request_id == request.request_id && s.pane == pane && s.rect == rect
+                    })
+                {
+                    // A question starts withheld until painting measures its actual rows and buttons.
+                    cut.insert(key.clone());
+                }
                 let now_shown = Shown {
                     request_id: request.request_id.clone(),
                     pane,
-                    cut: self
-                        .cut_set()
-                        .contains(&(session.id.clone(), request.request_id.clone())),
-                    rect: rect.map(|v| v.round() as i32),
+                    cut: cut.contains(&key),
+                    rect,
                     since: now,
                 };
                 let kept = self
@@ -639,9 +695,11 @@ impl Cards {
 
     /// A shown request is still waiting for its buttons to arm, so the window must tick.
     pub fn arming_pending(&self, now: Instant) -> bool {
-        self.shown
-            .values()
-            .any(|shown| now.saturating_duration_since(shown.since) < ARM_DELAY)
+        self.question_needs_repaint.get()
+            || self
+                .shown
+                .values()
+                .any(|shown| now.saturating_duration_since(shown.since) < ARM_DELAY)
     }
 
     // ── Prompt field focus ─────────────────────────────────────────────────────────────
@@ -717,21 +775,44 @@ impl Cards {
         option_id: &str,
         now: Instant,
     ) -> bool {
-        let Some(epoch) = self.epoch().map(str::to_owned) else {
+        self.respond(session, request_id, now, |p, cut| {
+            answer_options(p)
+                .iter()
+                .any(|o| o.id == option_id && !(cut && o.kind == OptionKind::AllowOnce))
+                .then(|| RespondDecision::Select {
+                    option_id: option_id.to_owned(),
+                })
+        })
+    }
+
+    pub fn answer_question(
+        &mut self,
+        session: &str,
+        request_id: &str,
+        question_id: &str,
+        label: &str,
+        now: Instant,
+    ) -> bool {
+        self.respond(session, request_id, now, |p, cut| {
+            let q = simple_question(p)?;
+            (!cut && q.id == question_id && q.options.iter().any(|o| o.label == label)).then(|| {
+                RespondDecision::Answer {
+                    answers: BTreeMap::from([(q.id.clone(), vec![label.to_owned()])]),
+                }
+            })
+        })
+    }
+
+    fn respond(
+        &mut self,
+        session: &str,
+        request_id: &str,
+        now: Instant,
+        decide: impl FnOnce(&PermissionView, bool) -> Option<RespondDecision>,
+    ) -> bool {
+        let Some(pending) = self.session(session).and_then(shown_request) else {
             return false;
         };
-        let Some(view) = self.session(session) else {
-            return false;
-        };
-        let cut = self
-            .cut_set()
-            .contains(&(session.to_owned(), request_id.to_owned()));
-        let offered = shown_request(view).is_some_and(|p| {
-            p.request_id == request_id
-                && answer_options(p)
-                    .iter()
-                    .any(|o| o.id == option_id && !(cut && o.kind == OptionKind::AllowOnce))
-        });
         let answering = self.card(session).is_some_and(|c| c.answering.is_some());
         let enabled = buttons_enabled(
             self.can_act,
@@ -739,19 +820,27 @@ impl Cards {
             self.armed(session, request_id, now),
             answering,
         );
-        if !offered || !enabled {
+        if pending.request_id != request_id || !enabled {
             return false;
         }
-        self.card_mut(session).answering = Some(request_id.to_owned());
+        let cut = self
+            .cut_set()
+            .contains(&(session.to_owned(), request_id.to_owned()));
+        let Some(decision) = decide(pending, cut) else {
+            return false;
+        };
+        let Some(epoch) = self.epoch().map(str::to_owned) else {
+            return false;
+        };
+        let in_flight: Arc<str> = request_id.into();
+        self.card_mut(session).answering = Some(in_flight.clone());
         self.queue(
             session,
-            Job::Respond(request_id.to_owned()),
+            Job::Respond(in_flight),
             Request::Respond {
                 session: session.to_owned(),
                 request_id: request_id.to_owned(),
-                decision: RespondDecision::Select {
-                    option_id: option_id.to_owned(),
-                },
+                decision,
                 epoch: Some(epoch),
             },
         );
@@ -845,6 +934,14 @@ impl Cards {
             return;
         };
         match &done.job {
+            Job::Respond(id)
+                if !card
+                    .answering
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, id)) =>
+            {
+                return;
+            }
             Job::Respond(_) => card.answering = None,
             Job::Prompt => card.prompt_busy = false,
             Job::Interrupt | Job::Stop => {}
@@ -1093,6 +1190,112 @@ struct Ctx<'a> {
     now: Instant,
 }
 
+/// A question preview is projected solely from the question metadata. The provider's
+/// raw tool input and summary can contain answers and never belong in this block.
+struct RequestBody<'a> {
+    summary: String,
+    rows: Vec<String>,
+    question_buttons: Option<(&'a QuestionView, Vec<f32>)>,
+}
+
+fn question_header(q: &QuestionView, zh: bool) -> String {
+    if q.secret {
+        format!("{} {}", pick(zh, "(secret)", "（機密）"), q.header)
+    } else {
+        q.header.clone()
+    }
+}
+
+fn question_button_widths(
+    canvas: &mut Canvas<'_>,
+    request: &PermissionView,
+    width: f32,
+    summary: &str,
+    rows: &[String],
+) -> Option<Vec<f32>> {
+    let q = simple_question(request)?;
+    let spec = TextSpec::mono(TINY_SIZE + 1.0);
+    if summary != q.header
+        || q.question.chars().any(|c| c.is_control() && c != '\n')
+        || rows.len() > MAX_DETAIL_ROWS
+        || canvas
+            .painter
+            .fit_index(summary, spec.bold(), width)
+            .is_some()
+        || rows
+            .iter()
+            .any(|row| canvas.painter.fit_index(row, spec, width).is_some())
+        || q.options
+            .iter()
+            .any(|o| o.label.chars().any(char::is_control))
+    {
+        return None;
+    }
+    let mut widths: Vec<_> = q
+        .options
+        .iter()
+        .map(|o| &o.label)
+        .chain(answer_options(request).into_iter().map(|o| &o.label))
+        .map(|label| canvas.button_width(label, ButtonKind::Metal))
+        .collect();
+    let spare = width - GAP * (widths.len() - 1) as f32 - widths.iter().sum::<f32>();
+    if spare < 0.0 {
+        return None;
+    }
+    let extra = spare / widths.len() as f32;
+    for width in &mut widths {
+        *width += extra;
+    }
+    Some(widths)
+}
+
+fn request_body<'a>(
+    canvas: &mut Canvas<'_>,
+    request: &'a PermissionView,
+    width: f32,
+) -> RequestBody<'a> {
+    let columns = columns_for(canvas, width);
+    let Some(first) = request.questions.first() else {
+        return RequestBody {
+            summary: request.summary.clone(),
+            rows: wrap(&request.detail, columns),
+            question_buttons: None,
+        };
+    };
+    let summary = clean(&question_header(first, canvas.zh)).replace('\n', " ");
+    let mut rows = Vec::new();
+    let mut question_buttons = None;
+    for (index, q) in request.questions.iter().enumerate() {
+        if index != 0 {
+            rows.extend(wrap(&question_header(q, canvas.zh), columns));
+        }
+        rows.extend(wrap(&q.question, columns));
+        if index == 0
+            && let Some(widths) = question_button_widths(canvas, request, width, &summary, &rows)
+        {
+            question_buttons = Some((q, widths));
+            break;
+        }
+        if !q.options.is_empty() {
+            let labels = q
+                .options
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect::<Vec<_>>()
+                .join("   • ");
+            rows.extend(wrap(&format!("• {labels}"), columns));
+        }
+        if rows.len() > MAX_DETAIL_ROWS {
+            break;
+        }
+    }
+    RequestBody {
+        summary,
+        rows,
+        question_buttons,
+    }
+}
+
 /// Paints the card and returns the IME rectangle when its prompt field has focus.
 fn card(
     canvas: &mut Canvas<'_>,
@@ -1105,7 +1308,6 @@ fn card(
     let id = session.id.as_str();
     let state = ctx.cards.card(id);
     let request = shown_request(session);
-    let columns_total = columns_for(canvas, rect[2] - 2.0 * PAD - 4.0);
     let action_error = state.and_then(|s| s.error.as_deref());
     let errors = [
         session
@@ -1115,15 +1317,14 @@ fn card(
         action_error,
     ];
     let error_rows = errors.iter().flatten().count();
-    let detail_rows = request.map(|p| {
-        wrap(&p.detail, columns_total.saturating_sub(2))
-            .len()
-            .clamp(1, MAX_DETAIL_ROWS)
-    });
+    let body_width = rect[2] - 2.0 * PAD - 12.0;
+    let request_body = request.map(|p| request_body(canvas, p, body_width));
     let needs = Needs {
         notice: !session.enforces_read_only,
         errors: error_rows,
-        pending: detail_rows,
+        pending: request_body
+            .as_ref()
+            .map(|body| body.rows.len().clamp(1, MAX_DETAIL_ROWS)),
         prompt: true,
     };
     let lay = layout(rect, &needs);
@@ -1177,7 +1378,11 @@ fn card(
             right -= 4.0;
         }
     }
-    let word = state_word(zh, session.state);
+    let word = if request.is_some_and(|p| !p.questions.is_empty()) {
+        pick(zh, "needs answer", "等待回答")
+    } else {
+        state_word(zh, session.state)
+    };
     let chip_w = canvas.chip_width(word);
     right -= chip_w;
     canvas.chip([right, hy + 6.0, chip_w, 16.0], accent, word);
@@ -1281,8 +1486,8 @@ fn card(
     }
 
     // The permission request.
-    if let (Some(request), Some(p)) = (request, &lay.pending) {
-        paint_request(canvas, session, request, p, ctx, &inert);
+    if let (Some(request), Some(body), Some(p)) = (request, request_body, &lay.pending) {
+        paint_request(canvas, session, request, body, p, ctx, &inert);
     }
 
     // Prompt field.
@@ -1298,6 +1503,7 @@ fn paint_request(
     canvas: &mut Canvas<'_>,
     session: &SessionView,
     request: &PermissionView,
+    body: RequestBody<'_>,
     p: &PendingLayout,
     ctx: &Ctx<'_>,
     inert: &UiAction,
@@ -1312,31 +1518,57 @@ fn paint_request(
         canvas.theme.radii.sm,
     );
     let queue = session.pending.len().saturating_sub(1);
-    let title = if queue > 0 {
-        format!(
-            "{} {} · {}",
-            pick(zh, "Permission:", "許可請求："),
-            request.tool,
-            if zh {
-                format!("另有 {queue} 個等待")
-            } else {
-                format!("{queue} more waiting")
-            }
-        )
-    } else {
-        format!("{} {}", pick(zh, "Permission:", "許可請求："), request.tool)
+    let mut title = match request.questions.len() {
+        0 => format!("{} {}", pick(zh, "Permission:", "許可請求："), request.tool),
+        1 => pick(zh, "Question:", "問題：").to_owned(),
+        n if zh => format!("{n} 個問題："),
+        n => format!("{n} questions:"),
     };
-    canvas.label(p.title, &title, TextSpec::ui(SMALL_SIZE).bold(), c.warning);
+    if queue > 0 {
+        title.push_str(&if zh {
+            format!(" · 另有 {queue} 個等待")
+        } else {
+            format!(" · {queue} more waiting")
+        });
+    }
     canvas.label(
         p.summary,
-        &request.summary,
+        &body.summary,
         TextSpec::mono(TINY_SIZE + 1.0).bold(),
         c.foreground,
     );
-    let columns = columns_for(canvas, p.detail[2]);
-    let rows = wrap(&request.detail, columns);
+    let rows = body.rows;
+    let questions = !request.questions.is_empty();
+    let question_buttons = body
+        .question_buttons
+        .filter(|_| rows.len() <= p.detail_rows);
     // Approving what cannot be read is refused: the user decides from the detail.
-    let fits = request.detail.trim().is_empty() || rows.len() <= p.detail_rows;
+    let fits = if questions {
+        question_buttons.is_some()
+    } else {
+        request.detail.trim().is_empty() || rows.len() <= p.detail_rows
+    };
+    let mut title_rect = p.title;
+    if questions && !fits {
+        let copy = pick(zh, "Copy command", "複製指令");
+        let spec = TextSpec::ui(TINY_SIZE);
+        let w = canvas.painter.measure(copy, spec).width.ceil();
+        title_rect[2] -= w + GAP;
+        let copy_rect = [p.title[0] + p.title[2] - w, p.title[1], w, p.title[3]];
+        let command = answer_command(id, &request.request_id);
+        canvas.label(copy_rect, copy, spec, c.info);
+        canvas.hit(
+            copy_rect,
+            UiAction::AgentSession(CardAction::CopyAnswerCommand(command.clone())),
+        );
+        paint_terminal_hint(canvas, p.hint, command, ctx.can_act);
+    }
+    canvas.label(
+        title_rect,
+        &title,
+        TextSpec::ui(SMALL_SIZE).bold(),
+        c.warning,
+    );
     {
         let mut cut = ctx.cards.cut_set();
         cut.retain(|(s, _)| s != id);
@@ -1344,6 +1576,11 @@ fn paint_request(
             cut.insert((id.to_owned(), request.request_id.clone()));
         }
     }
+    let rows = if questions {
+        cap(rows, p.detail_rows)
+    } else {
+        rows
+    };
     for (i, row) in rows.iter().take(p.detail_rows).enumerate() {
         canvas.label(
             [
@@ -1358,10 +1595,15 @@ fn paint_request(
         );
     }
     let armed = ctx.cards.armed(id, &request.request_id, ctx.now);
+    if questions && ctx.can_act && !armed {
+        ctx.cards.question_needs_repaint.set(true);
+    }
     let focused = ctx.cards.focused().is_some();
     let answering = ctx.cards.card(id).is_some_and(|s| s.answering.is_some());
     let enabled = buttons_enabled(ctx.can_act, focused, armed, answering);
-    let hint = if !ctx.can_act {
+    let hint = if questions && !fits {
+        ""
+    } else if !ctx.can_act {
         pick(
             zh,
             "Read-only view: answer on the local hub.",
@@ -1386,12 +1628,14 @@ fn paint_request(
     } else {
         ""
     };
-    canvas.label(p.hint, hint, TextSpec::ui(TINY_SIZE), c.muted_foreground);
+    if !hint.is_empty() {
+        canvas.label(p.hint, hint, TextSpec::ui(TINY_SIZE), c.muted_foreground);
+    }
     let options: Vec<_> = answer_options(request)
         .into_iter()
         .filter(|o| fits || o.kind != OptionKind::AllowOnce)
         .collect();
-    if options.is_empty() {
+    if options.is_empty() && question_buttons.is_none() {
         canvas.label(
             p.buttons,
             pick(
@@ -1404,24 +1648,116 @@ fn paint_request(
         );
         return;
     }
-    let gap = 6.0;
-    let each = ((p.buttons[2] - gap * (options.len() - 1) as f32) / options.len() as f32).max(0.0);
-    for (i, option) in options.iter().enumerate() {
-        let rect = [
-            p.buttons[0] + i as f32 * (each + gap),
-            p.buttons[1],
-            each,
-            p.buttons[3],
-        ];
-        let action = enabled.then(|| {
-            UiAction::AgentSession(CardAction::Respond {
+    let shown_since = ctx.cards.shown.get(id).map_or(ctx.now, |s| s.since);
+    let mut x = p.buttons[0];
+    let mut draw = |width: f32, label: &str, action: CardAction| {
+        let rect = [x, p.buttons[1], width, p.buttons[3]];
+        soft_button(
+            canvas,
+            rect,
+            label,
+            enabled.then_some(UiAction::AgentSession(action)),
+            inert.clone(),
+        );
+        x += width + GAP;
+    };
+    let mut widths = if let Some((q, widths)) = question_buttons {
+        let mut widths = widths.into_iter();
+        for (option, w) in q.options.iter().zip(&mut widths) {
+            draw(
+                w,
+                &option.label,
+                CardAction::AnswerQuestion {
+                    session: id.to_owned(),
+                    request_id: request.request_id.clone(),
+                    question_id: q.id.clone(),
+                    label: option.label.clone(),
+                    shown_since,
+                },
+            );
+        }
+        widths
+    } else {
+        let each =
+            ((p.buttons[2] - GAP * (options.len() - 1) as f32) / options.len() as f32).max(0.0);
+        vec![each; options.len()].into_iter()
+    };
+    for (option, w) in options.iter().zip(&mut widths) {
+        draw(
+            w,
+            &option.label,
+            CardAction::Respond {
                 session: id.to_owned(),
                 request_id: request.request_id.clone(),
                 option_id: option.id.clone(),
-            })
-        });
-        soft_button(canvas, rect, &option.label, action, inert.clone());
+                shown_since,
+            },
+        );
     }
+}
+
+/// The hub assigns the session id. Claude's request id, however, is provider-supplied.
+fn answer_command(session: &str, request_id: &str) -> String {
+    let id = if !request_id.is_empty()
+        && request_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        request_id.to_owned()
+    } else {
+        #[cfg(windows)]
+        let escaped = {
+            let mut escaped = String::new();
+            for c in request_id.chars() {
+                if matches!(c, '\'' | '‘' | '’' | '‚' | '‛') {
+                    escaped.push('\'');
+                }
+                escaped.push(c);
+            }
+            escaped
+        };
+        #[cfg(not(windows))]
+        let escaped = request_id.replace('\'', "'\\''");
+        format!("'{escaped}'")
+    };
+    if request_id.starts_with('-') {
+        format!("crewdesk-hub agent-session respond --answer ID=VALUE -- {session} {id}")
+    } else {
+        format!("crewdesk-hub agent-session respond {session} {id} --answer ID=VALUE")
+    }
+}
+
+fn paint_terminal_hint(canvas: &mut Canvas<'_>, rect: [f32; 4], command: String, local: bool) {
+    let prefix = if local {
+        pick(canvas.zh, "Answer in a terminal: ", "請在終端機回答：")
+    } else {
+        pick(
+            canvas.zh,
+            "On the session's hub: ",
+            "請在此工作階段的 hub 回答：",
+        )
+    };
+    let hint = format!("{prefix}{command}");
+    let spec = TextSpec::ui(TINY_SIZE + 1.0);
+    let (text, spec) = if canvas.painter.fit_index(&hint, spec, rect[2]).is_none() {
+        (&hint, spec)
+    } else {
+        let size = [TINY_SIZE + 1.0, TINY_SIZE, TINY_SIZE - 1.0]
+            .into_iter()
+            .find(|size| {
+                canvas
+                    .painter
+                    .fit_index(&command, TextSpec::ui(*size), rect[2])
+                    .is_none()
+            })
+            .unwrap_or(TINY_SIZE);
+        (&command, TextSpec::ui(size))
+    };
+    canvas.label(rect, text, spec, canvas.theme.colors.foreground);
+    canvas.hit(
+        rect,
+        UiAction::AgentSession(CardAction::CopyAnswerCommand(command)),
+    );
 }
 
 fn paint_prompt(
@@ -1535,6 +1871,7 @@ pub fn paint(
     focused_pane: Option<u64>,
     now: Instant,
 ) -> Option<[f32; 4]> {
+    cards.question_needs_repaint.set(false);
     let snapshot = cards.snapshot()?;
     if cards
         .seen

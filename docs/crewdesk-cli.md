@@ -222,17 +222,25 @@ Text output is an aligned table with `✓`, `!`, `✗` and `-` (skipped) markers
 | `agent-session read sN` | One session with every kept transcript entry. |
 | `agent-session prompt sN TEXT [--epoch E]` | Start a turn; replies once the session is `working`. |
 | `agent-session steer sN TEXT [--epoch E]` | Add input to the running turn (Codex only; others `unsupported`). |
-| `agent-session respond sN REQUEST_ID (--option ID \| --deny [--message TEXT] \| --cancel) [--epoch E]` | Answer a pending permission request. |
+| `agent-session respond sN REQUEST_ID (--option ID \| --answer [ID=]VALUE ... \| --deny [--message TEXT] \| --cancel) [--epoch E]` | Choose a permission option, answer questions, decline, or cancel. |
 | `agent-session interrupt sN [--epoch E]` | Interrupt the running turn. |
 | `agent-session stop sN [--epoch E]` | Stop a live session; remove an ended one. |
 | `agent-session wait sN [--state S]... [--timeout MS]` | Wait for `idle`, `blocked`, `exited` or `failed` (default all four; 300000 ms). |
 
 - Output is always `{"result": ...}`; `--json` is accepted and changes nothing.
+- Find the request ID and its `questions` in `list` or `read`. Each question shows its ID,
+  header, prompt, options, and whether it is secret. For example,
+  `agent-session respond s3 r7 --answer color=blue --answer size=large` answers two questions.
+  Give every ID. For multi-select, repeat `--answer` with the same ID. For one question,
+  `--answer VALUE` also works. Secret answers appear as `(hidden)` in session history.
+- On the local desktop card, click a listed option to answer one non-secret, single-select
+  question when its text and choices fit. For other questions, click the terminal hint to
+  copy the command, fill in the answers, and run it on the session's hub.
 - Error codes: `session_not_found`, `session_ended`, `stale_epoch`, `read_only_unenforced`,
   `too_many_sessions`, `program_not_found`, `unknown_request`, `unknown_option`, `not_ready`,
   `agent_busy`, `unsupported`, `agent_unresponsive`, `outcome_unknown`, `agent_write_failed`,
   `timeout`, plus the
-  guard's `guard_paused` / `pane_held` for `prompt`, `steer`, `respond --option` and
+  guard's `guard_paused` / `pane_held` for `prompt`, `steer`, `respond --option`, `respond --answer` and
   `start --prompt`. See [automation.md](automation.md#hub-owned-agent-sessions).
 
 ### 4.6 Profiles

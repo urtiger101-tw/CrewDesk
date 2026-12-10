@@ -2,6 +2,7 @@
 //! daemon's complete replacement for one epoch, and the bounds a receiver checks before it
 //! trusts a frame. The daemon builds every string already sanitized and bounded.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const MAX_SESSIONS: usize = 16;
 /// Transcript entries the daemon keeps per session (`read` returns all of them); older
@@ -99,6 +100,38 @@ pub struct OptionView {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct QuestionOptionView {
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct QuestionView {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub options: Vec<QuestionOptionView>,
+    pub multi_select: bool,
+    pub allow_other: bool,
+    pub secret: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RespondDecision {
+    Select {
+        option_id: String,
+    },
+    Answer {
+        answers: BTreeMap<String, Vec<String>>,
+    },
+    Deny {
+        message: Option<String>,
+    },
+    Cancel,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct PermissionView {
     pub request_id: String,
     pub tool: String,
@@ -107,6 +140,32 @@ pub struct PermissionView {
     /// What the tool would do, in full up to `MAX_DETAIL_BYTES` (the user decides from this).
     pub detail: String,
     pub options: Vec<OptionView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<QuestionView>,
+}
+
+/// Wire limits match the provider question parser. Keep the entire set intact for replies.
+fn bounded_questions(questions: &[QuestionView]) -> bool {
+    const MAX_QUESTIONS: usize = 16;
+    const MAX_QUESTION_OPTIONS: usize = 32;
+    const MAX_QUESTION_BYTES: usize = 16 * 1024;
+    questions.len() <= MAX_QUESTIONS
+        && questions
+            .iter()
+            .all(|q| q.options.len() <= MAX_QUESTION_OPTIONS)
+        && questions
+            .iter()
+            .map(|q| {
+                q.id.len()
+                    + q.header.len()
+                    + q.question.len()
+                    + q.options
+                        .iter()
+                        .map(|o| o.label.len() + o.description.len())
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
+            <= MAX_QUESTION_BYTES
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -190,6 +249,7 @@ impl Snapshot {
                             && label(&p.summary)
                             && p.detail.len() <= MAX_DETAIL_BYTES
                             && p.options.len() <= MAX_OPTIONS
+                            && bounded_questions(&p.questions)
                             && p.options
                                 .iter()
                                 .all(|o| o.id.len() <= MAX_OPTION_ID_BYTES && label(&o.label))
@@ -231,6 +291,26 @@ mod tests {
     }
 
     #[test]
+    fn question_wire_round_trips_and_legacy_permissions_omit_questions() {
+        use serde_json::json;
+        let mut wire = json!({"request_id":"r7","tool":"requestUserInput","summary":"Color?","detail":"","options":[]});
+        let legacy: PermissionView = serde_json::from_value(wire.clone()).unwrap();
+        assert!(legacy.questions.is_empty());
+        assert_eq!(serde_json::to_value(legacy).unwrap(), wire);
+        wire["questions"] = json!([{"id":"color","header":"Color","question":"Color?",
+            "options":[{"label":"Blue","description":"Cool"}],"multi_select":false,"allow_other":true,"secret":true}]);
+        let view: PermissionView = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&view).unwrap(), wire);
+        let mut questions = view.questions;
+        assert!(bounded_questions(&questions));
+        questions[0].question = "é".repeat(8192);
+        assert!(!bounded_questions(&questions));
+        let wire = json!({"answer":{"answers":{"color":["blue"],"size":["large","medium"]}}});
+        let decision: RespondDecision = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decision).unwrap(), wire);
+    }
+
+    #[test]
     fn validate_checks_ids_and_bounds() {
         let mut snap = Snapshot {
             daemon_epoch: "e".into(),
@@ -257,6 +337,7 @@ mod tests {
             tool: "Bash".into(),
             summary: "rm -rf x".into(),
             detail: "d".repeat(MAX_DETAIL_BYTES),
+            questions: vec![],
             options: vec![OptionView {
                 id: "o".repeat(MAX_OPTION_ID_BYTES),
                 label: "Allow".into(),

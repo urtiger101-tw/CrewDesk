@@ -81,6 +81,119 @@ fn option_ids(p: &PermissionRequest) -> Vec<&str> {
     p.options.iter().map(|o| o.id.as_str()).collect()
 }
 
+fn input_request(id: Value, questions: Value) -> String {
+    json!({"id": id, "method": "item/tool/requestUserInput", "params": {
+        "threadId": THREAD, "turnId": TURN_ID, "itemId": "ask", "isBlocking": true, "questions": questions
+    }}).to_string()
+}
+
+#[test]
+fn question_answers_validate_before_consumption_and_round_trip_by_native_id() {
+    let mut c = turn_codec();
+    let d = c.decode(&input_request(json!("rpc-7"), json!([
+        {"id":"color","header":"Color","question":"Which color?","options":[{"label":"Blue","description":"Cool"}]},
+        {"id":"note","header":"","question":"Other notes?","isOther":true,"isSecret":true,
+         "options":[{"label":"None","description":"Skip notes"}]}
+    ])));
+    let p = permission(&d.events[0]);
+    assert_eq!((&*p.tool, &*p.summary), ("requestUserInput", "2 questions"));
+    assert_eq!(p.options.len(), 1);
+    assert_eq!(p.options[0].kind, PermissionKind::RejectOnce);
+    assert_eq!(p.questions[0].options[0].description, "Cool");
+    assert!(!p.questions[0].multi_select && !p.questions[0].allow_other && !p.questions[0].secret);
+    assert!(p.questions[1].allow_other && p.questions[1].secret);
+    let id = &p.request_id;
+    for (values, diagnostic) in [
+        (
+            json!({"x":["bad"],"y":["bad"]}),
+            "missing ids: [color, note]; unknown ids: [x, y]",
+        ),
+        (json!({"color":["Blue"]}), "missing ids: [note]"),
+        (
+            json!({"color":["Blue","Blue"],"note":["ok"]}),
+            "number of answers",
+        ),
+        (json!({"color":["Red"],"note":["ok"]}), "offered label"),
+        (json!({"color":["Blue"],"note":[]}), "number of answers"),
+        (json!({"color":["Blue"],"note":["  "]}), "empty answer"),
+        (json!({"color":["Blue"],"note":["é".repeat(8192)]}), "bytes"),
+    ] {
+        let decision = Decision::Answer {
+            answers: serde_json::from_value(values).unwrap(),
+        };
+        let err = c.respond_permission(id, &decision).unwrap_err();
+        assert!(
+            matches!(&err, CodecError::InvalidAnswer(message) if message.contains(diagnostic)),
+            "{err}"
+        );
+    }
+    let values = json!({"color":["Blue"], "note":["custom = text"]});
+    let decision = Decision::Answer {
+        answers: serde_json::from_value(values).unwrap(),
+    };
+    let replies = c.respond_permission(id, &decision).unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        parse(&replies[0]),
+        json!({"id":"rpc-7","result":{"answers":{
+            "color":{"answers":["Blue"]}, "note":{"answers":["custom = text"]}
+        }}})
+    );
+    assert!(matches!(
+        c.respond_permission(id, &decision),
+        Err(CodecError::UnknownRequest(_))
+    ));
+}
+
+#[test]
+fn question_deny_and_cancel_echo_the_rpc_id_and_cancel_interrupts_its_turn() {
+    for (decision, count) in [(Decision::Deny { message: None }, 1), (Decision::Cancel, 2)] {
+        let mut c = turn_codec();
+        let d = c.decode(&input_request(
+            json!(47),
+            json!([{"id":"why","question":"Why?","header":"","options":null}]),
+        ));
+        let p = permission(&d.events[0]);
+        assert_eq!(p.summary, "Why?");
+        let replies = c.respond_permission(&p.request_id, &decision).unwrap();
+        assert_eq!(replies.len(), count);
+        let error = parse(&replies[0]);
+        assert_eq!(error["id"], 47);
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("declined")
+        );
+        assert!(error.get("result").is_none());
+        if count == 2 {
+            let interrupt = parse(&replies[1]);
+            assert_eq!(interrupt["method"], "turn/interrupt");
+            assert_eq!(
+                interrupt["params"],
+                json!({"threadId":THREAD,"turnId":TURN_ID})
+            );
+        }
+    }
+}
+
+#[test]
+fn duplicate_and_oversized_question_sets_get_one_error_reply() {
+    let q = json!({"id":"same","header":"","question":"Name?"});
+    let mut c = turn_codec();
+    let too_many: Vec<_> = (0..17)
+        .map(|n| json!({"id":n.to_string(),"header":"","question":"Name?"}))
+        .collect();
+    for questions in [json!([]), json!([q, q]), json!(too_many)] {
+        let decoded = c.decode(&input_request(json!(98), questions));
+        assert!(matches!(
+            decoded.events.as_slice(),
+            [Event::Error { fatal: false, .. }]
+        ));
+        assert_eq!(parse(&decoded.replies[0])["error"]["code"], -32602);
+    }
+}
+
 #[test]
 fn capabilities_and_launch_args() {
     let c = CodexCodec::new();

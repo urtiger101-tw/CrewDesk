@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Agent sessions can answer an agent's questions, one answer per question (as t3code does).
+  Codex `requestUserInput` and Claude `AskUserQuestion` requests now list their questions in
+  `agent-session read` and on the desktop card. Answer with
+  `crewdesk-hub agent-session respond sN REQUEST_ID --answer ID=VALUE` (repeat for each
+  question, or for each choice of a multi-select question); a bare `--answer VALUE` works only
+  when there is exactly one question. A missing, unknown or invalid answer is refused and the
+  request stays pending, so you can correct it. The desktop card answers a single, non-secret,
+  single-choice question with one click and otherwise shows the command to copy. Answers to
+  secret questions never reach the journal, transcript or recordings.
 - A program in a pane can report its own status with OSC 7501, as in herdr:
   `ESC ] 7501 ; state=working|blocked|idle|done|error|clear [:app=NAME] BEL`. CrewDesk uses it
   for the pane's status, below an explicit `pane report-agent` and above process detection and

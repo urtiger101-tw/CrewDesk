@@ -6,7 +6,7 @@ use super::{Approval, Request, RespondDecision, flush};
 use crate::api::{ApiError, ApiResult, POLL_INTERVAL, Reply, lock};
 use crate::server::{Shared, State};
 use crewdesk_agent_protocol::transport::Session;
-use crewdesk_agent_protocol::{ApprovalMode, Decision, LaunchOptions, Provider};
+use crewdesk_agent_protocol::{ApprovalMode, Decision, LaunchOptions, Provider, Question};
 use crewdesk_proto::agent_session::{
     MAX_FIELD_BYTES, MAX_SESSIONS, MAX_SNAPSHOT_ENTRIES, SNAPSHOT_BUDGET_BYTES, SessionState,
     is_session_id,
@@ -101,9 +101,8 @@ pub(super) fn handle(shared: &Shared, request: Request, launcher: &Launcher) -> 
             epoch,
         } => {
             check_text(&text)?;
-            command(shared, &session, epoch, guarded, |reply| Command::Prompt {
-                text,
-                reply,
+            command(shared, &session, epoch, guarded, |(), reply| {
+                Command::Prompt { text, reply }
             })
         }
         Request::Steer {
@@ -112,9 +111,8 @@ pub(super) fn handle(shared: &Shared, request: Request, launcher: &Launcher) -> 
             epoch,
         } => {
             check_text(&text)?;
-            command(shared, &session, epoch, guarded, |reply| Command::Steer {
-                text,
-                reply,
+            command(shared, &session, epoch, guarded, |(), reply| {
+                Command::Steer { text, reply }
             })
         }
         Request::Respond {
@@ -122,9 +120,17 @@ pub(super) fn handle(shared: &Shared, request: Request, launcher: &Launcher) -> 
             request_id,
             decision,
             epoch,
-        } => respond(shared, &session, request_id, decision, epoch),
+        } => respond(shared, &session, &request_id, epoch, |_| Ok(decision)),
+        Request::RespondAnswers {
+            session,
+            request_id,
+            values,
+            epoch,
+        } => respond(shared, &session, &request_id, epoch, |questions| {
+            super::cli::resolve_answers(&session, &request_id, questions, values)
+        }),
         Request::Interrupt { session, epoch } => {
-            command(shared, &session, epoch, unguarded, |reply| {
+            command(shared, &session, epoch, unguarded, |(), reply| {
                 Command::Interrupt { reply }
             })
         }
@@ -340,27 +346,28 @@ fn unguarded(_: &State, _: &Record) -> Result<(), ApiError> {
 }
 
 /// Validate under the lock, send the command, wait for the pump without the lock.
-fn command(
+fn command<T>(
     shared: &Shared,
     session: &str,
     epoch: Option<String>,
-    check: impl FnOnce(&State, &Record) -> Result<(), ApiError>,
-    make: impl FnOnce(pump::ReplyTx) -> Command,
+    check: impl FnOnce(&State, &Record) -> Result<T, ApiError>,
+    make: impl FnOnce(T, pump::ReplyTx) -> Command,
 ) -> ApiResult {
     let id = parse_id(session)?;
-    let sender = {
+    let (sender, checked) = {
         let st = lock(shared);
         check_epoch(&st, epoch.as_deref())?;
         let record = find(&st, id)?;
         if is_terminal(record.state) {
             return Err(ended(record));
         }
-        check(&st, record)?;
-        record
+        let checked = check(&st, record)?;
+        let sender = record
             .control
             .commands
             .clone()
-            .ok_or_else(|| ended(record))?
+            .ok_or_else(|| ended(record))?;
+        (sender, checked)
     };
     let (tx, rx) = mpsc::sync_channel(1);
     let ended_now = || {
@@ -372,7 +379,7 @@ fn command(
     let claim = Arc::new(Claim::default());
     let queued = Queued {
         claim: Arc::clone(&claim),
-        command: make(tx),
+        command: make(checked, tx),
     };
     sender.send(queued).map_err(|_| ended_now())?;
     drop(sender);
@@ -409,14 +416,9 @@ fn command(
     })
 }
 
-fn respond(
-    shared: &Shared,
-    session: &str,
-    request_id: String,
-    decision: RespondDecision,
-    epoch: Option<String>,
-) -> ApiResult {
-    let decision = match decision {
+fn normalized_decision(decision: RespondDecision) -> Result<Decision, ApiError> {
+    Ok(match decision {
+        RespondDecision::Answer { answers } => Decision::Answer { answers },
         RespondDecision::Select { option_id } => Decision::Select { option_id },
         RespondDecision::Deny { message } => {
             if message
@@ -432,7 +434,16 @@ fn respond(
             }
         }
         RespondDecision::Cancel => Decision::Cancel,
-    };
+    })
+}
+
+fn respond(
+    shared: &Shared,
+    session: &str,
+    request_id: &str,
+    epoch: Option<String>,
+    resolve: impl FnOnce(&[Question]) -> Result<RespondDecision, ApiError>,
+) -> ApiResult {
     let check = |st: &State, record: &Record| {
         let pending = record
             .pending
@@ -447,27 +458,31 @@ fn respond(
                     ),
                 )
             })?;
-        if let Decision::Select { option_id } = &decision {
-            if !pending.options.iter().any(|o| o.id == *option_id) {
-                let offered: Vec<&str> = pending.options.iter().map(|o| o.id.as_str()).collect();
-                return Err(ApiError::new(
-                    "unknown_option",
-                    format!(
-                        "request {request_id:?} offers no option {option_id:?}; offered: {}",
-                        offered.join(", ")
-                    ),
-                ));
-            }
+        let decision = normalized_decision(resolve(&pending.questions)?)?;
+        decision
+            .validate_questions(&pending.questions)
+            .map_err(|e| invalid(e.to_string()))?;
+        if let Decision::Select { option_id } = &decision
+            && !pending.options.iter().any(|o| o.id == *option_id)
+        {
+            let offered: Vec<&str> = pending.options.iter().map(|o| o.id.as_str()).collect();
+            return Err(ApiError::new(
+                "unknown_option",
+                format!(
+                    "request {request_id:?} offers no option {option_id:?}; offered: {}",
+                    offered.join(", ")
+                ),
+            ));
+        }
+        if matches!(decision, Decision::Select { .. } | Decision::Answer { .. }) {
             st.guard.refuse_for(record.pane)?;
         }
-        Ok(())
+        Ok(decision)
     };
-    let id_for_reply = request_id.clone();
-    let decision_for_command = decision.clone();
-    command(shared, session, epoch, check, move |reply| {
+    command(shared, session, epoch, check, |decision, reply| {
         Command::Respond {
-            request_id: id_for_reply,
-            decision: decision_for_command,
+            request_id: request_id.into(),
+            decision,
             reply,
         }
     })

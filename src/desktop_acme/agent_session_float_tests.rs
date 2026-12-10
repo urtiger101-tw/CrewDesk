@@ -29,6 +29,7 @@ fn option(id: &str, kind: OptionKind) -> OptionView {
 fn request(id: &str) -> PermissionView {
     PermissionView {
         request_id: id.into(),
+        questions: Vec::new(),
         tool: "Bash".into(),
         summary: "rm -rf build".into(),
         detail: "rm -rf build\nand then more".into(),
@@ -623,11 +624,12 @@ fn a_failed_answer_unlocks_the_buttons_again() {
     let mut cards = cards_with(&state, t0);
     let now = later(t0, 400);
     assert!(cards.answer("s1", "r1", "a", now));
+    let job = cards.take_outbox().pop().unwrap().job;
     cards
         .done_sender()
         .send(Done {
             session: "s1".into(),
-            job: Job::Respond("r1".into()),
+            job,
             result: Err("boom".into()),
         })
         .unwrap();
@@ -645,6 +647,7 @@ fn a_new_daemon_epoch_forgets_every_card_state() {
     );
     cards.focus("s1");
     cards.card_mut("s1").error = Some("x".into());
+    let previous_hub = cards.done_sender();
     resync(
         &mut cards,
         &local(snapshot("e2", 1, vec![blocked("s1", Some(1), "r1")])),
@@ -657,6 +660,16 @@ fn a_new_daemon_epoch_forgets_every_card_state() {
         "armed again from zero"
     );
     assert_eq!(cards.epoch(), Some("e2"));
+    assert!(
+        previous_hub
+            .send(Done {
+                session: "s1".into(),
+                job: Job::Respond("r1".into()),
+                result: Ok(()),
+            })
+            .is_err(),
+        "a late completion cannot unlock a reused request id in this epoch"
+    );
 }
 
 #[test]
@@ -1220,4 +1233,300 @@ fn no_room_for_the_detail_withholds_allow_once() {
 fn an_empty_detail_is_not_a_cut_detail() {
     let state = with_detail("");
     assert_eq!(responds(&armed_hits(&state, &FRAMES).1), ["a", "r"]);
+}
+
+fn question(id: &str) -> QuestionView {
+    QuestionView {
+        id: id.into(),
+        header: "Theme".into(),
+        question: "Which theme should we use?".into(),
+        options: ["Light", "Dark"]
+            .map(|label| crewdesk_proto::agent_session::QuestionOptionView {
+                label: label.into(),
+                description: String::new(),
+            })
+            .into(),
+        multi_select: false,
+        allow_other: true,
+        secret: false,
+    }
+}
+
+fn question_session(questions: Vec<QuestionView>) -> SessionView {
+    let mut session = blocked("s3", Some(1), "r7");
+    let request = &mut session.pending[0];
+    request.options = vec![OptionView {
+        id: "r".into(),
+        label: "Reject".into(),
+        kind: OptionKind::RejectOnce,
+    }];
+    request.questions = questions;
+    session
+}
+
+fn question_choices(hits: &[Hit]) -> Vec<String> {
+    card_actions(hits)
+        .into_iter()
+        .filter_map(|action| match action {
+            CardAction::AnswerQuestion { label, .. } => Some(label),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn only_an_armed_local_click_queues_one_offered_answer_for_the_shown_question() {
+    let t0 = Instant::now();
+    let snap = snapshot(
+        "epoch-3",
+        1,
+        vec![question_session(vec![question("theme")])],
+    );
+    let state = local(snap.clone());
+    let mut cards = cards_with(&state, t0);
+    let send = |cards: &mut Cards, now| cards.answer_question("s3", "r7", "theme", "Light", now);
+    assert!(
+        !send(&mut cards, later(t0, 500)),
+        "the text has never been painted"
+    );
+    painted(&cards, &state, t0);
+    cards.track(&FRAMES, Some(1), t0);
+    assert!(!send(&mut cards, later(t0, 299)));
+    let now = t0 + ARM_DELAY;
+    assert!(
+        cards.arming_pending(now),
+        "the host needs one repaint after the delay expires"
+    );
+    let (hits, _) = painted(&cards, &state, now);
+    assert!(
+        !cards.arming_pending(now),
+        "the enabled hits have now been painted"
+    );
+    assert_eq!(question_choices(&hits), ["Light", "Dark"]);
+    assert_eq!(responds(&hits), ["r"]);
+    cards.focus("s3");
+    assert!(question_choices(&painted(&cards, &state, now).0).is_empty());
+    assert!(!send(&mut cards, now));
+    cards.blur();
+    assert!(!cards.answer_question("s3", "stale", "theme", "Light", now));
+    assert!(!cards.answer_question("s3", "r7", "wrong", "Light", now));
+    assert!(!cards.answer_question("s3", "r7", "theme", "unlisted", now));
+    assert!(cards.take_outbox().is_empty());
+    let hit = hits
+        .iter()
+        .find(|h| {
+            matches!(&h.action,
+        UiAction::AgentSession(CardAction::AnswerQuestion { label, .. }) if label == "Dark")
+        })
+        .unwrap();
+    let [x, y, w, h] = hit.rect;
+    let UiAction::AgentSession(CardAction::AnswerQuestion {
+        session,
+        request_id,
+        question_id,
+        label,
+        ..
+    }) = &super::super::canvas::hit_at(&hits, (x + w / 2.0, y + h / 2.0))
+        .unwrap()
+        .action
+    else {
+        panic!("missing question target")
+    };
+    assert!(cards.answer_question(session, request_id, question_id, label, now));
+    // A different worker can finish late even when its request id was reused.
+    cards.finish(Done {
+        session: session.clone(),
+        job: Job::Respond("r7".into()),
+        result: Ok(()),
+    });
+    assert!(!send(&mut cards, now));
+    assert!(!cards.answer("s3", "r7", "r", now));
+    assert_eq!(
+        cards.take_outbox(),
+        [Outgoing {
+            session: "s3".into(),
+            job: Job::Respond("r7".into()),
+            request: Request::Respond {
+                session: "s3".into(),
+                request_id: "r7".into(),
+                epoch: Some("epoch-3".into()),
+                decision: RespondDecision::Answer {
+                    answers: BTreeMap::from([("theme".into(), vec!["Dark".into()])])
+                },
+            }
+        }]
+    );
+    for state in [
+        gui("lan-1", ConnectionState::Connected, snap.clone()),
+        gui("local", ConnectionState::Disconnected, snap),
+    ] {
+        let (mut cards, hits) = armed_hits(&state, &FRAMES);
+        assert!(question_choices(&hits).is_empty() && responds(&hits).is_empty());
+        assert!(!send(&mut cards, now + ARM_DELAY));
+        assert!(cards.take_outbox().is_empty());
+    }
+}
+
+#[test]
+fn replacing_question_text_with_the_same_ids_and_labels_invalidates_the_old_click() {
+    let mut session = question_session(vec![question("theme")]);
+    let state = local(snapshot("e", 1, vec![session.clone()]));
+    let (mut cards, hits) = armed_hits(&state, &FRAMES);
+    assert_eq!(question_choices(&hits), ["Light", "Dark"]);
+    session.pending[0].questions[0].question = "Which theme should we remove?".into();
+    let changed = local(snapshot("e", 2, vec![session]));
+    let now = Instant::now() + Duration::from_secs(1);
+    cards.sync(&changed, now);
+    assert!(!cards.answer_question("s3", "r7", "theme", "Dark", now));
+    cards.track(&FRAMES, Some(1), now);
+    painted(&cards, &changed, now);
+    cards.track(&FRAMES, Some(1), now);
+    assert!(!cards.answer_question("s3", "r7", "theme", "Dark", later(now, 299)));
+    let new_hits = painted(&cards, &changed, now + ARM_DELAY).0;
+    let dark = |hits: &[Hit]| {
+        card_actions(hits)
+            .into_iter()
+            .find(|a| matches!(a, CardAction::AnswerQuestion {label, ..} if label == "Dark"))
+            .unwrap()
+    };
+    assert_ne!(
+        dark(&hits),
+        dark(&new_hits),
+        "a press held across the change must not match the new release target"
+    );
+    assert!(cards.answer_question("s3", "r7", "theme", "Dark", now + ARM_DELAY));
+}
+
+#[test]
+fn complex_secret_free_text_and_cut_questions_only_offer_reject_and_the_terminal_command() {
+    let q = question("theme");
+    let mut wide_label = q.clone();
+    wide_label.options[1].label = "Very wide option ".repeat(10);
+    for questions in [
+        vec![q.clone(), question("size")],
+        vec![QuestionView {
+            multi_select: true,
+            ..q.clone()
+        }],
+        vec![QuestionView {
+            secret: true,
+            ..q.clone()
+        }],
+        vec![QuestionView {
+            options: vec![],
+            ..q.clone()
+        }],
+        vec![QuestionView {
+            question: "row\n".repeat(10),
+            ..q.clone()
+        }],
+        vec![QuestionView {
+            header: "主題".repeat(100),
+            ..q.clone()
+        }],
+        vec![wide_label],
+    ] {
+        let state = local(snapshot("e", 1, vec![question_session(questions)]));
+        let (mut cards, hits) = armed_hits(&state, &FRAMES);
+        assert!(question_choices(&hits).is_empty());
+        assert_eq!(responds(&hits), ["r"]);
+        assert!(card_actions(&hits).contains(&CardAction::CopyAnswerCommand(
+            "crewdesk-hub agent-session respond s3 r7 --answer ID=VALUE".into()
+        )));
+        let now = Instant::now() + Duration::from_secs(1);
+        assert!(!cards.answer_question("s3", "r7", "theme", "Light", now));
+        assert!(cards.answer("s3", "r7", "r", now));
+    }
+}
+
+fn question_scene(
+    session: SessionView,
+    frame: [f32; 4],
+    zh: bool,
+    mode: acme_theme::ThemeMode,
+) -> Scene {
+    let frames = [(1, frame)];
+    let state = local(snapshot("e", 1, vec![session]));
+    let (cards, _) = armed_hits(&state, &frames);
+    let mut scene = Scene::new();
+    let mut painter = Painter::new(Fonts::platform(zh));
+    painter.begin_frame(1.0);
+    let theme = theme::theme_for(mode);
+    let mut canvas = Canvas {
+        scene: &mut scene,
+        painter: &mut painter,
+        theme: &theme,
+        pointer: Pointer::default(),
+        zh,
+        hits: vec![],
+    };
+    paint(
+        &mut canvas,
+        &cards,
+        &state,
+        &frames,
+        Some(1),
+        Instant::now() + Duration::from_secs(2),
+    );
+    scene
+}
+
+#[test]
+fn terminal_hint_copies_provider_request_ids_as_single_arguments() {
+    assert_eq!(
+        answer_command("s3", "a b;$x"),
+        "crewdesk-hub agent-session respond s3 'a b;$x' --answer ID=VALUE"
+    );
+    assert_eq!(
+        answer_command("s3", "--flag"),
+        "crewdesk-hub agent-session respond --answer ID=VALUE -- s3 --flag"
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        answer_command("s3", "it's"),
+        "crewdesk-hub agent-session respond s3 'it''s' --answer ID=VALUE"
+    );
+    #[cfg(not(windows))]
+    assert_eq!(
+        answer_command("s3", "it's"),
+        "crewdesk-hub agent-session respond s3 'it'\\''s' --answer ID=VALUE"
+    );
+}
+
+#[test]
+fn a_secret_question_paints_only_question_metadata_in_both_languages() {
+    let mut session = question_session(vec![QuestionView {
+        secret: true,
+        ..question("theme")
+    }]);
+    let frame = [0.0, 0.0, 540.0, 520.0];
+    for zh in [false, true] {
+        let mode = if zh {
+            acme_theme::ThemeMode::Light
+        } else {
+            acme_theme::ThemeMode::Dark
+        };
+        assert!(
+            question_header(&session.pending[0].questions[0], zh).contains(if zh {
+                "（機密）"
+            } else {
+                "(secret)"
+            })
+        );
+        let expected = question_scene(session.clone(), frame, zh, mode);
+        let mut poisoned = session.clone();
+        let p = &mut poisoned.pending[0];
+        p.summary = "previous secret answer".into();
+        p.detail = r#"{"answers":{"theme":"private answer"}}"#.into();
+        p.questions[0].options[0].description = "private value in provider metadata".into();
+        assert!(
+            expected == question_scene(poisoned, frame, zh, mode),
+            "raw answer-bearing fields changed the painted scene"
+        );
+        session.pending[0].questions[0].question.push('?');
+        assert!(
+            expected != question_scene(session.clone(), frame, zh, mode),
+            "the question itself must be painted"
+        );
+    }
 }

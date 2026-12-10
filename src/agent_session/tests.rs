@@ -62,6 +62,7 @@ fn journal_kinds(record: &mut Record) -> Vec<&'static str> {
 pub(super) fn permission(id: &str) -> Event {
     Event::PermissionRequest(PermissionRequest {
         request_id: id.into(),
+        questions: Vec::new(),
         tool: "Bash".into(),
         summary: "rm -rf target".into(),
         input: json!({"command": "rm -rf target"}),
@@ -134,7 +135,13 @@ fn state_follows_protocol_events_only() {
     assert_eq!(r.state, SessionState::Working);
     assert!(view(&r).pending.is_empty());
     feed(&mut r, vec![permission("r2")]);
-    r.answered("r2", "allow_once");
+    r.answered(
+        "r2",
+        "allow_once",
+        &crewdesk_agent_protocol::Decision::Select {
+            option_id: "allow_once".into(),
+        },
+    );
     assert_eq!(r.state, SessionState::Working);
     feed(&mut r, vec![turn_completed()]);
     assert_eq!(r.state, SessionState::Idle);
@@ -378,6 +385,7 @@ fn pending_permissions_options_and_detail_are_bounded() {
         &mut r,
         vec![Event::PermissionRequest(PermissionRequest {
             request_id: "big".into(),
+            questions: Vec::new(),
             tool: "commandExecution".into(),
             summary: "s".repeat(1000),
             input: json!({"command": "x".repeat(10_000)}),
@@ -719,6 +727,72 @@ fn cli_parses_every_subcommand() {
             timeout_ms: cli::DEFAULT_WAIT_MS,
         }
     );
+}
+
+#[test]
+fn cli_answer_prefixes_use_pending_ids_and_preserve_repeated_values() {
+    let q = |id: &str| crewdesk_agent_protocol::Question {
+        id: id.into(),
+        header: String::new(),
+        question: id.into(),
+        options: vec![],
+        multi_select: true,
+        allow_other: true,
+        secret: false,
+    };
+    let both = [q("color"), q("size")];
+    let resolved = |args: &[&str], questions: &[_]| {
+        let Request::RespondAnswers {
+            session,
+            request_id,
+            values,
+            ..
+        } = parse(args)?
+        else {
+            panic!("expected answer flags");
+        };
+        cli::resolve_answers(&session, &request_id, questions, values)
+    };
+    let expected = |v| RespondDecision::Answer {
+        answers: serde_json::from_value(v).unwrap(),
+    };
+    assert_eq!(
+        resolved(
+            &[
+                "respond",
+                "s3",
+                "r7",
+                "--answer",
+                "size=L",
+                "--answer=color=b=lue",
+                "--answer",
+                "size=S"
+            ],
+            &both
+        )
+        .unwrap(),
+        expected(json!({"color":["b=lue"],"size":["L","S"]}))
+    );
+    for value in ["blue", "unknown=blue", "=blue"] {
+        assert_eq!(
+            resolved(&["respond", "s3", "r7", "--answer", value], &both[..1]).unwrap(),
+            expected(json!({"color":[value]}))
+        );
+        let err = resolved(&["respond", "s3", "r7", "--answer", value], &both).unwrap_err();
+        assert_eq!(err.code, "invalid_argument");
+        assert_eq!(
+            err.message,
+            "s3 r7 is waiting on 2 questions (color, size); give --answer ID=VALUE for each"
+        );
+    }
+    for other in [
+        "--option=allow_once",
+        "--cancel",
+        "--deny",
+        "--message=reason",
+    ] {
+        assert!(parse(&["respond", "s1", "r1", "--answer=blue", other]).is_err());
+    }
 }
 
 #[test]

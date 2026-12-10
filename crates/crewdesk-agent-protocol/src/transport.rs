@@ -1,6 +1,7 @@
 //! A child agent process spoken to over stdio, one JSON value per line.
 use crate::event::{Codec, Event, LaunchOptions};
 use crate::grapheme::ClusterState;
+use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -425,6 +426,59 @@ pub struct Session {
     pub transport: Transport,
     /// Every line in both directions, when recording is on (for fixtures).
     pub record: Option<Vec<(Direction, String)>>,
+    /// Which Codex answer fields may appear in a fixture, until this RPC is answered or withdrawn.
+    recorded_questions: Vec<RecordedQuestions>,
+}
+
+struct RecordedQuestions {
+    request_id: String,
+    rpc_id: Value,
+    public_ids: Vec<String>,
+}
+
+fn take_recorded_questions(
+    pending: &mut Vec<RecordedQuestions>,
+    rpc_id: &Value,
+) -> Option<RecordedQuestions> {
+    let pos = pending.iter().position(|r| &r.rpc_id == rpc_id)?;
+    let request = pending.swap_remove(pos);
+    // Concurrent reuse of an RPC id leaves the write order ambiguous. Mask this and every
+    // remaining reply with this id, even if the secret request is answered first.
+    let mut others = pending
+        .iter_mut()
+        .filter(|r| &r.rpc_id == rpc_id)
+        .peekable();
+    if others.peek().is_some() {
+        for other in others {
+            other.public_ids.clear();
+        }
+        None
+    } else {
+        Some(request)
+    }
+}
+
+/// Project a reply for the fixture only. Without a matching request, fail closed for answers.
+fn recorded_reply(line: String, pending: &mut Vec<RecordedQuestions>) -> String {
+    let Ok(mut frame) = serde_json::from_str::<Value>(&line) else {
+        return line;
+    };
+    if frame.get("method").is_some() || frame.get("id").is_none() {
+        return line;
+    }
+    let request = take_recorded_questions(pending, &frame["id"]);
+    if let Some(answers) = frame
+        .pointer_mut("/result/answers")
+        .and_then(Value::as_object_mut)
+    {
+        for (id, payload) in answers {
+            if !request.as_ref().is_some_and(|r| r.public_ids.contains(id)) {
+                *payload = json!({"answers":["<redacted>"]});
+            }
+        }
+        return frame.to_string();
+    }
+    line
 }
 
 #[derive(Debug, PartialEq)]
@@ -448,6 +502,7 @@ impl Session {
             codec,
             transport,
             record: record.then(Vec::new),
+            recorded_questions: Vec::new(),
         };
         let lines = session.codec.start(opts);
         session.send(lines)?;
@@ -459,6 +514,11 @@ impl Session {
         for line in lines {
             self.transport.write_line(&line)?;
             if let Some(record) = self.record.as_mut() {
+                let line = if self.codec.provider() == crate::Provider::Codex {
+                    recorded_reply(line, &mut self.recorded_questions)
+                } else {
+                    line
+                };
                 record.push((Direction::ToAgent, line));
             }
         }
@@ -487,10 +547,34 @@ impl Session {
             }
             Ok(Incoming::Line(line)) => line,
         };
-        if let Some(record) = self.record.as_mut() {
-            record.push((Direction::FromAgent, line.clone()));
-        }
         let mut decoded = self.codec.decode(&line);
+        if let Some(record) = self.record.as_mut() {
+            if self.codec.provider() == crate::Provider::Codex {
+                for event in &decoded.events {
+                    match event {
+                        Event::PermissionRequest(p) if !p.questions.is_empty() => {
+                            if let Ok(frame) = serde_json::from_str::<Value>(&line) {
+                                self.recorded_questions.push(RecordedQuestions {
+                                    request_id: p.request_id.clone(),
+                                    rpc_id: frame["id"].clone(),
+                                    public_ids: p
+                                        .questions
+                                        .iter()
+                                        .filter(|q| !q.secret)
+                                        .map(|q| q.id.clone())
+                                        .collect(),
+                                });
+                            }
+                        }
+                        Event::PermissionResolved { request_id } => self
+                            .recorded_questions
+                            .retain(|r| &r.request_id != request_id),
+                        _ => {}
+                    }
+                }
+            }
+            record.push((Direction::FromAgent, line));
+        }
         if let Err(e) = self.send(std::mem::take(&mut decoded.replies)) {
             decoded.events.push(Event::Error {
                 message: format!("write to agent failed: {e}"),
@@ -568,6 +652,93 @@ mod tests {
     }
 
     #[test]
+    fn recorded_question_reply_masks_only_secret_fields() {
+        let (tx, rx) = mpsc::sync_channel(3);
+        let ask = |id, questions| {
+            Incoming::Line(
+                json!({"id":id,"method":"item/tool/requestUserInput","params":{
+            "itemId":"i","threadId":"t","turnId":"u","isBlocking":true,"questions":questions}})
+                .to_string(),
+            )
+        };
+        tx.send(ask(
+            7,
+            json!([
+                {"id":"public","header":"","question":"Color?"},
+                {"id":"secret","header":"","question":"Token?","isSecret":true}
+            ]),
+        ))
+        .unwrap();
+        for secret in [false, true] {
+            tx.send(ask(
+                8,
+                json!([{"id":"same","header":"","question":"Value?","isSecret":secret}]),
+            ))
+            .unwrap();
+        }
+        // A local stdin reader keeps the write pipe open while we replay the provider frames.
+        let mut transport =
+            Transport::spawn(Path::new("rustc"), &["-".into()], &std::env::temp_dir()).unwrap();
+        transport.rx = rx;
+        let mut session = Session {
+            codec: crate::codec(crate::Provider::Codex),
+            transport,
+            record: Some(vec![]),
+            recorded_questions: vec![],
+        };
+        let Step::Events(events) = session.step(Duration::ZERO) else {
+            panic!("no request");
+        };
+        let [Event::PermissionRequest(p)] = &events[..] else {
+            panic!("no questions");
+        };
+        let decision = crate::Decision::Answer {
+            answers: serde_json::from_value(
+                json!({"public":["Blue"],"secret":["private-test-value"]}),
+            )
+            .unwrap(),
+        };
+        let lines = session
+            .codec
+            .respond_permission(&p.request_id, &decision)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&lines[0]).unwrap()["result"]["answers"]["secret"]["answers"],
+            json!(["private-test-value"])
+        );
+        session.send(lines).unwrap();
+        let mut repeated = Vec::new();
+        for _ in 0..2 {
+            let Step::Events(events) = session.step(Duration::ZERO) else {
+                panic!("missing duplicate");
+            };
+            let [Event::PermissionRequest(p)] = events.as_slice() else {
+                panic!("missing question");
+            };
+            repeated.push(p.request_id.clone());
+        }
+        for id in repeated.iter().rev() {
+            let decision = crate::Decision::Answer {
+                answers: serde_json::from_value(json!({"same":["private-test-value"]})).unwrap(),
+            };
+            let lines = session.codec.respond_permission(id, &decision).unwrap();
+            session.send(lines).unwrap();
+        }
+        let record = session.record.unwrap();
+        assert!(
+            !serde_json::to_string(&record)
+                .unwrap()
+                .contains("private-test-value")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&record[1].1).unwrap(),
+            json!({"id":7,"result":{"answers":{
+                "public":{"answers":["Blue"]},"secret":{"answers":["<redacted>"]}
+            }}})
+        );
+    }
+
+    #[test]
     fn session_recovers_after_overlong_and_invalid_stdout() {
         let mut input =
             b"{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\"}\n".to_vec();
@@ -589,6 +760,7 @@ mod tests {
             codec: Box::new(crate::claude::ClaudeCodec::new()),
             transport,
             record: None,
+            recorded_questions: Vec::new(),
         };
         let mut step = || session.step(Duration::ZERO);
         assert_eq!(

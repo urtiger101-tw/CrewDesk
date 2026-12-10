@@ -339,6 +339,7 @@ fn codec_error(error: CodecError) -> ApiError {
             "unknown_request",
             format!("no pending permission request {id}"),
         ),
+        CodecError::InvalidAnswer(message) => ApiError::invalid(message),
         CodecError::Unsupported(what) => ApiError::new(
             "unsupported",
             format!("this agent's protocol does not support {what}"),
@@ -418,7 +419,7 @@ fn run_command(
             decision,
             reply: tx,
         } => {
-            if matches!(decision, Decision::Select { .. })
+            if matches!(decision, Decision::Select { .. } | Decision::Answer { .. })
                 && let Err(e) = guard(shared, id)
             {
                 reply(&tx, Err(e));
@@ -444,7 +445,7 @@ fn run_command(
                     }
                     let now = flags(agent, false);
                     with_record(shared, id, |r| {
-                        r.answered(&request_id, label);
+                        r.answered(&request_id, label, &decision);
                         r.refresh(now);
                     });
                     reply(
@@ -537,6 +538,7 @@ fn decision_label(record: &Record, request_id: &str, decision: &Decision) -> &'s
             .and_then(|p| p.options.iter().find(|o| o.id == *option_id))
             .map_or("select", |o| option_kind_name(o.kind)),
         Decision::Deny { .. } => "deny",
+        Decision::Answer { .. } => "answer",
         Decision::Cancel => "cancel",
     }
 }

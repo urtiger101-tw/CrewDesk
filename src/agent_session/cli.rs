@@ -331,12 +331,12 @@ fn start(rest: &[String], base: &str) -> Result<Request, ApiError> {
 }
 
 fn respond(rest: &[String]) -> Result<Request, ApiError> {
-    const LINE: &str =
-        "respond sN REQUEST_ID (--option ID | --deny [--message TEXT] | --cancel) [--epoch E]";
+    const LINE: &str = "respond sN REQUEST_ID (--option ID | --answer [ID=]VALUE ... | --deny [--message TEXT] | --cancel) [--epoch E]";
     let a = scan(
         rest,
         &[
             val("option"),
+            many("answer"),
             flag("deny"),
             val("message"),
             flag("cancel"),
@@ -344,18 +344,32 @@ fn respond(rest: &[String]) -> Result<Request, ApiError> {
         ],
     )?;
     count(&a, 2, LINE)?;
-    let chosen = ["option", "deny", "cancel"]
+    let chosen = ["option", "answer", "deny", "cancel"]
         .iter()
         .filter(|n| a.has(n))
         .count();
     if chosen != 1 {
         return Err(usage(format!(
-            "respond needs exactly one of --option ID, --deny or --cancel\n\
+            "respond needs exactly one of --option, --answer, --deny or --cancel\n\
              usage: crewdesk-hub agent-session {LINE}"
         )));
     }
     if a.has("message") && !a.has("deny") {
         return Err(usage("--message goes with --deny"));
+    }
+    let request_id = a.words[1].clone();
+    if request_id.is_empty() {
+        return Err(usage("REQUEST_ID must not be empty"));
+    }
+    let session = session(&a.words[0])?;
+    let epoch = a.epoch();
+    if a.has("answer") {
+        return Ok(Request::RespondAnswers {
+            session,
+            request_id,
+            epoch,
+            values: a.values("answer").into_iter().map(str::to_owned).collect(),
+        });
     }
     let decision = if let Some(option_id) = a.get("option") {
         if option_id.is_empty() {
@@ -371,16 +385,44 @@ fn respond(rest: &[String]) -> Result<Request, ApiError> {
     } else {
         RespondDecision::Cancel
     };
-    let request_id = a.words[1].clone();
-    if request_id.is_empty() {
-        return Err(usage("REQUEST_ID must not be empty"));
-    }
     Ok(Request::Respond {
-        session: session(&a.words[0])?,
+        session,
         request_id,
         decision,
-        epoch: a.epoch(),
+        epoch,
     })
+}
+
+/// Only a known id consumes a prefix. A single free-text answer can itself contain '='.
+pub(super) fn resolve_answers(
+    session: &str,
+    request_id: &str,
+    questions: &[crewdesk_agent_protocol::Question],
+    values: Vec<String>,
+) -> Result<RespondDecision, ApiError> {
+    let mut answers = std::collections::BTreeMap::<String, Vec<String>>::new();
+    if questions.is_empty() {
+        return Err(usage(format!(
+            "{session} {request_id} has no questions; expected question ids: []"
+        )));
+    }
+    for raw in values {
+        if let Some((id, value)) = raw.split_once('=')
+            && questions.iter().any(|q| q.id == id)
+        {
+            answers.entry(id.into()).or_default().push(value.into());
+        } else if let [q] = questions {
+            answers.entry(q.id.clone()).or_default().push(raw);
+        } else {
+            let ids = questions.iter().map(|q| q.id.as_str()).collect::<Vec<_>>();
+            return Err(usage(format!(
+                "{session} {request_id} is waiting on {} questions ({}); give --answer ID=VALUE for each",
+                ids.len(),
+                ids.join(", ")
+            )));
+        }
+    }
+    Ok(RespondDecision::Answer { answers })
 }
 
 /// `dir` against `base`, unless `dir` is absolute or there is no base.
