@@ -86,6 +86,35 @@ fn every_procedural_char_stays_inside_its_cell_and_draws_something() {
     }
 }
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Procedural lines share the neighboring cell's device-pixel edge at
+    /// fractional scale and at varying logical origins (4f35432, b9f3b94).
+    #[test]
+    fn prop_terminal_box_glyph_strokes_connect_at_device_pixel_edges(
+        scale_quarters in 4u16..13,
+        origin in 0u16..160,
+        advance in 68u16..160,
+        row in 0u16..10,
+    ) {
+        let scale = f32::from(scale_quarters) / 4.0;
+        let x = f32::from(origin) / 16.0;
+        let dx = f32::from(advance) / 10.0;
+        let y = f32::from(row) * CELL.1 + 0.4;
+        let left = cell_px(x, y, x + dx, y + CELL.1, scale);
+        let right = cell_px(x + dx, y, x + 2.0 * dx, y + CELL.1, scale);
+        let a = bounds(&rects('─', left, scale));
+        let b = bounds(&rects('─', right, scale));
+        prop_assert_eq!(a.x1, b.x0);
+        prop_assert_eq!(a.x0, left.x0);
+        prop_assert_eq!(b.x1, right.x1);
+        prop_assert_eq!((a.y0, a.y1), (b.y0, b.y1));
+    }
+}
+
 #[test]
 fn adjacent_cells_share_exact_pixel_edges_at_every_scale() {
     for scale in SCALES {

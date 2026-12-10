@@ -83,6 +83,38 @@ pub(super) fn apply(cmd: &mut portable_pty::CommandBuilder, paths: &mut PanePlug
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Injecting plugin paths must not manufacture a base PATH. With one
+        /// present, the approved entries prepend it in order (e56bb58).
+        #[test]
+        fn prop_plugin_path_preserves_the_existing_base(
+            dirs in prop::collection::vec("plugin-[a-z]{1,10}", 1..6),
+            base in prop::option::of(prop::collection::vec("bin-[a-z]{1,10}", 1..5)),
+        ) {
+            let mut command = portable_pty::CommandBuilder::new("fixture");
+            command.env_remove("PATH");
+            let mut paths = PanePluginPaths { dirs: dirs.iter().map(std::path::PathBuf::from).collect(), diagnostics: Vec::new() };
+            if let Some(base) = &base {
+                command.env("PATH", std::env::join_paths(base).unwrap());
+            }
+            apply(&mut command, &mut paths);
+            if let Some(base) = base {
+                let expected: Vec<_> = dirs.into_iter().chain(base).map(std::path::PathBuf::from).collect();
+                let actual: Vec<_> = std::env::split_paths(command.get_env("PATH").unwrap()).collect();
+                prop_assert_eq!(actual, expected);
+                prop_assert!(paths.diagnostics.is_empty());
+            } else {
+                prop_assert!(command.get_env("PATH").is_none());
+                prop_assert!(paths.dirs.is_empty());
+                prop_assert_eq!(paths.diagnostics.len(), 1);
+            }
+        }
+    }
+
     #[test]
     fn absent_base_path_is_not_replaced_by_plugin_directories() {
         let mut cmd = portable_pty::CommandBuilder::new("test");

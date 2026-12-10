@@ -291,6 +291,33 @@ pub fn run(args: &[String]) -> Result<i32> {
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Daemon-provided table fields are single-line, and fit terminal columns (33c7104).
+        #[test]
+        fn prop_status_table_fields_are_control_free_and_column_bounded(
+            text in "[a-z界字\u{0000}-\u{001f}\u{007f}-\u{009f}]{1,48}",
+            width in 3usize..40,
+        ) {
+            let raw = serde_json::json!({
+                "pane_id": "p1",
+                "agent": {"name": text, "message": text},
+                "workspace_id": text,
+                "window_name": text,
+                "cwd": text,
+            });
+            let row = row_of(&raw).unwrap();
+            for field in [&row.who, &row.place, &row.message, &row.cwd] {
+                prop_assert!(field.chars().all(|c| !c.is_control()));
+                let cell = pad(&truncate(field, width), width);
+                prop_assert_eq!(cell.width(), width);
+            }
+        }
+    }
+
     fn row(pane: &str, status: Status, msg: &str) -> Row {
         Row {
             pane: pane.into(),

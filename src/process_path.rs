@@ -97,6 +97,43 @@ fn windows_argument_path(path: &str) -> Result<String, ApiError> {
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Shell cwd and Git argv must preserve the spelling of ordinary path components
+        /// when removing verbatim syntax (6eb3465, 21ca5a2).
+        #[test]
+        fn prop_process_paths_preserve_verbatim_drive_and_unc_components(
+            drive in "[a-zA-Z]",
+            host in "server[0-9]{0,4}",
+            share in "share[0-9]{0,4}",
+            components in prop::collection::vec("dir[0-9 ._&$中]{0,10}x", 1..6),
+        ) {
+            let tail = components.join("\\");
+            let local = format!(r"{drive}:\{tail}");
+            let network = format!(r"\\{host}\{share}\{tail}");
+            prop_assert_eq!(windows_argument_path(&format!(r"\\?\{local}")).unwrap(), local.as_str());
+            prop_assert_eq!(windows_argument_path(&format!(r"\\?\UNC\{host}\{share}\{tail}")).unwrap(), network.as_str());
+            prop_assert_eq!(windows_argument_path(&local).unwrap(), local);
+            prop_assert_eq!(windows_argument_path(&network).unwrap(), network);
+        }
+
+        /// A verbatim path that would name something else when normalized must be refused
+        /// at the child-process boundary (6eb3465, 21ca5a2).
+        #[test]
+        fn prop_process_paths_refuse_lossy_component_conversion(
+            name in "[a-z]{1,12}",
+            suffix in prop_oneof![Just(" "), Just("."), Just(":stream")],
+            unc in any::<bool>(),
+        ) {
+            let root = if unc { r"\\?\UNC\server\share" } else { r"\\?\C:" };
+            let path = format!(r"{root}\{name}{suffix}\child");
+            prop_assert_eq!(windows_argument_path(&path).unwrap_err().code, "invalid_argument");
+        }
+    }
+
     #[test]
     fn windows_process_paths_preserve_drive_unc_unicode_and_literal_characters() {
         for (input, expected) in [

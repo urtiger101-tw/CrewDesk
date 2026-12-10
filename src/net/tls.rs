@@ -106,6 +106,26 @@ mod tests {
     use crate::net::devices::TestDir;
     use std::fs;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// System hostname output with whitespace embedded in the name, or
+        /// non-ASCII bytes, cannot become the certificate's DNS name (fd2afb0).
+        #[test]
+        fn prop_tls_cert_hostname_omits_unsupported_system_names(
+            part in "[a-z0-9]{1,28}",
+            bad in prop::sample::select(vec![' ', '/', '主', '\0', '\t']),
+        ) {
+            let expected = format!("{part}.lan");
+            let valid = format!("  {expected}\r\n");
+            let invalid = format!("{part}{bad}test");
+            prop_assert_eq!(cert_hostname(valid.as_bytes()), Some(expected));
+            prop_assert_eq!(cert_hostname(invalid.as_bytes()), None);
+        }
+    }
+
     #[test]
     fn cert_hostname_rejects_non_dns_names() {
         assert_eq!(

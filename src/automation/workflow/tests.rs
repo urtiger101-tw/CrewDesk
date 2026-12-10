@@ -375,6 +375,60 @@ fn help_and_config_validation_reject_missing_checks_and_config_as_state() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Only a non-author's eligible approval of the current head can make a PR
+    /// ready. Drafts and unresolved requests from deleted users remain gated (34aa4a6).
+    #[test]
+    fn prop_workflow_readiness_requires_eligible_current_head_approval(
+        new_head in "head-[a-z0-9]{1,10}",
+        trusted in any::<bool>(),
+        configured in any::<bool>(),
+        author in any::<bool>(),
+        same_head in any::<bool>(),
+        draft in any::<bool>(),
+        deleted_change_request in any::<bool>(),
+    ) {
+        let dir = test_dir();
+        let path = dir.join("state.json");
+        let login = if author { "author" } else { "reviewer" };
+        let mut config = config();
+        config.reviewers = configured.then_some(login.to_owned()).into_iter().collect();
+        let mut state = State { pr_number: Some(7), ..State::default() };
+        let mut reviews = vec![serde_json::json!({
+            "user": {"login":login}, "author_association": if trusted { "MEMBER" } else { "CONTRIBUTOR" },
+            "state": "APPROVED", "commit_id": if same_head { new_head.as_str() } else { "older" },
+        })];
+        if deleted_change_request {
+            reviews.push(serde_json::json!({"user":null,"state":"CHANGES_REQUESTED"}));
+        }
+        let mut runner = |args: &[String], _: &Path, _: Option<&[u8]>, _: u64| -> Result<Output> {
+            let endpoint = &args[2];
+            Ok(response(if endpoint.ends_with("/pulls/7") {
+                serde_json::json!({"number":7,"state":"open","draft":draft,"user":{"login":"author"},"head":{"sha":new_head,"ref":"feature"},"base":{"ref":"main"}})
+            } else if endpoint.contains("/reviews?") {
+                serde_json::json!([reviews])
+            } else if endpoint.contains("/check-runs?") {
+                serde_json::json!([{"check_runs":[{"id":1,"name":"test","status":"completed","conclusion":"success"}]}])
+            } else {
+                serde_json::json!([[]])
+            }))
+        };
+        let result = advance(&config, &dir, &path, &mut state, false, false, &mut runner);
+        if path.is_file() {
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir(&dir).unwrap();
+        result.unwrap();
+        let eligible = !author && (trusted || configured) && same_head && !deleted_change_request;
+        prop_assert_eq!(state.status.starts_with("ready:"), eligible && !draft, "{}", state.status);
+        prop_assert_eq!(state.status.starts_with("evidence-ready (draft):"), eligible && draft, "{}", state.status);
+    }
+}
+
 #[test]
 fn approval_requires_a_configured_reviewer_or_trusted_association() {
     for (login, association, expected) in [

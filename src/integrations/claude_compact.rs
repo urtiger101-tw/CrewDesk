@@ -565,6 +565,27 @@ mod tests {
     }
 
     #[cfg(windows)]
+    proptest::proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// The Git Bash hook uses direct argv for ordinary paths, while names
+        /// that need shell quoting still use the encoded invocation (9c58d9a).
+        #[test]
+        fn prop_hooks_safe_windows_paths_use_direct_invocation(
+            drive in "[a-zA-Z]",
+            parts in proptest::collection::vec("[a-z0-9_-]{1,8}", 1..5),
+            verb in proptest::sample::select(vec!["_status", "_post_compact"]),
+        ) {
+            let path = format!(r"{drive}:\{}\hub.exe", parts.join("\\"));
+            let ordinary = format!("{drive}:/{}/hub.exe integration claude-compact {verb}", parts.join("/"));
+            proptest::prop_assert_eq!(hook_command(Path::new(&path), verb, true).unwrap(), ordinary);
+            let complex = format!(r"{drive}:\qa space\{}\hub.exe", parts.join("\\"));
+            let fallback = hook_command(Path::new(&complex), verb, true).unwrap();
+            proptest::prop_assert!(fallback.starts_with("powershell.exe -NoProfile -NonInteractive -EncodedCommand "));
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_safe_hook_path_uses_fast_direct_command() {
         assert_eq!(

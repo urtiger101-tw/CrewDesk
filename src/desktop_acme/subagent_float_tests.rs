@@ -411,6 +411,34 @@ fn activity_replaces_opaque_ids_in_the_title_and_long_lines_wrap() {
     assert_eq!(card_title(&view), "Subagent");
 }
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// A dragged card stays inside even when the available area shrinks below
+    /// its usual size (10fef80).
+    #[test]
+    fn prop_subagent_card_is_contained_after_move_and_resize(
+        left in -100i16..180,
+        top in -100i16..180,
+        width in 25u16..700,
+        height in 25u16..650,
+        dx in -2000i16..2000,
+        dy in -2000i16..2000,
+    ) {
+        let mut floats = Floats::default();
+        floats.sync(&gui("epoch", 1, vec![child(1, "active")]));
+        let key = floats.views[0].key();
+        floats.move_card("local", &key, (f32::from(dx), f32::from(dy)));
+        let [x, y, w, h] = [f32::from(left), f32::from(top), f32::from(width), f32::from(height)];
+        let rect = placed_rect(&floats.views[0], [x, y, CARD_W, CARD_H], [x, y, w, h]);
+        prop_assert!(rect[0] >= x && rect[0] + rect[2] <= x + w);
+        prop_assert!(rect[1] >= y && rect[1] + rect[3] <= y + h);
+        prop_assert_eq!((rect[2], rect[3]), (CARD_W.min(w), CARD_H.min(h)));
+    }
+}
+
 #[test]
 fn moving_a_card_is_bounded_by_the_workspace_after_resize() {
     let mut floats = Floats::default();
@@ -508,6 +536,36 @@ fn a_reported_stop_remains_visible_until_dismissed_or_new_activity() {
         card_children(&painted(&floats, &state, &[(1, SPLIT)])),
         ["a"]
     );
+}
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Only reported stops fold after the timer, with no restart when another
+    /// snapshot arrives. Active siblings stay visible (fa45e97, 1b12dad).
+    #[test]
+    fn prop_subagent_cards_preserve_a_stopped_card_until_its_deadline(
+        pane in 1u64..20,
+        id in "[a-z]{1,10}",
+        elapsed in 0u64..16,
+        snapshots in 1u64..9,
+    ) {
+        let mut floats = Floats::default();
+        let mut stopped = child(pane, &format!("stopped-{id}"));
+        stopped.state = ChildState::Unknown;
+        stopped.stop_reported = true;
+        let running = child(pane, "running");
+        floats.sync(&gui("e", 1, vec![stopped.clone(), running.clone()]));
+        let since = floats.views.iter().find(|v| v.child.stop_reported).unwrap().stopped_at.unwrap();
+        for n in 0..snapshots {
+            floats.sync(&gui("e", n + 2, vec![stopped.clone(), running.clone()]));
+        }
+        let due = elapsed >= 8;
+        prop_assert_eq!(floats.auto_hide(since + Duration::from_secs(elapsed)), due);
+        let stopped_view = floats.views.iter().find(|v| v.child.stop_reported).unwrap();
+        prop_assert_eq!(stopped_view.hidden, due);
+        prop_assert!(floats.views.iter().any(|v| v.child.child == "running" && !v.hidden));
+    }
 }
 
 #[test]

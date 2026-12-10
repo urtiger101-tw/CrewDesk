@@ -127,6 +127,43 @@ pub fn conflicts_with_active<'a>(task: &Task, mut others: impl Iterator<Item = &
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Write-scope overlap ignores case and redundant segments, but requires
+        /// a whole path-component match (fd2afb0).
+        #[test]
+        fn prop_collab_scope_conflicts_follow_normalized_components(
+            dir in "[a-z]{1,12}",
+            child in "[a-z]{1,12}",
+        ) {
+            let covered = format!("src//{}/./**", dir.to_uppercase());
+            let descendant = format!("src/{dir}/{child}.rs");
+            let neighbor = format!("src/{dir}2/{child}.rs");
+            prop_assert!(scope_overlap(&covered, &descendant));
+            prop_assert!(scope_overlap(&descendant, &covered));
+            prop_assert!(!scope_overlap(&covered, &neighbor));
+        }
+
+        /// The key-shaped marker must start a token and have enough key-shaped
+        /// characters. Normal hyphenated words are accepted (fd2afb0).
+        #[test]
+        fn prop_collab_secret_marker_requires_token_and_length(
+            word in "[a-z]{1,10}",
+            short in "[a-z0-9_-]{0,19}",
+            long in "[a-z0-9_-]{20,32}",
+        ) {
+            let embedded = format!("{word}sk-{long}");
+            let short_token = format!("{word} sk-{short}.");
+            let long_token = format!("{word} sk-{long}.");
+            prop_assert!(!sk_key_like(&embedded));
+            prop_assert!(!sk_key_like(&short_token));
+            prop_assert!(sk_key_like(&long_token));
+        }
+    }
+
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
     }

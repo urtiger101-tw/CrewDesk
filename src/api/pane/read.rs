@@ -188,6 +188,50 @@ pub(super) fn find_line(
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// wait-output sees one logical line across soft wraps (fd85db6).
+        #[test]
+        fn prop_wait_output_matches_across_soft_wrap(
+            width in 3u16..24,
+            body in "[a-z]{60}",
+            suffix in "[A-Z]",
+        ) {
+            let split = usize::from(width);
+            let input = format!("{}{suffix}", &body[..split * 2]);
+            let mut parser = vt100::Parser::new(4, width, 0);
+            parser.process(input.as_bytes());
+            let rows = window(text_rows(&parser), None);
+            let boundary = &input[split * 2 - 1..];
+            let matcher = Matcher::new(&Pattern::Match(boundary.to_owned())).unwrap();
+            prop_assert_eq!(rows.len(), 3);
+            prop_assert!(rows.iter().all(|row| !matcher.is_match(&row.text)));
+            prop_assert_eq!(logical_lines(&rows), vec![input]);
+        }
+
+        /// A CRLF on a full ConPTY row represents a potential continuation (3a27f86).
+        #[test]
+        fn prop_wait_output_full_hard_wrap_follows_platform(
+            width in 4u16..28,
+            body in "[a-z]{30}",
+            suffix in "[A-Z]{1,3}",
+        ) {
+            let first = &body[..usize::from(width)];
+            let mut parser = vt100::Parser::new(4, width, 0);
+            parser.process(format!("{first}\r\n{suffix}\r\n").as_bytes());
+            let rows = window(text_rows(&parser), None);
+            let expected = if cfg!(windows) {
+                vec![format!("{first}{suffix}")]
+            } else {
+                vec![first.to_owned(), suffix]
+            };
+            prop_assert_eq!(logical_lines(&rows), expected);
+        }
+    }
+
     fn text_rows(parser: &vt100::Parser) -> Vec<Row> {
         view_rows(parser.screen(), 0, usize::MAX)
     }

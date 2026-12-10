@@ -414,6 +414,59 @@ fn emit(frame: &mut Frame, g: Grid, cursor_pos: Option<(u16, u16)>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Replacing either half of a wide glyph clears the other half (9f9b74b).
+        #[test]
+        fn prop_render_overlays_keep_wide_pairs_whole(
+            pairs in 1u16..20,
+            overwritten in 0u16..20,
+            second_half in any::<bool>(),
+            glyph in "[中字寬]",
+        ) {
+            let mut g = grid(pairs * 2);
+            g.text(0, 0, pairs * 2, &glyph.repeat(usize::from(pairs)), Color::Reset, Color::Reset, 0);
+            let lead = (overwritten % pairs) * 2;
+            let column = lead + u16::from(second_half);
+            g.text(column, 0, 1, "x", Color::Reset, Color::Reset, 0);
+            let other = lead + u16::from(!second_half);
+            prop_assert_eq!(&g.cells[usize::from(other)].s, " ");
+            prop_assert_eq!(&g.cells[usize::from(column)].s, "x");
+            for cell in g.cells.chunks_exact(2) {
+                prop_assert_eq!(cell[0].wide, cell[1].skip);
+            }
+        }
+
+        /// Detached Windows clients must get an ANSI cursor position. A non-ASCII
+        /// glyph's actual advance cannot move the next cell (70b9a6f, 9f9b74b).
+        #[test]
+        fn prop_render_repositions_after_wide_output(column in 0u16..30, glyph in "[中字寬]") {
+            let mut g = grid(column + 4);
+            g.text(column, 0, 3, &format!("{glyph}Z"), Color::Reset, Color::Reset, 0);
+            let out = emit(&mut Frame::default(), g, None);
+            let sequence = format!("  \x1b[1;{}H{glyph}\x1b[1;{}HZ", column + 1, column + 3);
+            prop_assert!(out.contains(&sequence), "{out:?}");
+        }
+
+        /// Status and overlay cuts fit even when each source and ellipsis use wide
+        /// characters (e8adc48, e3a15a0).
+        #[test]
+        fn prop_render_cut_respects_display_budget(
+            text in "[az界字é]{0,48}",
+            max in 0usize..42,
+            ellipsis in prop::sample::select(vec!["...", "…", "界"]),
+        ) {
+            let result = cut(&text, max, ellipsis);
+            prop_assert!(result.width() <= max);
+            if text.width() <= max {
+                prop_assert_eq!(result, text);
+            }
+        }
+    }
+
     #[test]
     fn emit_is_ansi_on_every_platform() {
         let mut g = Grid {

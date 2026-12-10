@@ -154,6 +154,26 @@ pub fn fallback_text(text: Option<&str>, character: Option<&str>, shift: bool) -
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// A missing platform text event can be recovered without stealing
+        /// committed text or promoting a control character (e8a885d).
+        #[test]
+        fn prop_desktop_keyboard_recovers_printable_missing_text(
+            raw in "[a-z]{1,7}",
+            committed in "[A-Z字]{1,7}",
+            shift in any::<bool>(),
+        ) {
+            let expected = if shift { raw.to_uppercase() } else { raw.clone() };
+            prop_assert_eq!(fallback_text(None, Some(&raw), shift), Some(expected));
+            prop_assert_eq!(fallback_text(Some(&committed), Some(&raw), shift), Some(committed));
+            prop_assert_eq!(fallback_text(None, Some("\u{1b}"), shift), None);
+        }
+    }
+
     fn ev(
         key: KeyInput<'_>,
         ctrl: bool,

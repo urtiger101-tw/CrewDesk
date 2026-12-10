@@ -1,3 +1,34 @@
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// In-place pane exports can read arbitrary history offsets with the same
+    /// cell and wrapping results as a configured copy (bdf73a9).
+    #[test]
+    fn prop_desktop_offset_reads_match_a_scrolled_screen_copy(
+        rows in 2u16..7,
+        cols in 6u16..12,
+        lines in prop::collection::vec("[a-z字]{1,18}", 6..20),
+        offset in 0usize..40,
+    ) {
+        let mut parser = vt100::Parser::new(rows, cols, 30);
+        parser.process(lines.join("\r\n").as_bytes());
+        parser.screen_mut().set_scrollback(2);
+        let screen = parser.screen();
+        let saved = screen.scrollback();
+        let mut copy = screen.clone();
+        copy.set_scrollback(offset);
+        for row in 0..rows {
+            prop_assert_eq!(screen.row_wrapped_at(offset, row), copy.row_wrapped(row));
+            for col in 0..cols {
+                prop_assert_eq!(screen.cell_at(offset, row, col), copy.cell(row, col));
+            }
+        }
+        prop_assert_eq!(screen.scrollback(), saved);
+    }
+}
+
 #[test]
 fn empty_history_capacity_does_not_consume_the_snapshot_clone_budget() {
     let small = vt100::Parser::new(24, 80, 0);

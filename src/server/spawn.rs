@@ -380,6 +380,38 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Only the parent agent's session variables are stripped, using
+        /// case-insensitive matching. Explicit overrides still apply
+        /// (80e1075, 437c66d).
+        #[test]
+        fn prop_pane_environment_separates_session_markers_and_explicit_color(
+            suffix in "[A-Za-z_]{1,22}",
+            color in prop::option::of("[a-z0-9]{1,12}"),
+            lower in any::<bool>(),
+        ) {
+            let mark = format!("claude_code_{suffix}");
+            let key = if lower { mark.to_ascii_lowercase() } else { mark.to_ascii_uppercase() };
+            prop_assert!(is_agent_session_var(&key));
+            let user_key = format!("claude_config_{suffix}");
+            prop_assert!(!is_agent_session_var(&user_key));
+            let mut command = CommandBuilder::new("fixture");
+            command.env("NO_COLOR", "inherited");
+            let mut env = BTreeMap::from([(key.clone(), "explicit".into())]);
+            if let Some(value) = &color {
+                env.insert("NO_COLOR".into(), value.clone());
+            }
+            apply_pane_env(&mut command, &env);
+            prop_assert_eq!(command.get_env("COLORTERM"), Some(std::ffi::OsStr::new("truecolor")));
+            prop_assert_eq!(command.get_env("NO_COLOR"), color.as_deref().map(std::ffi::OsStr::new));
+            prop_assert_eq!(command.get_env(&key), Some(std::ffi::OsStr::new("explicit")));
+        }
+    }
+
     #[test]
     fn account_env_beats_explicit_and_profile_values_and_marker_never_leaks() {
         let home = Path::new(if cfg!(windows) {

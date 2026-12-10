@@ -492,6 +492,63 @@ mod tests {
         got
     }
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// A narrow Bopomofo tone mark or a symbol cannot shift the next cell's
+        /// logical column or get merged into a mono text run (e8a885d, 3b3d80e).
+        #[test]
+        fn prop_desktop_proportional_glyphs_have_standalone_cells(
+            prefix in "[a-z]{1,14}",
+            symbol in prop::sample::select(vec!["ˇ", "ˊ", "ˋ", "˙", "•", "›", "⏺", "✻"]),
+        ) {
+            let mut cells: Vec<_> = prefix.chars().map(|c| cell(&c.to_string(), 1, GridColor::Default)).collect();
+            cells.push(cell(symbol, 1, GridColor::Default));
+            cells.push(cell("Z", 1, GridColor::Default));
+            let rendered = runs(&pane(cells));
+            prop_assert_eq!(rendered.len(), 3);
+            prop_assert_eq!((usize::from(rendered[1].col), rendered[1].text.as_str()), (prefix.len(), symbol));
+            prop_assert_eq!((usize::from(rendered[2].col), rendered[2].text.as_str()), (prefix.len() + 1, "Z"));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Scrolling preserves cached runs by row content and rewrites the row
+        /// index. A changed row is recomputed (d2f4c29).
+        #[test]
+        fn prop_desktop_run_cache_reuses_scrolled_rows(
+            texts in prop::collection::vec("[a-z]{1,8}", 2..9),
+            shift in 0usize..8,
+        ) {
+            let mut cache = RunCache::default();
+            let make_row = |row, data: &str| text_row(row as u16, data, GridColor::Indexed(1));
+            let seeded: Vec<_> = texts.iter().enumerate().map(|(index, label)| format!("{index}{label}")).collect();
+            let rows = seeded.len() as u16;
+            let first = grid(1, 1, rows, seeded.iter().enumerate().map(|(i, t)| make_row(i, t)).collect());
+            let mut cached = cache.runs(&first);
+            // Mark only the stored runs. A cache miss produces the unmarked original.
+            for run in &mut cached {
+                run.text.push('!');
+            }
+            cache.recycle(1, cached);
+            let shift = shift % (seeded.len() - 1) + 1;
+            let mut next = seeded[shift..].to_vec();
+            next.push("new".into());
+            let second = grid(1, 1, rows, next.iter().enumerate().map(|(i, t)| make_row(i, t)).collect());
+            let mut expected = runs(&second);
+            for run in &mut expected {
+                if usize::from(run.row) + 1 < next.len() {
+                    run.text.push('!');
+                }
+            }
+            prop_assert_eq!(cache.runs(&second), expected);
+        }
+    }
+
     #[test]
     fn cached_runs_equal_fresh_runs_across_frames() {
         let red = GridColor::Indexed(1);

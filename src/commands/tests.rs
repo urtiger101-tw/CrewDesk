@@ -5,6 +5,32 @@ use crate::theme::{ClientEnv, Theme, ThemeCfg};
 use std::fmt::Display;
 use unicode_width::UnicodeWidthStr;
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Three-byte UTF-8 characters must never be sliced in the middle by the
+    /// modifier parser (fd2afb0).
+    #[test]
+    fn prop_keys_normalize_unicode_without_byte_indexing(key in "[\u{4e00}-\u{9fff}]") {
+        prop_assert_eq!(normalize_key(&key).unwrap(), key.as_str());
+        let modified = format!("C-{key}");
+        prop_assert_eq!(normalize_key(&modified).unwrap(), modified);
+        let two_keys = format!("{key}{key}");
+        prop_assert!(normalize_key(&two_keys).is_err());
+    }
+
+    /// The string command transport preserves literal arguments with quoting,
+    /// comment and escape characters (aa07618).
+    #[test]
+    fn prop_commands_quote_roundtrips_literal_arguments(value in "[字a #$'\"\\\\\t\n]{0,40}") {
+        let line = ["set", "pane-template", value.as_str()].map(quote).join(" ");
+        prop_assert_eq!(tokenize(&line), vec!["set", "pane-template", value.as_str()]);
+        prop_assert_eq!(parse(&line).unwrap(), Cmd::Set("pane-template".into(), value));
+    }
+}
+
 #[test]
 fn normalize_key_never_panics_on_non_ascii() {
     // The two-byte prefix scan used to slice inside a multi-byte character and panic.

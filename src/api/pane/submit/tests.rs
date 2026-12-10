@@ -5,6 +5,46 @@ use super::composer::{
 use super::*;
 use unicode_width::UnicodeWidthStr;
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// A shared eight-character echo prefix gives no permission to press Enter.
+    /// Wrapped rows preserve internal spaces and require the cursor at the end (dc7f09e).
+    #[test]
+    fn prop_submit_requires_every_visible_composer_row(
+        first in "[a-z]{8,25}",
+        left in "[a-z界]{1,14}",
+        right in "[a-z字]{1,14}",
+        padding in 1usize..5,
+    ) {
+        let continuation = format!("{left} {right}");
+        let screen = format!("❯ {first}\n│ {continuation} │");
+        let cursor = (1, u16::try_from(2 + continuation.width()).unwrap());
+        let input = format!("{first}{}{continuation}", " ".repeat(padding));
+        prop_assert!(composer_for_enter(&screen, cursor, &input, false).is_some());
+        let changed = format!("{first} {left}{right}");
+        prop_assert!(composer_for_enter(&screen, cursor, &changed, false).is_none());
+        prop_assert!(composer_for_enter(&screen, (cursor.0, cursor.1 - 1), &input, false).is_none());
+    }
+
+    /// A single non-breaking space after the Claude prompt is a separator, with
+    /// any subsequent spaces still part of the input (de0ff0a).
+    #[test]
+    fn prop_submit_claude_nbsp_is_a_single_separator(
+        payload in "[a-z界]{1,28}",
+        indentation in 0usize..8,
+    ) {
+        let screen = format!("────────\n{}❯\u{a0}{payload}\n────────", " ".repeat(indentation));
+        let start = (indentation + 2) as u16;
+        let cursor = (1, start + payload.width() as u16);
+        prop_assert_eq!(claude_composer_row(&screen, cursor), Some((start, payload.as_str())));
+        let padded = format!("────────\n{}❯\u{a0} {payload}\n────────", " ".repeat(indentation));
+        prop_assert!(composer_for_enter(&padded, (1, cursor.1 + 1), &payload, false).is_none());
+    }
+}
+
 #[test]
 fn claude_composer_accepts_one_observed_separator_without_relaxing_exact_match() {
     for separator in [' ', '\u{a0}'] {

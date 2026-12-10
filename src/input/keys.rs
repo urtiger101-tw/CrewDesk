@@ -653,6 +653,37 @@ mod tests {
         );
     }
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Duplicate strings represent distinct history entries (74e462d).
+        #[test]
+        fn prop_prompt_history_visits_each_duplicate_position(
+            duplicate in "[a-z]{1,10}",
+            repeats in 2usize..12,
+        ) {
+            let mut history = vec![duplicate; repeats];
+            history.insert(1, "separate".into());
+            let mut position = None;
+            for (i, expected) in history.iter().enumerate().rev() {
+                let (next, text) = history_step(&history, position, true).unwrap();
+                prop_assert_eq!(next, Some(i));
+                prop_assert_eq!(text.as_str(), expected.as_str());
+                position = next;
+            }
+            prop_assert_eq!(history_step(&history, position, true), None);
+            for (i, expected) in history.iter().enumerate().skip(1) {
+                let (next, text) = history_step(&history, position, false).unwrap();
+                prop_assert_eq!(next, Some(i));
+                prop_assert_eq!(text.as_str(), expected.as_str());
+                position = next;
+            }
+            prop_assert_eq!(history_step(&history, position, false), Some((None, String::new())));
+        }
+    }
+
     #[test]
     fn history_with_duplicates_walks_each_position() {
         // [a, b, a]: the text "a" appears twice; the position, not the text, drives the walk

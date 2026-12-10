@@ -497,6 +497,42 @@ mod tests {
             .collect()
     }
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// A burst of obsolete transactions asks for exactly one resync per
+        /// episode. An accepted Full resets that episode (462a467).
+        #[test]
+        fn prop_desktop_requests_one_resync_per_stale_burst(
+            bursts in prop::collection::vec(1usize..6, 2..6),
+            label in "[a-z]{1,3}",
+        ) {
+            let limits = grid::GridLimits::default();
+            let mut assembler = grid::TransactionAssembler::new("epoch".into(), limits.clone()).unwrap();
+            let mut gate = ResyncGate::default();
+            let first = frame(&label);
+            let mut next = frame(&format!("{label}Z"));
+            next.panes[0].revision = 2;
+            let stale = grid::patch_transaction(&first, &next, 1, 2, 1, &limits).unwrap();
+            for (epoch, count) in bursts.into_iter().enumerate() {
+                let mut requested = 0;
+                for _ in 0..count {
+                    let rejected = steps(&mut assembler, &mut gate, stale.clone());
+                    prop_assert!(rejected.iter().all(|step| matches!(
+                        step, SnapshotStep::Resync(_) | SnapshotStep::AwaitingResync
+                    )));
+                    requested += rejected.iter().filter(|step| matches!(step, SnapshotStep::Resync(_))).count();
+                }
+                prop_assert_eq!(requested, 1);
+                let full = grid::full_transaction(&next, epoch as u64 + 2, 1, &limits).unwrap();
+                let applied = steps(&mut assembler, &mut gate, full);
+                prop_assert!(matches!(applied.last(), Some(SnapshotStep::Applied(_))));
+            }
+        }
+    }
+
     #[test]
     fn a_stale_client_asks_for_one_resync_until_the_next_full_begins() {
         let limits = grid::GridLimits::default();

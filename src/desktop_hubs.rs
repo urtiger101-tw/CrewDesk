@@ -755,6 +755,35 @@ mod tests {
         assert_eq!(sent.load(Ordering::SeqCst), 0);
     }
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Retries are capped and a brief reconnect does not reset the delay
+        /// (5e14dfe).
+        #[test]
+        fn prop_desktop_reconnect_waits_for_a_stable_connection(
+            failures in 1u32..12,
+            uptime in 0u64..65,
+        ) {
+            use ConnectionState::{Connected, Disconnected};
+            let mut r = Reconnect::default();
+            let mut now = Instant::now();
+            for failure in 0..failures {
+                let delay = Duration::from_secs(2u64.pow(failure).min(15));
+                prop_assert_eq!(r.step(Disconnected, false, now), ReconnectStep::Schedule(delay));
+                prop_assert_eq!(r.step(Disconnected, false, now + delay - Duration::from_millis(1)), ReconnectStep::Idle);
+                now += delay;
+                prop_assert_eq!(r.step(Disconnected, false, now), ReconnectStep::Attempt);
+            }
+            prop_assert_eq!(r.step(Connected, false, now), ReconnectStep::Idle);
+            now += Duration::from_secs(uptime);
+            let delay = if uptime >= 30 { 1 } else { 2u64.pow(failures).min(15) };
+            prop_assert_eq!(r.step(Disconnected, false, now), ReconnectStep::Schedule(Duration::from_secs(delay)));
+        }
+    }
+
     #[test]
     fn reconnect_waits_then_attempts_with_doubling_capped_backoff() {
         use ConnectionState::{Connecting, Disconnected, Unavailable};

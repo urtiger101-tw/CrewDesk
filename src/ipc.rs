@@ -158,6 +158,32 @@ pub fn listen() -> io::Result<interprocess::local_socket::Listener> {
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Only absence can trigger autostart. A denied connection must keep its
+        /// own diagnostic even when endpoint names differ (854ce6e).
+        #[test]
+        fn prop_ipc_classifies_startup_errors(
+            socket in "crew-[a-z0-9]{1,16}\\.sock",
+            (kind, code) in prop::sample::select(vec![
+                (io::ErrorKind::NotFound, "server_not_running"),
+                (io::ErrorKind::ConnectionRefused, "server_not_running"),
+                (io::ErrorKind::PermissionDenied, "ipc_permission_denied"),
+                (io::ErrorKind::TimedOut, "transport_error"),
+                (io::ErrorKind::BrokenPipe, "transport_error"),
+            ]),
+        ) {
+            let error = io::Error::from(kind);
+            let diagnostic = connection_error(&socket, &error);
+            prop_assert_eq!(diagnostic.code, code);
+            prop_assert_eq!(server_is_absent(&error), code == "server_not_running");
+            prop_assert!(diagnostic.message.contains(&socket));
+        }
+    }
+
     #[test]
     fn connect_failures_distinguish_absence_permission_and_transport() {
         for (kind, code, may_start) in [

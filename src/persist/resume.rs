@@ -51,6 +51,36 @@ fn quote_arg(arg: &str) -> String {
 mod tests {
     use super::quote_resume;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Resume arguments which start with shell expansion prefixes must remain
+        /// literal when replayed (fd85db6).
+        #[test]
+        fn prop_resume_quotes_expanding_argument_prefixes(
+            prefix in prop::sample::select(vec!['@', '=', '~']),
+            tail in "[a-z0-9]{1,30}",
+        ) {
+            let arg = format!("{prefix}{tail}");
+            let argv = vec!["codex".into(), "--resume".into(), arg.clone()];
+            prop_assert_eq!(quote_resume(&argv), Some(format!("codex --resume '{arg}'")));
+        }
+
+        /// Resume lines containing a typographic apostrophe or a control
+        /// character must be refused before any input is typed (fd85db6).
+        #[test]
+        fn prop_resume_refuses_unsafe_argument_characters(
+            before in "[a-z]{0,14}",
+            after in "[a-z]{0,14}",
+            quote in prop::sample::select(vec!['\'', '‘', '’', '‚', '‛', '\n', '\u{1b}']),
+        ) {
+            let argv = vec!["claude".into(), format!("{before}{quote}{after}")];
+            prop_assert!(quote_resume(&argv).is_none());
+        }
+    }
+
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }

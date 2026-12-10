@@ -36,6 +36,47 @@ fn aurora_runtime_theme_updates_only_default_bindings() {
     assert_eq!(st.bindings["b"], "display custom tree");
 }
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// ANSI clients cannot resize a session outside the supported grid bounds (fd2afb0).
+    #[test]
+    fn prop_tui_resize_clamps_client_dimensions(
+        cols in prop_oneof![0u16..550, any::<u16>()],
+        rows in prop_oneof![0u16..280, any::<u16>()],
+    ) {
+        let mut state = super::test_state();
+        state.sessions.push(super::test_session("mock", 80, 24, 7));
+        state.clients.insert(1, super::test_client("mock"));
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+        let mut state = shared.lock().unwrap();
+        state.handle_event(&shared, 1, crossterm::event::Event::Resize(cols, rows));
+        prop_assert_eq!((state.sessions[0].cols, state.sessions[0].rows), (cols.clamp(10, 512), rows.clamp(3, 256)));
+    }
+
+    /// A reused workspace ID can only be resolved against the current daemon
+    /// lifetime, including after a rename (413c095).
+    #[test]
+    fn prop_federation_attachment_rejects_reused_ids_from_stale_epochs(
+        id in 1usize..500,
+        name in "[a-z]{1,20}",
+        other in "[a-z]{1,20}",
+    ) {
+        let mut state = super::test_state();
+        let mut session = super::test_session(&name, 80, 24, 7);
+        session.id = id;
+        state.sessions.push(session);
+        let old = state.events.epoch().to_owned();
+        state.sessions[0].name = other.clone();
+        prop_assert_eq!(super::workspace_attach_name(&state, id, Some(&old)).unwrap(), other.as_str());
+        state.events = crate::events::Journal::default();
+        prop_assert!(super::workspace_attach_name(&state, id, Some(&old)).is_err());
+        prop_assert_eq!(super::workspace_attach_name(&state, id, Some(state.events.epoch())).unwrap(), other);
+    }
+}
+
 #[test]
 fn tui_resize_is_clamped_to_grid_limits() {
     use crossterm::event::Event;

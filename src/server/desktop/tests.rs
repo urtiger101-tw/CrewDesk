@@ -1013,6 +1013,33 @@ fn capture_of_a_pane_with_ten_thousand_rows_of_wide_history_succeeds() {
     assert_eq!((grid.rows, grid.cols), (24, 120));
 }
 
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// A view anchored in history advances with new rows in the same grid,
+    /// and discards the old growth measurement after a resize (b9f3b94).
+    #[test]
+    fn prop_desktop_scroll_pin_preserves_the_same_history_row(
+        history in 1usize..300,
+        offset in 1usize..300,
+        added in prop::collection::vec(1usize..24, 1..10),
+        next_history in 0usize..350,
+    ) {
+        let offset = offset.min(history);
+        let mut pin = ScrollPin::new(offset as u32, history, 1);
+        let mut live = ScrollPin::new(0, history, 1);
+        let absolute = history - offset;
+        let mut rows = history;
+        for growth in added {
+            rows += growth;
+            prop_assert_eq!(pin.follow(rows, 1), (rows - absolute) as u32);
+            prop_assert_eq!(live.follow(rows, 1), 0);
+        }
+        prop_assert_eq!(pin.follow(next_history, 2), (rows - absolute).min(next_history) as u32);
+        prop_assert_eq!(live.follow(next_history, 2), 0);
+    }
+}
+
 #[test]
 fn scroll_pin_follows_growth_only_within_one_grid_epoch() {
     let mut pin = ScrollPin::new(10, 100, 1);
@@ -1211,6 +1238,43 @@ fn transactions_patch_the_acknowledged_baseline_and_fall_back_to_a_new_full_stre
     assert_eq!(begin.kind, TransactionKind::Patch);
     assert_eq!(begin.replaced_panes, vec![4]);
     assert_eq!(stream, 3);
+}
+
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// The sender and receiver agree on whether the baseline and patch fit
+    /// beside each other; one byte short sends a Full on a new stream (ad87096).
+    #[test]
+    fn prop_desktop_patch_staging_boundary_matches_the_receiver(
+        rows in 4u16..7,
+        cols in 10u16..17,
+        unchanged in 0u16..2,
+    ) {
+        let mut parser = vt100::Parser::new(rows, cols, 0);
+        let width = usize::from(cols);
+        parser.process(vec!["a".repeat(width); usize::from(rows)].join("\r\n").as_bytes());
+        let base = single_pane_frame(parser.screen(), 1, 1, 1);
+        let updates = rows - unchanged;
+        for row in 1..=updates {
+            parser.process(format!("\x1b[{row};1H{}", "b".repeat(width)).as_bytes());
+        }
+        let next = single_pane_frame(parser.screen(), 2, 1, 2);
+        let base_bytes = serde_json::to_vec(&base).unwrap().len();
+        let mut limits = GridLimits { frame_bytes: 4096, ..GridLimits::default() };
+        let patch = grid::patch_transaction_prevalidated(&base, &next, 1, 2, 1, &limits).unwrap();
+        let baseline = Baseline::new(1, 1, base);
+        let exact = (base_bytes + patch.wire_bytes) as u32;
+        for (budget, stream_seq) in [(exact, (1, 2)), (exact - 1, (2, 1))] {
+            limits.staging_bytes = budget;
+            let mut stream = 1;
+            let tx = next_transaction(Some(&baseline), &next, true, &mut stream, &limits).unwrap();
+            prop_assert_eq!((tx.stream_id, tx.seq), stream_seq);
+            prop_assert!(tx.wire_bytes <= budget as usize);
+        }
+    }
 }
 
 #[test]
@@ -3323,6 +3387,48 @@ fn workspaces(shared: &Shared) -> (usize, usize) {
         state.desktop.clients[&1].workspace,
         state.desktop.clients[&2].workspace,
     )
+}
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Explicit focus follows the shown workspace across background creation and
+    /// requests in arbitrary order. A viewer editing an IME composition stays put (034e14b).
+    #[test]
+    fn prop_desktop_explicit_focus_moves_only_following_viewers(
+        name in "[a-z]{1,15}",
+        targets in prop::collection::vec(prop::sample::select(vec![(9, 1), (7, 2), (3, 3)]), 2..14),
+    ) {
+        let shared = follow_state();
+        push_third_workspace(&shared, &format!("background-{name}"), Duration::ZERO);
+        prop_assert_eq!(workspaces(&shared), (1, 1));
+        for (pane, workspace) in targets {
+            crate::api::handle(&shared, crate::api::Request::PaneFocus { pane }).unwrap();
+            prop_assert_eq!(workspaces(&shared), (workspace, 1));
+        }
+    }
+
+    /// Orphan branches can be unlinked without removing live neighbors
+    /// (22cefee).
+    #[test]
+    fn prop_desktop_orphan_removal_preserves_live_leaves(
+        count in 1usize..8,
+        position in 0usize..8,
+    ) {
+        let (mut state, _, _) = super::super::arrangements::tests::mock_pane_state();
+        let orphan_ids: Vec<_> = (100..100 + count).collect();
+        let mut leaves = orphan_ids.clone();
+        leaves.insert(position % (count + 1), 9);
+        let window = &mut state.sessions[0].windows[0];
+        window.layout = crate::layout::Preset::EvenVertical.build(&leaves).unwrap();
+        window.active = 9;
+        for orphan in orphan_ids {
+            prop_assert!(state.remove_orphan_leaf(orphan));
+            prop_assert!(state.locate(orphan).is_none());
+        }
+        prop_assert!(!state.remove_orphan_leaf(9));
+        prop_assert_eq!(state.sessions[0].windows[0].panes(), vec![9]);
+    }
 }
 
 #[test]

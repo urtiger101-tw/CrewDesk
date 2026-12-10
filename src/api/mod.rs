@@ -631,6 +631,35 @@ mod tests {
             assert!(!is_agent_name(bad), "{bad}");
         }
     }
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// A valid pane ID cannot also be registered as a live agent name
+        /// (511ca59, fd85db6).
+        #[test]
+        fn prop_api_agent_names_cannot_shadow_pane_ids(id in 1usize..usize::MAX) {
+            let pane = format!("p{id}");
+            prop_assert_eq!(parse_pane_id(&pane), Some(id));
+            prop_assert!(!is_agent_name(&pane));
+            let agent = format!("p{id}-worker");
+            prop_assert!(is_agent_name(&agent));
+        }
+
+        /// A label is bounded in characters and stripped of terminal controls
+        /// (511ca59, fd85db6).
+        #[test]
+        fn prop_api_labels_keep_printable_unicode_within_char_budget(
+            text in "[\u{0000}-\u{001f}界a\u{007f}]{1,50}",
+            cap in 0usize..30,
+        ) {
+            let visible: String = text.chars().filter(|c| !c.is_control()).take(cap).collect();
+            let result = clean_text(&text, cap);
+            prop_assert_eq!(result.as_deref(), (!visible.is_empty()).then_some(visible.as_str()));
+        }
+    }
+
     #[test]
     fn clean_text_strips_controls() {
         assert_eq!(clean_text("  a\u{1b}b\n ", 80).as_deref(), Some("ab"));

@@ -717,6 +717,23 @@ fn dollar_and_backtick_in_file_paths_are_powershell_literals() {
         GuiAction::Paste { text, .. } if text == "'C:/copied files/$price`one''s.png' "));
 }
 
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// PowerShell treats typographic quotes as delimiters too. The displayed
+    /// file paths must remain literal through the chosen quoting form (fd2afb0).
+    #[test]
+    fn prop_desktop_path_quoting_keeps_typographic_quotes_literal(
+        name in "[a-z]{1,12}",
+        double in prop::sample::select(vec!['“', '”', '„']),
+        single in prop::sample::select(vec!['\'', '‘', '’', '‚', '‛']),
+    ) {
+        let path = format!(r"C:\fixtures\{name}{double}{single}.txt");
+        let expected = format!(r"'C:\fixtures\{name}{double}{single}{single}.txt'");
+        prop_assert_eq!(quote_path(&path), expected);
+    }
+}
+
 #[test]
 fn pasted_paths_with_smart_quotes_cannot_leave_their_quotes() {
     // Follows PowerShell's tokenizer rules; not run against a live shell.
@@ -960,6 +977,42 @@ fn next_viewport_handles_area_change_and_monotonicity() {
     assert_eq!(next_viewport(Some((83, 32)), (87, 32), false), None);
     assert_eq!(next_viewport(Some((83, 32)), (87, 34), false), None);
     assert_eq!(next_viewport(Some((83, 32)), (83, 32), false), None);
+}
+
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// A minimized rectangle and identical subsequent restore must not
+    /// invalidate the PTY viewport (5e14dfe).
+    #[test]
+    fn prop_desktop_minimize_and_restore_preserve_the_viewport(
+        width in 500u16..1700,
+        height in 350u16..1050,
+        states in prop::collection::vec(0u8..3, 1..12),
+    ) {
+        let (mut app, sent) = app();
+        let area = (f32::from(width), f32::from(height));
+        app.cell_changed(10.0, 18.0);
+        app.area_changed(area.0, area.1);
+        let viewport = app.viewport;
+        prop_assert!(viewport.is_some());
+        sent.lock().unwrap().clear();
+        for state in states {
+            let minimized = match state {
+                0 => (0.0, 0.0),
+                1 => (area.0, 0.0),
+                _ => (0.0, area.1),
+            };
+            app.area_changed(minimized.0, minimized.1);
+            prop_assert_eq!(app.viewport, viewport);
+            prop_assert_eq!(app.area, Some(area));
+            app.area_changed(area.0, area.1);
+        }
+        let resized = sent.lock().unwrap().iter().any(|action| matches!(action, GuiAction::Resize { .. }));
+        prop_assert!(!resized);
+    }
 }
 
 #[test]

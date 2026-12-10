@@ -502,6 +502,36 @@ fn pick_windows_shell(has_pwsh: bool) -> &'static str {
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// An overflowing numeric option is an error without a partial config update (fd2afb0).
+        #[test]
+        fn prop_config_rejects_overflow_without_mutation(
+            strike in 400u16..2000,
+            mantissa in 1u16..9999,
+            negative in any::<bool>(),
+            key in prop::sample::select(vec!["scrollback", "busy-secs", "sidebar-width"]),
+        ) {
+            let mut config = Config::default();
+            let before = (config.scrollback, config.busy_secs, config.sidebar_width);
+            let sign = if negative { "-" } else { "" };
+            let err = config.set(key, &format!("{sign}{mantissa}e{strike}")).unwrap_err();
+            prop_assert!(err.contains("finite"));
+            prop_assert_eq!((config.scrollback, config.busy_secs, config.sidebar_width), before);
+        }
+
+        /// Choosing a Windows default must not replace a user-configured shell (207fef3, 1d38142).
+        #[test]
+        fn prop_config_preserves_configured_shell_argv(program in "[a-z]{1,20}", profile in "[a-z]{1,20}") {
+            let shell = format!(r#"C:\Tools\{program}.exe -Profile "{profile} work""#);
+            let config = Config { shell: Some(shell.clone()), ..Config::default() };
+            prop_assert_eq!(config.default_shell(), shell);
+        }
+    }
+
     fn load_text(text: &str) -> Result<Config, String> {
         use std::io::Write;
         let stamp = std::time::SystemTime::now()

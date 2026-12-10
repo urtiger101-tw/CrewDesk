@@ -814,6 +814,40 @@ fn repeated_activation_queues_only_one_resume_until_the_reply() {
     ));
 }
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Only the matching rename reply settles the latest attempt. A reply
+    /// without an error code can still be a definite rejection (b3e8f2b, 3e5521b).
+    #[test]
+    fn prop_desktop_rename_ignores_unrelated_replies_and_keeps_rejection(
+        request_id in 10u64..1000,
+        tab in 1u64..19,
+        name in "[a-z字]{1,18}",
+        stale in prop::collection::vec(1u64..10, 1..7),
+    ) {
+        let (handle, _outgoing) = handle(Arc::new(AtomicUsize::new(0)));
+        let attempt = RenameAttempt { target: grid::RenameTarget::Window, id: tab, name };
+        let mut shared = handle.shared.lock().unwrap();
+        shared.rename_request = Some((request_id, attempt.clone()));
+        let reply = |id| grid::GridReply {
+            request_id: id, view_revision: 1, workspace_id: None, pane_id: None,
+            status: grid::DeliveryStatus::Rejected, error: None,
+        };
+        for stale_id in stale {
+            prop_assert!(!shared.finish_rename(&reply(stale_id)));
+            prop_assert!(shared.state.rename_outcome.is_none());
+        }
+        prop_assert!(shared.finish_rename(&reply(request_id)));
+        let result = shared.state.rename_outcome.as_ref().unwrap();
+        prop_assert_eq!(&result.attempt, &attempt);
+        prop_assert_eq!(&result.reply, &RenameReply::Rejected(grid::GridError::InvalidRequest));
+        prop_assert!(!shared.finish_rename(&reply(request_id)));
+    }
+}
+
 #[test]
 fn rename_answers_are_matched_by_request_id_and_only_the_latest_attempt_settles() {
     let (handle, receiver) = handle(Arc::new(AtomicUsize::new(0)));

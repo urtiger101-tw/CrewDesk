@@ -360,6 +360,35 @@ pub fn run(duration: u64) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Every dashboard selection must pair the workspace ID with the epoch
+        /// from the very same snapshot (3e18701).
+        #[test]
+        fn prop_federation_dashboard_preserves_each_snapshot_epoch(
+            epochs in prop::collection::vec(prop::option::of("[a-z0-9]{1,12}"), 1..10),
+            workspace in 1u16..200,
+        ) {
+            let workspace = format!("w{workspace}");
+            let views: Vec<_> = epochs.iter().enumerate().map(|(index, epoch)| json!({
+                "machine_id": format!("m{index}"), "state": "reachable", "data": {
+                    "epoch": epoch, "workspaces": [{"workspace_id": workspace, "name": "testing"}],
+                    "agents": [],
+                },
+            })).collect();
+            let expected: Vec<_> = epochs.iter().enumerate().filter_map(|(index, epoch)| {
+                epoch.as_ref().map(|epoch| (format!("m{index}"), workspace.clone(), epoch.clone()))
+            }).collect();
+            let actual: Vec<_> = rows(&views).into_iter().filter_map(|(_, target)| {
+                target.map(|target| (target.machine, target.workspace, target.epoch))
+            }).collect();
+            prop_assert_eq!(actual, expected);
+        }
+    }
+
     #[test]
     fn offline_rows_cannot_be_selected_and_terminal_controls_are_removed() {
         let rows = rows(&[

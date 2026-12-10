@@ -49,6 +49,28 @@ fn the_old_formula_cut_the_bottom_off_a_split_layout() {
     );
 }
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// The available rows account for each pane header in a vertical split;
+    /// the rendered bottom remains within the window (628ed19, 69e6e7b).
+    #[test]
+    fn prop_desktop_stacked_panes_fit_the_available_height(
+        height in 300u16..1000,
+        cell_height in 14u16..26,
+        ratio in 30u16..70,
+    ) {
+        let area = (900.0, f32::from(height));
+        let cell = (8.4, f32::from(cell_height));
+        let (cols, rows) = fit(area, cell, (1, 2));
+        let first = rows * ratio / 100;
+        let split = [rect(1, 0, 0, first, cols), rect(2, first, 0, rows - first, cols)];
+        prop_assert!(overflow(area, &split, cell) <= 0.0);
+    }
+}
+
 #[test]
 fn the_fit_accounts_for_every_stacked_frame() {
     let layout = [rect(1, 0, 0, 1, 1), rect(2, 1, 0, 1, 1)];

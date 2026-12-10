@@ -5,6 +5,23 @@ use crate::server::{Shared, mock_pane_state};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// A keyword embedded in a word cannot create an attention hint (5ccd485).
+    #[test]
+    fn prop_attention_requires_prompt_word_boundaries(prefix in "[a-z]{1,20}", suffix in "[a-z0-9]{1,12}") {
+        let allow = format!("{prefix}allow?");
+        let numbered = format!("❯ 1. yes{suffix}");
+        let operator = format!("{prefix}> 1. yes");
+        prop_assert_eq!(classify(&[&allow, &numbered, &operator]), None);
+        let prompt = format!("{prefix} finished. Allow?");
+        prop_assert_eq!(classify(&[&allow, &prompt]), Some("allow"));
+    }
+}
+
 fn detected(kind: &str) -> Detection {
     Detection {
         agent: kind.into(),

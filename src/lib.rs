@@ -69,6 +69,8 @@ mod plugins;
 mod process_path;
 mod process_tree;
 pub mod profile;
+#[cfg(test)]
+mod property_tests;
 mod proto;
 mod remote;
 mod render;
@@ -596,6 +598,31 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use crate::i18n::{Lang, tr};
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// A help invocation stays help even through nested confirm-before
+        /// and separators, while "--command" still owns its payload (53ddfc9, bdc6630).
+        #[test]
+        fn prop_cli_help_preserves_command_and_option_boundaries(
+            name in "[a-z][a-z0-9]{1,18}",
+            flag in prop::sample::select(vec!["--help", "-h"]),
+            wrappers in 1usize..5,
+        ) {
+            let mut target = format!("kill-session -t {name} -- {flag}");
+            for _ in 1..wrappers {
+                target = format!("confirm-before {}", crate::commands::quote(&target));
+            }
+            let help = vec!["confirm-before".to_owned(), target];
+            prop_assert_eq!(super::help_args(&help), Some(vec!["--help".into()]));
+
+            let startup = ["new-window", "-n", name.as_str(), "--command", flag].map(str::to_owned);
+            prop_assert_eq!(super::help_args(&startup), None);
+        }
+    }
 
     const HELP_KEYS: [&str; 3] = ["cli.help", "cli.keys", "cli.api_help"];
 
