@@ -182,31 +182,15 @@ pub fn load_all(cfg: &Config) -> Result<Vec<Loaded>, ApiError> {
 }
 
 pub fn load_all_at(cfg: &Config, path: &Path) -> Result<Vec<Loaded>, ApiError> {
-    use std::io::Read;
     validate_all(&cfg.profiles)?;
-    let managed = match std::fs::File::open(path) {
-        Ok(file) => {
-            let mut bytes = Vec::new();
-            file.take(1024 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| ApiError::new("profile_storage", "cannot read profiles.toml"))?;
-            if bytes.len() > 1024 * 1024 {
-                return Err(ApiError::invalid("profiles.toml exceeds 1 MiB"));
-            }
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|_| ApiError::invalid("invalid profiles.toml; original preserved"))?;
-            let file: Managed = toml::from_str(text)
+    let managed = match crate::managed_toml::read_bounded(path, "profile_storage")? {
+        Some(text) => {
+            let file: Managed = toml::from_str(&text)
                 .map_err(|_| ApiError::invalid("invalid profiles.toml; original preserved"))?;
             validate_all(&file.profiles)?;
             file.profiles
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(_) => {
-            return Err(ApiError::new(
-                "profile_storage",
-                "cannot open profiles.toml",
-            ));
-        }
+        None => Vec::new(),
     };
     let mut loaded: Vec<_> = cfg
         .profiles
@@ -241,15 +225,7 @@ pub(super) fn edit_managed_at<T>(
     path: &Path,
     change: impl FnOnce(&mut Vec<AgentProfile>) -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| ApiError::invalid("invalid profiles path"))?;
-    crate::net::devices::with_profile_lock(parent, |locked| {
+    crate::managed_toml::edit_locked(path, "profile_storage", || {
         let mut managed: Vec<_> = load_all_at(cfg, path)
             .map_err(|e| anyhow::anyhow!(e.message))?
             .into_iter()
@@ -266,13 +242,8 @@ pub(super) fn edit_managed_at<T>(
         }
         let text = toml::to_string_pretty(&Managed { profiles: managed })
             .map_err(|_| anyhow::anyhow!("cannot serialize profiles.toml"))?;
-        if text.len() > 1024 * 1024 {
-            anyhow::bail!("profiles.toml exceeds 1 MiB");
-        }
-        locked.write_atomic(name, text.as_bytes())?;
-        Ok(result)
+        Ok((result, text))
     })
-    .map_err(|e| ApiError::new("profile_storage", e.to_string()))
 }
 
 pub(crate) fn resolve(

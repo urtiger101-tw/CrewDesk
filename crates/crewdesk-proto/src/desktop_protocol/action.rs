@@ -207,11 +207,17 @@ pub enum GridAction {
         pane_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<String>,
+        /// Registered account name; the daemon derives its environment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
     },
     NewTab {
         workspace_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<String>,
+        /// Registered account name; the daemon derives its environment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
     },
     Layout {
         pane_id: u64,

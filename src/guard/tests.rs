@@ -1025,6 +1025,8 @@ fn pane_split_command_is_refused_during_pause_all_and_by_command_rules() {
                 focus: false,
                 command: Some(command.into()),
                 profile: None,
+                account: None,
+                no_account: false,
             },
         )
     };
@@ -1065,6 +1067,7 @@ fn workspace_and_tab_create_commands_are_refused_before_creation() {
             env: Default::default(),
             command: Some("rm -rf build".into()),
             profile: None,
+            account: None,
             focus: false,
         }),
     )
@@ -1087,6 +1090,7 @@ fn workspace_and_tab_create_commands_are_refused_before_creation() {
             env: Default::default(),
             command: Some("echo hi".into()),
             profile: None,
+            account: None,
             focus: false,
         }),
         ApiRequest::Workspace(crate::workspace::Request::TabCreate {
@@ -1096,6 +1100,7 @@ fn workspace_and_tab_create_commands_are_refused_before_creation() {
             env: Default::default(),
             command: Some("echo hi".into()),
             profile: None,
+            account: None,
             focus: false,
             current: None,
         }),
@@ -1459,6 +1464,8 @@ fn human_split_window_command_must_remain_exempt() {
                 focus: false,
                 command: Some(command.into()),
                 profile: None,
+                account: None,
+                no_account: false,
             },
         )
     };

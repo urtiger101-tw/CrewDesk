@@ -772,6 +772,7 @@ fn hovering_a_disabled_new_tab_row_leaves_the_selection_alone() {
         lan: true,
         connection: crate::desktop_model::ConnectionState::Unavailable,
         profiles: vec![],
+        accounts: Vec::new(),
     }];
     open_new_tab_menu(&mut host);
     // The remote default row is disabled after its machine heading.

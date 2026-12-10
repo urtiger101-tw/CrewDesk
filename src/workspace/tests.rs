@@ -44,6 +44,60 @@ fn profile_create_flags_are_forwarded_and_conflict_with_command() {
 }
 
 #[test]
+fn account_create_flag_is_forwarded_and_combines_with_profile_or_command() {
+    for group in ["workspace", "tab"] {
+        for extra in [
+            &["--profile", "codex"][..],
+            &["--command", "echo x"][..],
+            &[][..],
+        ] {
+            let mut words = vec!["--account", "work"];
+            words.extend_from_slice(extra);
+            let request = parse(group, "create", &args(&words), None).unwrap();
+            match request {
+                ApiRequest::Workspace(Request::WorkspaceCreate { account, .. })
+                | ApiRequest::Workspace(Request::TabCreate { account, .. }) => {
+                    assert_eq!(account.as_deref(), Some("work"));
+                }
+                _ => panic!("wrong request"),
+            }
+        }
+        let request = parse(group, "create", &args(&[]), None).unwrap();
+        assert!(matches!(
+            request,
+            ApiRequest::Workspace(
+                Request::WorkspaceCreate { account: None, .. }
+                    | Request::TabCreate { account: None, .. }
+            )
+        ));
+        assert!(
+            parse(
+                group,
+                "create",
+                &args(&["--account", "a", "--account", "b"]),
+                None
+            )
+            .is_err()
+        );
+        // The account marker is server-owned; a user cannot set it through --env.
+        assert!(
+            parse(
+                group,
+                "create",
+                &args(&["--env", "CREWDESK_ACCOUNT=work"]),
+                None
+            )
+            .is_err()
+        );
+    }
+    // Old clients omit the field; new clients omit it when unset.
+    let legacy = r#"{"TabCreate":{"workspace":null,"name":null,"cwd":null,"env":{},"command":null,"focus":false,"current":null}}"#;
+    let request: Request = serde_json::from_str(legacy).unwrap();
+    assert!(matches!(request, Request::TabCreate { account: None, .. }));
+    assert!(!serde_json::to_string(&request).unwrap().contains("account"));
+}
+
+#[test]
 fn powershell_startup_preserves_argv_and_literal_command() {
     let command = "$value = '引號 \" $literal';\nWrite-Output $value";
     let shell = format!(

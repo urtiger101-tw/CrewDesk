@@ -124,6 +124,7 @@ pub fn parse(
             "--env",
             "--command",
             "--profile",
+            "--account",
             "--focus",
             "--no-focus",
         ]);
@@ -181,6 +182,7 @@ pub fn parse(
                     .map_err(|e| e.message)?;
             }
             let profile = a.values.remove("--profile");
+            let account = a.values.remove("--account");
             let cwd = caller_path(a.values.remove("--cwd"), workspace && profile.is_none())?;
             let command = a.values.remove("--command");
             if profile.is_some() && command.is_some() {
@@ -194,6 +196,7 @@ pub fn parse(
                     env: a.env,
                     command,
                     profile,
+                    account,
                     focus: a.focus,
                 }
             } else {
@@ -204,6 +207,7 @@ pub fn parse(
                     env: a.env,
                     command,
                     profile,
+                    account,
                     focus: a.focus,
                     current,
                 }

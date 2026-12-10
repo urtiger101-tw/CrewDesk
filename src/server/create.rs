@@ -44,6 +44,7 @@ impl State {
             shell,
             profile,
             profile_env,
+            account,
         } = launch;
         let name = match name {
             Some(n) => {
@@ -85,6 +86,7 @@ impl State {
                 shell,
                 profile,
                 profile_env,
+                account,
                 ..Launch::default()
             },
             true,
@@ -151,7 +153,7 @@ impl State {
         let env =
             crate::workspace::merged_env(&launch.profile_env.unwrap_or_default(), workspace_env);
         let tid = self.allocate_tab_id()?;
-        let id = if env.is_empty() && launch.shell.is_none() {
+        let id = if env.is_empty() && launch.shell.is_none() && launch.account.is_none() {
             self.spawn_pane(shared, area.h, area.w, cwd.as_deref())?
         } else {
             self.spawn_pane_with_shell(
@@ -161,6 +163,7 @@ impl State {
                 cwd.as_deref(),
                 &env,
                 launch.shell.as_deref(),
+                launch.account.as_deref(),
             )?
         };
         let pane = self.panes.get_mut(&id).expect("newly spawned pane");

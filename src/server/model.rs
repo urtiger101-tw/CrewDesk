@@ -16,6 +16,8 @@ pub(crate) struct Launch {
     pub profile: Option<String>,
     /// Runtime defaults only; never copied into Session.env or persisted Pane.env.
     pub profile_env: Option<BTreeMap<String, String>>,
+    /// Registered account name; its environment is derived at spawn and never stored.
+    pub account: Option<String>,
 }
 
 /// Phase of an OSC 133 shell-integration mark.
@@ -180,6 +182,8 @@ pub struct Pane {
     pub env: BTreeMap<String, String>,
     /// Profile name only; env keeps explicit overrides for profile panes.
     pub profile: Option<String>,
+    /// Account name only. Its tool homes are derived at spawn, never kept in `env`.
+    pub account: Option<String>,
     /// Validated plugin directories actually prepended when this pane was started.
     pub plugin_path_dirs: Vec<String>,
     /// Problems encountered while resolving this pane's plugin directories.

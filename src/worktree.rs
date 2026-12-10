@@ -278,6 +278,7 @@ fn open_workspace(
             crate::workspace::Request::WorkspaceCreate {
                 name,
                 profile: None,
+                account: None,
                 cwd: Some(path_text.to_string()),
                 env: Default::default(),
                 command: None,

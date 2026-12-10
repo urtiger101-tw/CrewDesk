@@ -325,6 +325,7 @@ pub fn remote_at(
                 }
                 connection.tcp.set_read_timeout(Some(remaining))?;
                 connection.tcp.set_write_timeout(Some(remaining))?;
+                let check = request.clone();
                 let message = crate::proto::ClientMsg::Hello(crate::proto::Command::Api(request));
                 let bytes = serde_json::to_vec(&message)?;
                 if bytes.len() > 1024 * 1024 {
@@ -335,7 +336,13 @@ pub fn remote_at(
                     proto::read_limited(&mut connection.reader, 4 * 1024 * 1024)
                         .context("read LAN API reply")?;
                 match reply {
-                    crate::proto::ServerMsg::Api(Ok(crate::api::Reply::Json(value))) => Ok(value),
+                    crate::proto::ServerMsg::Api(Ok(crate::api::Reply::Json(value))) => {
+                        // An older remote hub drops an unknown `account` field.
+                        if let Err(error) = crate::account::verify_created(&check, &value) {
+                            bail!("remote API error: {}", serde_json::to_value(error)?);
+                        }
+                        Ok(value)
+                    }
                     crate::proto::ServerMsg::Api(Ok(crate::api::Reply::Text(value))) => {
                         Ok(value.into())
                     }

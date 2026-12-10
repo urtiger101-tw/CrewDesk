@@ -146,6 +146,9 @@ pub(super) fn resume(
                         cwd: Some(cwd),
                         focus: true,
                         shell: Some(argv),
+                        // The history index reads the default tool homes only, so the saved
+                        // conversation resumes under the default login, not the pane's account.
+                        no_account: true,
                         ..Default::default()
                     },
                 )

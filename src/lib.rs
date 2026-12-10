@@ -6,6 +6,7 @@ macro_rules! log {
     }};
 }
 
+pub mod account;
 mod agent_detection;
 mod agent_inject;
 mod agent_protocol_cli;
@@ -57,6 +58,7 @@ mod ipc;
 mod keys;
 mod layout;
 mod logging;
+mod managed_toml;
 mod mcp;
 mod metadata;
 pub mod net;
@@ -277,6 +279,7 @@ pub(crate) const SUGGESTABLE: &[&str] = &[
     "mcp",
     "plugin",
     "profile",
+    "account",
     "lan",
     "machine",
     "federation",
@@ -405,6 +408,10 @@ pub fn run() {
             Err(e) => Err(e),
         },
         "profile" => match profile::cli::run(&args[1..]) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
+        "account" => match account::cli::run(&args[1..]) {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),
         },

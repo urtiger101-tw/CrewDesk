@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- New accounts: several people or subscriptions can be signed in to the same agent CLIs side by
+  side, each pane using its own login. `crewdesk-hub account add NAME` creates a private
+  `CREWDESK_HOME/accounts/NAME/` with folders for Claude Code, Codex, gh and Gemini CLI; a pane
+  opened with `--account NAME` (`workspace create`, `tab create`, `pane split`, or **Default
+  shell · @NAME** in the desktop new-tab menu) gets `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+  `GH_CONFIG_DIR`, `GEMINI_CLI_HOME` and `GCM_NAMESPACE` pointing there. The account wins over
+  profile and `--env` values, a split keeps it unless `--no-account`, and the title shows
+  ` · @NAME`. Only the name is saved; a pane whose account was removed restores as a plain shell
+  marked `[account unavailable]`, never as the default login, and an unreadable `accounts.toml`
+  never costs the rest of the layout. `account list` shows which sign-ins exist without reading
+  them; `account remove` keeps the data unless `--purge`, which is refused while a pane uses the
+  account. Against a hub older than accounts, `--account` fails with `account_unsupported`
+  instead of silently opening the default login. Panes without an account are unchanged, also
+  when the hub itself was started from an account pane. Antigravity
+  (`agy`) keeps one shared login, and a gh token is separated only with
+  `gh auth login --insecure-storage`; see `docs/accounts.md`.
+
 ## 0.18.0
 
 - `ls` in PowerShell 7 reads normally: directory names (bold on ANSI blue) showed as light

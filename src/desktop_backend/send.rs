@@ -153,6 +153,7 @@ pub(super) fn pane_message(
     frame: &grid::GridFrame,
     id: u64,
     profile: Option<String>,
+    account: Option<String>,
     action: GuiAction,
 ) -> Result<Message, String> {
     Ok(match action {
@@ -167,7 +168,11 @@ pub(super) fn pane_message(
             Message::Action {
                 request_id: id,
                 daemon_epoch: frame.daemon_epoch.clone(),
-                action: GridAction::NewPane { pane_id, profile },
+                action: GridAction::NewPane {
+                    pane_id,
+                    profile,
+                    account,
+                },
             }
         }
         GuiAction::NewTab => Message::Action {
@@ -176,6 +181,7 @@ pub(super) fn pane_message(
             action: GridAction::NewTab {
                 workspace_id: frame.active_workspace.ok_or("No active workspace")?,
                 profile,
+                account,
             },
         },
         GuiAction::ClosePane { pane_id, confirmed } => {

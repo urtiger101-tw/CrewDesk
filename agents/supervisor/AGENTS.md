@@ -24,7 +24,7 @@ You read this after the root `AGENTS.md`. The owner currently runs this role wit
 
 ## Dispatching to panes
 
-- Open a pane: `crewdesk-cli pane split <lead-pane> --direction down --no-focus --cwd D:\CrewDesk --command "<agent command>"`.
+- Open a pane: `crewdesk-cli pane split <lead-pane> --direction down --no-focus --cwd F:\CrewDesk --command "<agent command>"`.
 - Send work: `crewdesk-cli pane submit <pane> "<text>"`.
   - If the text sits in the composer, send `crewdesk-cli pane send-keys <pane> Enter`.
   - If it is only queued behind a running turn, send `M-m`.

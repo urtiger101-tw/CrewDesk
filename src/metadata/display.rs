@@ -311,11 +311,23 @@ pub fn pane(st: &State, pid: usize, lang: Lang) -> Option<PaneDisplay> {
         kind,
         &w.name,
     );
-    let profile_title = p
-        .profile
-        .as_ref()
-        .map(|profile| format!("{title} · {profile}"));
-    let title = profile_title.as_deref().unwrap_or(title);
+    let mut suffixed = String::new();
+    if let Some(profile) = &p.profile {
+        suffixed = format!("{title} · {profile}");
+    }
+    if let Some(account) = &p.account {
+        let base = if suffixed.is_empty() {
+            title
+        } else {
+            &suffixed
+        };
+        suffixed = format!("{base} · @{account}");
+    }
+    let title = if suffixed.is_empty() {
+        title
+    } else {
+        &suffixed
+    };
     let semantic = crate::semantic::pane(p, &st.cfg);
     let status = semantic.status;
     let default_state = semantic.word(lang);
@@ -339,6 +351,7 @@ pub fn pane(st: &State, pid: usize, lang: Lang) -> Option<PaneDisplay> {
         ("state", status.as_str()),
         ("state_text", state_label),
         ("profile", p.profile.as_deref().unwrap_or("")),
+        ("account", p.account.as_deref().unwrap_or("")),
     ] {
         values.insert(key.into(), value.to_string());
     }
@@ -459,6 +472,26 @@ mod tests {
         st.cfg.pane_template.clear();
         st.panes.get_mut(&id).unwrap().profile = None;
         assert_eq!(pane(&st, id, Lang::En).unwrap().title, legacy);
+        // The account suffix follows the profile suffix; `$account` is a template token.
+        st.panes.get_mut(&id).unwrap().account = Some("personal".into());
+        assert_eq!(
+            pane(&st, id, Lang::En).unwrap().title,
+            format!("{legacy} · @personal")
+        );
+        st.panes.get_mut(&id).unwrap().profile = Some("work".into());
+        assert_eq!(
+            pane(&st, id, Lang::En).unwrap().title,
+            format!("{legacy} · work · @personal")
+        );
+        st.cfg.pane_template = "$account".into();
+        assert_eq!(pane(&st, id, Lang::En).unwrap().title, "personal");
+        st.cfg.pane_template.clear();
+        let pane_json = crate::api::pane_json(&st, id).unwrap();
+        assert_eq!(pane_json["account"], "personal");
+        st.panes.get_mut(&id).unwrap().account = None;
+        st.panes.get_mut(&id).unwrap().profile = None;
+        assert_eq!(pane(&st, id, Lang::En).unwrap().title, legacy);
+        assert!(crate::api::pane_json(&st, id).unwrap()["account"].is_null());
     }
 
     #[test]

@@ -11,6 +11,7 @@ Agents: read tier 1 only, and prefer [crewdesk-cli.md](crewdesk-cli.md) plus [sk
 | [crewdesk-cli.md](crewdesk-cli.md) | Full CLI reference: binaries, command map, output contract, exit codes, error codes |
 | [crewdesk-hub.md](crewdesk-hub.md) | Hub CLI/daemon, isolation (`CREWDESK_*`, private sockets) |
 | [principles.md](principles.md) | Product principles: human first, agent friendly |
+| [accounts.md](accounts.md) | Accounts: separate tool sign-ins per pane, and what Windows can and cannot isolate |
 | [agent-injection.md](agent-injection.md) | Per-session hooks, MCP server and skill for Claude Code, Codex, agy |
 | [agent-detection.md](agent-detection.md) | Process-based agent kind hints |
 | [automation.md](automation.md) | Workspace/Git isolation, orchestrator, workflow, decision commands |

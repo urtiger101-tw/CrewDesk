@@ -790,10 +790,12 @@ fn typed_action_resume_and_fixed_failure_codes_roundtrip_without_launch_fields()
         GridAction::NewPane {
             pane_id: 3,
             profile: None,
+            account: None,
         },
         GridAction::NewTab {
             workspace_id: 1,
             profile: None,
+            account: None,
         },
         GridAction::Layout {
             pane_id: 3,

@@ -29,7 +29,8 @@ pub struct NewTabMenu {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NewTabEntry {
-    /// "local:default", or "<machine_id>\u{1f}<profile>" once hubs are wired.
+    /// "local:default", "<machine_id>\u{1f}<profile>", or
+    /// "<machine_id>\u{1f}<profile>\u{1f}<account>" (an empty profile is the default shell).
     pub id: String,
     pub machine: String,
     pub machine_is_local: bool,
@@ -74,6 +75,14 @@ impl NewTabMenu {
                 machine_is_local: local,
                 profile: profile.clone(),
                 agent: None,
+                enabled,
+            }));
+            entries.extend(hub.accounts.iter().map(|account| NewTabEntry {
+                id: format!("{}\u{1f}\u{1f}{account}", hub.id),
+                machine: hub.label.clone(),
+                machine_is_local: local,
+                profile: format!("Default shell · @{account}"),
+                agent: Some(">".into()),
                 enabled,
             }));
         }

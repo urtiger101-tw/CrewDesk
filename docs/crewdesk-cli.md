@@ -32,7 +32,7 @@ This contract is frozen for the 0.x line. Hooks, skills and the desktop rely on 
 | `1` | Runtime or server error: the request was valid but failed (pane not found, timeout, no server, daemon refused, a server-side config error such as `source-file` with a bad file). |
 | `2` | Usage or environment error detected client-side, before any side effect: bad flag or flag value, missing or extra argument, unknown command or subcommand, or an interactive-only command run without a terminal. |
 
-Argument errors exit 2 in every command group (an unknown top-level command also prints a `Did you mean` line naming the command when X is within edit distance 2 of a known command; valid tmux-style commands are never intercepted): the API groups, `doctor`, `attach-workspace`, `kill-session`, `api serve|schema`, `plugin`, `profile`, `lan`, `machine`, `federation`, `--machine`, `integration`, `orchestrator`, `workflow`, `decision` and unknown top-level commands. Checks that need the daemon or the file system (a missing pane or session, a plugin that is not installed, an invalid plan or workflow file, an unreachable machine) are runtime errors and exit 1. `integration subagent-hook` deliberately exits 0 even on bad input so an agent hook never fails.
+Argument errors exit 2 in every command group (an unknown top-level command also prints a `Did you mean` line naming the command when X is within edit distance 2 of a known command; valid tmux-style commands are never intercepted): the API groups, `doctor`, `attach-workspace`, `kill-session`, `api serve|schema`, `plugin`, `profile`, `account`, `lan`, `machine`, `federation`, `--machine`, `integration`, `orchestrator`, `workflow`, `decision` and unknown top-level commands. Checks that need the daemon or the file system (a missing pane or session, a plugin that is not installed, an invalid plan or workflow file, an unreachable machine) are runtime errors and exit 1. `integration subagent-hook` deliberately exits 0 even on bad input so an agent hook never fails.
 
 ### Stdout and stderr
 
@@ -105,7 +105,7 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 |---|---|
 | `pane list [--session NAME]` | All panes with status. |
 | `pane get <id>` / `pane current [--pane ID \| --current]` | One pane. |
-| `pane split [TARGET] --direction right\|down [--ratio F] [--cwd PATH] [--focus \| --no-focus] [--command TEXT \| --profile NAME]` | Create a worker pane. Returns `result.pane.pane_id`. |
+| `pane split [TARGET] --direction right\|down [--ratio F] [--cwd PATH] [--focus \| --no-focus] [--command TEXT \| --profile NAME] [--account NAME \| --no-account]` | Create a worker pane. Returns `result.pane.pane_id`. The new pane keeps the source pane's account unless `--account` or `--no-account` is given. |
 | `pane swap <a> <b>` | Swap two panes of one tab. |
 | `pane focus <id>` / `pane focus --direction left\|right\|up\|down` | Move focus. |
 | `pane zoom [TARGET] [--toggle \| --on \| --off]`, `pane layout <name> [--window N] [--session NAME]`, `pane auto-focus <id> on\|off` | View state. |
@@ -186,7 +186,7 @@ Text output is an aligned table with `✓`, `!`, `✗` and `-` (skipped) markers
 
 ### 4.4 Workspaces, tabs, worktrees
 
-`workspace list|get|create|rename|move|focus|close`, `tab list|get|create|rename|move|focus|close` (stable `wN`/`tN` ids, `--workspace ID|NAME`, `--cwd`, `--env K=V` repeatable, `--command TEXT|--profile NAME`, creation defaults to `--no-focus`). `tab move ... --to-workspace` transfers a live tab. See [workspace-move.md](workspace-move.md).
+`workspace list|get|create|rename|move|focus|close`, `tab list|get|create|rename|move|focus|close` (stable `wN`/`tN` ids, `--workspace ID|NAME`, `--cwd`, `--env K=V` repeatable, `--command TEXT|--profile NAME`, `--account NAME`, creation defaults to `--no-focus`). `tab move ... --to-workspace` transfers a live tab. See [workspace-move.md](workspace-move.md).
 
 `worktree list|create|open|remove [--dry-run]` (`--repo PATH`, `create --path PATH --branch NAME [--base REF] [--no-open]`). Removal refuses active, dirty, locked and primary checkouts. `workspace close`, `tab close`, `pane close`, `worktree remove` and `server stop` accept `--dry-run`; see [Preview with `--dry-run`](#preview-with---dry-run).
 
@@ -239,6 +239,10 @@ Text output is an aligned table with `✓`, `!`, `✗` and `-` (skipped) markers
 
 `profile list [--json]` (also remote). Local only: `profile add NAME --command CMD [--arg A]... [--env K=V]... [--cwd DIR] [--description TEXT] [--force]`, `profile remove NAME`. Prefer isolated tool directories such as `CODEX_HOME` over putting API keys in profiles.
 
+### 4.6.1 Accounts
+
+`account list [--json]` (also remote, names and descriptions only). Local only: `account add NAME [--description TEXT]`, `account remove NAME [--purge]`. An account keeps one person's tool sign-ins in `CREWDESK_HOME/accounts/NAME/` and is used with `--account NAME` on `workspace create`, `tab create` and `pane split`; it combines with `--profile` and `--command`. The hub sets `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GH_CONFIG_DIR`, `GEMINI_CLI_HOME`, `GCM_NAMESPACE` and the marker `CREWDESK_ACCOUNT` from the name; they win over every `--env` and profile value, and `CREWDESK_ACCOUNT` is a reserved `--env` key. Local `account list --json` returns `{"accounts":[{name, description, root, logins:{claude, codex, gh}}]}`, where each login is only whether the file exists. `remove` keeps the data and prints its path; `--purge` unregisters first, then is refused (and re-registers the name) while a live pane uses the account or the hub cannot be checked, and otherwise deletes the data. Names follow the profile rule except that the Windows device names (`con`, `prn`, `aux`, `nul`, `com1`-`com9`, `lpt1`-`lpt9`) are refused. An unknown name fails with `account_not_found`. A hub older than accounts ignores `--account`; the CLI then fails with `account_unsupported`, naming the pane that was already created with the default login. Pane JSON has `account` (name or null). See [accounts.md](accounts.md), including what is not isolated on Windows.
+
 ### 4.7 Plugins and integrations
 
 - `plugin marketplace list|search|show`, `plugin inspect`, `plugin install`, `plugin link`, `plugin update`, `plugin list`, `plugin enable|disable|unlink|uninstall ID`, `plugin action list|invoke`, `plugin log list`. Install/link show the exact manifest and ask for approval. See [plugins.md](plugins.md).
@@ -270,7 +274,7 @@ Confirmed against the parsers; flags not listed here do not exist.
 | Pair a LAN machine without echoing the code | `machine add lan://HOST:PORT --code - --fingerprint sha256:... --label TEXT` reads the code from stdin |
 | Pin the hub identity when pairing | `--fingerprint sha256:...` (verify it against `lan pair` output) |
 | Replace an existing managed profile | `profile add NAME ... --force` |
-| JSON instead of text | `--json` on `session list`, `profile list`, `doctor`, `lan status|devices`, `machine list|status`, `federation`, `plugin ... list|show|inspect|search`, `integration list|doctor|explain` |
+| JSON instead of text | `--json` on `session list`, `profile list`, `account list`, `doctor`, `lan status|devices`, `machine list|status`, `federation`, `plugin ... list|show|inspect|search`, `integration list|doctor|explain` |
 | Skip the connection probe | `machine add HOST --no-probe` |
 | Read a decision input from stdin | `decision ... --input -` |
 
@@ -298,6 +302,7 @@ For other risky actions use the read-only forms: `orchestrator plan FILE`, `work
 | `pane report-agent` / `release-agent` | `--seq N` must increase; an older report returns `applied: false` and changes nothing. Use one unique `--source` per agent process. |
 | `msg send` | `--key KEY` deduplicates; resending the same key and content returns the stored message with `deduplicated: true`; changed content returns `message_conflict`. |
 | `profile add` | Fails with `invalid_argument` if the name exists unless `--force`. |
+| `account add` | Fails if the name exists; existing account data and `codex/config.toml` are never overwritten. |
 | `pane report-metadata` | `--seq N` and `--ttl-ms N` bound stale updates. |
 | `events list` | `--after CURSOR` with `--epoch E` resumes without duplicates; a changed epoch means the daemon restarted. |
 | Waits (`wait-output`, `agent wait`, `agent prompt --wait`) | A timeout does not mean the input was not sent. `read` before re-sending. `pane submit` is never safe to retry blindly. |

@@ -181,10 +181,12 @@ fn pane_current(rest: &[String], current: Option<usize>) -> Result<Request, Stri
 }
 
 fn pane_split(rest: &[String], current: Option<usize>) -> Result<Request, String> {
-    const USAGE: &str = "pane split [TARGET] --direction right|down [--ratio F] [--cwd PATH] [--focus|--no-focus] [--command TEXT|--profile NAME]";
+    const USAGE: &str = "pane split [TARGET] --direction right|down [--ratio F] [--cwd PATH] [--focus|--no-focus] [--command TEXT|--profile NAME] [--account NAME|--no-account]";
     let mut opts = SPLIT_OPTS.to_vec();
     opts.push(val("command"));
     opts.push(val("profile"));
+    opts.push(val("account"));
+    opts.push(flag("no-account"));
     let a = scan(rest, &opts)?;
     a.exclusive(&["focus", "no-focus"])?;
     let words = a.words();
@@ -192,6 +194,7 @@ fn pane_split(rest: &[String], current: Option<usize>) -> Result<Request, String
     let pane = target_of(&a, words.first().map(String::as_str), current)?.or(current);
     crate::workspace::check_command(a.get("command")).map_err(|e| e.message)?;
     a.exclusive(&["command", "profile"])?;
+    a.exclusive(&["account", "no-account"])?;
     Ok(Request::PaneSplit {
         pane,
         direction: split_direction(a.get("direction"))?,
@@ -200,6 +203,8 @@ fn pane_split(rest: &[String], current: Option<usize>) -> Result<Request, String
         focus: a.has("focus"),
         command: a.get("command").map(str::to_string),
         profile: a.get("profile").map(str::to_string),
+        account: a.get("account").map(str::to_string),
+        no_account: a.has("no-account"),
     })
 }
 

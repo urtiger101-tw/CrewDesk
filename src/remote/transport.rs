@@ -130,7 +130,13 @@ pub fn remote(
     } else {
         Request::command(args.to_vec(), machine.socket.clone())
     };
-    invoke(&mut command, &request, budget)
+    let value = invoke(&mut command, &request, budget)?;
+    // The remote CLI checks this too, but an older remote CLI and hub would not.
+    if !summary && let Ok(sent) = crate::api::cli::parse(args, None) {
+        crate::account::verify_created(&sent, &value)
+            .map_err(|error| anyhow::anyhow!("remote API error: {}", json!(error)))?;
+    }
+    Ok(value)
 }
 
 /// The local endpoint uses the same bounded subprocess path as SSH. One hung daemon
@@ -295,8 +301,6 @@ pub(super) fn capture(
 }
 
 fn native_request(req: crate::api::Request, socket: Option<&str>) -> crate::api::ApiResult {
-    use crate::api::ApiError;
-    use crate::proto::{ClientMsg, Command, ServerMsg, read_msg, write_msg};
     use interprocess::local_socket::prelude::*;
     let stream = match socket {
         None => crate::client::connect(false, crate::i18n::Lang::En)
@@ -306,9 +310,25 @@ fn native_request(req: crate::api::Request, socket: Option<&str>) -> crate::api:
         }
     }?;
     let (mut reader, mut writer) = stream.split();
-    write_msg(&mut writer, &ClientMsg::Hello(Command::Api(req)))
+    let check = req.clone();
+    let result = native_reply(&mut reader, &mut writer, req);
+    // An older hub behind this CLI drops an unknown `account` field; never report success.
+    if let Ok(crate::api::Reply::Json(value)) = &result {
+        crate::account::verify_created(&check, value)?;
+    }
+    result
+}
+
+fn native_reply(
+    reader: &mut impl std::io::Read,
+    writer: &mut impl std::io::Write,
+    req: crate::api::Request,
+) -> crate::api::ApiResult {
+    use crate::api::ApiError;
+    use crate::proto::{ClientMsg, Command, ServerMsg, read_msg, write_msg};
+    write_msg(writer, &ClientMsg::Hello(Command::Api(req)))
         .map_err(|e| ApiError::new("transport_error", e.to_string()))?;
-    match read_msg::<ServerMsg>(&mut reader)
+    match read_msg::<ServerMsg>(reader)
         .map_err(|e| ApiError::new("transport_error", e.to_string()))?
     {
         ServerMsg::Api(result) => result,

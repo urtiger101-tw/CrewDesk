@@ -150,12 +150,14 @@ impl Host {
                             });
                         }
                         self.app.send(GuiAction::NewTab);
-                    } else if let Some((hub, profile)) = id.split_once('\u{1f}') {
+                    } else if let Some((hub, rest)) = id.split_once('\u{1f}') {
+                        let (profile, account) = rest.split_once('\u{1f}').unwrap_or((rest, ""));
                         if self.app.state.active_hub != hub {
                             self.app.send(GuiAction::SwitchHub { hub: hub.into() });
                         }
                         self.app.send(GuiAction::NewTabWith {
                             profile: (!profile.is_empty()).then(|| profile.into()),
+                            account: (!account.is_empty()).then(|| account.into()),
                         });
                     }
                 }

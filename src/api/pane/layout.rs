@@ -36,6 +36,8 @@ pub(super) fn layout_op(shared: &Shared, req: Request) -> ApiResult {
             focus,
             command,
             profile,
+            account,
+            no_account,
         } => split(
             shared,
             SplitRequest {
@@ -46,6 +48,8 @@ pub(super) fn layout_op(shared: &Shared, req: Request) -> ApiResult {
                 focus,
                 command,
                 profile,
+                account,
+                no_account,
             },
         ),
         Request::PaneFocus { pane } => focus(shared, pane),
@@ -126,6 +130,8 @@ struct SplitRequest {
     focus: bool,
     command: Option<String>,
     profile: Option<String>,
+    account: Option<String>,
+    no_account: bool,
 }
 
 fn split(shared: &Shared, request: SplitRequest) -> ApiResult {
@@ -137,6 +143,8 @@ fn split(shared: &Shared, request: SplitRequest) -> ApiResult {
         focus,
         command,
         profile,
+        account,
+        no_account,
     } = request;
     let dir = split_dir(direction)?;
     let share = existing_share(ratio)?;
@@ -145,6 +153,14 @@ fn split(shared: &Shared, request: SplitRequest) -> ApiResult {
         return Err(ApiError::invalid(
             "--command and --profile are mutually exclusive",
         ));
+    }
+    if account.is_some() && no_account {
+        return Err(ApiError::invalid(
+            "--account and --no-account are mutually exclusive",
+        ));
+    }
+    if let Some(name) = account.as_deref() {
+        crate::account::require(name)?;
     }
     let mut command = command;
     let mut cwd = cwd;
@@ -186,6 +202,8 @@ fn split(shared: &Shared, request: SplitRequest) -> ApiResult {
                     shell,
                     profile,
                     profile_env,
+                    account,
+                    no_account,
                 },
             )
             .map_err(|e| ApiError::new("spawn_failed", format!("{e:#}")))?;
@@ -340,6 +358,7 @@ mod tests {
                 env: BTreeMap::new(),
                 command: None,
                 profile: None,
+                account: None,
                 focus: true,
             },
         )
@@ -355,6 +374,8 @@ mod tests {
                 focus: false,
                 command: Some(" ".into()),
                 profile: None,
+                account: None,
+                no_account: false,
             },
         )
         .unwrap_err();
@@ -378,6 +399,8 @@ mod tests {
                 focus: false,
                 command: Some(command("API_815")),
                 profile: None,
+                account: None,
+                no_account: false,
             },
         )
         .unwrap();
