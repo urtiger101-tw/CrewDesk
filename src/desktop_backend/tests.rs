@@ -656,7 +656,8 @@ fn profile_actions_require_capability_and_preserve_legacy_none() {
     assert!(
         backend
             .send(GuiAction::NewPaneWith {
-                profile: Some("account-a".into())
+                profile: Some("account-a".into()),
+                account: None,
             })
             .is_err()
     );
@@ -678,6 +679,7 @@ fn profile_actions_require_capability_and_preserve_legacy_none() {
     backend
         .send(GuiAction::NewPaneWith {
             profile: Some("account-a".into()),
+            account: None,
         })
         .unwrap();
     assert!(
@@ -686,10 +688,59 @@ fn profile_actions_require_capability_and_preserve_legacy_none() {
     backend
         .send(GuiAction::NewTabWith {
             profile: Some("account-b".into()),
+            account: None,
         })
         .unwrap();
     assert!(
         matches!(receiver.try_recv().unwrap(), Message::Action { action: GridAction::NewTab { profile: Some(profile), .. }, .. } if profile == "account-b")
+    );
+}
+
+#[test]
+fn account_actions_require_capability_so_an_old_hub_never_drops_the_account() {
+    let (handle, receiver) = handle(Arc::new(AtomicUsize::new(0)));
+    {
+        let mut s = handle.shared.lock().unwrap();
+        s.state.connection = ConnectionState::Connected;
+        s.state.frame = Some(Arc::new(rename_frame()));
+        s.capabilities = vec!["new_pane".into(), "new_tab".into(), "profile".into()];
+    }
+    let mut backend = Backend {
+        outgoing: handle.shared.lock().unwrap().wake_writer.clone(),
+        shared: handle.shared.clone(),
+    };
+    assert!(
+        backend
+            .send(GuiAction::NewTabWith {
+                profile: None,
+                account: Some("work".into()),
+            })
+            .is_err()
+    );
+    assert!(receiver.try_recv().is_err());
+    handle
+        .shared
+        .lock()
+        .unwrap()
+        .capabilities
+        .push("account".into());
+    backend
+        .send(GuiAction::NewTabWith {
+            profile: Some("codex".into()),
+            account: Some("work".into()),
+        })
+        .unwrap();
+    assert!(
+        matches!(receiver.try_recv().unwrap(), Message::Action { action: GridAction::NewTab { profile: Some(profile), account: Some(account), .. }, .. } if profile == "codex" && account == "work")
+    );
+    backend
+        .send(GuiAction::NewPaneWith {
+            profile: None,
+            account: Some("work".into()),
+        })
+        .unwrap();
+    assert!(
+        matches!(receiver.try_recv().unwrap(), Message::Action { action: GridAction::NewPane { profile: None, account: Some(account), .. }, .. } if account == "work")
     );
 }
 

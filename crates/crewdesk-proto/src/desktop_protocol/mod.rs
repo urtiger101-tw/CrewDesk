@@ -41,6 +41,8 @@ pub use outbox::*;
 pub use transaction::*;
 
 #[cfg(test)]
+mod account_wire_tests;
+#[cfg(test)]
 mod profile_wire_tests;
 #[cfg(test)]
 mod tests;

@@ -210,13 +210,16 @@ fn domain_action(
         return Err(GridError::StaleTarget);
     }
     Ok(match action {
-        GridAction::NewPane { pane_id, profile } => {
-            pane::new_pane(shared, state, id, limits, pane_id, profile)?
-        }
+        GridAction::NewPane {
+            pane_id,
+            profile,
+            account,
+        } => pane::new_pane(shared, state, id, limits, pane_id, profile, account)?,
         GridAction::NewTab {
             workspace_id,
             profile,
-        } => tab::new_tab(shared, state, id, workspace_id, profile)?,
+            account,
+        } => tab::new_tab(shared, state, id, workspace_id, profile, account)?,
         GridAction::Layout { pane_id, name } => pane::layout(state, id, pane_id, name)?,
         GridAction::SetAutoFocus { pane_id, enabled } => {
             pane::set_auto_focus(state, id, pane_id, enabled)?

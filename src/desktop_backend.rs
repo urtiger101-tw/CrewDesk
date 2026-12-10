@@ -331,6 +331,7 @@ fn startup(shared: &Arc<Mutex<Shared>>, cwd: Option<String>) -> Result<(), ()> {
                 env: BTreeMap::new(),
                 command: None,
                 profile: None,
+                account: None,
                 focus: true,
             }),
         )?;
@@ -461,6 +462,7 @@ impl Backend {
                 "new_pane",
                 "new_tab",
                 "profile",
+                "account",
                 "rename",
                 "layout",
                 "autofocus",
@@ -547,13 +549,13 @@ impl DesktopBackend for Backend {
 
     fn send(&mut self, action: GuiAction) -> Result<(), String> {
         let pane_resize = matches!(action, GuiAction::ResizePane { .. });
-        let (action, profile) = match action {
-            GuiAction::NewPaneWith { profile } => (GuiAction::NewPane, profile),
-            GuiAction::NewTabWith { profile } => (GuiAction::NewTab, profile),
+        let (action, profile, account) = match action {
+            GuiAction::NewPaneWith { profile, account } => (GuiAction::NewPane, profile, account),
+            GuiAction::NewTabWith { profile, account } => (GuiAction::NewTab, profile, account),
             GuiAction::SwitchHub { .. } | GuiAction::RefreshHubs | GuiAction::RestartHub { .. } => {
                 return Err("Hub selection is managed by the hub set".into());
             }
-            action => (action, None),
+            action => (action, None, None),
         };
         if matches!(action, GuiAction::RefreshSessions) {
             let callback = self
@@ -579,6 +581,10 @@ impl DesktopBackend for Backend {
         }
         if profile.is_some() && !s.capabilities.iter().any(|cap| cap == "profile") {
             return Err("Agent profiles are not supported by this hub".into());
+        }
+        // An older hub would ignore the account and start the default login instead.
+        if account.is_some() && !s.capabilities.iter().any(|cap| cap == "account") {
+            return Err("Accounts are not supported by this hub".into());
         }
         let frame = s.state.frame.clone().ok_or("No current desktop frame")?;
         let resume_key = if let GuiAction::Resume { id, .. } = &action {
@@ -656,7 +662,7 @@ impl DesktopBackend for Backend {
             | GuiAction::ClosePane { .. }
             | GuiAction::CloseTab { .. }
             | GuiAction::ResizePane { .. }
-            | GuiAction::SwapPanes { .. }) => pane_message(&frame, id, profile, action)?,
+            | GuiAction::SwapPanes { .. }) => pane_message(&frame, id, profile, account, action)?,
             action @ (GuiAction::RenameTab { .. }
             | GuiAction::RenameWorkspace { .. }
             | GuiAction::Layout { .. }

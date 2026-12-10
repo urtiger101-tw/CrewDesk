@@ -60,6 +60,9 @@ pub struct WindowSnap {
 pub struct LeafSnap {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Account name only; its environment is derived again on restore, never saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_focus_disabled: bool,
     pub cwd: Option<String>,
@@ -257,6 +260,15 @@ fn check_layout(layout: &LayoutSnap, depth: usize, leaves: &mut usize) -> Result
             {
                 return Err("invalid saved profile name".into());
             }
+            if leaf
+                .account
+                .as_deref()
+                // Syntax only: a name that is merely unusable (such as a device name) restores
+                // as "account unavailable" instead of rejecting the whole state file.
+                .is_some_and(|name| !crate::profile::valid_name(name))
+            {
+                return Err("invalid saved account name".into());
+            }
             crate::workspace::validate_env(&leaf.env).map_err(|e| e.message)?;
             *leaves += 1;
             Ok(())
@@ -395,6 +407,7 @@ fn leaf_of(pane: Option<&Pane>) -> LeafSnap {
     let agent = p.agent.as_ref();
     LeafSnap {
         profile: p.profile.clone(),
+        account: p.account.clone(),
         auto_focus_disabled: p.auto_focus_disabled,
         cwd: live_cwd(p),
         env: p.env.clone(),

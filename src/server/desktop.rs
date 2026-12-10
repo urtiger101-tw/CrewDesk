@@ -42,6 +42,7 @@ const CAPABILITIES: &[&str] = &[
     "new_pane",
     "new_tab",
     "profile",
+    "account",
     "layout",
     "autofocus",
     "resume",

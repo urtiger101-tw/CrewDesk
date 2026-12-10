@@ -343,6 +343,7 @@ fn real_hubs_and_profiles_populate_new_tab_menu_with_local_fallback() {
             lan: false,
             connection: ConnectionState::Connected,
             profiles: vec!["local-work".into()],
+            accounts: Vec::new(),
         },
         HubInfo {
             id: "m1".into(),
@@ -350,6 +351,7 @@ fn real_hubs_and_profiles_populate_new_tab_menu_with_local_fallback() {
             lan: true,
             connection: ConnectionState::Connected,
             profiles: vec!["cx1".into(), "cx2".into()],
+            accounts: Vec::new(),
         },
         HubInfo {
             id: "m2".into(),
@@ -357,6 +359,7 @@ fn real_hubs_and_profiles_populate_new_tab_menu_with_local_fallback() {
             lan: true,
             connection: ConnectionState::Unavailable,
             profiles: vec!["paused".into()],
+            accounts: Vec::new(),
         },
     ];
     let menu = host.chrome_model(false).new_tab_menu;
@@ -410,6 +413,7 @@ fn new_tab_menu_routes_real_hub_profile_and_ignores_disabled_or_unknown_rows() {
             lan: true,
             connection: ConnectionState::Connected,
             profiles: vec!["cx1".into()],
+            accounts: Vec::new(),
         },
         HubInfo {
             id: "m2".into(),
@@ -417,11 +421,12 @@ fn new_tab_menu_routes_real_hub_profile_and_ignores_disabled_or_unknown_rows() {
             lan: true,
             connection: ConnectionState::Unavailable,
             profiles: vec!["paused".into()],
+            accounts: Vec::new(),
         },
     ];
     host.run_action(UiAction::NewTabFrom("m1\u{1f}cx1".into()));
     assert!(
-        matches!(sent.lock().unwrap().as_slice(), [GuiAction::SwitchHub { hub }, GuiAction::NewTabWith { profile:Some(profile) }] if hub == "m1" && profile == "cx1")
+        matches!(sent.lock().unwrap().as_slice(), [GuiAction::SwitchHub { hub }, GuiAction::NewTabWith { profile:Some(profile), account: None }] if hub == "m1" && profile == "cx1")
     );
     sent.lock().unwrap().clear();
     host.run_action(UiAction::NewTabFrom("m2\u{1f}paused".into()));
@@ -431,12 +436,62 @@ fn new_tab_menu_routes_real_hub_profile_and_ignores_disabled_or_unknown_rows() {
     host.run_action(UiAction::NewTabFrom("m1\u{1f}".into()));
     assert!(matches!(
         sent.lock().unwrap().as_slice(),
-        [GuiAction::NewTabWith { profile: None }]
+        [GuiAction::NewTabWith {
+            profile: None,
+            account: None
+        }]
     ));
     sent.lock().unwrap().clear();
     host.run_action(UiAction::NewTabFrom("local:default".into()));
     assert!(
         matches!(sent.lock().unwrap().as_slice(), [GuiAction::SwitchHub { hub }, GuiAction::NewTab] if hub == "local")
+    );
+}
+
+#[test]
+fn new_tab_menu_lists_one_default_shell_row_per_account_and_routes_it() {
+    use crate::desktop_model::{ConnectionState, HubInfo};
+    let (mut host, sent) = host();
+    host.app.state.hubs = vec![HubInfo {
+        id: "local".into(),
+        label: "Local".into(),
+        lan: false,
+        connection: ConnectionState::Connected,
+        profiles: vec!["codex".into()],
+        accounts: vec!["personal".into(), "work".into()],
+    }];
+    let menu = NewTabMenu::from_hubs(&host.app.state.hubs);
+    let rows: Vec<_> = menu
+        .entries
+        .iter()
+        .map(|e| (e.id.as_str(), e.profile.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("local:default", "Default shell"),
+            ("local\u{1f}codex", "codex"),
+            ("local\u{1f}\u{1f}personal", "Default shell · @personal"),
+            ("local\u{1f}\u{1f}work", "Default shell · @work"),
+        ]
+    );
+    host.run_action(UiAction::NewTabFrom("local\u{1f}\u{1f}work".into()));
+    assert!(matches!(
+        sent.lock().unwrap().as_slice(),
+        [GuiAction::NewTabWith { profile: None, account: Some(account) }] if account == "work"
+    ));
+    sent.lock().unwrap().clear();
+    // A profile row still starts the default login.
+    host.run_action(UiAction::NewTabFrom("local\u{1f}codex".into()));
+    assert!(matches!(
+        sent.lock().unwrap().as_slice(),
+        [GuiAction::NewTabWith { profile: Some(profile), account: None }] if profile == "codex"
+    ));
+    sent.lock().unwrap().clear();
+    host.run_action(UiAction::NewTabFrom("local\u{1f}\u{1f}gone".into()));
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "an account that is not listed is never sent"
     );
 }
 
@@ -450,6 +505,7 @@ fn remote_tabs_receive_host_badges_and_local_tabs_do_not() {
         lan: true,
         connection: ConnectionState::Connected,
         profiles: vec![],
+        accounts: Vec::new(),
     }];
     host.app.state.active_hub = "m1".into();
     let model = host.chrome_model(false);
@@ -479,6 +535,7 @@ fn every_enabled_real_new_tab_row_has_its_selection_hit() {
             lan: false,
             connection: ConnectionState::Connected,
             profiles: vec!["cx".into()],
+            accounts: Vec::new(),
         },
         HubInfo {
             id: "m1".into(),
@@ -486,6 +543,7 @@ fn every_enabled_real_new_tab_row_has_its_selection_hit() {
             lan: true,
             connection: ConnectionState::Connected,
             profiles: vec!["remote".into()],
+            accounts: Vec::new(),
         },
         HubInfo {
             id: "m2".into(),
@@ -493,6 +551,7 @@ fn every_enabled_real_new_tab_row_has_its_selection_hit() {
             lan: true,
             connection: ConnectionState::Unavailable,
             profiles: vec![],
+            accounts: Vec::new(),
         },
     ];
     open_new_tab_menu(&mut host);

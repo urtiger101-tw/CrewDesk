@@ -88,7 +88,8 @@ struct Entry {
     backend: Option<Box<dyn DesktopBackend>>,
     state: GuiState,
     profiles_requested: bool,
-    profiles: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
+    /// Profile and account names from the hub; an older hub without accounts yields none.
+    profiles: Option<mpsc::Receiver<(Vec<String>, Vec<String>)>>,
 }
 
 pub struct HubSet {
@@ -116,6 +117,7 @@ impl HubSet {
                     lan: false,
                     connection: ConnectionState::Connecting,
                     profiles: Vec::new(),
+                    accounts: Vec::new(),
                 },
                 target: HubTarget::Local,
                 backend: Some(Box::new(backend)),
@@ -161,6 +163,7 @@ impl HubSet {
                         lan: true,
                         connection: ConnectionState::Connecting,
                         profiles: Vec::new(),
+                        accounts: Vec::new(),
                     },
                     target: HubTarget::Lan {
                         machine_id: machine.id.clone(),
@@ -280,51 +283,55 @@ impl HubSet {
         let _ = std::thread::Builder::new()
             .name("crewdesk-hub-profiles".into())
             .spawn(move || {
-                let result = (|| -> anyhow::Result<Vec<String>> {
-                    let value = match target {
-                        HubTarget::Local => {
-                            match crate::client::request(crate::api::Request::ProfileList)
+                let list =
+                    |request: crate::api::Request, key: &str| -> anyhow::Result<Vec<String>> {
+                        let value = match &target {
+                            HubTarget::Local => match crate::client::request(request)
                                 .map_err(|e| anyhow::anyhow!(e.message))?
                             {
                                 crate::api::Reply::Json(value) => value,
-                                _ => anyhow::bail!("invalid profile list"),
+                                _ => anyhow::bail!("invalid {key} list"),
+                            },
+                            HubTarget::Lan { machine_id } => {
+                                let catalog = store::load(&store::path()?)?;
+                                let machine = catalog.select(machine_id, true)?;
+                                crate::net::client::remote(
+                                    machine,
+                                    &request,
+                                    std::time::Duration::from_secs(5),
+                                    None,
+                                )?
                             }
+                        };
+                        #[derive(serde::Deserialize)]
+                        struct Named {
+                            name: String,
                         }
-                        HubTarget::Lan { machine_id } => {
-                            let catalog = store::load(&store::path()?)?;
-                            let machine = catalog.select(&machine_id, true)?;
-                            crate::net::client::remote(
-                                machine,
-                                &crate::api::Request::ProfileList,
-                                std::time::Duration::from_secs(5),
-                                None,
-                            )?
+                        let rows: Vec<Named> = serde_json::from_value(
+                            value
+                                .get(key)
+                                .cloned()
+                                .ok_or_else(|| anyhow::anyhow!("missing {key}"))?,
+                        )?;
+                        if rows.len() > 256 {
+                            anyhow::bail!("{key} list exceeds limit");
                         }
+                        let mut names = Vec::new();
+                        for row in rows {
+                            // Profile and account names share one rule.
+                            if !crate::profile::valid_name(&row.name) {
+                                anyhow::bail!("invalid remote {key} name");
+                            }
+                            names.push(row.name);
+                        }
+                        names.sort();
+                        names.dedup();
+                        Ok(names)
                     };
-                    #[derive(serde::Deserialize)]
-                    struct Profile {
-                        name: String,
-                    }
-                    #[derive(serde::Deserialize)]
-                    struct Profiles {
-                        profiles: Vec<Profile>,
-                    }
-                    let profiles: Profiles = serde_json::from_value(value)?;
-                    if profiles.profiles.len() > 256 {
-                        anyhow::bail!("profile list exceeds limit");
-                    }
-                    let mut names = Vec::new();
-                    for profile in profiles.profiles {
-                        if !crate::profile::valid_name(&profile.name) {
-                            anyhow::bail!("invalid remote profile name");
-                        }
-                        names.push(profile.name);
-                    }
-                    names.sort();
-                    names.dedup();
-                    Ok(names)
-                })()
-                .map_err(|_| "Profile list unavailable".to_owned());
+                let result = (
+                    list(crate::api::Request::ProfileList, "profiles").unwrap_or_default(),
+                    list(crate::api::Request::AccountList, "accounts").unwrap_or_default(),
+                );
                 let _ = tx.send(result);
                 if let Some(callback) = repaint {
                     callback();
@@ -374,10 +381,11 @@ impl DesktopBackend for HubSet {
             }
             entry.info.connection = entry.state.connection;
             if entry.state.connection != ConnectionState::Connected {
-                if !entry.info.profiles.is_empty() {
+                if !entry.info.profiles.is_empty() || !entry.info.accounts.is_empty() {
                     self.changed = true;
                 }
                 entry.info.profiles.clear();
+                entry.info.accounts.clear();
                 entry.profiles_requested = false;
                 entry.profiles = None;
                 continue;
@@ -387,8 +395,9 @@ impl DesktopBackend for HubSet {
             }
             if let Some(rx) = &entry.profiles {
                 match rx.try_recv() {
-                    Ok(result) => {
-                        entry.info.profiles = result.unwrap_or_default();
+                    Ok((profiles, accounts)) => {
+                        entry.info.profiles = profiles;
+                        entry.info.accounts = accounts;
                         entry.profiles = None;
                         self.changed = true;
                     }
@@ -575,6 +584,7 @@ mod tests {
                     lan: i != 0,
                     connection: ConnectionState::Connecting,
                     profiles: Vec::new(),
+                    accounts: Vec::new(),
                 },
                 target: if i == 0 {
                     HubTarget::Local
@@ -650,6 +660,7 @@ mod tests {
                 lan,
                 connection: ConnectionState::Connected,
                 profiles: Vec::new(),
+                accounts: Vec::new(),
             },
             target: if lan {
                 HubTarget::Lan {
@@ -842,6 +853,7 @@ mod tests {
                     lan: false,
                     connection: ConnectionState::Connected,
                     profiles: Vec::new(),
+                    accounts: Vec::new(),
                 },
                 target: HubTarget::Local,
                 backend: Some(Box::new(Fake {

@@ -29,6 +29,7 @@ pub const API_COMMANDS: &[&str] = &[
     "collab",
     "task",
     "profile",
+    "account",
     "guard",
     "agent-session",
 ];
@@ -150,6 +151,16 @@ fn dispatch(
             let a = scan(rest, &[flag("json")])?;
             none(&a, "profile list [--json]")?;
             Ok(Request::ProfileList)
+        }
+        "account" => {
+            if sub != "list" {
+                return Err(
+                    "account add/remove are local-only; remote supports account list".into(),
+                );
+            }
+            let a = scan(rest, &[flag("json")])?;
+            none(&a, "account list [--json]")?;
+            Ok(Request::AccountList)
         }
         other => Err(format!(
             "unknown command group '{other}'; expected one of: {}",

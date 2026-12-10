@@ -54,6 +54,8 @@ pub struct HubInfo {
     pub lan: bool,
     pub connection: ConnectionState,
     pub profiles: Vec<String>,
+    /// Registered account names, fetched with the profiles.
+    pub accounts: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -424,9 +426,11 @@ pub enum GuiAction {
     },
     NewPaneWith {
         profile: Option<String>,
+        account: Option<String>,
     },
     NewTabWith {
         profile: Option<String>,
+        account: Option<String>,
     },
     RefreshHubs,
     /// Close one pane; `confirmed` must be true (the shell asks first).

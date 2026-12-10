@@ -172,6 +172,15 @@ impl State {
         } else {
             explicit_env.clone()
         };
+        // An explicit account wins; otherwise the split keeps the source pane's account
+        // unless the caller dropped it. An inherited account that is no longer registered
+        // fails the split instead of silently using the default login.
+        let account = if opts.no_account {
+            None
+        } else {
+            opts.account
+                .or_else(|| self.panes.get(&pid).and_then(|p| p.account.clone()))
+        };
         let id = self.spawn_pane_with_shell(
             shared,
             body.h,
@@ -179,6 +188,7 @@ impl State {
             cwd.as_deref(),
             &env,
             opts.shell.as_deref(),
+            account.as_deref(),
         )?;
         let pane = self.panes.get_mut(&id).expect("newly spawned split pane");
         if profile.is_some() {
