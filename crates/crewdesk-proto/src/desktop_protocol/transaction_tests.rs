@@ -686,6 +686,64 @@ fn seeded_random_full_then_patch_reproduces_next_frame() {
     assert!(refused > 0 && split > 0, "refused {refused} split {split}");
 }
 
+use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        rng_seed: RngSeed::Fixed(0x4352_4557_4445_534b),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Removing embedded paste terminators cannot create a new terminator at a
+    /// join. This uses only inert synthetic text (fd2afb0).
+    #[test]
+    fn prop_protocol_paste_removes_markers_to_a_fixed_point(
+        text in "[a-z界]{1,24}",
+        nesting in 1usize..25,
+    ) {
+        let wrapped = format!("{}\x1b[201~{}", "\x1b[20".repeat(nesting), "1~".repeat(nesting));
+        let input = format!("{text}{wrapped}{text}");
+        let expected = format!("{text}{text}");
+        let cleaned = strip_paste_end(&input);
+        prop_assert_eq!(cleaned, expected);
+    }
+
+    /// Cursor-only patches preserve the grid without re-encoding the baseline
+    /// frame whose cursor they change (51421ef).
+    #[test]
+    fn prop_protocol_cursor_patch_does_not_reencode_the_frame(
+        seed in any::<u64>(),
+        rows in 5u16..8,
+        cols in 8u16..13,
+        step in 1u16..8,
+    ) {
+        let limits = GridLimits::default();
+        let baseline = dense_frame(seed, rows, cols);
+        let mut cache = TransactionAssembler::new(baseline.daemon_epoch.clone(), limits.clone()).unwrap();
+        for message in full_transaction(&baseline, 1, 1, &limits).unwrap().messages {
+            cache.push(message).unwrap();
+        }
+        let mut next = baseline.clone();
+        next.view_revision = 2;
+        next.panes[0].cursor.col = (next.panes[0].cursor.col + step) % cols;
+        let patch = patch_transaction(&baseline, &next, 1, 2, 1, &limits).unwrap();
+        prop_assert_eq!(chunk_count(&patch), 0);
+        let full_size = serde_json::to_vec(&baseline).unwrap().len();
+        ENCODED_BYTES.with(|bytes| bytes.set(0));
+        let mut applied = None;
+        for message in patch.messages {
+            applied = cache.push(message).unwrap().or(applied);
+        }
+        let measured = ENCODED_BYTES.with(|bytes| bytes.replace(0));
+        let wanted = AppliedTransaction { stream_id: 1, seq: 2 };
+        prop_assert_eq!(applied, Some(wanted));
+        prop_assert!(measured < full_size, "patch encoded {} bytes, frame is {}", measured, full_size);
+        prop_assert_eq!(&cache.current().unwrap().frame, &next);
+    }
+}
+
 #[test]
 fn applying_a_one_row_patch_does_not_encode_the_whole_frame() {
     let limits = GridLimits::default();

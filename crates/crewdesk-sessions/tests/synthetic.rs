@@ -486,6 +486,65 @@ fn five_hundred_candidates_continue_across_a_256_item_buffer() {
 
 const TORN_ID: &str = "00000000-0000-4000-8000-0000000000aa";
 
+use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        rng_seed: RngSeed::Fixed(0x4352_4557_4445_534b),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Harness metadata blocks preceding the user prompt never become session
+    /// titles even when there are several in the first user record (d9b2b4a).
+    #[test]
+    fn prop_sessions_choose_first_user_text_after_harness_blocks(
+        prompts in prop::collection::vec("[a-zA-Z]{1,12}", 1..6),
+        text in "Review [a-zA-Z]{1,18}",
+    ) {
+        let mut blocks: Vec<_> = prompts.into_iter().map(|p| {
+            serde_json::json!({"type": "text", "text": format!("<system-reminder>{p}</system-reminder>")})
+        }).collect();
+        blocks.push(serde_json::json!({"type": "text", "text": text}));
+        blocks.push(serde_json::json!({"type": "text", "text": "Later content"}));
+        let first = serde_json::json!({
+            "type": "user", "sessionId": TORN_ID, "cwd": "C:\\fixture\\torn",
+            "timestamp": "2026-01-01T12:10:00Z", "message": {"role": "user", "content": blocks},
+        });
+        let result = parse_jsonl(
+            Cursor::new(serde_json::to_vec(&first).unwrap()), Agent::Claude,
+            TORN_ID, b"synthetic-store", &mut budget(), false,
+        );
+        prop_assert_eq!(result.entry.unwrap().title, text);
+    }
+
+    /// A truncated final JSONL record cannot discard the earlier complete
+    /// session title (fd2afb0).
+    #[test]
+    fn prop_sessions_torn_tail_keeps_complete_records(
+        title in "Task [a-zA-Z]{1,24}",
+        payload in "[a-z界]{1,24}",
+        split in 1usize..140,
+    ) {
+        let first = serde_json::json!({
+            "type": "user", "sessionId": TORN_ID, "cwd": "C:\\fixture\\torn",
+            "timestamp": "2026-01-01T12:10:00Z", "message": {"role": "user", "content": title},
+        });
+        let last = serde_json::json!({"type": "assistant", "message": {"content": payload}});
+        let mut data = serde_json::to_vec(&first).unwrap();
+        let tail = serde_json::to_vec(&last).unwrap();
+        data.push(b'\n');
+        data.extend_from_slice(&tail[..split.min(tail.len() - 1)]);
+        let result = parse_jsonl(
+            Cursor::new(data), Agent::Claude, TORN_ID, b"synthetic-store", &mut budget(), false,
+        );
+        prop_assert_eq!(result.completeness, Completeness::Partial);
+        prop_assert!(result.diagnostics.contains(&Diagnostic::Malformed));
+        prop_assert_eq!(result.entry.unwrap().title, title);
+    }
+}
+
 #[test]
 fn torn_final_record_keeps_the_session_as_partial() {
     let data = format!(

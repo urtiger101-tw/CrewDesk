@@ -34,6 +34,31 @@ fn pane(id: usize, status: Status, generation: u64) -> Candidate {
     }
 }
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Finishing ordinary shell output must never move an agent attention
+    /// viewer. Recent viewer input or a guarded view prevents a jump (a56b20d).
+    #[test]
+    fn prop_autofocus_requires_an_agent_for_done_and_respects_busy_viewers(
+        generation in 1u64..1000,
+        agent in any::<bool>(),
+        guarded in any::<bool>(),
+        idle in 0u64..5000,
+    ) {
+        let now = Instant::now();
+        let mut candidate = pane(2, Status::Done, generation);
+        candidate.agent = agent;
+        let mut view = viewer();
+        view.guarded = guarded;
+        view.last_input = Some(now - Duration::from_millis(idle));
+        let jump = decide(&[candidate.edge], &[candidate], &view, &[view], policy(), now).0;
+        prop_assert_eq!(jump, (agent && !guarded && idle >= 2500).then_some(2));
+    }
+}
+
 #[test]
 fn exact_typing_and_dwell_thresholds_and_all_viewer_guards() {
     let now = Instant::now();

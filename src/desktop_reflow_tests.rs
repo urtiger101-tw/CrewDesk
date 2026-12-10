@@ -1,5 +1,72 @@
 //! Public-parser regressions for ConPTY's cursor movement and logical-line reflow.
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Back-tab follows the terminal's eight-column stops and cancels delayed
+    /// line wrapping when its CSI arrives in multiple reads (de0ff0a).
+    #[test]
+    fn prop_terminal_backtab_moves_to_previous_stop(
+        width in 9u16..96,
+        offset in 0u16..96,
+        stops in 0u16..18,
+        split in 0usize..6,
+    ) {
+        let column = offset % width;
+        let mut parser = vt100::Parser::new(3, width, 0);
+        parser.process(format!("\x1b[2;{}H", column + 1).as_bytes());
+        let sequence = format!("\x1b[{stops}Z");
+        let split = split.min(sequence.len());
+        parser.process(&sequence.as_bytes()[..split]);
+        parser.process(&sequence.as_bytes()[split..]);
+        let previous = column.saturating_sub(1) / 8;
+        let expected = previous.saturating_sub(stops.max(1) - 1) * 8;
+        prop_assert_eq!(parser.screen().cursor_position(), (1, expected));
+    }
+
+    /// Shrinking the main screen preserves the cursor line and puts precisely
+    /// the clipped upper rows into history (6768f1e).
+    #[test]
+    fn prop_terminal_height_shrink_keeps_the_cursor_and_history(
+        rows in 4u16..24,
+        shrink in 0u16..24,
+        prefix in "[a-z]{1,6}",
+    ) {
+        let kept = 1 + shrink % (rows - 1);
+        let lines: Vec<_> = (0..rows).map(|row| format!("{prefix}{row:02}")).collect();
+        let mut parser = vt100::Parser::new(rows, 16, 32);
+        parser.process(lines.join("\r\n").as_bytes());
+        parser.screen_mut().set_size(kept, 16);
+        prop_assert_eq!(parser.screen().contents(), lines[usize::from(rows - kept)..].join("\n"));
+        prop_assert_eq!(parser.screen().cursor_position(), (kept - 1, prefix.len() as u16 + 2));
+        parser.screen_mut().set_scrollback(usize::MAX);
+        prop_assert_eq!(parser.screen().scrollback(), usize::from(rows - kept));
+    }
+
+    /// Widening a viewport ending in a short prompt must retain the old top
+    /// logical line, even if the first part of that line was in history (6768f1e).
+    #[test]
+    fn prop_terminal_widening_keeps_top_logical_line(
+        narrow in 4u16..16,
+        tail in 1u16..4,
+        first in "[a-z]",
+        second in "[A-Z]",
+    ) {
+        let line_len = usize::from(narrow + tail);
+        let text = format!("{}\r\n{}\r\n> ", first.repeat(line_len), second.repeat(line_len));
+        let mut parser = vt100::Parser::new(4, narrow, 16);
+        parser.process(text.as_bytes());
+        let screen = parser.screen().contents();
+        let first_tail = first.repeat(usize::from(tail));
+        prop_assert_eq!(screen.lines().next(), Some(first_tail.as_str()));
+        parser.screen_mut().set_size(4, narrow + tail + 1);
+        prop_assert_eq!(parser.screen().contents(), text.replace("\r\n", "\n"));
+        prop_assert_eq!(parser.screen().cursor_position(), (2, 2));
+    }
+}
+
 #[test]
 fn conpty_backward_tabs_keep_the_composer_text_contiguous() {
     let mut parser = vt100::Parser::new(30, 123, 0);

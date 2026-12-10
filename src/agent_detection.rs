@@ -658,6 +658,60 @@ mod tests {
         );
     }
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Mixed agent kinds nested below an outer agent preserve the outer
+        /// detection, regardless of process-table order (e370d5c, fd2afb0).
+        #[test]
+        fn prop_agent_detection_keeps_outer_agent_for_nested_mixed_kinds(
+            root in 20u32..4000,
+            outer in prop::sample::select(vec!["sigma", "claude", "agy"]),
+            branches in 1u32..7,
+            reverse in any::<bool>(),
+        ) {
+            let process = |pid, parent, executable: &str| Process {
+                pid, parent, executable: executable.into(),
+                identity: Some(crate::process_tree::fixture(pid, u64::from(pid), executable)),
+            };
+            let mut table = vec![process(root, 0, "shell.exe"), process(root + 1, root, &format!("{outer}.exe"))];
+            for i in 0..branches {
+                table.push(process(root + 2 + i, root + 1, "codex.exe"));
+            }
+            table.push(process(root + 20, root + 19, "codex.exe"));
+            if reverse {
+                table.reverse();
+            }
+            let found = select_descendant(root, &table).unwrap();
+            prop_assert_eq!(found.agent, outer);
+            prop_assert_eq!(found.process_id, root + 1);
+        }
+
+        /// A known survivor anchors a detached branch, but a reused PID cannot
+        /// bring that branch under the pane's ownership (aba12af).
+        #[test]
+        fn prop_process_tree_keeps_orphans_only_for_an_unchanged_identity(
+            pid in 100u32..5000,
+            created in 100u64..5000,
+            reused in any::<bool>(),
+        ) {
+            let root = crate::process_tree::fixture(pid - 2, created - 2, "C:/fixtures/root.exe");
+            let old = crate::process_tree::fixture(pid, created, "C:/fixtures/child.exe");
+            let new = crate::process_tree::fixture(pid, created + u64::from(reused), "C:/fixtures/child.exe");
+            let leaf = crate::process_tree::fixture(pid + 1, created + 2, "C:/fixtures/leaf.exe");
+            let known = Survivor { identity: old, executable: "child.exe".into() };
+            let table = [
+                Process { pid, parent: pid - 1, executable: "child.exe".into(), identity: Some(new) },
+                Process { pid: pid + 1, parent: pid, executable: "leaf.exe".into(), identity: Some(leaf) },
+            ];
+            let got: Vec<_> = tree_from(&root, &[known], &table).unwrap().into_iter().map(|p| p.identity.pid).collect();
+            let expected = if reused { Vec::new() } else { vec![pid, pid + 1] };
+            prop_assert_eq!(got, expected);
+        }
+    }
+
     #[test]
     fn windows_sigma_detection_prefers_parent_over_its_subagents() {
         let process = |pid, parent, executable: &str| Process {

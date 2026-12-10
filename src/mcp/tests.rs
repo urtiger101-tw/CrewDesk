@@ -65,6 +65,32 @@ fn tool(fake: &Fake, name: &str, args: Value) -> Value {
     call(fake, &line.to_string())
 }
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// An Antigravity discover probe receives method-not-found with its own ID;
+    /// initialize then echoes the client's supported protocol (ef69f11).
+    #[test]
+    fn prop_mcp_discover_and_initialize_keep_independent_ids(
+        probe_id in 1u64..10000,
+        init_id in "[a-z][a-z0-9]{0,18}",
+        version in prop::sample::select(vec!["2025-11-25", "2025-06-18"]),
+    ) {
+        let f = Fake::new();
+        let probe = json!({"jsonrpc":"2.0","id":probe_id,"method":"server/discover","params":{"_meta":{}}});
+        let result = call(&f, &probe.to_string());
+        prop_assert_eq!(&result["id"], &probe["id"]);
+        prop_assert_eq!(&result["error"]["code"], -32601);
+        let init = json!({"jsonrpc":"2.0","id":init_id,"method":"initialize","params":{"protocolVersion":version}});
+        let result = call(&f, &init.to_string());
+        prop_assert_eq!(&result["id"], &init["id"]);
+        prop_assert_eq!(&result["result"]["protocolVersion"], version);
+        prop_assert!(f.seen.borrow().is_empty());
+    }
+}
+
 #[test]
 fn initialize_golden() {
     let f = Fake::new();

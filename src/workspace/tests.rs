@@ -97,6 +97,28 @@ fn account_create_flag_is_forwarded_and_combines_with_profile_or_command() {
     assert!(!serde_json::to_string(&request).unwrap().contains("account"));
 }
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// A Windows startup command is a single native argv element, preserving
+    /// whitespace, quotes and Unicode (8c2f449).
+    #[test]
+    fn prop_workspace_powershell_startup_preserves_one_literal_argv(
+        payload in "[a-z字 $'\";\\\\\n]{1,60}",
+        executable in prop::sample::select(vec!["pwsh.exe", "PowerShell.exe"]),
+        no_exit in any::<bool>(),
+    ) {
+        let command = format!("tag {payload}");
+        let program = format!(r"C:\Program Files\{executable}");
+        let flag = if no_exit { " -NoExit" } else { "" };
+        let shell = format!("{} -NoLogo{flag}", crate::commands::quote(&program));
+        let actual = powershell_startup_shell(&shell, Some(&command)).unwrap().unwrap();
+        prop_assert_eq!(actual, vec![program, "-NoLogo".into(), "-NoExit".into(), "-Command".into(), command]);
+    }
+}
+
 #[test]
 fn powershell_startup_preserves_argv_and_literal_command() {
     let command = "$value = '引號 \" $literal';\nWrite-Output $value";

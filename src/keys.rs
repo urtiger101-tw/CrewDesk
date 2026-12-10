@@ -226,6 +226,26 @@ mod tests {
     fn replies(data: &[u8], cursor: (u16, u16)) -> Vec<u8> {
         query_replies(data, cursor, &mut QueryTail::default())
     }
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Cursor position reports use one-based coordinates and survive
+        /// surrounding terminal output (67f4c7b).
+        #[test]
+        fn prop_terminal_dsr_replies_report_one_based_positions(
+            row in 0u16..256,
+            col in 0u16..512,
+            prefix in "[a-z]{0,24}",
+            suffix in "[a-z]{0,24}",
+        ) {
+            let data = format!("{prefix}\x1b[5n\x1b[6n{suffix}");
+            let reply = format!("\x1b[0n\x1b[{};{}R", row + 1, col + 1);
+            prop_assert_eq!(replies(data.as_bytes(), (row, col)), reply.into_bytes());
+        }
+    }
+
     #[test]
     fn queries() {
         assert_eq!(replies(b"abc\x1b[6n", (2, 4)), b"\x1b[3;5R");

@@ -968,6 +968,28 @@ mod tests {
         assert_eq!(wheel_step(9, 2, false), 2);
     }
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Chooser wheel movement preserves the filter and clamps selection to
+        /// the visible list (74e462d).
+        #[test]
+        fn prop_chooser_wheel_preserves_filter_and_bounds(
+            selected in 0usize..80,
+            last in 0usize..50,
+            up in any::<bool>(),
+            filter in prop::sample::select(vec![Filter::All, Filter::Only(Status::Blocked), Filter::Only(Status::Done)]),
+        ) {
+            let raw = pack_chooser(selected, filter);
+            let next = unpack_chooser(wheel_chooser(raw, last, up));
+            let current = selected.min(last);
+            let expected = if up { current.saturating_sub(1) } else { (current + 1).min(last) };
+            prop_assert_eq!(next, (expected, filter));
+        }
+    }
+
     #[test]
     fn wheel_chooser_keeps_the_filter_while_stepping() {
         let blocked = Filter::Only(Status::Blocked);

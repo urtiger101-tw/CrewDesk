@@ -427,6 +427,31 @@ mod tests {
         assert!(Prefs::default().save(&blocker.join("child.json")).is_err());
     }
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Migration updates only the legacy default. A current user choice
+        /// stays at its bounded whole point size (4f35432, 3dc4c53).
+        #[test]
+        fn prop_desktop_preferences_migrate_only_the_legacy_default(
+            whole in 8u16..29,
+            fraction in 0u16..4,
+            version in 0u32..4,
+        ) {
+            let font_size = f32::from(whole) + f32::from(fraction) / 4.0;
+            let prefs = Prefs { version, font_size, ..Prefs::default() }.migrated().sanitized();
+            let expected = if version == 0 && font_size == 14.0 {
+                16.0
+            } else {
+                font_size.round().clamp(9.0, 28.0)
+            };
+            prop_assert_eq!(prefs.font_size, expected);
+            prop_assert_eq!(prefs.version, PREFS_VERSION);
+        }
+    }
+
     #[test]
     fn unversioned_old_default_font_size_moves_to_the_new_default() {
         let dir = TempDir::new();

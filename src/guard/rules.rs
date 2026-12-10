@@ -406,3 +406,33 @@ fn check_rd(args: &[String]) -> Option<&'static str> {
     }
     None
 }
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// An attached option value, including an explicit empty value, leaves
+        /// later flags visible. A separated option consumes exactly its value
+        /// (5ccd485, e98eafa).
+        #[test]
+        fn prop_guard_option_values_do_not_consume_adjacent_flags(
+            value in "[a-z]{0,12}",
+            name in prop::sample::select(vec!["exclude", "push-option", "repo", "receive-pack", "exec"]),
+            label in "[a-z]{1,16}",
+        ) {
+            let attached = vec![format!("--{name}={value}"), "-n".into(), "--".into(), label.clone()];
+            let parsed = walk_short_options(&attached, &['e']);
+            prop_assert_eq!(parsed.flags, vec!['n']);
+            prop_assert_eq!(parsed.positionals, vec![label.as_str()]);
+
+            let separated = vec!["-e".into(), "-n".into(), "-q".into(), label.clone()];
+            let parsed = walk_short_options(&separated, &['e']);
+            prop_assert_eq!(parsed.flags, vec!['q']);
+            prop_assert_eq!(parsed.positionals, vec![label.as_str()]);
+        }
+    }
+}

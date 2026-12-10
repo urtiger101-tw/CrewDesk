@@ -12,6 +12,12 @@ members = ["crates/crewdesk-sessions", "crates/crewdesk-proto", "crates/crewdesk
 default-members = [".", "crates/crewdesk-sessions", "crates/crewdesk-proto", "crates/crewdesk-agent-protocol"]
 resolver = "2"
 
+[workspace.dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
 [patch.crates-io]
 vt100 = { path = "vendor/vt100" }
 

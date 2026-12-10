@@ -979,6 +979,33 @@ fn rail_orders_agents_like_the_sidebar_and_hit_tests_each_icon() {
     );
 }
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Overflow uses one available rail slot and counts every hidden agent
+    /// (417f6b3).
+    #[test]
+    fn prop_sidebar_rail_overflow_fits_inside_its_height(
+        height in 0u16..650,
+        agents in 0usize..55,
+    ) {
+        let height = f32::from(height);
+        let fit = rail_fit(height, agents);
+        let slots = fit.shown + usize::from(fit.more != 0);
+        if slots > 0 {
+            prop_assert!(slots as f32 * (RAIL_BTN + ROW_GAP) - ROW_GAP <= height);
+            prop_assert_eq!(fit.shown + fit.more, agents);
+        } else if agents > 0 {
+            prop_assert!(height < RAIL_BTN);
+        }
+        if fit.more > 0 {
+            prop_assert!((slots + 1) as f32 * (RAIL_BTN + ROW_GAP) - ROW_GAP > height);
+        }
+    }
+}
+
 #[test]
 fn rail_overflow_shows_what_fits_plus_a_more_chip() {
     // Pure fit: slots of 28 + gap 6.

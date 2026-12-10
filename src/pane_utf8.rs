@@ -99,6 +99,27 @@ mod tests {
     use super::*;
     use portable_pty::CommandBuilder;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// A nonexistent explicitly configured Windows shell path is rejected
+        /// during resolution, before the UTF-8 bootstrap can start (c97962e).
+        #[test]
+        fn prop_windows_shell_missing_executable_is_rejected(
+            executable in "missing-[a-z0-9]{1,18}",
+            suffix in prop::sample::select(vec!["", ".exe", ".EXE"]),
+        ) {
+            let mut cmd = CommandBuilder::new("fixture");
+            cmd.cwd(std::env::temp_dir().join(format!("crewdesk-proptest-{}", std::process::id())));
+            cmd.env_remove("PATH");
+            let path = format!(r".\fake-scripts\{executable}{suffix}");
+            let error = resolve_shell(&path, &cmd).unwrap_err();
+            prop_assert!(error.to_string().contains("pane shell not found"));
+        }
+    }
+
     #[test]
     fn missing_shell_is_rejected_before_bootstrap() {
         let mut cmd = CommandBuilder::new("crew");

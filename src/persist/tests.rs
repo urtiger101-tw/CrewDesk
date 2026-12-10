@@ -1135,6 +1135,50 @@ fn names_in(dir: &Path) -> Vec<String> {
     names
 }
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Delayed autosave plans never recreate cleared state or overwrite a
+    /// later manual save (8f9f980).
+    #[test]
+    fn prop_persist_latest_save_or_clear_supersedes_queued_plans(
+        names in prop::collection::vec("[a-z]{1,10}", 1..5),
+        current_name in "[a-z]{1,10}",
+        clear in any::<bool>(),
+    ) {
+        let dir = std::env::temp_dir().join(format!("crew-persist-prop-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let mut history = Vec::new();
+        let mut state = one_session_state();
+        for (i, name) in names.iter().enumerate() {
+            state.sessions[0].name = format!("queued-{i}-{name}");
+            history.push(plan_autosave_at(Some(&path), &state, None));
+        }
+        state.sessions[0].name = format!("current-{current_name}");
+        save_now_at(Some(&path), &state).unwrap();
+        let expected = if clear {
+            clear_at(Some(&path));
+            None
+        } else {
+            Some(fs::read(&path).unwrap())
+        };
+        let mut last = None;
+        for plan in history.into_iter().rev() {
+            commit_autosave(plan, &mut last);
+        }
+        let actual = fs::read(&path).ok();
+        if path.is_file() {
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir(&dir).unwrap();
+        prop_assert_eq!(actual, expected);
+        prop_assert!(last.is_none());
+    }
+}
+
 #[test]
 fn autosave_planned_before_clear_cannot_recreate_the_state_file() {
     let dir = scratch_dir("autosave-before-clear");

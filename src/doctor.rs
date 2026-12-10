@@ -851,6 +851,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Doctor hides Windows verbatim drive syntax and recognizes shim
+        /// directories across slash and case variants (2650c53).
+        #[test]
+        fn prop_doctor_path_display_and_shim_match_are_portable(
+            prefix in "[a-zA-Z]{1,12}",
+            folder in "[a-z0-9字]{1,18}",
+            slash in prop::sample::select(vec!['/', '\\']),
+        ) {
+            let path = format!(r"C:\{prefix}\{folder}");
+            prop_assert_eq!(shown(Path::new(&format!(r"\\?\{path}"))), path);
+            let shim = format!("C:{slash}{prefix}{slash}CrewDesk{slash}SHIMS{slash}{folder}");
+            let ordinary = format!("C:{slash}{prefix}{slash}CrewDesk{slash}tools{slash}{folder}");
+            prop_assert!(is_crewdesk_shim_dir(Path::new(&shim)));
+            prop_assert!(!is_crewdesk_shim_dir(Path::new(&ordinary)));
+        }
+    }
+
     #[test]
     fn agents_resolve_on_path_and_skip_the_shim_dir() {
         let root =
