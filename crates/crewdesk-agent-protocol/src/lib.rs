@@ -8,9 +8,21 @@ pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod event;
+mod grapheme;
 pub mod transport;
 
 pub use event::*;
+
+// Check the reply envelope before a codec consumes the outstanding request ID.
+fn has_reply_payload(frame: &serde_json::Map<String, serde_json::Value>) -> bool {
+    match (frame.get("result"), frame.get("error")) {
+        (Some(_), None) => true,
+        (None, Some(error)) => error
+            .get("message")
+            .is_some_and(serde_json::Value::is_string),
+        _ => false,
+    }
+}
 
 /// Build the codec for `provider`.
 pub fn codec(provider: Provider) -> Box<dyn Codec + Send> {

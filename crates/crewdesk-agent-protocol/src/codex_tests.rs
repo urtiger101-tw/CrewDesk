@@ -751,6 +751,60 @@ fn error_notification_and_failed_turn() {
 }
 
 #[test]
+fn stray_stdout_preserves_pending_thread_start() {
+    let mut c = CodexCodec::new();
+    c.start(&opts(ApprovalMode::Ask, None));
+    let handshake = lines(HANDSHAKE);
+    assert_eq!(c.decode(handshake[0]).replies.len(), 2);
+    for stray in [
+        "agent banner",
+        "{",
+        r#"{"id":2}"#,
+        r#"{"id":2,"error":null}"#,
+        r#"{"id":2,"method":7,"result":{}}"#,
+        r#"{"id":2,"result":{},"error":{}}"#,
+    ] {
+        let d = c.decode(stray);
+        assert!(
+            matches!(&d.events[..], [Event::Error { fatal: false, .. }]),
+            "{stray}: {d:?}"
+        );
+        assert!(d.replies.is_empty());
+    }
+    assert!(matches!(&c.decode(handshake[2]).events[..],
+        [Event::SessionStarted { session_id, .. }] if session_id == THREAD));
+    assert!(c.ready());
+}
+
+#[test]
+fn phaseless_repeated_text_streams_by_item_id() {
+    let mut c = turn_codec();
+    for id in ["msg-a", "msg-b"] {
+        let params = json!({"threadId": THREAD, "turnId": TURN_ID, "itemId": id, "delta": "same"});
+        let delta =
+            c.decode(&json!({"method": "item/agentMessage/delta", "params": params}).to_string());
+        let item = json!({"type": "agentMessage", "id": id, "text": "same"});
+        let full = c.decode(
+            &json!({"method": "item/completed", "params": {
+                "threadId": THREAD, "turnId": TURN_ID, "item": item
+            }})
+            .to_string(),
+        );
+        for (decoded, is_delta) in [(delta, true), (full, false)] {
+            assert_eq!(
+                decoded,
+                Decoded::event(Event::AssistantText {
+                    item_id: Some(id.into()),
+                    text: "same".into(),
+                    delta: is_delta,
+                })
+            );
+        }
+    }
+    assert!(c.turn_running());
+}
+
+#[test]
 fn malformed_lines_are_non_fatal_errors() {
     let mut c = turn_codec();
     for line in [

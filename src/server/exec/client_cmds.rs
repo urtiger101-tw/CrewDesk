@@ -23,13 +23,13 @@ impl State {
             }
             Cmd::Detach => {
                 let lang = self.client_lang(cid);
-                if let Some(mut c) = self.clients.remove(&cid) {
+                if let Some(c) = self.clients.remove(&cid) {
                     let text = crate::i18n::trf(
                         lang,
                         "messages.detached",
                         &[("session", &c.session as &dyn std::fmt::Display)],
                     );
-                    let _ = write_msg(&mut c.sender, &ServerMsg::Exit(text));
+                    self.exit_ansi_client(c, text);
                 }
             }
             Cmd::ChooseTree => {

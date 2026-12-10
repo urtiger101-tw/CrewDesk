@@ -92,6 +92,91 @@ fn classify_matches_confirm_prompts_only_in_tail() {
 }
 
 #[test]
+fn copilot_selection_needs_a_visible_prompt_body_and_paired_keys() {
+    for screen in [
+        "Allow Copilot to read the directory?\r\n  Allow once\r\nEnter to select · Esc to cancel",
+        "Permission required\r\n1. Allow once\r\n2. Deny\r\nEnter select · Esc cancel",
+        "│ ❯ 2. Always allow │\r\n│ Esc cancel │\r\n│ ENTER TO CONFIRM │",
+        "Which task?\r\n│ Esc cancel · Tab to switch │\r\n│ Enter to select │",
+        "Which test should run?\r\n↑↓ navigate • Enter to submit, Esc cancel",
+        "› Run unit tests\r\nEsc to cancel | Enter accept",
+        "Which profile?\r\nEn\r\nter sel\r\nect · Es\r\nc cancel",
+        "◉ Waiting for background agents\r\nUse this tool?\r\nEnter to select · Esc to cancel",
+    ] {
+        let shared =
+            setup_pane_with_text(screen, Duration::from_secs(5), Some(detected("copilot")));
+        refresh(&shared);
+        let state = lock(&shared);
+        let pane = &state.panes[&9];
+        assert_eq!(
+            pane.prompt_hint.map(|h| h.rule),
+            Some("copilot-selection"),
+            "{screen}"
+        );
+        assert_eq!(agent::status(pane, &state.cfg), Status::Blocked, "{screen}");
+    }
+}
+
+#[test]
+fn copilot_working_banners_footer_help_and_old_scrollback_do_not_block() {
+    for screen in [
+        "Enter select · Esc cancel",
+        "Which file?\r\nEsc to cancel",
+        "Which file?\r\nEnter to submit",
+        "Which file?\r\nThe guide says Enter to select · Esc cancel",
+        "Which file?\r\nEnter to select ·\r\nChecking the workspace\r\n· Esc cancel",
+        "Which file?\r\nEnter select · ↑↓ navigate\r\nChecking files\r\nEsc cancel",
+        "Which file?\r\nEnter select\r\n\r\nEsc cancel",
+        "Which file?\r\n1\r\n2\r\n3\r\n4\r\n5\r\nEnter select · Esc cancel",
+        "Plan · ⠋ Waiting for background agents · Esc to cancel",
+        "❯ 1. Yes\r\nPlan · ◎ Waiting for background agents\r\nEsc to cancel",
+        "Allow?\r\n● Loading files (esc esc interrupt)",
+        "Allow?\r\nPlan · ⠋ Reading files (Esc to cancel)",
+        "Which file?\r\nEnter select · Esc cancel\r\n◉ Reading files\r\n· 16 KiB (ctrl+c interrupt)",
+    ] {
+        let shared =
+            setup_pane_with_text(screen, Duration::from_secs(5), Some(detected("copilot")));
+        refresh(&shared);
+        let state = lock(&shared);
+        let pane = &state.panes[&9];
+        assert_eq!(pane.prompt_hint, None, "{screen}");
+        assert_eq!(agent::status(pane, &state.cfg), Status::Idle, "{screen}");
+    }
+}
+
+#[test]
+fn copilot_selection_respects_process_kind_quiet_time_and_output_generation() {
+    let screen = "Use this tool?\r\nEnter to confirm · Esc to cancel";
+    for (kind, quiet) in [(Some("codex"), 5), (None, 5), (Some("copilot"), 0)] {
+        let shared = setup_pane_with_text(screen, Duration::from_secs(quiet), kind.map(detected));
+        refresh(&shared);
+        assert!(attention_events(&shared).is_empty(), "{kind:?}, {quiet}");
+    }
+    let shared = setup_pane_with_text(screen, Duration::from_secs(5), Some(detected("copilot")));
+    refresh(&shared);
+    refresh(&shared);
+    {
+        let mut state = lock(&shared);
+        let pane = state.panes.get_mut(&9).unwrap();
+        pane.parser
+            .process("\r\nPlan · ◉ Waiting for background agents".as_bytes());
+        pane.last_output = Instant::now();
+        assert_eq!(agent::status(&state.panes[&9], &state.cfg), Status::Working);
+    }
+    refresh(&shared);
+    let events = attention_events(&shared);
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0]["data"],
+        json!({"pane":"p9", "rule":"copilot-selection", "active":true})
+    );
+    assert_eq!(
+        events[1]["data"],
+        json!({"pane":"p9", "rule":"copilot-selection", "active":false})
+    );
+}
+
+#[test]
 fn scrolled_away_prompt_is_ignored() {
     let mut text = String::from("Run tool? Allow?\r\n");
     for i in 1..=20 {

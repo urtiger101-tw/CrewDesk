@@ -99,7 +99,9 @@ impl State {
         if self.cfg.osc52 {
             let seq = copy::osc52(&text);
             for c in self.clients.values_mut() {
-                let _ = write_msg(&mut c.sender, &ServerMsg::Output(seq.clone()));
+                if let Some(outbox) = c.sender.outbox() {
+                    outbox.clipboard(&seq);
+                }
             }
         }
         self.buffer = Some(text);

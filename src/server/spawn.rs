@@ -275,9 +275,97 @@ pub(super) fn record_command_finished(st: &mut State, id: usize, finished: Vec<O
     }
 }
 
+const PROGRAM_REPLY: &[u8] =
+    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
+
+fn apply_program_report(
+    p: &mut Pane,
+    cfg: &Config,
+    events: &mut crate::events::Journal,
+    id: usize,
+    report: Option<ProgramStatus>,
+) {
+    if p.parser.callbacks().program_status == report {
+        return;
+    }
+    let before = crate::api::agent::status(p, cfg);
+    p.parser.callbacks_mut().program_status = report;
+    crate::api::agent::record_program_change(p, cfg, events, id, before);
+}
+
+impl State {
+    pub(crate) fn clear_program_status(&mut self, id: usize) {
+        if let Some(p) = self.panes.get_mut(&id) {
+            apply_program_report(p, &self.cfg, &mut self.events, id, None);
+        }
+    }
+}
+
+/// Process one PTY read under the state lock. The writer receives one FIFO job with
+/// all replies, after the corresponding terminal bytes have been processed.
+fn process_pane_output(st: &mut State, id: usize, stream: &mut ProgramOsc, bytes: &[u8]) {
+    let Some(p) = st.panes.get_mut(&id) else {
+        return;
+    };
+    let mut reset = false;
+    let mut replies = Vec::new();
+    stream.process(bytes, |part| match part {
+        PaneOutput::Terminal(data) => {
+            reset |= p.vt(st.cfg.scrollback, |vt| vt.process(data)).is_none();
+            replies.extend(crate::keys::query_replies(
+                data,
+                p.parser.screen().cursor_position(),
+            ));
+            p.last_output = Instant::now();
+            if p.started.elapsed() >= ATTENTION_GRACE {
+                p.attention = true;
+            }
+        }
+        PaneOutput::ProgramStart => {
+            // Cancel an incomplete preceding VT sequence without feeding the unbounded
+            // payload to vt100. Protocol traffic alone is not visible pane activity.
+            reset |= p
+                .vt(st.cfg.scrollback, |vt| vt.process(b"\x1b]7501;\x07"))
+                .is_none();
+        }
+        PaneOutput::Report(report) => {
+            if p.root_exited.is_none() && p.host_lost.is_none() {
+                apply_program_report(p, &st.cfg, &mut st.events, id, report);
+            }
+        }
+        PaneOutput::Query(end) => {
+            replies.extend_from_slice(PROGRAM_REPLY);
+            replies.extend_from_slice(end);
+        }
+    });
+    if !replies.is_empty()
+        && let Err(err) = p.writer.submit(replies)
+    {
+        crate::log!("pane {id}: terminal query reply failed: {err}");
+    }
+    let size = p.parser.screen().size();
+    let alternate = p.parser.screen().alternate_screen();
+    let callbacks = p.parser.callbacks_mut();
+    let clipboard = callbacks.clipboard.take();
+    let finished = std::mem::take(&mut callbacks.command_finished);
+    st.desktop.pane_changed(id, size, alternate, reset);
+    if let Some(text) = clipboard {
+        st.app_clipboard(id, text);
+    }
+    record_command_finished(st, id, finished);
+    st.events.record(
+        "pane.output",
+        Some(id),
+        serde_json::json!({"bytes": bytes.len()}),
+    );
+    st.autofocus_update(Instant::now());
+    st.mark_dirty();
+}
+
 fn spawn_pane_reader(shared: Shared, id: usize, mut reader: Box<dyn Read + Send>) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 16384];
+        let mut stream = ProgramOsc::default();
         let mut logged = 0usize;
         loop {
             match reader.read(&mut buf) {
@@ -298,41 +386,10 @@ fn spawn_pane_reader(shared: Shared, id: usize, mut reader: Box<dyn Read + Send>
                         );
                     }
                     let mut st = crate::api::lock(&shared);
-                    let scrollback = st.cfg.scrollback;
-                    let Some(p) = st.panes.get_mut(&id) else {
+                    if !st.panes.contains_key(&id) {
                         return;
-                    };
-                    let reset = p.vt(scrollback, |vt| vt.process(&buf[..n])).is_none();
-                    let app_clipboard = p.parser.callbacks_mut().clipboard.take();
-                    let command_finished =
-                        std::mem::take(&mut p.parser.callbacks_mut().command_finished);
-                    // Answer terminal queries (ConPTY and many apps block waiting for these).
-                    let replies =
-                        crate::keys::query_replies(&buf[..n], p.parser.screen().cursor_position());
-                    if !replies.is_empty() {
-                        crate::log!(
-                            "pane {id}: answering queries {:?}",
-                            String::from_utf8_lossy(&replies)
-                        );
-                        let _ = p.writer.write_all(&replies);
-                        let _ = p.writer.flush();
                     }
-                    p.last_output = Instant::now();
-                    if p.started.elapsed() >= ATTENTION_GRACE {
-                        p.attention = true;
-                    }
-                    let size = p.parser.screen().size();
-                    let alternate = p.parser.screen().alternate_screen();
-                    st.desktop.pane_changed(id, size, alternate, reset);
-                    if let Some(text) = app_clipboard {
-                        st.app_clipboard(id, text);
-                    }
-                    record_command_finished(&mut st, id, command_finished);
-                    st.events
-                        .record("pane.output", Some(id), serde_json::json!({"bytes": n}));
-                    st.autofocus_update(Instant::now());
-                    st.dirty = true;
-                    let _ = st.notify.send(());
+                    process_pane_output(&mut st, id, &mut stream, &buf[..n]);
                 }
             }
         }
@@ -340,9 +397,14 @@ fn spawn_pane_reader(shared: Shared, id: usize, mut reader: Box<dyn Read + Send>
         // (without holding the lock) so only a real host loss keeps the pane.
         std::thread::sleep(HOST_EXIT_GRACE);
         let mut st = crate::api::lock(&shared);
+        st.clear_program_status(id);
         st.pane_host_ended(id);
     });
 }
+
+#[cfg(test)]
+#[path = "osc7501_tests.rs"]
+mod osc7501_tests;
 
 #[cfg(test)]
 mod tests {

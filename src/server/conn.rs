@@ -133,7 +133,7 @@ pub(super) fn handle_conn(shared: Shared, cid: usize, stream: interprocess::loca
         desktop::attach(hello, Arc::new(stream), shared, true);
         return;
     }
-    let (r, mut w) = stream.split();
+    let mut w = &stream;
     // Keep both the stable ID and the observed daemon epoch until the same lock
     // that registers the client. Separate preflight reads could race a restart.
     let (cmd, workspace_id, expected_epoch) = match cmd {
@@ -217,9 +217,19 @@ pub(super) fn handle_conn(shared: Shared, cid: usize, stream: interprocess::loca
             };
             let si = st.sidx(&name).unwrap();
             if detached {
+                drop(st);
                 let _ = write_msg(&mut w, &ServerMsg::Text(String::new()));
                 return;
             }
+            let stream = Arc::new(stream);
+            let sender = match client_outbox::Outbox::attach(stream.clone()) {
+                Ok(sender) => sender,
+                Err(err) => {
+                    drop(st);
+                    let _ = write_msg(&mut &*stream, &ServerMsg::Error(err.to_string()));
+                    return;
+                }
+            };
             {
                 st.set_client_size(si, cols, rows);
                 st.sessions[si].last_used = Instant::now();
@@ -230,7 +240,7 @@ pub(super) fn handle_conn(shared: Shared, cid: usize, stream: interprocess::loca
                 Client {
                     focus: Default::default(),
                     session: name,
-                    sender: Box::new(w),
+                    sender: Box::new(sender),
                     prefix: false,
                     frame: Frame::default(),
                     prompt: None,
@@ -248,7 +258,7 @@ pub(super) fn handle_conn(shared: Shared, cid: usize, stream: interprocess::loca
             st.mark_dirty();
             drop(st);
             drop(_plugin_paths);
-            pump_client_messages(&shared, cid, r);
+            pump_client_messages(&shared, cid, &*stream);
             crate::api::lock(&shared).clients.remove(&cid);
         }
         Command::AttachGrid(_) => {
@@ -302,8 +312,7 @@ fn conn_kill_server(shared: &Shared, mut w: impl Write) {
         st.kill_session(0);
     }
     let _ = write_msg(&mut w, &ServerMsg::Text(String::new()));
-    crate::agent_session::stop_all(&mut st);
-    std::process::exit(0);
+    st.finish_shutdown();
 }
 
 fn conn_api(shared: &Shared, mut w: impl Write, req: crate::api::Request) {
@@ -332,8 +341,7 @@ fn conn_api(shared: &Shared, mut w: impl Write, req: crate::api::Request) {
             while !st.sessions.is_empty() {
                 st.kill_session(0);
             }
-            crate::agent_session::stop_all(&mut st);
-            std::process::exit(0);
+            st.finish_shutdown();
         }
     } else {
         // Other handlers lock `shared` themselves so waits can release it between polls.

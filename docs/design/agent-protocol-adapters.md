@@ -70,8 +70,9 @@ the ACP codec reports `enforces_read_only: false`. Without this a Codex user con
 
 The transport strips `CREWDESK_*`, `CREW_*`, `TMUXLIKE*` and `CLAUDECODE*` from the child's
 environment, kills the whole process tree on Windows (`taskkill /T /F`; `Child::kill` would leave
-the agent's shells holding the pipes), treats a stdout line over 4 MiB as fatal (it may have been
-a request the agent now waits on), and records both directions when asked.
+the agent's shells holding the pipes), skips a stdout line over 4 MiB with a non-fatal error that
+names its size (as t3code does, a stray line never ends the session; if the skipped line was a
+request the agent now waits on, interrupt the turn), and records both directions when asked.
 
 ## Per-provider mapping (round 1)
 

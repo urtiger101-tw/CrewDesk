@@ -662,15 +662,16 @@ impl Codec for CodexCodec {
                 fatal: false,
             });
         };
-        let id = msg.get("id").filter(|id| id.is_string() || id.is_i64());
-        let method = msg.get("method").and_then(Value::as_str);
+        let id = msg.get("id");
+        let valid_id = id.is_some_and(|id| id.is_string() || id.is_i64());
         let params = msg.get("params").unwrap_or(&Value::Null);
-        match (id, method) {
-            (Some(id), Some(method)) => self.on_server_request(id.clone(), method, params),
-            (None, Some(method)) => self.on_notification(method, params),
-            (Some(id), None) if msg.contains_key("result") || msg.contains_key("error") => {
-                let id = id.clone();
-                self.on_response(&id, msg)
+        match (id, msg.get("method")) {
+            (Some(id), Some(Value::String(method))) if valid_id => {
+                self.on_server_request(id.clone(), method, params)
+            }
+            (None, Some(Value::String(method))) => self.on_notification(method, params),
+            (Some(id), None) if valid_id && crate::has_reply_payload(msg) => {
+                self.on_response(id, msg)
             }
             _ => Decoded::event(Event::Error {
                 message: "codex sent an object that is not a JSON-RPC message".into(),

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- A program in a pane can report its own status with OSC 7501, as in herdr:
+  `ESC ] 7501 ; state=working|blocked|idle|done|error|clear [:app=NAME] BEL`. CrewDesk uses it
+  for the pane's status, below an explicit `pane report-agent` and above process detection and
+  screen heuristics. `pane get` shows it as `program_status`, and `ESC ] 7501 ; ?` gets a reply
+  listing the supported states. It is not saved and ends with the pane's root process; see
+  `docs/agent-detection.md`.
+- A terminal client that stops reading no longer stalls the hub. Each attached terminal client
+  now has its own writer. A client that falls behind keeps only the newest screen and gets a
+  full repaint when it reads again. Other clients and the panes keep running meanwhile, and
+  shutdown still delivers the final exit message.
+- A quiet GitHub Copilot CLI pane waiting on a permission or choice prompt now shows as blocked.
+- Agent sessions are sturdier, following t3code: a stray or oversized stdout line no longer ends
+  a Claude, Codex or ACP session, a malformed reply can no longer consume a pending handshake,
+  and shortened summaries and stderr tails never split an emoji, flag or accented character.
+
 ## 0.19.0
 
 - Image links are shown by themselves: when a link to a PNG or JPEG (an `http://` or `https://`
