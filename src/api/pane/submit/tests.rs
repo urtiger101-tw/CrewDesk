@@ -1038,3 +1038,126 @@ fn plain_shell_fallback_delivers_without_bracketed_mode() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn qa1846_boxed_submit_confirms_cleared_composer_after_one_enter() {
+    for busy in [false, true] {
+        let (mut state, _, _) = crate::server::mock_pane_state();
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pane = state.panes.get_mut(&9).unwrap();
+        pane.parser.screen_mut().set_size(4, 50);
+        pane.parser.process(b"\x1b[?2004h");
+        pane.writer = crate::server::input_writer::QueuedWriter::new(Box::new(RecordingWriter {
+            inner: Box::new(std::io::sink()),
+            bytes: bytes.clone(),
+        }))
+        .unwrap();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+        let worker_shared = shared.clone();
+        let worker = std::thread::spawn(move || {
+            submit_with_settle(&worker_shared, 9, "hello", Some(0), |_| {
+                let top = if busy {
+                    format!("╭ working {}╮", "─".repeat(39))
+                } else {
+                    format!("╭{}╮", "─".repeat(48))
+                };
+                let bottom = if busy {
+                    format!("╰ model {}╯", "─".repeat(41))
+                } else {
+                    format!("╰{}╯", "─".repeat(48))
+                };
+                let draft = format!("{top}\n│ › hello{}│\n{bottom}\n", " ".repeat(40));
+                lock(&worker_shared)
+                    .panes
+                    .get_mut(&9)
+                    .unwrap()
+                    .parser
+                    .process(
+                        format!("\x1b[2J\x1b[H{}\x1b[2;10H", draft.replace('\n', "\r\n"))
+                            .as_bytes(),
+                    );
+            })
+            .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while bytes.lock().unwrap().len() < b"\x1b[200~hello\x1b[201~\r".len() {
+            assert!(Instant::now() < deadline, "Enter not observed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let top = if busy {
+            format!("╭ working {}╮", "─".repeat(39))
+        } else {
+            format!("╭{}╮", "─".repeat(48))
+        };
+        let bottom = if busy {
+            format!("╰ model {}╯", "─".repeat(41))
+        } else {
+            format!("╰{}╯", "─".repeat(48))
+        };
+        let clear = format!("{top}\n│ › {}│\n{bottom}\n", " ".repeat(45));
+        lock(&shared)
+            .panes
+            .get_mut(&9)
+            .unwrap()
+            .parser
+            .process(format!("\x1b[2J\x1b[H{}\x1b[2;5H", clear.replace('\n', "\r\n")).as_bytes());
+        let Reply::Json(reply) = worker.join().unwrap() else {
+            panic!("expected JSON")
+        };
+        assert_eq!(reply["status"], "submitted", "busy={busy}: {reply}");
+        assert_eq!(reply["evidence"], "composer_cleared_display_heuristic");
+        assert_eq!(*bytes.lock().unwrap(), b"\x1b[200~hello\x1b[201~\r");
+    }
+}
+
+#[test]
+fn qa1846_frame_evidence_requires_matched_complete_frame_and_empty_cells() {
+    let top = format!("╭{}╮", "─".repeat(18));
+    let bottom = format!("╰{}╯", "─".repeat(18));
+    let draft = format!("{top}\n│ › hello{}│\n{bottom}\n", " ".repeat(10));
+    let before = composer_for_enter(&draft, (1, 9), "hello", false).unwrap();
+    let empty = format!("{top}\n│ › {}│\n{bottom}\n", " ".repeat(15));
+    assert!(sigma_box_cleared(&empty, (1, 4), &before));
+    for invalid in [
+        format!("{top}\n│ › │{}│\n{bottom}\n", " ".repeat(14)),
+        format!("{top}\n│ › {}││\n{bottom}\n", " ".repeat(14)),
+        format!("{top}\n│ › draft{}│\n{bottom}\n", " ".repeat(10)),
+        format!("{top}\n│ › {}│\n", " ".repeat(15)),
+        format!("│ › {}│\n{bottom}\n", " ".repeat(15)),
+        format!("╭{}╮\n│ › {}│\n{bottom}\n", "─".repeat(17), " ".repeat(15)),
+        format!("{top}\n│ › {}│\n╰{}╯\n", " ".repeat(15), "─".repeat(17)),
+        format!(
+            "╭{}╮\n│ › {}│\n╰{}╯\n",
+            " ".repeat(18),
+            " ".repeat(15),
+            " ".repeat(18)
+        ),
+        format!("{top}\n│ › {}┃\n{bottom}\n", " ".repeat(15)),
+    ] {
+        assert!(!sigma_box_cleared(&invalid, (1, 4), &before), "{invalid:?}");
+    }
+    assert!(!sigma_box_cleared(&empty, (1, 5), &before));
+    let unboxed = composer_for_enter("› hello\n", (0, 7), "hello", false).unwrap();
+    assert!(!sigma_box_cleared(&empty, (1, 4), &unboxed));
+    let incomplete = composer_for_enter("│ › hello          │\n", (0, 9), "hello", false).unwrap();
+    assert!(!sigma_box_cleared(&empty, (1, 4), &incomplete));
+
+    let multiline = format!(
+        "{top}\n│ › hello{}│\n│   world{}│\n{bottom}\n",
+        " ".repeat(10),
+        " ".repeat(10)
+    );
+    let before = composer_for_enter(&multiline, (2, 9), "hello\nworld", false).unwrap();
+    assert!(sigma_box_cleared(&empty, (1, 4), &before));
+}
+
+#[test]
+fn qa1846_regular_sigma_top_with_full_instruction_label_is_accepted() {
+    let hint = " Enter 送出 · Alt-Enter 換行 · @ 檔案 · ! 指令 ";
+    let top = format!("╭{}{}╮", "─".repeat(98 - hint.width()), hint);
+    let bottom = format!("╰{}╯", "─".repeat(98));
+    let draft = format!("{top}\n│ › hello{}│\n{bottom}\n", " ".repeat(90));
+    let clear = format!("{top}\n│ › {}│\n{bottom}\n", " ".repeat(95));
+    let before = composer_for_enter(&draft, (1, 9), "hello", false).unwrap();
+    assert!(sigma_box_cleared(&clear, (1, 4), &before));
+}

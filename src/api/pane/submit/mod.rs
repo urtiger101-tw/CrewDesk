@@ -13,7 +13,7 @@ mod tests;
 pub(crate) use compact::submit_claude_compact;
 use composer::{
     composer_before, composer_cleared, composer_for_enter, composer_had_placeholder,
-    empty_composer_row, known_hint_composer_row, parse_composer_row,
+    empty_composer_row, known_hint_composer_row, parse_composer_row, sigma_box_cleared,
 };
 
 const DEFAULT_SETTLE_MS: u64 = 2000;
@@ -156,7 +156,9 @@ fn submit_with_settle(
                     .lines()
                     .nth(usize::from(cursor.0))
                     .is_some_and(|line| {
-                        empty_composer_row(line) || known_hint_composer_row(line, cursor.1)
+                        empty_composer_row(line)
+                            || known_hint_composer_row(line, cursor.1)
+                            || sigma_box_cleared(&screen, cursor, &before)
                     })
             {
                 return result(

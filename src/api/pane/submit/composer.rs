@@ -19,6 +19,13 @@ pub(super) struct Composer {
     /// Full reassembled text or a newly observed placeholder agrees with the
     /// cursor. Legacy display-only recognition leaves this false.
     pub(super) exact: bool,
+    frame: Option<SigmaFrame>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SigmaFrame {
+    left: usize,
+    width: usize,
 }
 
 /// A composer row: optional box border and padding, a marker, one separator, then content.
@@ -82,6 +89,7 @@ pub(super) fn composer_before(screen: &str, cursor: (u16, u16), text: &str) -> O
         }
         return Some(Composer {
             input_col,
+            frame: None,
             exact: row == cursor.0
                 && content == text
                 && usize::from(cursor.1) == usize::from(input_col) + text.width(),
@@ -153,12 +161,14 @@ pub(super) fn composer_for_enter(
     if single_paste_placeholder(first) {
         return (!had_placeholder && marker_row == cursor_row).then_some(Composer {
             input_col,
+            frame: sigma_frame(&rows, marker_row, cursor_row),
             exact: true,
         });
     }
     if marker_row == cursor_row {
         return (first == text).then_some(Composer {
             input_col,
+            frame: sigma_frame(&rows, marker_row, cursor_row),
             exact: true,
         });
     }
@@ -168,6 +178,7 @@ pub(super) fn composer_for_enter(
     }
     rows_spell_text(&displayed, text).then_some(Composer {
         input_col,
+        frame: sigma_frame(&rows, marker_row, cursor_row),
         exact: true,
     })
 }
@@ -207,8 +218,60 @@ pub(super) fn composer_cleared(
         && (content.is_empty() || KNOWN_COMPOSER_HINTS.contains(&content))
 }
 
-/// A right border can also be draft text. Confirm only a visibly empty,
-/// unboxed row; boxed/placeholder composers remain unconfirmed.
+/// Identify a complete Sigma frame around the checked marker and all input rows.
+/// Edge labels may change while processing, but corners, width and side walls must align.
+fn sigma_frame(rows: &[&str], marker_row: usize, last_row: usize) -> Option<SigmaFrame> {
+    let marker = *rows.get(marker_row)?;
+    let left = marker.len() - marker.trim_start_matches(' ').len();
+    let indent = " ".repeat(left);
+    let top = rows
+        .get(marker_row.checked_sub(1)?)?
+        .strip_prefix(&indent)?;
+    let bottom = rows.get(last_row + 1)?.strip_prefix(&indent)?;
+    let edge = |line: &str, open: char, close: char| {
+        let line = line.trim_end_matches(' ');
+        let inside = line.strip_prefix(open)?.strip_suffix(close)?;
+        let rail = inside.ends_with('─')
+            || (open == '╭'
+                && inside.contains('─')
+                && inside.ends_with(" Enter 送出 · Alt-Enter 換行 · @ 檔案 · ! 指令 "));
+        (rail && !inside.contains(['│', '┃', '║', '╭', '╮', '╰', '╯'])).then_some(line.width())
+    };
+    let width = edge(top, '╭', '╮')?;
+    if width < 5 || edge(bottom, '╰', '╯') != Some(width) {
+        return None;
+    }
+    for row in rows.get(marker_row..=last_row)? {
+        let row = row.strip_prefix(&indent)?.trim_end_matches(' ');
+        if row.width() != width || !row.starts_with('│') || !row.ends_with('│') {
+            return None;
+        }
+    }
+    if !marker.strip_prefix(&indent)?.starts_with("│ › ") {
+        return None;
+    }
+    Some(SigmaFrame { left, width })
+}
+
+/// Only a matching complete pre-Enter frame can make a boxed empty row evidence.
+pub(super) fn sigma_box_cleared(screen: &str, cursor: (u16, u16), before: &Composer) -> bool {
+    let Some(frame) = before.frame.as_ref() else {
+        return false;
+    };
+    let rows: Vec<_> = screen.lines().collect();
+    let row = usize::from(cursor.0);
+    if sigma_frame(&rows, row, row).as_ref() != Some(frame)
+        || usize::from(cursor.1) != frame.left + 4
+    {
+        return false;
+    }
+    let content = rows[row]
+        .strip_prefix(&format!("{}│ › ", " ".repeat(frame.left)))
+        .and_then(|line| line.trim_end_matches(' ').strip_suffix('│'));
+    content.is_some_and(|content| content.chars().all(|c| c == ' '))
+}
+
+/// Recognize a visibly empty unboxed row; boxed rows require separate frame evidence.
 pub(super) fn empty_composer_row(line: &str) -> bool {
     let mut chars = line.trim_matches(' ').chars();
     chars
