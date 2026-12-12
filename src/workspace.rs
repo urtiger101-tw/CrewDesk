@@ -2,6 +2,8 @@
 //! CLI and raw API requests share validation; directory checks precede creation.
 mod cli;
 #[cfg(test)]
+mod invariants_tests;
+#[cfg(test)]
 mod move_tests;
 pub(crate) mod order;
 #[cfg(test)]
