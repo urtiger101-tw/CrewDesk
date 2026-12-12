@@ -3,6 +3,52 @@
 use proptest::prelude::*;
 
 proptest! {
+    #![proptest_config(ProptestConfig { cases: 128, ..crate::property_tests::config() })]
+
+    #[test]
+    fn prop_invariant_terminal_grid_bounds_after_writes_controls_and_resizes(
+        steps in prop::collection::vec((0usize..14, 1u16..=8, 2u16..=16), 1..=48),
+    ) {
+        let mut parser = vt100::Parser::new(5, 8, 16);
+        let controls = [
+            "ab界c", "\u{301}", "\r\n", "\x1b[2;4H", "\x1b[2;5r", "\x1b[?6h", "\x1b[?6l",
+            "\x1b7", "\x1b8", "\x1b[?1049h", "\x1b[?1049l", "\x1b[2J", "\x1bM",
+        ];
+        for (index, rows, cols) in steps {
+            if let Some(control) = controls.get(index) {
+                parser.process(control.as_bytes());
+            } else {
+                parser.screen_mut().set_size(rows, cols);
+                prop_assert_eq!(parser.screen().size(), (rows, cols));
+            }
+            let screen = parser.screen();
+            let (rows, cols) = screen.size();
+            let (cursor_row, cursor_col) = screen.cursor_position();
+            // Exactly `cols` is allowed for a delayed wrap.
+            prop_assert!(cursor_row < rows && cursor_col <= cols);
+            for row in 0..rows {
+                for col in 0..cols {
+                    let cell = screen.cell(row, col);
+                    prop_assert!(cell.is_some(), "missing in-bounds cell ({row}, {col})");
+                }
+                prop_assert!(screen.cell(row, cols).is_none());
+            }
+            prop_assert!(screen.cell(rows, 0).is_none());
+        }
+    }
+}
+
+#[test]
+#[ignore = "COUNTEREXAMPLE: INV-VT-02"]
+fn counterexample_terminal_width_one_accepts_a_wide_character() {
+    let mut parser = vt100::Parser::new(2, 2, 0);
+    parser.screen_mut().set_size(2, 1);
+    assert_eq!(parser.screen().size(), (2, 1));
+    parser.process("界".as_bytes());
+    assert_eq!(parser.screen().size(), (2, 1));
+}
+
+proptest! {
     #![proptest_config(crate::property_tests::config())]
 
     /// Back-tab follows the terminal's eight-column stops and cancels delayed

@@ -1,4 +1,6 @@
 //! Binary split layout tree for panes.
+#[cfg(test)]
+mod invariants_tests;
 mod presets;
 pub use presets::Preset;
 
