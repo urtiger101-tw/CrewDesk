@@ -691,6 +691,115 @@ use proptest::test_runner::RngSeed;
 
 proptest! {
     #![proptest_config(ProptestConfig {
+        cases: 128,
+        rng_seed: RngSeed::Fixed(0x4352_4557_4445_534b),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn prop_invariant_grid_stream_commits_only_complete_transactions_and_recovers(
+        steps in prop::collection::vec((0u8..4, any::<u64>()), 2..=16),
+    ) {
+        let limits = GridLimits::default();
+        let mut expected = AppliedFrame { stream_id: 1, seq: 1, frame: dense_frame(11, 3, 5) };
+        let mut receiver = TransactionAssembler::new(expected.frame.daemon_epoch.clone(), limits.clone()).unwrap();
+        apply(&mut receiver, &full_transaction(&expected.frame, 1, 1, &limits).unwrap());
+        prop_assert_eq!(receiver.current(), Some(&expected));
+
+        for (kind, seed) in steps {
+            if receiver.is_stale() {
+                let old_stream = patch_transaction(
+                    &expected.frame, &expected.frame, expected.stream_id, expected.seq + 1, expected.seq, &limits,
+                ).unwrap();
+                prop_assert_eq!(receiver.push(old_stream.messages[0].clone()), Err(GridError::WrongBase));
+                prop_assert_eq!(receiver.current(), Some(&expected));
+
+                expected.stream_id += 1;
+                expected.seq = 1;
+                apply(&mut receiver, &full_transaction(&expected.frame, expected.stream_id, 1, &limits).unwrap());
+                prop_assert_eq!(receiver.current(), Some(&expected));
+                prop_assert!(!receiver.is_stale());
+            }
+
+            let (next, refusal) = mutate(&mut Lcg(seed), &expected.frame);
+            let patch = patch_transaction(
+                &expected.frame, &next, expected.stream_id, expected.seq + 1, expected.seq, &limits,
+            );
+            if let Some(refusal) = refusal {
+                prop_assert_eq!(patch.unwrap_err(), refusal);
+                continue;
+            }
+            let patch = patch.unwrap();
+            let mut bytes = Vec::new();
+            for mut message in patch.messages {
+                if let GridServerMessage::SnapshotEnd(end) = &mut message {
+                    if kind == 2 {
+                        end.cells += 1;
+                    } else if kind == 3 {
+                        break;
+                    }
+                }
+                prop_assert!(fits_frame(&message, limits.frame_bytes));
+                write_frame(&mut bytes, &message, limits.frame_bytes).unwrap();
+            }
+
+            let mut remaining = bytes.as_slice();
+            let mut committed = false;
+            while !remaining.is_empty() {
+                let message = read_frame(&mut remaining, limits.frame_bytes).unwrap();
+                if matches!(message, GridServerMessage::SnapshotEnd(_)) {
+                    if kind == 2 {
+                        prop_assert_eq!(receiver.push(message), Err(GridError::MissingChunk));
+                    } else {
+                        expected.seq += 1;
+                        prop_assert_eq!(receiver.push(message), Ok(Some(AppliedTransaction {
+                            stream_id: expected.stream_id, seq: expected.seq,
+                        })));
+                        committed = true;
+                    }
+                } else {
+                    prop_assert_eq!(receiver.push(message), Ok(None));
+                }
+                if !committed {
+                    prop_assert_eq!(receiver.current(), Some(&expected));
+                }
+            }
+            if kind == 3 {
+                prop_assert_eq!(receiver.finish_eof(), Err(GridError::IncompleteTransaction));
+            }
+            prop_assert_eq!(committed, kind < 2);
+            prop_assert_eq!(receiver.is_stale(), kind >= 2);
+            if committed {
+                expected.frame = next;
+            }
+            prop_assert_eq!(receiver.current(), Some(&expected));
+            assert_wire_cache(&receiver);
+        }
+    }
+}
+
+#[test]
+#[ignore = "COUNTEREXAMPLE: INV-GRID-04"]
+fn counterexample_grid_frame_requires_the_active_pane_to_belong_to_the_active_tab() {
+    let limits = GridLimits::default();
+    let mut frame = dense_frame(11, 1, 2);
+    frame.tabs.push(TabMeta {
+        tab_id: 102,
+        workspace_id: 1,
+        title: "other".into(),
+        state: None,
+    });
+    assert!(frame.validate(&limits).is_ok());
+    frame.active_tab = Some(102);
+    assert!(
+        frame.validate(&limits).is_err(),
+        "the active pane still belongs to tab 101"
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
         rng_seed: RngSeed::Fixed(0x4352_4557_4445_534b),
         failure_persistence: None,
         ..ProptestConfig::default()
