@@ -341,7 +341,8 @@ fn assert_parity(
         assert_eq!(encoded_size(new, usize::MAX).unwrap(), bytes.len());
         wire_bytes += bytes.len() + ENVELOPE_RESERVE + 4;
         if let GridServerMessage::SnapshotChunk(chunk) = new {
-            let incremental = empty_chunk_size(chunk.stream_id, chunk.seq, chunk.index).unwrap()
+            let incremental = empty_chunk_size(chunk.stream_id, chunk.seq, chunk.index, false)
+                .unwrap()
                 + chunk
                     .spans
                     .iter()

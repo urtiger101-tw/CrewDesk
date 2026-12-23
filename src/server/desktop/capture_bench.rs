@@ -162,6 +162,7 @@ const HELLO_CAPABILITIES: &[&str] = &[
     "patch",
     "image_previews",
     "agent_sessions",
+    "compact",
 ];
 
 struct Step {
@@ -372,19 +373,6 @@ struct ClientLog {
     latest: Option<GridFrame>,
 }
 
-struct Counting<'a> {
-    inner: &'a Stream,
-    bytes: usize,
-}
-
-impl io::Read for Counting<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let count = io::Read::read(&mut self.inner, buf)?;
-        self.bytes += count;
-        Ok(count)
-    }
-}
-
 /// A private listener; never the configured hub socket.
 fn socket_pair() -> (Arc<Stream>, Stream) {
     use interprocess::local_socket::{
@@ -442,10 +430,7 @@ fn cycles_per_ms() -> f64 {
 }
 
 fn client(stream: Stream, log: Arc<Mutex<ClientLog>>) {
-    let mut reader = Counting {
-        inner: &stream,
-        bytes: 0,
-    };
+    let mut reader = &stream;
     let Ok(ServerMsg::Grid(welcome)) = grid::read_frame(&mut reader, grid::MAX_FRAME_BYTES) else {
         panic!("no welcome");
     };
@@ -455,13 +440,12 @@ fn client(stream: Stream, log: Arc<Mutex<ClientLog>>) {
     let mut assembler =
         grid::TransactionAssembler::new(welcome.daemon_epoch, welcome.limits.clone()).unwrap();
     loop {
-        let before = reader.bytes;
-        let Ok(ServerMsg::Grid(message)) =
-            grid::read_frame(&mut reader, welcome.limits.frame_bytes)
+        let Ok((ServerMsg::Grid(message), payload)) =
+            grid::read_frame_sized(&mut reader, welcome.limits.frame_bytes)
         else {
             break;
         };
-        let bytes = reader.bytes - before;
+        let bytes = payload + 4;
         let message = *message;
         let mut log = log.lock().unwrap();
         if log.recording {
@@ -475,10 +459,13 @@ fn client(stream: Stream, log: Arc<Mutex<ClientLog>>) {
             GridServerMessage::SnapshotBegin(_)
                 | GridServerMessage::SnapshotChunk(_)
                 | GridServerMessage::SnapshotEnd(_)
+                | GridServerMessage::PackedBegin(_)
+                | GridServerMessage::PackedChunk(_)
         ) {
             continue;
         }
-        let Some(applied) = assembler.push(message).unwrap() else {
+        // Without the `{"Grid":...}` envelope.
+        let Some(applied) = assembler.push_received(message, payload - 9).unwrap() else {
             continue;
         };
         let frame = assembler.current().unwrap().frame.clone();
@@ -531,8 +518,8 @@ fn breakdown(delivery: &Delivery, out: &mut BTreeMap<String, usize>) {
     let data = &value["data"];
     let mut add = |name: String, bytes: usize| *out.entry(name).or_default() += bytes;
     let mut rest = delivery.bytes;
-    if kind == "snapshot_begin" {
-        let frame = &data["frame"];
+    if kind == "snapshot_begin" || kind == "packed_begin" {
+        let frame = data.get("frame").unwrap_or(data);
         for key in ["workspaces", "tabs", "pane_metadata", "layouts", "panes"] {
             let bytes = member(frame, key);
             add(format!("header.{key}"), bytes);
@@ -558,8 +545,9 @@ fn breakdown(delivery: &Delivery, out: &mut BTreeMap<String, usize>) {
                 add("cell.punctuation".into(), 2);
                 rest = rest.saturating_sub(2);
             }
+            // Packed cells: runs of one style.
             for run in span
-                .get("runs")
+                .get("x")
                 .and_then(|runs| runs.as_array())
                 .into_iter()
                 .flatten()

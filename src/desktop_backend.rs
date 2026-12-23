@@ -476,6 +476,7 @@ impl Backend {
                 "clipboard",
                 "subagents",
                 "patch",
+                "compact",
             ]
             .map(str::to_owned)
             .to_vec();

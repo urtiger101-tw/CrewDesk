@@ -27,6 +27,7 @@ mod handshake;
 mod input;
 mod message;
 mod outbox;
+mod packed;
 mod size;
 mod transaction;
 
@@ -39,6 +40,7 @@ pub use handshake::*;
 pub use input::*;
 pub use message::*;
 pub use outbox::*;
+pub use packed::*;
 pub use transaction::*;
 
 #[cfg(test)]

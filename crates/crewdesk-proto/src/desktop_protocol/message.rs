@@ -156,6 +156,10 @@ pub enum GridServerMessage {
     /// Protocol agent sessions of the daemon; sent only to clients that enabled the
     /// `agent_sessions` capability.
     AgentSessions(crate::agent_session::Snapshot),
+    /// `SnapshotBegin` for clients that enabled the `compact` capability.
+    PackedBegin(PackedBegin),
+    /// `SnapshotChunk` for clients that enabled the `compact` capability.
+    PackedChunk(PackedChunk),
 }
 
 /// An app in a pane copied text with OSC 52. The daemon never writes the system

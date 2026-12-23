@@ -58,6 +58,7 @@ const CAPABILITIES: &[&str] = &[
     "image_previews",
     "patch",
     "agent_sessions",
+    "compact",
 ];
 const METADATA_ITEMS: usize = 256;
 const METADATA_BYTES: usize = 256;

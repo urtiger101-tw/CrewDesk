@@ -108,10 +108,12 @@ fn snapshot_step(
     message: grid::GridServerMessage,
     encoded_bytes: usize,
 ) -> SnapshotStep {
-    let full_begin = matches!(
-        &message,
-        grid::GridServerMessage::SnapshotBegin(begin) if begin.kind == grid::TransactionKind::Full
-    );
+    let kind = match &message {
+        grid::GridServerMessage::SnapshotBegin(begin) => Some(begin.kind),
+        grid::GridServerMessage::PackedBegin(begin) => Some(begin.kind),
+        _ => None,
+    };
+    let full_begin = kind == Some(grid::TransactionKind::Full);
     match assembler.push_received(message, encoded_bytes) {
         Ok(Some(applied)) => {
             gate.requested = false;
@@ -191,6 +193,8 @@ pub(super) fn reader(
         match *message {
             grid::GridServerMessage::SnapshotBegin(_)
             | grid::GridServerMessage::SnapshotChunk(_)
+            | grid::GridServerMessage::PackedBegin(_)
+            | grid::GridServerMessage::PackedChunk(_)
             | grid::GridServerMessage::SnapshotEnd(_) => {
                 let encoded = payload.saturating_sub(GRID_ENVELOPE);
                 match snapshot_step(&mut assembler, &mut resync_gate, *message, encoded) {

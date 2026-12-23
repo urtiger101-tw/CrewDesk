@@ -185,8 +185,7 @@ fn validating_a_frame_serializes_only_its_header() {
 
 #[test]
 fn a_sized_message_is_applied_without_serializing_it_again() {
-    let mut assembler =
-        TransactionAssembler::new("epoch".into(), GridLimits::default()).unwrap();
+    let mut assembler = TransactionAssembler::new("epoch".into(), GridLimits::default()).unwrap();
     let limits = GridLimits::default();
     let mut frame = frame(&mut Rng(3));
     frame.daemon_epoch = "epoch".into();

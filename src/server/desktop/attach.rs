@@ -204,6 +204,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
         .iter()
         .any(|c| c == "image_previews");
     let patches = welcome.enabled_capabilities.iter().any(|c| c == "patch");
+    let compact = welcome.enabled_capabilities.iter().any(|c| c == "compact");
     if connection
         .write(GridServerMessage::Welcome(welcome), limits.frame_bytes)
         .is_err()
@@ -358,10 +359,10 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                     .as_ref()
                     .is_some_and(|baseline| same_content(&baseline.frame, &grid.frame))
             {
-                let next = next_transaction(
+                let next = next_transaction_with(
                     baseline.as_ref(),
                     &grid.frame,
-                    patches,
+                    Encoding { patches, compact },
                     &mut stream_id,
                     &limits,
                 );
@@ -684,6 +685,31 @@ pub(super) fn same_content(a: &GridFrame, b: &GridFrame) -> bool {
     same_view_metadata(a, b) && a.panes == b.panes
 }
 
+/// What the client negotiated about snapshot messages.
+#[derive(Clone, Copy)]
+pub(super) struct Encoding {
+    /// Patches against the acknowledged frame (`patch`).
+    pub(super) patches: bool,
+    /// Packed cells and Begin (`compact`).
+    pub(super) compact: bool,
+}
+
+/// [`next_transaction_with`] in the plain forms.
+#[cfg(test)]
+pub(super) fn next_transaction(
+    baseline: Option<&Baseline>,
+    frame: &GridFrame,
+    patches: bool,
+    stream_id: &mut u64,
+    limits: &GridLimits,
+) -> Option<grid::DisplayTransaction> {
+    let encoding = Encoding {
+        patches,
+        compact: false,
+    };
+    next_transaction_with(baseline, frame, encoding, stream_id, limits)
+}
+
 /// The next transaction toward `frame`. With the `patch` capability and an acknowledged
 /// baseline it is a patch on the baseline's stream at the next sequence. Otherwise, or when
 /// the patch cannot be built or is over the pending budget (a size change without an epoch
@@ -695,13 +721,23 @@ pub(super) fn same_content(a: &GridFrame, b: &GridFrame) -> bool {
 ///
 /// Both `frame` and the baseline's frame come from `prepare_frame`, which already ran
 /// `GridFrame::validate`, so the prevalidated builders skip a second full-frame encode.
-pub(super) fn next_transaction(
+pub(super) fn next_transaction_with(
     baseline: Option<&Baseline>,
     frame: &GridFrame,
-    patches: bool,
+    encoding: Encoding,
     stream_id: &mut u64,
     limits: &GridLimits,
 ) -> Option<grid::DisplayTransaction> {
+    let patch_of = if encoding.compact {
+        grid::compact_patch_transaction_prevalidated
+    } else {
+        grid::patch_transaction_prevalidated
+    };
+    let full_of = if encoding.compact {
+        grid::compact_full_transaction_prevalidated
+    } else {
+        grid::full_transaction_prevalidated
+    };
     debug_assert!(frame.validate(limits).is_ok());
     debug_assert!(baseline.is_none_or(|base| base.frame.validate(limits).is_ok()));
     let fits = |transaction: &grid::DisplayTransaction, applied_frame_bytes| {
@@ -710,10 +746,10 @@ pub(super) fn next_transaction(
                 .staging_bytes(applied_frame_bytes)
                 .is_ok_and(|bytes| bytes <= limits.staging_bytes as usize)
     };
-    if patches
+    if encoding.patches
         && let Some(base) = baseline
         && let Some(seq) = base.seq.checked_add(1)
-        && let Ok(transaction) = grid::patch_transaction_prevalidated(
+        && let Ok(transaction) = patch_of(
             &base.frame,
             frame,
             base.stream,
@@ -726,7 +762,7 @@ pub(super) fn next_transaction(
         return Some(transaction);
     }
     *stream_id = stream_id.checked_add(1)?;
-    grid::full_transaction_prevalidated(frame, *stream_id, 1, limits)
+    full_of(frame, *stream_id, 1, limits)
         .ok()
         .filter(|transaction| fits(transaction, 0))
 }
