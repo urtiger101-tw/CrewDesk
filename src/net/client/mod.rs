@@ -219,6 +219,21 @@ pub(crate) fn open(
     })
 }
 
+/// The hub's certificate fingerprint, over a connection that is closed again at once. The hub
+/// gives an unauthenticated connection only seconds, so nobody is asked anything while one is
+/// open: check this, then [`open`] again pinned to it.
+pub(crate) fn probe_fingerprint(
+    endpoint: &LanEndpoint,
+    pin: Option<&str>,
+    timeout: Duration,
+    control: &RemoteControl,
+) -> Result<String> {
+    let connection = open(endpoint, pin, timeout, control)?;
+    connection.writer.shutdown();
+    let _ = connection.tcp.shutdown(Shutdown::Both);
+    Ok(connection.fingerprint)
+}
+
 pub(crate) fn hello(
     connection: &mut Connection,
     auth: proto::Auth,

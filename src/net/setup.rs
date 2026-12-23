@@ -266,8 +266,10 @@ pub fn parse_invite(text: &str) -> Result<ParsedInvite> {
 }
 
 /// Open, authorize and pair using the existing TLS/exporter protocol, then save credentials.
-/// `authorize` is called after TLS verification; GUI callers always supply a pin and a
-/// noninteractive callback. Only the CLI adapter may confirm TOFU or read stdin.
+/// `authorize` is called after TLS verification, with no connection open, so a person may take
+/// longer than the hub's handshake deadline. Pairing then connects again pinned to exactly the
+/// fingerprint `authorize` saw. GUI callers always supply a pin and a noninteractive callback.
+/// Only the CLI adapter may confirm TOFU or read stdin.
 /// The caller must cancel `control` after this returns (including on failure) to
 /// release the retained transport; success does not cancel the caller's operation.
 /// Once credentials are saved, the caller must finish its catalog commit even if
@@ -286,8 +288,9 @@ pub fn join(
     if let Some(label) = label {
         crate::remote::store::validate_label(label)?;
     }
-    let mut connection = client::open(&endpoint, pin, proto::HANDSHAKE_TIMEOUT, control)?;
-    let code = authorize(&connection.fingerprint)?;
+    let fingerprint =
+        client::probe_fingerprint(&endpoint, pin, proto::HANDSHAKE_TIMEOUT, control)?;
+    let code = authorize(&fingerprint)?;
     ensure!(
         code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
         "pairing code must contain six digits"
@@ -297,6 +300,12 @@ pub fn join(
         .ok()
         .filter(|s| devices::valid_name(s))
         .unwrap_or_else(|| "CrewDesk".into());
+    let mut connection = client::open(
+        &endpoint,
+        Some(&fingerprint),
+        proto::HANDSHAKE_TIMEOUT,
+        control,
+    )?;
     let exporter = connection.reader.exporter(b"crewdesk-pair")?;
     let proof = pairing::proof(&code, &exporter, &device_name);
     let reply = client::hello(
