@@ -1,6 +1,24 @@
 //! Window chrome, preferences, dialogs and painting of the desktop host.
 use super::*;
 use crate::desktop_acme::caret::Caret;
+use crate::desktop_model::{AgentRow, GuiState};
+
+/// What a pane row shows: its state, its agent's name and its running subagents.
+/// Children lift the parent to Working only while the parent agent is still there; a shell
+/// left behind by an exited agent shows its own state.
+pub(super) fn agent_state(s: &GuiState, row: &AgentRow) -> (PaneState, Option<String>, usize) {
+    let running = s.subagents.as_deref().map_or(0, |snap| {
+        crate::subagent::running_children(snap, row.pane_id)
+    });
+    let agent = s
+        .frame
+        .as_deref()
+        .and_then(|f| f.pane_metadata.iter().find(|p| p.pane_id == row.pane_id))
+        .and_then(|p| p.agent.clone());
+    let lifting = if agent.is_some() { running } else { 0 };
+    let state = super::super::model::effective_state(row.state, lifting);
+    (state, agent, running)
+}
 
 impl Host {
     /// CrewDesk draws its own caption buttons, resize edges and titlebar drag only on Windows,
@@ -123,21 +141,7 @@ impl Host {
             .agents
             .iter()
             .map(|a| {
-                let subagents_running = s
-                    .subagents
-                    .as_deref()
-                    .map_or(0, |snap| crate::subagent::running_children(snap, a.pane_id));
-                let agent = frame
-                    .and_then(|f| f.pane_metadata.iter().find(|p| p.pane_id == a.pane_id))
-                    .and_then(|p| p.agent.clone());
-                // Children lift the parent to Working only while the parent agent is still
-                // there; a shell left behind by an exited agent shows its own state.
-                let lifting = if agent.is_some() {
-                    subagents_running
-                } else {
-                    0
-                };
-                let state = super::super::model::effective_state(a.state, lifting);
+                let (state, agent, subagents_running) = agent_state(s, a);
                 let observation = self
                     .agent_observations
                     .1

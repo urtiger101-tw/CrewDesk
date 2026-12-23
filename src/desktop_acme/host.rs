@@ -8,11 +8,13 @@ mod pacer;
 mod panes;
 mod pointer;
 mod resize;
+mod taskbar;
 #[cfg(test)]
 mod tests;
 
 use super::agent_session_float;
 use super::app::{App, PasteRequest, tab_pane_key};
+use super::attention_flash::AttentionFlash;
 use super::canvas::{self, Canvas, Direction, Hit, Pointer, UiAction};
 use super::chrome;
 use super::controller;
@@ -236,6 +238,8 @@ pub struct Host {
     /// A repaint was skipped to coalesce motion; `pacer` wakes the loop to paint it.
     redraw_deferred: bool,
     pacer: pacer::Pacer,
+    attention_flash: AttentionFlash,
+    taskbar: taskbar::Taskbar,
 }
 
 impl Host {
@@ -296,6 +300,8 @@ impl Host {
             last_frame: None,
             redraw_deferred: false,
             pacer: pacer::Pacer::default(),
+            attention_flash: AttentionFlash::default(),
+            taskbar: taskbar::Taskbar::default(),
         }
     }
 
@@ -537,6 +543,7 @@ impl Host {
             self.app.local_notice = notice;
         }
         changed |= self.app.poll();
+        self.sync_attention_flash(Instant::now());
         self.retry_resize();
         if let Some(Press::Resize(drag)) = &self.press
             && !drag.valid(&self.app.state, self.resize_blocked())
@@ -742,6 +749,7 @@ impl Host {
                     self.painter.reset_atlas();
                 }
                 self.app.window_focused = true;
+                self.stop_attention_flash();
                 self.app.wake_caret();
                 true
             }

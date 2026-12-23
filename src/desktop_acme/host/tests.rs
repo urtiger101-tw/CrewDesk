@@ -37,6 +37,102 @@ fn host() -> (Host, Arc<Mutex<Vec<GuiAction>>>) {
     )
 }
 
+thread_local! {
+    static FLASHES: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MINIMIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn flashes() -> Vec<bool> {
+    FLASHES.with_borrow_mut(std::mem::take)
+}
+
+fn focus_event(gained: bool) -> PlatformEvent {
+    PlatformEvent::FocusChanged {
+        window: WindowId(1),
+        gained,
+        node_id: 0,
+    }
+}
+
+#[test]
+fn a_waiting_agent_flashes_the_taskbar_only_while_the_window_is_out_of_sight() {
+    let (mut host, _) = host();
+    host.taskbar = taskbar::Taskbar {
+        minimized: || MINIMIZED.get(),
+        flash: |on| FLASHES.with_borrow_mut(|log| log.push(on)),
+    };
+    host.app.state.connection = ConnectionState::Connected;
+    let set = |host: &mut Host, state: PaneState| {
+        host.app.state.agents[0].state = state;
+        // Keep the tab's combined state out of it: this drives the pane alone.
+        for tab in &mut Arc::make_mut(host.app.state.frame.as_mut().unwrap()).tabs {
+            tab.state = None;
+        }
+        host.wake();
+    };
+    set(&mut host, PaneState::Working);
+    set(&mut host, PaneState::Blocked);
+    assert!(flashes().is_empty(), "the window has focus");
+    set(&mut host, PaneState::Working);
+    host.event(focus_event(false));
+    set(&mut host, PaneState::Blocked);
+    assert_eq!(flashes(), [true]);
+    host.event(focus_event(true));
+    assert_eq!(flashes(), [false], "stops on focus");
+
+    // Minimised counts as unfocused even when focus is reported.
+    let (mut host2, _) = host_fixture_with(host.taskbar);
+    MINIMIZED.set(true);
+    set(&mut host2, PaneState::Working);
+    set(&mut host2, PaneState::Done);
+    host2.event(focus_event(true));
+    assert_eq!(flashes(), [true], "still minimised, still flashing");
+    MINIMIZED.set(false);
+    host2.event(focus_event(true));
+    assert_eq!(flashes(), [false]);
+
+    // A dropped connection takes a new baseline.
+    host2.event(focus_event(false));
+    set(&mut host2, PaneState::Working);
+    host2.app.state.connection = ConnectionState::Disconnected;
+    host2.wake();
+    host2.app.state.connection = ConnectionState::Connected;
+    set(&mut host2, PaneState::Blocked);
+    assert!(flashes().is_empty());
+}
+
+#[test]
+fn a_tab_in_the_background_flashes_through_its_combined_state() {
+    let (mut host, _) = host();
+    host.taskbar = taskbar::Taskbar {
+        minimized: || false,
+        flash: |on| FLASHES.with_borrow_mut(|log| log.push(on)),
+    };
+    host.app.state.connection = ConnectionState::Connected;
+    let set = |host: &mut Host, state| {
+        let frame = Arc::make_mut(host.app.state.frame.as_mut().unwrap());
+        let active = frame.active_tab;
+        let tab = frame
+            .tabs
+            .iter_mut()
+            .find(|tab| Some(tab.tab_id) != active)
+            .expect("the sample has a background tab");
+        tab.state = state;
+        host.wake();
+    };
+    set(&mut host, Some(PaneState::Working));
+    host.event(focus_event(false));
+    set(&mut host, Some(PaneState::Blocked));
+    assert_eq!(flashes(), [true]);
+}
+
+fn host_fixture_with(taskbar: taskbar::Taskbar) -> (Host, Arc<Mutex<Vec<GuiAction>>>) {
+    let (mut host, sent) = host();
+    host.taskbar = taskbar;
+    host.app.state.connection = ConnectionState::Connected;
+    (host, sent)
+}
+
 #[test]
 fn clicking_a_recent_session_opens_that_session_in_a_pane() {
     let (mut host, sent) = host();
