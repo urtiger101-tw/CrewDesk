@@ -1,7 +1,7 @@
 //! Bounded, round-robin local discovery with an opaque in-memory continuation.
 use crate::{Budget, Completeness, Diagnostic};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BinaryHeap, HashSet, VecDeque},
     fs::{self, ReadDir},
     path::{Component, Path, PathBuf},
     time::SystemTime,
@@ -186,6 +186,9 @@ pub struct DiscoveryCursor {
     max_depth: usize,
     max_buffered: usize,
     pending_dirs: usize,
+    /// While walking: the smallest `max_buffered` files in emission order, largest on top.
+    found: BinaryHeap<(usize, PathBuf)>,
+    /// While emitting: the page queue, next file last.
     candidates: Vec<Candidate>,
     visited_dirs: Vec<(PathBuf, SystemTime)>,
     visited_set: HashSet<PathBuf>,
@@ -233,6 +236,7 @@ impl DiscoveryCursor {
             max_depth,
             max_buffered,
             pending_dirs,
+            found: BinaryHeap::new(),
             candidates: Vec::new(),
             visited_dirs: Vec::new(),
             visited_set: HashSet::new(),
@@ -310,7 +314,10 @@ impl DiscoveryCursor {
                         continue;
                     }
                 };
-                let meta = match fs::symlink_metadata(entry.path()) {
+                // The directory was approved in full when it was opened, and a file is
+                // approved again when it is read, so here only the entry itself can be a
+                // link. Never follows one; on Windows the listing already holds the answer.
+                let meta = match entry.metadata() {
                     Ok(m) => m,
                     Err(_) => {
                         self.incomplete = true;
@@ -320,7 +327,7 @@ impl DiscoveryCursor {
                         continue;
                     }
                 };
-                if is_link(&meta) || !approved_local(&entry.path()) {
+                if is_link(&meta) {
                     self.incomplete = true;
                     if !self.diagnostics.contains(&Diagnostic::Denied) {
                         self.diagnostics.push(Diagnostic::Denied);
@@ -360,34 +367,25 @@ impl DiscoveryCursor {
                     {
                         continue;
                     }
-                    let candidate = Candidate {
-                        path,
-                        source_index: index,
-                    };
-                    if self.candidates.len() < self.max_buffered {
-                        self.candidates.push(candidate);
+                    let candidate = (index, path);
+                    if self.found.len() < self.max_buffered {
+                        self.found.push(candidate);
                     } else {
                         self.overflow = true;
-                        if let Some((largest_index, largest)) =
-                            self.candidates.iter().enumerate().max_by(|(_, a), (_, b)| {
-                                a.source_index
-                                    .cmp(&b.source_index)
-                                    .then_with(|| a.path.cmp(&b.path))
-                            })
-                            && (candidate.source_index, &candidate.path)
-                                < (largest.source_index, &largest.path)
+                        if let Some(mut largest) = self.found.peek_mut()
+                            && candidate < *largest
                         {
-                            self.candidates[largest_index] = candidate;
+                            *largest = candidate;
                         }
                     }
                 }
             }
-            self.candidates.sort_unstable_by(|a, b| {
-                a.source_index
-                    .cmp(&b.source_index)
-                    .then_with(|| a.path.cmp(&b.path))
-            });
-            self.candidates.reverse();
+            self.candidates = std::mem::take(&mut self.found)
+                .into_sorted_vec()
+                .into_iter()
+                .rev()
+                .map(|(source_index, path)| Candidate { path, source_index })
+                .collect();
             self.emitting = true;
         }
         let mut page = Vec::with_capacity(page_limit.min(self.candidates.len()));
@@ -486,8 +484,44 @@ mod tests {
         };
         let page = cursor.next_page(&mut budget, 10);
         assert!(page.has_more);
-        assert!(cursor.candidates.iter().any(|item| item.source_index == 1));
+        assert!(cursor.found.iter().any(|(source, _)| *source == 1));
         drop(cursor);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_small_buffer_still_emits_every_file_once_in_order() {
+        let root = std::env::temp_dir().join(format!("crewdesk-page-scan-{}", std::process::id()));
+        let mut expected = Vec::new();
+        for dir in ["a", "b"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            for i in 0..25 {
+                let file = root.join(dir).join(format!("{:02}.jsonl", (i * 7) % 25));
+                fs::write(&file, b"x").unwrap();
+                expected.push(file);
+            }
+        }
+        expected.sort();
+        for max_buffered in [4, 50, 256] {
+            let mut cursor = DiscoveryCursor::new(std::slice::from_ref(&root), 2, max_buffered);
+            let mut seen = Vec::new();
+            loop {
+                let mut budget = Budget {
+                    bytes_left: 1024,
+                    records_left: 64,
+                    line_limit: 64,
+                    deadline_ms: 100,
+                    clock: &Fixed,
+                    cancel: &Fixed,
+                };
+                let page = cursor.next_page(&mut budget, 3);
+                seen.extend(page.candidates.iter().map(|c| c.path().to_owned()));
+                if !page.has_more {
+                    break;
+                }
+            }
+            assert_eq!(seen, expected, "{max_buffered}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

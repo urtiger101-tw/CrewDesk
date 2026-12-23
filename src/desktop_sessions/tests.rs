@@ -1433,6 +1433,23 @@ fn real_store_baseline_measurement() {
         idle_parses,
         idle.rows.len()
     );
+
+    // A new file anywhere voids the cached listing, so the tree is walked again.
+    service.listings.clear();
+    let start_walk = std::time::Instant::now();
+    let request = |force| RefreshRequest {
+        force,
+        privacy: false,
+    };
+    let mut walk = service.refresh(request(true), &clock, &NeverCancel);
+    while walk.scanning {
+        walk = service.refresh(request(false), &clock, &NeverCancel);
+    }
+    eprintln!(
+        "CHANGED: {:?}, rows: {}",
+        start_walk.elapsed(),
+        walk.rows.len()
+    );
 }
 
 /// Finding SESS-1: a per-file diagnostic on a sibling (here an oversized

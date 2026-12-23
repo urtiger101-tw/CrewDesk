@@ -370,7 +370,8 @@ impl SourceScan {
             cursor: Some(DiscoveryCursor::new(
                 std::slice::from_ref(&root.to_path_buf()),
                 5,
-                MAX_FILES,
+                // The whole tree is walked again for every further buffer of files.
+                MAX_LISTING_FILES,
             )),
             ..Self::idle()
         }
