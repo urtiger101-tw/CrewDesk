@@ -1,5 +1,5 @@
 //! Capture: one consistent snapshot of the viewer's window, for a frame or a reply.
-use crate::server::desktop::controls::{bounded_metadata, controls};
+use crate::server::desktop::controls::{CachedControls, bounded_metadata, cached_controls};
 use crate::server::desktop::export::export_pane;
 use crate::server::desktop::*;
 
@@ -13,7 +13,7 @@ pub(super) struct PaneView {
 
 pub(super) struct Capture {
     pub(super) grid: Option<(GridFrame, Vec<PaneView>)>,
-    pub(super) controls: Option<GridControls>,
+    pub(super) controls: Option<Arc<CachedControls>>,
 }
 
 pub(super) fn capture(
@@ -22,7 +22,7 @@ pub(super) fn capture(
     acknowledged: Option<(&GridFrame, &[PaneView])>,
 ) -> Result<Capture, GridError> {
     let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
-    let controls = capture_controls(&state, id)?;
+    let controls = capture_controls(&mut state, id)?;
     let autofocus_enabled = state.cfg.auto_focus != autofocus::Mode::Off;
     let workspace = state
         .desktop
@@ -230,14 +230,14 @@ pub(super) fn same_view_metadata(a: &GridFrame, b: &GridFrame) -> bool {
 }
 
 /// Controls model for a client that asked for it; `None` otherwise.
-fn capture_controls(state: &State, id: u64) -> Result<Option<GridControls>, GridError> {
+fn capture_controls(state: &mut State, id: u64) -> Result<Option<Arc<CachedControls>>, GridError> {
     if state
         .desktop
         .clients
         .get(&id)
         .is_some_and(|client| client.capabilities.iter().any(|value| value == "controls"))
     {
-        Ok(Some(controls(state)?.0))
+        Ok(Some(cached_controls(state)?))
     } else {
         Ok(None)
     }

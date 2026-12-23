@@ -101,23 +101,124 @@ pub(super) fn control_action(
     (action, confirmation, Some(command))
 }
 
+/// Every value the controls model is built from. `State::cfg` and `State::bindings` are
+/// written from many places (config reload, toolbar toggles, `set` commands), so a cached
+/// model is invalidated by comparing these values rather than by a hook at each writer.
+/// `build` sees nothing else, so no other input can go unnoticed.
+struct ControlInputs {
+    toolbar: bool,
+    toolbar_fkeys: bool,
+    prefix: String,
+    theme: crate::theme::ThemeCfg,
+    toolbar_buttons: Vec<crate::config::ToolbarButton>,
+    bindings: BTreeMap<String, String>,
+}
+
+impl ControlInputs {
+    fn of(state: &State) -> Self {
+        Self {
+            toolbar: state.cfg.toolbar,
+            toolbar_fkeys: state.cfg.toolbar_fkeys,
+            prefix: state.cfg.prefix.clone(),
+            theme: state.cfg.theme.clone(),
+            toolbar_buttons: state.cfg.toolbar_buttons.clone(),
+            bindings: state.bindings.clone(),
+        }
+    }
+
+    /// Whether `state` still holds these values. Compares in place, without cloning.
+    fn current(&self, state: &State) -> bool {
+        let Self {
+            toolbar,
+            toolbar_fkeys,
+            prefix,
+            theme,
+            toolbar_buttons,
+            bindings,
+        } = self;
+        *toolbar == state.cfg.toolbar
+            && *toolbar_fkeys == state.cfg.toolbar_fkeys
+            && *prefix == state.cfg.prefix
+            && *theme == state.cfg.theme
+            && *toolbar_buttons == state.cfg.toolbar_buttons
+            && *bindings == state.bindings
+    }
+}
+
+/// The published controls model, built once per change of its inputs.
+pub(super) struct CachedControls {
+    inputs: ControlInputs,
+    model: GridControls,
+    /// Bytes of the `Controls` frame, checked against each client's frame limit.
+    pub(super) wire_bytes: usize,
+}
+
+impl CachedControls {
+    #[cfg(test)]
+    fn model(&self) -> &GridControls {
+        &self.model
+    }
+}
+
+impl std::ops::Deref for CachedControls {
+    type Target = GridControls;
+
+    fn deref(&self) -> &GridControls {
+        &self.model
+    }
+}
+
+/// The model for the current configuration, rebuilt only when an input changed.
+pub(super) fn cached_controls(state: &mut State) -> Result<Arc<CachedControls>, GridError> {
+    if let Some(cached) = &state.desktop.controls
+        && cached.inputs.current(state)
+    {
+        return Ok(cached.clone());
+    }
+    let inputs = ControlInputs::of(state);
+    let model = build(&inputs)?.0;
+    let wire = ServerMsg::Grid(Box::new(GridServerMessage::Controls(model.clone())));
+    let wire_bytes = serde_json::to_vec(&wire)
+        .map_err(|_| GridError::InvalidRequest)?
+        .len();
+    let cached = Arc::new(CachedControls {
+        inputs,
+        model,
+        wire_bytes,
+    });
+    state.desktop.controls = Some(cached.clone());
+    Ok(cached)
+}
+
 pub(super) fn controls(
     state: &State,
 ) -> Result<(GridControls, BTreeMap<String, crate::commands::Cmd>), GridError> {
-    if state.bindings.len() > METADATA_ITEMS {
+    build(&ControlInputs::of(state))
+}
+
+fn build(
+    inputs: &ControlInputs,
+) -> Result<(GridControls, BTreeMap<String, crate::commands::Cmd>), GridError> {
+    if inputs.bindings.len() > METADATA_ITEMS {
         return Err(GridError::LimitExceeded);
     }
-    let ascii = crate::theme::Theme::resolve(&state.cfg.theme, &Default::default()).ascii;
-    let english = crate::render::toolbar_items(&state.cfg, crate::i18n::Lang::En, ascii);
-    let chinese = crate::render::toolbar_items(&state.cfg, crate::i18n::Lang::ZhTw, ascii);
+    // The toolbar and prefix helpers read a `Config`: give them one holding only `inputs`.
+    let cfg = crate::config::Config {
+        prefix: inputs.prefix.clone(),
+        toolbar_buttons: inputs.toolbar_buttons.clone(),
+        ..Default::default()
+    };
+    let ascii = crate::theme::Theme::resolve(&inputs.theme, &Default::default()).ascii;
+    let english = crate::render::toolbar_items(&cfg, crate::i18n::Lang::En, ascii);
+    let chinese = crate::render::toolbar_items(&cfg, crate::i18n::Lang::ZhTw, ascii);
     let mut model = GridControls {
         next_attention: None,
         revision: 1,
-        toolbar_visible: state.cfg.toolbar,
-        toolbar_fkeys: state.cfg.toolbar_fkeys,
-        prefix: state.cfg.prefix_name(),
+        toolbar_visible: inputs.toolbar,
+        toolbar_fkeys: inputs.toolbar_fkeys,
+        prefix: cfg.prefix_name(),
         buttons: Vec::with_capacity(english.len()),
-        bindings: Vec::with_capacity(state.bindings.len()),
+        bindings: Vec::with_capacity(inputs.bindings.len()),
     };
     let mut commands = BTreeMap::new();
     let mut fingerprint = Sha256::new();
@@ -144,7 +245,7 @@ pub(super) fn controls(
             confirmation,
         });
     }
-    for (index, (key, line)) in state.bindings.iter().enumerate() {
+    for (index, (key, line)) in inputs.bindings.iter().enumerate() {
         let id = format!("binding:{index}");
         let (action, confirmation, command) = control_action(line);
         fingerprint.update((line.len() as u64).to_le_bytes());
@@ -190,3 +291,7 @@ pub(super) fn bounded_metadata(value: &str) -> String {
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "controls_tests.rs"]
+mod tests;
