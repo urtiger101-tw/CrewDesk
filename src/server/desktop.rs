@@ -299,6 +299,12 @@ impl Hub {
         self.invalidate();
     }
 
+    /// Advances with every parser operation and resize of `pane`: an unchanged value
+    /// means an unchanged screen.
+    pub(crate) fn pane_revision(&self, pane: usize) -> Option<u64> {
+        self.panes.get(&pane).map(|version| version.revision)
+    }
+
     pub(crate) fn native_viewport(&self, workspace: usize) -> Option<Viewport> {
         self.native.get(&workspace).copied()
     }

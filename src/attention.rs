@@ -6,6 +6,7 @@ use crate::api::{lock, pane_id_str};
 use crate::config::Config;
 use crate::server::{PaneParser, Shared};
 use serde_json::json;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -232,8 +233,32 @@ fn matches_numbered_yes(lower: &str) -> bool {
     false
 }
 
+/// What identifies a screen already classified: the output it ends with, the parser and
+/// resize revision, its size, and which classifier read it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Judged {
+    mark: Instant,
+    revision: Option<u64>,
+    size: (u16, u16),
+    copilot: bool,
+}
+
+thread_local! {
+    /// Verdicts by pane, kept by the thread that runs [`refresh`] (the housekeeping loop),
+    /// so a screen with nothing new is not copied and classified again on every tick.
+    static JUDGED: RefCell<HashMap<usize, (Judged, Option<&'static str>)>> = RefCell::default();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Screens copied on this thread.
+    static SCREEN_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Copy the live visible rows of a pane without disturbing an active scrollback offset.
 fn visible_rows(vt: &mut PaneParser) -> Vec<String> {
+    #[cfg(test)]
+    SCREEN_READS.with(|reads| reads.set(reads.get() + 1));
     let screen = vt.screen_mut();
     let saved = screen.scrollback();
     if saved != 0 {
@@ -255,8 +280,11 @@ pub fn refresh(shared: &Shared) {
             .as_ref()
             .is_some_and(|d| d.agent == "copilot")
     };
+    // Verdicts still valid, then the screens to judge.
+    let mut classified = HashMap::new();
     let samples = {
         let mut st = lock(shared);
+        JUDGED.with_borrow_mut(|judged| judged.retain(|id, _| st.panes.contains_key(id)));
         if !st.cfg.attention_heuristic {
             Vec::new()
         } else {
@@ -266,6 +294,7 @@ pub fn refresh(shared: &Shared) {
             let ids: Vec<usize> = st.panes.keys().copied().collect();
             let mut out = Vec::new();
             for id in ids {
+                let revision = st.desktop.pane_revision(id);
                 let Some(p) = st.panes.get_mut(&id) else {
                     continue;
                 };
@@ -275,28 +304,38 @@ pub fn refresh(shared: &Shared) {
                 {
                     continue;
                 }
-                let mark = p.last_output;
-                let copilot = is_copilot(p);
-                if let Some(rows) = p.vt(scrollback, visible_rows) {
-                    out.push((id, mark, copilot, rows));
+                let seen = Judged {
+                    mark: p.last_output,
+                    revision,
+                    size: p.parser.screen().size(),
+                    copilot: is_copilot(p),
+                };
+                let verdict = JUDGED.with_borrow(|judged| {
+                    judged
+                        .get(&id)
+                        .filter(|(key, _)| *key == seen)
+                        .map(|&(_, rule)| rule)
+                });
+                if let Some(rule) = verdict {
+                    classified.insert(id, (seen.mark, seen.copilot, rule));
+                } else if let Some(rows) = p.vt(scrollback, visible_rows) {
+                    out.push((id, seen, rows));
                 }
             }
             out
         }
     };
 
-    let classified: HashMap<_, _> = samples
-        .into_iter()
-        .map(|(id, mark, copilot, rows)| {
-            let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
-            let rule = if copilot {
-                classify_copilot(&refs)
-            } else {
-                classify(&refs)
-            };
-            (id, (mark, copilot, rule))
-        })
-        .collect();
+    for (id, seen, rows) in samples {
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let rule = if seen.copilot {
+            classify_copilot(&refs)
+        } else {
+            classify(&refs)
+        };
+        JUDGED.with_borrow_mut(|judged| judged.insert(id, (seen, rule)));
+        classified.insert(id, (seen.mark, seen.copilot, rule));
+    }
 
     let mut st = lock(shared);
     let enabled = st.cfg.attention_heuristic;
