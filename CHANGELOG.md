@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Fixed a hang of the whole hub that could follow closing a pane, tab or workspace while a
+  program in it was still printing.
+- The desktop and hub do much less work per screen update. The desktop repaints only what
+  changed, the hub sends screens in a compact form to a desktop that supports it (older ones
+  keep the previous messages), and unchanged state is no longer rebuilt or re-read. Scanning
+  large Claude and Codex conversation stores for the sidebar walks them once per scan.
+- Claude Code panes report working, blocked and done from Claude's own hooks, which CrewDesk
+  injects as before. The hooks that run around each tool call run in the background, so Claude
+  does not wait for them. A parent stays `working` while its subagents run. See
+  `docs/agent-injection.md`.
+- Desktop: agents that need you are listed first and flash the taskbar button; errors stay until
+  read and open in full; dialogs work from the keyboard and a held Enter cannot confirm one;
+  Ctrl+Shift+P opens the menu; a workspace is renamed from its sidebar row; the sidebar folds in
+  narrow windows; the IME composition stays on the grid.
+- `pane ports` lists the TCP ports a pane's processes listen on. Crashes are recorded locally and
+  shown by `doctor`; nothing is sent anywhere.
+- Scripts can trust the CLI more: a failed pane write is reported as `pane_input_failed`, a
+  missing or cut-off reply exits non-zero, `pane submit` accepts CRLF, and waits no longer miss
+  a turn that ends between two polls.
+- `attach` no longer refuses an unrelated terminal as nested while a pane process is starting. A
+  split too deep to be restored after a restart is refused. Pairing a LAN hub no longer times
+  out while you confirm its fingerprint.
 - Worktrees can be finished as well as started. All of it is opt-in:
   `worktree remove --discard-build-output` lets regenerable build output (and files identical to
   the main checkout's) go with the worktree, `--delete-merged-branch` deletes the local branch
