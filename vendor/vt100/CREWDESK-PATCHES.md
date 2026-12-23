@@ -51,6 +51,10 @@ Behaviour:
   ConPTY repaints its own viewport right after every resize, so any other choice makes that repaint
   overwrite rows at the history seam (lost lines) and later absolute cursor moves land on the
   wrong row.
+- `Grid::col_wrap` no longer underflows when the wrapped row itself scrolls off the grid (a
+  one-row screen). Upstream computes `prev_pos.row - scrolled` and panics. The fork sets the
+  soft-wrap flag on the newest history row instead, so a later reflow rejoins the line; with a
+  scroll region active or no history, the row is gone and nothing is marked.
 - New private `Grid::reflow(&mut self, size: Size)` (starts at `src/grid.rs:120`). It treats the
   retained scrollback and the screen as one sequence, so a soft wrap may cross the history
   boundary. It re-wraps the logical lines to the new width and moves the existing cell values, so
@@ -71,6 +75,8 @@ Formatting only: trailing commas and rustfmt wrapping in the grid helpers.
 ### `src/screen.rs`
 
 Behaviour:
+- `Screen::text` drops a wide character when the grid is one column wide. Upstream computes
+  `size.cols - width` and panics.
 - `Screen::set_size` passes `reflow = true` to the main grid and `reflow = false` to the alternate
   grid. The alternate screen is never reflowed.
 - `Screen::text` (around `src/screen.rs:687-703`) wraps a wide character that does not fit the
@@ -97,4 +103,6 @@ Formatting only: trailing commas and rustfmt wrapping in the mode and mouse help
 When upgrading vt100, re-apply every item above (the offset accessors are pure additions; the
 `src/desktop_snapshot_budget.rs` test compares them with a scrolled clone). The reflow-on-resize behaviour and the
 wide-character soft wrap change what a resize and a redraw produce. Recheck `Grid::reflow` and the
-`Screen::text` wrap condition first.
+`Screen::text` wrap condition first. The one-row and one-column guards in `Grid::col_wrap` and
+`Screen::text` keep a narrow pane from resetting its terminal; `src/desktop_reflow_tests.rs`
+covers them.

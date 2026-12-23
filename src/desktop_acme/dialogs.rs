@@ -45,10 +45,161 @@ fn part_height(part: &DialogPart) -> f32 {
     }
 }
 
-/// The content of each dialog, in top-to-bottom order.
+/// Columns a wrapped line may take; a non-ASCII character counts two.
+const WRAP_COLUMNS: usize = 52;
+
+/// Break `text` into lines of at most `columns`, at a space where there is one. Nothing
+/// but the spaces at a break is dropped.
+pub(super) fn wrap_columns(text: &str, columns: usize) -> Vec<String> {
+    let wide = |c: char| if c.is_ascii() { 1 } else { 2 };
+    let mut lines = Vec::new();
+    for source in text.lines() {
+        let (mut line, mut width) = (String::new(), 0);
+        for c in source.chars() {
+            while width + wide(c) > columns && !line.is_empty() {
+                // Carry the unfinished word over, unless it fills the line by itself.
+                let carry = match line.rfind(' ') {
+                    Some(at) if c != ' ' && at > 0 && at + 1 < line.len() => line.split_off(at + 1),
+                    _ => String::new(),
+                };
+                lines.push(std::mem::replace(&mut line, carry).trim_end().to_owned());
+                width = line.chars().map(wide).sum();
+            }
+            if c != ' ' || !line.is_empty() || lines.is_empty() {
+                line.push(c);
+                width += wide(c);
+            }
+        }
+        if !line.trim().is_empty() {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// The content of each dialog, in top-to-bottom order. Errors are wrapped, never cut.
 pub(super) fn dialog_parts(zh: bool, dialog: &Dialog) -> Vec<DialogPart> {
+    let mut wrapped = Vec::new();
+    for part in unwrapped_parts(zh, dialog) {
+        match part {
+            DialogPart::Line(text, Tone::Danger) => wrapped.extend(
+                wrap_columns(&text, WRAP_COLUMNS)
+                    .into_iter()
+                    .map(|line| DialogPart::Line(line, Tone::Danger)),
+            ),
+            part => wrapped.push(part),
+        }
+    }
+    wrapped
+}
+
+/// The button focused when `dialog` opens: never one that ends or removes anything. A
+/// dialog with a text field starts in the field.
+pub(super) fn default_focus(dialog: &Dialog) -> Option<UiAction> {
+    matches!(
+        dialog,
+        Dialog::Quit
+            | Dialog::RestartHub { .. }
+            | Dialog::ClosePane { .. }
+            | Dialog::CloseTab { .. }
+            | Dialog::About
+            | Dialog::Settings
+            | Dialog::Notice(_)
+    )
+    .then_some(UiAction::CloseDialog)
+}
+
+/// The buttons keys can reach, in reading order. Disabled ones are left out, and so are a
+/// controller's "Edit" buttons while its fields are stops of their own.
+pub(super) fn focusable(zh: bool, dialog: &Dialog) -> Vec<UiAction> {
+    let editing = matches!(dialog, Dialog::Controller(panel) if panel.editing());
+    let mut actions = Vec::new();
+    for part in dialog_parts(zh, dialog) {
+        match part {
+            DialogPart::Buttons(buttons) => {
+                actions.extend(buttons.into_iter().map(|button| button.action));
+            }
+            DialogPart::Device(_, button) => actions.push(button.action),
+            _ => {}
+        }
+    }
+    actions.retain(|action| match action {
+        UiAction::Swallow => false,
+        UiAction::Controller(super::controller::Action::Field(_)) => !editing,
+        _ => true,
+    });
+    actions
+}
+
+/// Scroll a dialog that can scroll until the button `focus` names is in view.
+pub(super) fn reveal(
+    dialog: &mut Dialog,
+    offset: &mut f32,
+    window_height: f32,
+    focus: &UiAction,
+    zh: bool,
+) {
+    let parts = dialog_parts(zh, dialog);
+    let scroll = match dialog {
+        Dialog::Lan(state) => &mut state.scroll,
+        Dialog::Controller(panel) => &mut panel.scroll,
+        Dialog::Notice(_) | Dialog::About => offset,
+        _ => return,
+    };
+    // The title and the last row stay put; the rest is what scrolls.
+    let Some(body) = parts.get(1..parts.len().saturating_sub(1)) else {
+        return;
+    };
+    let body_height = (window_height - super::chrome::TITLEBAR_H).max(0.0);
+    let available = (body_height - 2.0 * DIALOG_MARGIN).max(0.0);
+    let card = card_height(&parts).min(available);
+    let view = (card - 2.0 * DIALOG_PAD - TITLE_H - CONTROL_H - 2.0 * DIALOG_GAP).max(0.0);
+    let mut top = 0.0;
+    for part in body {
+        let height = part_height(part);
+        let holds = match part {
+            DialogPart::Buttons(buttons) => buttons.iter().any(|b| b.action == *focus),
+            DialogPart::Device(_, button) => button.action == *focus,
+            _ => false,
+        };
+        if holds {
+            *scroll = scroll.min(top).max(top + height - view).max(0.0);
+            return;
+        }
+        top += height + DIALOG_GAP;
+    }
+}
+
+/// The full status-bar message, with a way to clear it.
+fn notice_parts(zh: bool, text: &str) -> Vec<DialogPart> {
+    let mut parts = vec![DialogPart::Line(
+        pick(zh, "Message", "訊息").into(),
+        Tone::Title,
+    )];
+    parts.extend(
+        wrap_columns(text, WRAP_COLUMNS)
+            .into_iter()
+            .map(|line| DialogPart::Line(line, Tone::Body)),
+    );
+    parts.push(DialogPart::Buttons(vec![
+        ChromeButton::new(
+            pick(zh, "Dismiss", "清除"),
+            ButtonKind::Ghost,
+            UiAction::DismissNotice,
+        ),
+        ChromeButton::new(
+            pick(zh, "Close", "關閉"),
+            ButtonKind::Metal,
+            UiAction::CloseDialog,
+        ),
+    ]));
+    parts
+}
+
+fn unwrapped_parts(zh: bool, dialog: &Dialog) -> Vec<DialogPart> {
     match dialog {
         Dialog::None => Vec::new(),
+        Dialog::Notice(text) => notice_parts(zh, text),
         Dialog::CloseTab {
             tab_id,
             title,
@@ -138,7 +289,11 @@ pub(super) fn dialog_parts(zh: bool, dialog: &Dialog) -> Vec<DialogPart> {
         Dialog::Lan(state) => super::lan::hub_parts(zh, state),
         Dialog::Controller(panel) => super::controller::parts(zh, panel),
         Dialog::Launch(state) => super::launch::dialog_parts(zh, state),
-        Dialog::Rename(field) => rename_parts(zh, field),
+        Dialog::Rename(field) => rename_parts(zh, pick(zh, "Rename tab", "重新命名分頁"), field),
+        Dialog::RenameWorkspace(field) => {
+            let title = pick(zh, "Rename workspace", "重新命名工作區");
+            rename_parts(zh, title, field)
+        }
         Dialog::ClosePane { pane_id, title } => close_pane_parts(zh, *pane_id, title),
     }
 }
@@ -287,9 +442,9 @@ pub(super) fn about_parts(zh: bool) -> Vec<DialogPart> {
     parts
 }
 
-fn rename_parts(zh: bool, field: &RenameField) -> Vec<DialogPart> {
+fn rename_parts(zh: bool, title: &str, field: &RenameField) -> Vec<DialogPart> {
     let mut parts = vec![
-        DialogPart::Line(pick(zh, "Rename tab", "重新命名分頁").into(), Tone::Title),
+        DialogPart::Line(title.into(), Tone::Title),
         DialogPart::Field(field.clone()),
     ];
     if !field.error.is_empty() {
@@ -342,6 +497,8 @@ pub fn dialog(canvas: &mut Canvas<'_>, window: [f32; 4], model: &ChromeModel) ->
     let scroll = match &model.dialog {
         Dialog::Lan(state) => Some(state.scroll),
         Dialog::Controller(panel) => Some(panel.scroll),
+        // Dropping lines, as `fit_parts` does, would cut the message.
+        Dialog::Notice(_) | Dialog::About => Some(model.dialog_scroll),
         _ => None,
     };
     let scrolling = scroll.is_some();
@@ -361,9 +518,34 @@ pub fn dialog(canvas: &mut Canvas<'_>, window: [f32; 4], model: &ChromeModel) ->
     let radius = canvas.theme.radii.lg;
     canvas.panel(card, c.surface_overlay, c.border, radius);
     canvas.hit(card, UiAction::Swallow);
-    match scroll {
+    let start = canvas.hits.len();
+    let caret = match scroll {
         Some(scroll) => draw_scrollable(canvas, card, &parts, scroll),
         None => draw_parts(canvas, card, &parts),
+    };
+    if let Some(focus) = &model.dialog_focus {
+        draw_focus(canvas, start, focus);
+    }
+    caret
+}
+
+/// Outline the focused button, found among the card's own hits.
+fn draw_focus(canvas: &mut Canvas<'_>, start: usize, focus: &UiAction) {
+    let shown = canvas.hits[start..]
+        .iter()
+        .rev()
+        .find(|hit| hit.action == *focus && hit.rect[2] > 0.0 && hit.rect[3] > 0.0)
+        .map(|hit| hit.rect);
+    if let Some([x, y, w, h]) = shown {
+        let ink = canvas.theme.colors.foreground;
+        let radius = canvas.theme.radii.md;
+        paint::framed(
+            canvas.scene,
+            [x - 2.0, y - 2.0, w + 4.0, h + 4.0],
+            to_color(ink.with_alpha(0.0)),
+            radius,
+            (2.0, to_color(ink)),
+        );
     }
 }
 
@@ -437,17 +619,33 @@ fn draw_scrollable(
 /// Wheel and PageUp/PageDown exclude the title bar, just like host's dialog body.
 pub(super) fn scroll_lan(dialog: &mut Dialog, window_height: f32, delta: f32, zh: bool) -> bool {
     let parts = dialog_parts(zh, dialog);
-    let body_height = (window_height - super::chrome::TITLEBAR_H).max(0.0);
-    let available = (body_height - 2.0 * DIALOG_MARGIN).max(0.0);
-    let max = (card_height(&parts) - available).max(0.0);
     let scroll = match dialog {
         Dialog::Lan(state) => &mut state.scroll,
         Dialog::Controller(panel) => &mut panel.scroll,
         _ => return false,
     };
-    let next = (*scroll - delta).clamp(0.0, max);
-    let changed = next != *scroll;
-    *scroll = next;
+    scroll_by(scroll, &parts, window_height, delta)
+}
+
+/// The same for a dialog that is only text, whose offset lives in the host.
+pub(super) fn scroll_text(
+    dialog: &Dialog,
+    offset: &mut f32,
+    window_height: f32,
+    delta: f32,
+    zh: bool,
+) -> bool {
+    matches!(dialog, Dialog::Notice(_) | Dialog::About)
+        && scroll_by(offset, &dialog_parts(zh, dialog), window_height, delta)
+}
+
+fn scroll_by(offset: &mut f32, parts: &[DialogPart], window_height: f32, delta: f32) -> bool {
+    let body_height = (window_height - super::chrome::TITLEBAR_H).max(0.0);
+    let available = (body_height - 2.0 * DIALOG_MARGIN).max(0.0);
+    let max = (card_height(parts) - available).max(0.0);
+    let next = (*offset - delta).clamp(0.0, max);
+    let changed = next != *offset;
+    *offset = next;
     changed
 }
 

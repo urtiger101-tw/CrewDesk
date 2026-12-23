@@ -73,6 +73,13 @@ Appearing, exiting, replacing, disabling or clearing a detected process cannot
 finish or replace an explicit `agent wait`. Restored reports retain existing
 restored-report semantics; a hint does not upgrade a restored state.
 
+The one exception is the record of CrewDesk's injected Claude hooks (source
+`crewdesk-claude-hooks`, see [agent injection](agent-injection.md#claudes-own-status)).
+Claude cannot send `SessionEnd` when it is killed, so once a sample has seen the `claude`
+process in the pane and two later samples have not, the daemon releases that record, as
+`pane release-agent` would. A failed process snapshot does not count. Records from every
+other source are never touched, and with `agent_detection = false` nothing is released.
+
 Without an explicit report, detection supplies a name in the sidebar/title and includes the
 pane in `agent list`. Without a program status, Crew uses PTY activity plus an optional
 tier-3 prompt heuristic (`attention-heuristic = on|off`, default `on`, quiet window

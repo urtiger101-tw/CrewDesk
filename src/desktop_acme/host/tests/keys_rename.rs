@@ -336,8 +336,41 @@ fn ime_preedit(text: &str) -> PlatformEvent {
     PlatformEvent::ImePreedit {
         window: WindowId(1),
         text: text.into(),
-        cursor: None,
+        cursor: acme_core::PreeditCursor::Hidden,
     }
+}
+
+#[test]
+fn an_ime_cursor_in_graphemes_becomes_a_byte_range() {
+    let (mut host, _) = host();
+    // One Bopomofo letter, an accented e, a family emoji of five code points, then x.
+    let (first, second, third) = ("ㄋ", "e\u{301}", "👨\u{200d}👩\u{200d}👧");
+    let text = format!("{first}{second}{third}x");
+    let mut send = |cursor| {
+        host.event(PlatformEvent::ImePreedit {
+            window: WindowId(1),
+            text: text.clone(),
+            cursor,
+        });
+        host.preedit_cursor
+    };
+    let range = |start, end| acme_core::PreeditCursor::Range { start, end };
+    assert_eq!(
+        send(range(1, 3)),
+        Some((first.len(), text.len() - 1)),
+        "graphemes, not chars or bytes"
+    );
+    assert_eq!(
+        send(range(9, 0)),
+        Some((text.len(), 0)),
+        "reversed and past the end"
+    );
+    assert_eq!(
+        send(range(2, 2)).map(|(a, b)| a == b),
+        Some(true),
+        "a caret"
+    );
+    assert_eq!(send(acme_core::PreeditCursor::Hidden), None);
 }
 
 #[test]

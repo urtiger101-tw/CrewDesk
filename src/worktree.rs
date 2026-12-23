@@ -1,6 +1,10 @@
 //! Git checkouts exposed as Crew workspaces. Git processes never hold the State mutex.
+mod branch;
 mod cli;
+mod files;
 mod git;
+#[cfg(test)]
+mod removal_tests;
 
 use crate::api::{ApiError, ApiResult, Reply, Request as ApiRequest, lock};
 use crate::server::Shared;
@@ -10,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub use cli::parse;
-pub const HELP: &str = "crewdesk-hub worktree list [--repo PATH]\ncrewdesk-hub worktree create --path PATH --branch NAME [--repo PATH] [--base REF] [--name NAME] [--focus | --no-focus] [--no-open]\ncrewdesk-hub worktree open (--path PATH | --branch NAME) [--repo PATH] [--name NAME] [--focus | --no-focus]\ncrewdesk-hub worktree remove --path PATH [--repo PATH] [--dry-run]\n\nCreates normal Git worktrees and opens them as workspaces by default. Removal refuses active, dirty, ignored-file, locked and primary checkouts; branches are kept. --dry-run runs every removal check and reports what would be removed without removing it. --cwd is an alias for --repo, --label for --name.";
+pub const HELP: &str = "crewdesk-hub worktree list [--repo PATH]\ncrewdesk-hub worktree create --path PATH --branch NAME [--repo PATH] [--base REF] [--name NAME] [--focus | --no-focus] [--no-open] [--command TEXT | --profile NAME] [--account NAME]\ncrewdesk-hub worktree open (--path PATH | --branch NAME) [--repo PATH] [--name NAME] [--focus | --no-focus]\ncrewdesk-hub worktree remove --path PATH [--repo PATH] [--discard-build-output] [--delete-merged-branch] [--dry-run]\n\nCreates normal Git worktrees and opens them as workspaces by default. --command, --profile or --account start the new pane as workspace create does; if that fails the worktree is kept.\nRemoval refuses active, dirty, ignored-file, locked and primary checkouts; branches are kept.\n--discard-build-output also removes ignored files that are regenerable build output (node_modules, target beside Cargo.toml, ...) or identical to the same file in the main checkout; other ignored files such as .env still refuse.\n--delete-merged-branch then deletes the local branch if it is proven merged into the default branch (ancestor, identical merge result or squash patch); remote branches are never touched.\n--dry-run runs every removal check and reports what would be removed without removing it. --cwd is an alias for --repo, --label for --name.";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Request {
@@ -25,6 +29,12 @@ pub enum Request {
         name: Option<String>,
         focus: bool,
         open: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
     },
     Open {
         repo: String,
@@ -36,7 +46,25 @@ pub enum Request {
     Remove {
         repo: String,
         path: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        discard_build_output: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delete_merged_branch: bool,
     },
+}
+
+/// What to start in the pane of a new worktree's workspace.
+#[derive(Debug, Default)]
+struct Start {
+    command: Option<String>,
+    profile: Option<String>,
+    account: Option<String>,
+}
+
+impl Start {
+    fn requested(&self) -> bool {
+        self.command.is_some() || self.profile.is_some() || self.account.is_some()
+    }
 }
 
 // Serialize this module's mutations without blocking pane I/O or the event journal.
@@ -62,6 +90,9 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
                     name,
                     focus,
                     open,
+                    command,
+                    profile,
+                    account,
                 } => create(
                     shared,
                     &repo,
@@ -71,6 +102,11 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
                     name,
                     focus,
                     open,
+                    Start {
+                        command,
+                        profile,
+                        account,
+                    },
                 ),
                 Request::Open {
                     repo,
@@ -86,7 +122,18 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
                     name,
                     focus,
                 ),
-                Request::Remove { repo, path } => remove(shared, &repo, &path),
+                Request::Remove {
+                    repo,
+                    path,
+                    discard_build_output,
+                    delete_merged_branch,
+                } => remove(
+                    shared,
+                    &repo,
+                    &path,
+                    discard_build_output,
+                    delete_merged_branch,
+                ),
                 Request::List { .. } => unreachable!(),
             }
         }
@@ -103,11 +150,21 @@ fn create(
     name: Option<String>,
     focus: bool,
     open: bool,
+    start: Start,
 ) -> ApiResult {
     validate_name(name.as_deref())?;
+    validate_start(&start, open)?;
     let repo = git::repository(repo)?;
     let target = git::new_target(path)?;
     git::validate_branch(&repo, branch)?;
+    // A misspelled profile or account is refused before anything is created.
+    if let Some(account) = start.account.as_deref() {
+        crate::account::require(account)?;
+    }
+    if let Some(profile) = start.profile.as_deref() {
+        let cwd = git::path_text(&target)?.to_string();
+        crate::profile::resolve(&lock(shared), profile, Default::default(), None, Some(cwd))?;
+    }
     if open
         && name
             .as_deref()
@@ -147,27 +204,56 @@ fn create(
                 ),
             )
         })?;
+    let launched = start.requested();
     let workspace = if open {
         Some(
-            open_workspace(shared, &target, name, focus)
+            open_workspace(shared, &target, name, focus, start)
                 .map_err(|e| {
-                    ApiError::new(
-                        "workspace_open_failed",
-                        format!(
-                            "worktree created and kept at {}; opening workspace failed: {}",
-                            target.display(),
-                            e.message
-                        ),
-                    )
+                    if launched {
+                        ApiError::new(
+                            "agent_launch_failed",
+                            format!(
+                                "worktree created and kept at {0}; starting the pane failed ({1}: {2}). Open it with `crewdesk-hub worktree open --path \"{0}\"`",
+                                target.display(),
+                                e.code,
+                                e.message
+                            ),
+                        )
+                    } else {
+                        ApiError::new(
+                            "workspace_open_failed",
+                            format!(
+                                "worktree created and kept at {}; opening workspace failed: {}",
+                                target.display(),
+                                e.message
+                            ),
+                        )
+                    }
                 })?
                 .0,
         )
     } else {
         None
     };
-    Ok(Reply::Json(
-        json!({"created": true, "worktree": entry, "workspace": workspace}),
-    ))
+    let mut reply = json!({"created": true, "worktree": entry, "workspace": workspace});
+    if launched {
+        reply["launched"] = true.into();
+    }
+    Ok(Reply::Json(reply))
+}
+
+fn validate_start(start: &Start, open: bool) -> Result<(), ApiError> {
+    if start.requested() && !open {
+        return Err(ApiError::invalid(
+            "--command, --profile and --account need a workspace; remove --no-open",
+        ));
+    }
+    if start.command.is_some() && start.profile.is_some() {
+        return Err(ApiError::invalid(
+            "--command and --profile are mutually exclusive",
+        ));
+    }
+    crate::workspace::check_command(start.command.as_deref())
 }
 
 fn open_worktree(
@@ -209,7 +295,7 @@ fn open_worktree(
         ));
     }
     git::validate_checkout(&repo, &target, entry.primary)?;
-    let (workspace, reused) = open_workspace(shared, &target, name, focus)?;
+    let (workspace, reused) = open_workspace(shared, &target, name, focus, Start::default())?;
     Ok(Reply::Json(
         json!({"opened": true, "reused": reused, "worktree": entry, "workspace": workspace}),
     ))
@@ -232,6 +318,7 @@ fn open_workspace(
     path: &Path,
     name: Option<String>,
     focus: bool,
+    start: Start,
 ) -> Result<(Value, bool), ApiError> {
     let path_text = git::path_text(path)?;
     let candidates: Vec<(usize, String)> = {
@@ -241,9 +328,10 @@ fn open_workspace(
             .filter_map(|s| s.cwd.as_ref().map(|cwd| (s.id, cwd.clone())))
             .collect()
     };
+    // A requested launch always gets its own pane; an existing workspace would not run it.
     let existing = candidates
         .into_iter()
-        .find(|(_, cwd)| same_path(Path::new(cwd), path));
+        .find(|(_, cwd)| !start.requested() && same_path(Path::new(cwd), path));
     let existing = {
         let st = lock(shared);
         existing
@@ -277,11 +365,11 @@ fn open_workspace(
             shared,
             crate::workspace::Request::WorkspaceCreate {
                 name,
-                profile: None,
-                account: None,
+                profile: start.profile,
+                account: start.account,
                 cwd: Some(path_text.to_string()),
                 env: Default::default(),
-                command: None,
+                command: start.command,
                 focus,
             },
         )? {
@@ -357,15 +445,22 @@ fn active_paths(shared: &Shared) -> Vec<PathBuf> {
 /// A removal that passed every check. It holds the removal reservation, so no Crew pane can
 /// enter the checkout until it is dropped.
 struct CheckedRemoval {
+    /// The main checkout, which outlives the removal even when `--repo` was the target.
     repo: PathBuf,
     target: PathBuf,
     branch: Option<String>,
+    cleanup: files::Cleanup,
     _reservation: RemovalReservation,
 }
 
 /// Every refusal of `worktree remove`, in order: not registered, primary, locked, invalid
 /// checkout, busy, in use, dirty. Shared by the removal and its dry run so they cannot drift.
-fn check_remove(shared: &Shared, repo: &str, path: &str) -> Result<CheckedRemoval, ApiError> {
+fn check_remove(
+    shared: &Shared,
+    repo: &str,
+    path: &str,
+    discard_build_output: bool,
+) -> Result<CheckedRemoval, ApiError> {
     let repo = git::repository(repo)?;
     let target = git::existing_dir(path)?;
     let entries = git::list(&repo)?;
@@ -396,48 +491,99 @@ fn check_remove(shared: &Shared, repo: &str, path: &str) -> Result<CheckedRemova
             "close every workspace and pane using this worktree before removing it",
         ));
     }
-    if git::dirty(&target)? {
-        return Err(ApiError::new(
-            "worktree_dirty",
-            "worktree contains modified, untracked or ignored files; preserve or clean them explicitly before removal",
-        ));
-    }
+    let main = entries
+        .iter()
+        .find(|entry| entry.primary && !entry.bare)
+        .and_then(|entry| Path::new(&entry.path).canonicalize().ok());
+    let cleanup = files::inspect(
+        &target,
+        main.as_deref(),
+        discard_build_output,
+        files::Limits::default(),
+    )?;
     let branch = entry.branch.clone();
+    let repo = match entries.iter().find(|entry| entry.primary) {
+        Some(primary) => git::existing_dir(&primary.path)?,
+        None => repo,
+    };
     Ok(CheckedRemoval {
         repo,
         target,
         branch,
+        cleanup,
         _reservation: reservation,
     })
 }
 
-fn remove(shared: &Shared, repo: &str, path: &str) -> ApiResult {
-    let checked = check_remove(shared, repo, path)?;
+fn remove(
+    shared: &Shared,
+    repo: &str,
+    path: &str,
+    discard_build_output: bool,
+    delete_merged_branch: bool,
+) -> ApiResult {
+    let checked = check_remove(shared, repo, path, discard_build_output)?;
+    files::apply(&checked.target, &checked.cleanup)?;
     git::remove(&checked.repo, &checked.target)?;
+    let mut reply = json!({"removed": true, "path": checked.target, "branch": checked.branch, "branch_deleted": false});
+    if discard_build_output {
+        add_discarded(&mut reply, &checked.cleanup);
+    }
+    // The worktree is gone by now, so a kept branch is reported, not an error.
+    if delete_merged_branch {
+        let name = checked.branch.as_deref();
+        let mut report = branch::evaluate(&checked.repo, name, None);
+        if let Some(name) = name {
+            report = branch::delete(&checked.repo, name, report);
+        }
+        reply["branch_deleted"] = report.deleted.into();
+        reply["branch_result"] = report.json("deleted");
+    }
     lock(shared).events.record(
         "worktree.removed",
         None,
-        json!({"path": checked.target, "branch": checked.branch, "branch_deleted": false}),
+        json!({"path": checked.target, "branch": checked.branch, "branch_deleted": reply["branch_deleted"]}),
     );
-    Ok(Reply::Json(
-        json!({"removed": true, "path": checked.target, "branch": checked.branch, "branch_deleted": false}),
-    ))
+    Ok(Reply::Json(reply))
+}
+
+fn add_discarded(reply: &mut Value, cleanup: &files::Cleanup) {
+    reply["discarded"] = json!(files::listed(&cleanup.discard));
+    reply["discarded_count"] = cleanup.discard.len().into();
 }
 
 /// `worktree remove --dry-run`: every check of a real removal, under the same operation lock
 /// and with the same error codes, then the reservation is released and nothing is removed or
 /// recorded. Returns the `would` object of the dry-run reply.
 pub(crate) fn plan_remove(shared: &Shared, req: Request) -> Result<Value, ApiError> {
-    let Request::Remove { repo, path } = req else {
+    let Request::Remove {
+        repo,
+        path,
+        discard_build_output,
+        delete_merged_branch,
+    } = req
+    else {
         return Err(ApiError::invalid(
             "--dry-run is only supported by worktree remove",
         ));
     };
     let _operation = OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let checked = check_remove(shared, &repo, &path)?;
-    Ok(json!({"remove": {
+    let checked = check_remove(shared, &repo, &path, discard_build_output)?;
+    let mut plan = json!({
         "path": checked.target, "branch": checked.branch, "branch_deleted": false,
-    }}))
+    });
+    if discard_build_output {
+        add_discarded(&mut plan, &checked.cleanup);
+    }
+    if delete_merged_branch {
+        plan["branch_result"] = branch::evaluate(
+            &checked.repo,
+            checked.branch.as_deref(),
+            Some(&checked.target),
+        )
+        .json("would_delete");
+    }
+    Ok(json!({"remove": plan}))
 }
 
 struct RemovalReservation {
@@ -521,6 +667,8 @@ mod tests {
             Request::Remove {
                 repo: self.repo.to_str().unwrap().into(),
                 path: path.to_str().unwrap().into(),
+                discard_build_output: false,
+                delete_merged_branch: false,
             }
         }
     }

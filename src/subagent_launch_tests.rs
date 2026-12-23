@@ -61,7 +61,7 @@ impl Recording {
             .iter()
             .filter_map(|request| match request {
                 Request::Event { event, .. } => Some(event.clone()),
-                Request::List { .. } => None,
+                Request::Stamped { .. } | Request::List { .. } => None,
             })
             .collect()
     }
@@ -186,6 +186,39 @@ fn output_is_streamed_before_the_child_exits_and_completion_comes_last() {
             outcome: Outcome::Completed
         })
     );
+}
+
+/// What the daemon would show for `events`, leaving out the completion that closes the view.
+fn shown(events: Vec<Event>) -> String {
+    let mut store = Store::default();
+    let child = key("shown");
+    for event in events {
+        if !matches!(event, Event::Complete { .. }) {
+            store.apply(&child, event).unwrap();
+        }
+    }
+    let mut views = store.snapshot("e", 1 << 20).children;
+    views.pop().map(|view| view.content).unwrap_or_default()
+}
+
+#[test]
+fn a_line_written_across_two_flushes_stays_one_line() {
+    // Each pause is several flush intervals long.
+    let argv = shell(
+        "[Console]::Out.Write('hel'); [Console]::Out.Flush(); Start-Sleep -Milliseconds 600; \
+         [Console]::Out.Write('lo' + [char]10 + [char]10 + 'wor'); [Console]::Out.Flush(); \
+         Start-Sleep -Milliseconds 600; [Console]::Out.WriteLine('ld')",
+        "printf hel; sleep 0.6; printf 'lo\\n\\nwor'; sleep 0.6; echo ld",
+    );
+    let sink = Recording::default();
+    run(
+        &spec("lines", argv),
+        &sink,
+        &AtomicBool::new(false),
+        &no_setup,
+    )
+    .unwrap();
+    assert_eq!(shown(sink.events()), "hello\n\nworld");
 }
 
 #[test]
@@ -335,19 +368,11 @@ fn utf8_split_across_reads_is_kept_whole() {
 fn large_output_is_split_into_bounded_events() {
     let sink = Recording::default();
     let child = key("big");
-    let mut pump = Pump {
-        sink: &sink,
-        key: &child,
-        sequence: 0,
-        buffer: String::new(),
-        flushed: Instant::now(),
-        beat: Instant::now(),
-        parent_gone: false,
-    };
+    let mut pump = Pump::new(&sink, &child);
     for _ in 0..10 {
-        pump.push(&"x".repeat(MAX_CHUNK_BYTES / 2));
+        pump.push(0, &"x".repeat(MAX_CHUNK_BYTES / 2));
     }
-    pump.flush();
+    pump.finish();
     let events = sink.events();
     assert!(events.iter().all(|event| match event {
         Event::Output { text, .. } => text.len() <= MAX_CHUNK_BYTES,
@@ -364,6 +389,48 @@ fn large_output_is_split_into_bounded_events() {
     ids.sort();
     ids.dedup();
     assert_eq!(ids.len(), count, "every event has its own id");
+}
+
+#[test]
+fn lines_survive_any_read_boundary() {
+    let sink = Recording::default();
+    let child = key("lines");
+    let mut pump = Pump::new(&sink, &child);
+    for (stream, text) in [
+        (0, "hel"),
+        (1, "warn"),
+        (0, "lo\r"),
+        (0, "\n\r\nwor"),
+        (1, "ing\n"),
+        (0, "ld\r10%\r"),
+        (0, "20%"),
+    ] {
+        pump.push(stream, text);
+        // As the timer does between any two reads.
+        pump.flush();
+    }
+    pump.finish();
+    assert_eq!(shown(sink.events()), "hello\n\nwarning\nworld\n10%\n20%");
+}
+
+#[test]
+fn an_endless_line_is_cut_into_bounded_events() {
+    let sink = Recording::default();
+    let child = key("long");
+    let mut pump = Pump::new(&sink, &child);
+    let long = "界".repeat(MAX_CHUNK_BYTES);
+    for part in ["a", &long, "b"] {
+        pump.push(0, part);
+        assert!(pump.partial[0].len() <= MAX_CHUNK_BYTES);
+    }
+    pump.finish();
+    let events = sink.events();
+    assert!(events.iter().all(|event| match event {
+        Event::Output { text, .. } => text.len() <= MAX_CHUNK_BYTES,
+        _ => false,
+    }));
+    // Nothing is lost on the way; the view itself keeps only the newest of it.
+    assert_eq!(sink.text().replace('\n', ""), format!("a{long}b"));
 }
 
 #[test]

@@ -11,7 +11,7 @@ use super::agents::{agent_row, ordered_agents, state_text};
 use super::rail::{RAIL_BTN, RailFit, rail_fit, rail_more_tooltip_text, rail_tooltip_text};
 use super::*;
 use crate::desktop_protocol::PaneState;
-use acme_core::Scene;
+use acme_core::{DrawCommand, Scene};
 
 const SIDEBAR: [f32; 4] = [10.0, 64.0, 280.0, 680.0];
 const SIDEBAR_BOTTOM: f32 = 64.0 + 680.0;
@@ -463,7 +463,8 @@ fn state_groups_keep_blocked_and_unknown_agents_selectable_in_order() {
         assert_eq!(hit_at(&hits, center(row)).unwrap().action, action);
         row[1]
     };
-    assert!(y(3) < y(1) && y(1) < y(2) && y(2) < y(0) && y(0) < y(4));
+    // Blocked leads, then Done, Working and Idle (with Unknown).
+    assert!(y(2) < y(3) && y(3) < y(1) && y(1) < y(0) && y(0) < y(4));
     assert!(scene.commands().iter().any(|cmd| matches!(cmd, acme_core::DrawCommand::Text(text) if text.color == super::super::theme::to_color(theme::theme().colors.warning))), "Blocked uses attention ink");
     assert!(scene.validate().is_ok());
 }
@@ -920,6 +921,91 @@ fn rail_model() -> ChromeModel {
     }
 }
 
+/// Heights at which `text` is drawn, found by the shapes of its glyphs.
+fn text_origins(scene: &Scene, spec: TextSpec, zh: bool, text: &str) -> Vec<f32> {
+    let (reference, _) = run(zh, |c| {
+        c.label(
+            [0.0, 0.0, 260.0, 16.0],
+            text,
+            spec,
+            c.theme.colors.foreground,
+        );
+    });
+    let glyphs = |scene: &Scene| {
+        scene
+            .commands()
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::Text(t) => Some((
+                    t.glyphs
+                        .iter()
+                        .map(|g| (g.width.to_bits(), g.height.to_bits()))
+                        .collect::<Vec<_>>(),
+                    t.origin.y.get(),
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let wanted = glyphs(&reference).remove(0).0;
+    glyphs(scene)
+        .into_iter()
+        .filter(|(shape, _)| *shape == wanted)
+        .map(|(_, y)| y)
+        .collect()
+}
+
+#[test]
+fn blocked_agents_lead_the_sidebar_under_their_own_heading() {
+    for zh in [false, true] {
+        let heading = if zh { "需要你  1" } else { "Needs you  1" };
+        let mut model = rail_model();
+        model.sidebar_mode = SidebarMode::Expanded;
+        let area = [10.0, 40.0, 280.0, 900.0];
+        let (scene, hits) = run(zh, |c| {
+            sidebar(c, area, &model);
+        });
+        let header = TextSpec::ui(HEADER_SIZE).bold();
+        let ys = text_origins(&scene, header, zh, heading);
+        assert_eq!(ys.len(), 1, "zh={zh}");
+        let first = hits
+            .iter()
+            .find(|h| matches!(h.action, UiAction::FocusAgent { .. }))
+            .unwrap();
+        assert_eq!(first.action, focus(4), "the blocked agent comes first");
+        assert!(ys[0] < first.rect[1], "under its heading");
+        // With nobody waiting the group takes no room.
+        model.agents.retain(|a| a.state != PaneState::Blocked);
+        let (scene, _) = run(zh, |c| {
+            sidebar(c, area, &model);
+        });
+        let empty = if zh { "需要你  0" } else { "Needs you  0" };
+        assert!(text_origins(&scene, header, zh, empty).is_empty());
+    }
+}
+
+#[test]
+fn tree_pane_chips_speak_the_interface_language() {
+    for (state, zh_word, en_word) in [
+        (PaneState::Blocked, "需要你", "blocked"),
+        (PaneState::Working, "進行中", "working"),
+        (PaneState::Idle, "閒置", "idle"),
+    ] {
+        let model = with_tree(vec![workspace(
+            1,
+            vec![tab(10, vec![pane(5, 10, state, false)], true)],
+            true,
+        )]);
+        let chip = TextSpec::ui(TINY_SIZE + 1.0);
+        for (zh, word) in [(false, en_word), (true, zh_word)] {
+            let (scene, _) = run(zh, |c| {
+                sidebar(c, SIDEBAR, &model);
+            });
+            assert_eq!(text_origins(&scene, chip, zh, word).len(), 1, "{word}");
+        }
+    }
+}
+
 fn focus(pane: u64) -> UiAction {
     UiAction::FocusAgent {
         tab_id: 10 + pane,
@@ -939,9 +1025,9 @@ fn rail_orders_agents_like_the_sidebar_and_hit_tests_each_icon() {
     let model = rail_model();
     let (scene, hits) = run(false, |c| rail(c, RAIL, &model));
     assert!(scene.validate().is_ok());
-    // Done, then Working (incl. Blocked, in model order), then Idle.
+    // Needs you (Blocked), then Done, Working and Idle.
     let order: Vec<u64> = ordered_agents(&model).iter().map(|a| a.pane_id).collect();
-    assert_eq!(order, [2, 1, 4, 3]);
+    assert_eq!(order, [4, 2, 1, 3]);
     let focus_hits: Vec<&Hit> = hits
         .iter()
         .filter(|h| matches!(h.action, UiAction::FocusAgent { .. }))
@@ -977,6 +1063,33 @@ fn rail_orders_agents_like_the_sidebar_and_hit_tests_each_icon() {
         )),
         "no layouts, recent or machines in the rail"
     );
+}
+
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Overflow uses one available rail slot and counts every hidden agent
+    /// (417f6b3).
+    #[test]
+    fn prop_sidebar_rail_overflow_fits_inside_its_height(
+        height in 0u16..650,
+        agents in 0usize..55,
+    ) {
+        let height = f32::from(height);
+        let fit = rail_fit(height, agents);
+        let slots = fit.shown + usize::from(fit.more != 0);
+        if slots > 0 {
+            prop_assert!(slots as f32 * (RAIL_BTN + ROW_GAP) - ROW_GAP <= height);
+            prop_assert_eq!(fit.shown + fit.more, agents);
+        } else if agents > 0 {
+            prop_assert!(height < RAIL_BTN);
+        }
+        if fit.more > 0 {
+            prop_assert!((slots + 1) as f32 * (RAIL_BTN + ROW_GAP) - ROW_GAP > height);
+        }
+    }
 }
 
 #[test]
@@ -1172,7 +1285,11 @@ fn rail_overflow_promotes_focused_and_blocked_and_tints_chip() {
         .collect();
     assert!(panes.contains(&29), "focused agent promoted: {panes:?}");
     assert!(panes.contains(&28), "blocked agent promoted: {panes:?}");
-    assert_eq!(panes[0], 1, "otherwise sidebar order");
+    assert_eq!(
+        panes[..2],
+        [28, 1],
+        "otherwise sidebar order: blocked, then the rest"
+    );
     let tint = color_dbg(theme::theme().colors.warning.with_alpha(0.16));
     assert!(
         !format!("{:?}", scene.commands()).contains(&tint),

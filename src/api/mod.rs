@@ -229,11 +229,20 @@ pub enum Request {
         seq: Option<u64>,
         resume: Vec<String>,
     },
+    /// Listening TCP ports of the processes in each pane; `None` = every pane.
+    PanePorts {
+        pane: Option<usize>,
+    },
     PaneReleaseAgent {
         pane: usize,
         source: String,
         agent: String,
         seq: Option<u64>,
+    },
+    /// One event of CrewDesk's injected Claude hooks, sent by `integration subagent-hook`.
+    PaneClaudeHook {
+        pane: usize,
+        event: crate::integrations::claude_status::HookEvent,
     },
     AgentList,
     AgentGet {
@@ -476,8 +485,27 @@ pub fn pane_json(st: &State, pid: usize) -> Option<Value> {
     Some(pane)
 }
 
-/// Server entry point for every API request. Long waits must not hold the lock.
+/// Server entry point for every API request. Long waits must not hold the lock. The hub itself
+/// calls [`handle_for`]; this is for callers with no connection to watch.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn handle(shared: &Shared, req: Request) -> ApiResult {
+    handle_for(shared, req, &|| false)
+}
+
+/// Stop a wait whose caller disconnected: nobody is left to read its reply.
+pub(crate) fn still_connected(gone: &dyn Fn() -> bool) -> Result<(), ApiError> {
+    if gone() {
+        Err(ApiError::new(
+            "client_disconnected",
+            "the caller closed the connection",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// [`handle`] for a connected caller: waits end once `gone` reports that it left.
+pub(crate) fn handle_for(shared: &Shared, req: Request, gone: &dyn Fn() -> bool) -> ApiResult {
     crate::guard::admit(shared, &req)?;
     match req {
         Request::ProfileList => crate::profile::summaries(&lock(shared)).map(Reply::Json),
@@ -520,6 +548,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
         ),
         Request::PaneReportAgent { .. }
         | Request::PaneReleaseAgent { .. }
+        | Request::PaneClaudeHook { .. }
         | Request::AgentList
         | Request::AgentGet { .. }
         | Request::AgentRead { .. }
@@ -527,10 +556,10 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
         | Request::AgentPrompt { .. }
         | Request::AgentWait { .. }
         | Request::AgentRename { .. }
-        | Request::AgentFocus { .. } => agent::handle(shared, req),
+        | Request::AgentFocus { .. } => agent::handle_for(shared, req, gone),
         Request::Guard(req) => crate::guard::handle(shared, req),
         Request::DryRun(inner) => dry_run::plan(shared, *inner),
-        other => pane::handle(shared, other),
+        other => pane::handle_for(shared, other, gone),
     }
 }
 
@@ -652,6 +681,35 @@ mod tests {
             assert!(!is_agent_name(bad), "{bad}");
         }
     }
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// A valid pane ID cannot also be registered as a live agent name
+        /// (511ca59, fd85db6).
+        #[test]
+        fn prop_api_agent_names_cannot_shadow_pane_ids(id in 1usize..usize::MAX) {
+            let pane = format!("p{id}");
+            prop_assert_eq!(parse_pane_id(&pane), Some(id));
+            prop_assert!(!is_agent_name(&pane));
+            let agent = format!("p{id}-worker");
+            prop_assert!(is_agent_name(&agent));
+        }
+
+        /// A label is bounded in characters and stripped of terminal controls
+        /// (511ca59, fd85db6).
+        #[test]
+        fn prop_api_labels_keep_printable_unicode_within_char_budget(
+            text in "[\u{0000}-\u{001f}界a\u{007f}]{1,50}",
+            cap in 0usize..30,
+        ) {
+            let visible: String = text.chars().filter(|c| !c.is_control()).take(cap).collect();
+            let result = clean_text(&text, cap);
+            prop_assert_eq!(result.as_deref(), (!visible.is_empty()).then_some(visible.as_str()));
+        }
+    }
+
     #[test]
     fn clean_text_strips_controls() {
         assert_eq!(clean_text("  a\u{1b}b\n ", 80).as_deref(), Some("ab"));
@@ -659,3 +717,8 @@ mod tests {
         assert_eq!(clean_text("中文字", 2).as_deref(), Some("中文"));
     }
 }
+
+#[cfg(test)]
+mod input_tests;
+#[cfg(test)]
+mod wait_tests;

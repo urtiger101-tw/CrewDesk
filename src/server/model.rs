@@ -157,6 +157,8 @@ impl OscFrame {
 pub(super) struct ProgramOsc {
     frame: OscFrame,
     payload: Vec<u8>,
+    /// A terminal query cut off at the end of the last read of this stream.
+    pub(super) query_tail: crate::keys::QueryTail,
 }
 
 impl ProgramOsc {
@@ -385,6 +387,12 @@ pub struct Pane {
     pub copy: Option<CopyState>,
     /// reported agent state (herdr-style `pane report-agent`)
     pub agent: Option<crate::api::AgentInfo>,
+    /// Counts of the agent's work reports, for waits that poll.
+    pub(crate) turns: crate::api::agent::Turns,
+    /// Until when unfinished subagents keep a finished agent in `working`.
+    pub(crate) subagent_hold: Option<Instant>,
+    /// State of CrewDesk's injected Claude hooks; it writes `agent`.
+    pub(crate) claude_hooks: crate::integrations::claude_status::Tracker,
     /// A saved agent command was submitted in this daemon lifetime; repeated resume
     /// actions must not submit it again while waiting for a live agent report.
     pub resume_requested: bool,
@@ -513,7 +521,8 @@ pub fn contain_vt<CB: vt100::Callbacks + Default, R>(
     scrollback: usize,
     f: impl FnOnce(&mut vt100::Parser<CB>) -> R,
 ) -> Option<R> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(parser))) {
+    // Survivable, but it costs the pane its history: keep a record to find the cause.
+    match crate::crash::catch_handled(std::panic::AssertUnwindSafe(|| f(parser))) {
         Ok(r) => Some(r),
         Err(_) => {
             crate::log!("vt100 panic contained; terminal reset to {cols}x{rows}");

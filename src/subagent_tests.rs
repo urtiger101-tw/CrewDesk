@@ -281,6 +281,41 @@ mod daemon {
     }
 
     #[test]
+    fn a_background_hook_cannot_revive_a_stopped_or_finished_child() {
+        let shared = shared();
+        let applied = |at: u64, event: Event| {
+            let mut state = shared.lock().unwrap();
+            let Reply::Json(value) = apply_stamped(&mut state, &key(1, "a"), event, at).unwrap()
+            else {
+                panic!("expected JSON");
+            };
+            value["applied"].as_str().unwrap().to_owned()
+        };
+        let views = || {
+            let state = shared.lock().unwrap();
+            state.subagents.snapshot("e", 1024 * 1024).children
+        };
+        applied(10, start());
+        assert_eq!(applied(5_000_000, Event::StopReported), "changed");
+        // Stamped before the stop, or just after it, and delivered behind it.
+        for (id, at) in [("pre:t1", 4_000_000), ("pre:t2", 5_000_100)] {
+            assert_eq!(applied(at, output(id, "Read")), "duplicate");
+        }
+        assert!(views()[0].stop_reported);
+        // A child that really continued.
+        assert_eq!(applied(7_000_000, output("pre:t3", "Read")), "changed");
+        assert!(!views()[0].stop_reported);
+        // The parent's end stops the child at the hub's own time.
+        shared.lock().unwrap().subagents.parent_ended(1);
+        assert_eq!(applied(8_000_000, output("pre:t4", "Read")), "duplicate");
+        assert!(views()[0].stop_reported);
+        // Completion is final.
+        assert_eq!(applied(9_000_000, complete()), "closed");
+        assert_eq!(applied(9_100_000, output("pre:t5", "Read")), "duplicate");
+        assert!(views().is_empty());
+    }
+
+    #[test]
     fn events_require_a_live_parent_pane() {
         let shared = shared();
         let error = handle(
@@ -513,6 +548,55 @@ fn an_ended_parent_stops_its_unfinished_children_from_counting_as_running() {
         .apply(&key(1, "a"), output("o1", "still here"))
         .unwrap();
     assert_eq!(running_children(&store.snapshot("e", 1024 * 1024), 1), 1);
+}
+
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Stop messages about unseen helpers leave the pane's visible children
+    /// and its snapshot revision alone (cbb9245).
+    #[test]
+    fn prop_subagent_unseen_stops_leave_running_children_alone(
+        running in 1usize..8,
+        pane in 1usize..50,
+        unknown in prop::collection::vec("[a-z]{1,8}", 1..10),
+    ) {
+        let mut store = Store::default();
+        for i in 0..running {
+            store.apply(&key(pane, &format!("active{i}")), start()).unwrap();
+        }
+        let revision = store.revision();
+        for name in unknown {
+            let unseen = key(pane, &format!("helper-{name}"));
+            prop_assert_eq!(store.apply(&unseen, Event::StopReported).unwrap(), Applied::Duplicate);
+        }
+        prop_assert_eq!(children(&store).len(), running);
+        prop_assert_eq!(store.revision(), revision);
+    }
+
+    /// A stale Codex child comes back on new output without losing it
+    /// (97f806e, 57dce57).
+    #[test]
+    fn prop_subagent_output_revives_stale_codex_children(
+        pane in 1usize..50,
+        ttl_seconds in 2u64..120,
+        text in "[a-z界]{1,80}",
+    ) {
+        let mut store = Store::default();
+        let child = key(pane, "worker");
+        store.apply(&child, codex_start()).unwrap();
+        let ttl = Duration::from_secs(ttl_seconds);
+        let later = Instant::now() + ttl + Duration::from_secs(1);
+        prop_assert!(store.expire_idle(later, ttl));
+        prop_assert!(children(&store)[0].stop_reported);
+        prop_assert_eq!(store.apply(&child, output("unique-output", &text)).unwrap(), Applied::Changed);
+        let visible = children(&store);
+        prop_assert_eq!(visible[0].state, ChildState::Running);
+        prop_assert!(!visible[0].stop_reported);
+        prop_assert_eq!(&visible[0].content, &text);
+    }
 }
 
 #[test]

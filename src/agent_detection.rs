@@ -53,6 +53,14 @@ pub fn refresh(shared: &Shared) {
     } else {
         None
     };
+    // A failed process snapshot says nothing about whether an agent is still there.
+    #[cfg(windows)]
+    let scanned = processes.is_some();
+    #[cfg(not(windows))]
+    let scanned = true;
+    // One index serves every pane of this tick.
+    #[cfg(windows)]
+    let index = processes.as_deref().and_then(ProcessIndex::new);
     let results: Vec<_> = seeds
         .into_iter()
         .map(|(id, s)| {
@@ -62,9 +70,9 @@ pub fn refresh(shared: &Shared) {
                 #[cfg(target_os = "macos")]
                 let result = macos_detect(s.foreground);
                 #[cfg(windows)]
-                let result = processes
+                let result = index
                     .as_ref()
-                    .and_then(|p| select_descendant(s.child, p));
+                    .and_then(|index| index.select(s.child, &is_crewdesk_shim));
                 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
                 let result: Option<Detection> = None;
                 result
@@ -75,6 +83,7 @@ pub fn refresh(shared: &Shared) {
     let mut st = lock(shared);
     let enabled = st.cfg.agent_detection;
     let mut changed = Vec::new();
+    let mut claude_gone = Vec::new();
     if !enabled {
         for (&id, pane) in &mut st.panes {
             if pane.detected_agent.take().is_some() {
@@ -84,11 +93,16 @@ pub fn refresh(shared: &Shared) {
     } else {
         for (id, observed, result) in results {
             if let Some(pane) = st.panes.get_mut(&id) {
-                let result = if seed(id, pane) == observed {
-                    result
-                } else {
-                    None
-                };
+                let current = seed(id, pane) == observed;
+                let result = if current { result } else { None };
+                if scanned
+                    && current
+                    && pane
+                        .claude_hooks
+                        .process_gone(result.as_ref().map(|d| d.agent.as_str()))
+                {
+                    claude_gone.push(id);
+                }
                 if pane.detected_agent != result {
                     // The detected agent process is gone (not merely replaced).
                     let ended = pane.detected_agent.is_some() && result.is_none();
@@ -96,10 +110,15 @@ pub fn refresh(shared: &Shared) {
                     changed.push(id);
                     if ended && st.subagents.parent_ended(id) {
                         st.desktop.invalidate();
+                        st.sync_subagent_hold(id);
                     }
                 }
             }
         }
+    }
+    // Claude was killed before `SessionEnd`: its hook record goes with it.
+    for id in claude_gone {
+        crate::api::agent::release_claude_hooks(&mut st, id);
     }
     // Codex sends no completion event: children silent past the TTL are marked stale.
     if st
@@ -107,6 +126,9 @@ pub fn refresh(shared: &Shared) {
         .expire_idle(std::time::Instant::now(), crate::subagent::CODEX_IDLE_TTL)
     {
         st.desktop.invalidate();
+        for id in st.panes.keys().copied().collect::<Vec<_>>() {
+            st.sync_subagent_hold(id);
+        }
     }
     for pid in changed {
         let detected = st.panes.get(&pid).and_then(|p| p.detected_agent.clone());
@@ -306,21 +328,80 @@ pub(crate) fn live_tree_with(
     }
 }
 
+/// The trees of several pane roots from one process snapshot, for read-only listings.
+/// `read` runs while every process of the snapshot is still pinned by an open handle, so a
+/// pid it finds in another system table cannot have changed hands. None = no snapshot.
+#[cfg(windows)]
+pub(crate) fn with_listing_trees<R>(
+    roots: &[(crate::process_tree::Identity, Vec<Survivor>)],
+    read: impl FnOnce(Vec<Option<Vec<Survivor>>>) -> R,
+) -> Option<R> {
+    let (processes, _pinned) = windows_owned_processes()?;
+    Some(read(listing_trees(roots, &processes)))
+}
+
+/// Unlike `live_tree_with`, which decides what may be terminated, a process whose identity
+/// cannot be read is left out instead of making the whole tree unknown. An unreadable holder
+/// of a root or known pid stays: it shows that the pid changed hands.
+#[cfg(any(windows, test))]
+fn listing_trees(
+    roots: &[(crate::process_tree::Identity, Vec<Survivor>)],
+    processes: &[Process],
+) -> Vec<Option<Vec<Survivor>>> {
+    roots
+        .iter()
+        .map(|(root, known)| {
+            let readable: Vec<_> = processes
+                .iter()
+                .filter(|p| {
+                    p.identity.is_some()
+                        || p.pid == root.pid
+                        || known.iter().any(|k| k.identity.pid == p.pid)
+                })
+                .cloned()
+                .collect();
+            tree_from(root, known, &readable)
+        })
+        .collect()
+}
+
 /// A live root and candidate share a real Windows parent chain.
 #[cfg(windows)]
 pub(crate) fn process_descends_from(root: u32, candidate: u32) -> Option<bool> {
     let (processes, _pinned) = windows_owned_processes()?;
-    let Some(root) = processes.iter().find(|process| process.pid == root) else {
-        // An absent old daemon cannot own a newly attached client. An entry whose
-        // identity could not be queried remains uncertain and retains the nesting guard.
+    descends_from(root, candidate, &processes)
+}
+
+/// Follows the candidate's own parents instead of listing the root's whole tree, so another
+/// child of the root that is just starting, or that cannot be read, does not matter.
+/// `None` means the root is an ancestor by pid but its identity could not be confirmed.
+#[cfg(any(windows, test))]
+fn descends_from(root: u32, candidate: u32, processes: &[Process]) -> Option<bool> {
+    let find = |pid: u32| processes.iter().find(|process| process.pid == pid);
+    // An absent old daemon cannot own a newly attached client.
+    if find(root).is_none() {
         return Some(false);
-    };
-    let root = root.identity.as_ref()?;
-    Some(
-        tree_from(root, &[], &processes)?
-            .iter()
-            .any(|p| p.identity.pid == candidate),
-    )
+    }
+    let mut current = find(candidate)?;
+    let mut certain = true;
+    // A chain is never longer than the process list; a loop of reused pids ends here too.
+    for _ in 0..processes.len() {
+        certain &= current.identity.is_some();
+        if current.pid == root {
+            return certain.then_some(true);
+        }
+        let Some(parent) = find(current.parent).filter(|p| p.pid != current.pid) else {
+            return Some(false);
+        };
+        // A parent born after its child is another process that was given the same pid.
+        if let (Some(child), Some(parent)) = (&current.identity, &parent.identity)
+            && parent.created > child.created
+        {
+            return Some(false);
+        }
+        current = parent;
+    }
+    Some(false)
 }
 
 #[cfg(any(windows, test))]
@@ -408,96 +489,134 @@ fn is_crewdesk_shim(process: &Process) -> bool {
     image.parent().is_some_and(crate::shim_core::is_shim_dir)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn select_descendant(root: u32, processes: &[Process]) -> Option<Detection> {
     select_descendant_with(root, processes, &is_crewdesk_shim)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn select_descendant_with(
     root: u32,
     processes: &[Process],
     is_shim: &dyn Fn(&Process) -> bool,
 ) -> Option<Detection> {
-    if processes.len() > 16_384 || !processes.iter().any(|p| p.pid == root) {
-        return None;
-    }
-    let by_id: BTreeMap<_, _> = processes.iter().map(|p| (p.pid, p)).collect();
-    let mut found = Vec::new();
-    for process in processes {
-        let Some(agent) = kind(&process.executable.to_ascii_lowercase()) else {
-            continue;
-        };
-        let mut current = process.pid;
-        let mut visited = BTreeSet::new();
-        for depth in 0..64 {
-            if current == root {
-                found.push((agent, depth, process));
-                break;
-            }
-            if !visited.insert(current) {
-                break;
-            }
-            current = match by_id.get(&current) {
-                Some(p) => p.parent,
-                None => break,
-            };
-        }
-    }
-    let kinds: BTreeSet<_> = found.iter().map(|(kind, _, _)| *kind).collect();
-    found.sort_by_key(|(_, depth, p)| (*depth, p.pid));
-    let (agent, top_depth, mut process) = *found.first()?;
-    if kinds.len() != 1 {
-        // Mixed kinds: the unique shallowest agent owns the pane, but only when every
-        // agent of another kind runs underneath it (e.g. sigma launching codex).
-        if found
-            .iter()
-            .any(|(other, depth, _)| *depth == top_depth && *other != agent)
-        {
+    ProcessIndex::new(processes)?.select(root, is_shim)
+}
+
+/// The parts of one process snapshot that do not depend on the pane: the parent table and
+/// the processes that are agents.
+#[cfg(any(windows, test))]
+struct ProcessIndex<'a> {
+    by_id: BTreeMap<u32, &'a Process>,
+    agents: Vec<(&'static str, &'a Process)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Indexes built on this thread; lets a test hold one tick to one build.
+    static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(windows, test))]
+impl<'a> ProcessIndex<'a> {
+    /// `None` for a snapshot too large to trust.
+    fn new(processes: &'a [Process]) -> Option<Self> {
+        if processes.len() > 16_384 {
             return None;
         }
-        let top_pid = process.pid;
-        let under_top = |start: &Process| {
-            let mut current = start.parent;
+        #[cfg(test)]
+        INDEX_BUILDS.with(|builds| builds.set(builds.get() + 1));
+        Some(Self {
+            by_id: processes.iter().map(|p| (p.pid, p)).collect(),
+            agents: processes
+                .iter()
+                .filter_map(|p| Some((kind(&p.executable.to_ascii_lowercase())?, p)))
+                .collect(),
+        })
+    }
+
+    /// The agent that owns the pane whose root process is `root`.
+    fn select(&self, root: u32, is_shim: &dyn Fn(&Process) -> bool) -> Option<Detection> {
+        let by_id = &self.by_id;
+        if !by_id.contains_key(&root) {
+            return None;
+        }
+        let mut found = Vec::new();
+        for &(agent, process) in &self.agents {
+            let mut current = process.pid;
             let mut visited = BTreeSet::new();
-            for _ in 0..64 {
-                if current == top_pid {
-                    return true;
+            for depth in 0..64 {
+                if current == root {
+                    found.push((agent, depth, process));
+                    break;
                 }
                 if !visited.insert(current) {
-                    return false;
+                    break;
                 }
                 current = match by_id.get(&current) {
                     Some(p) => p.parent,
-                    None => return false,
+                    None => break,
                 };
             }
-            false
-        };
-        if !found
-            .iter()
-            .all(|(other, _, p)| *other == agent || under_top(p))
-        {
-            return None;
         }
-    }
-    // A shim and the real CLI share a name: report the real child, not the wrapper.
-    while is_shim(process) {
-        match found
-            .iter()
-            .find(|(kind, _, p)| *kind == agent && p.parent == process.pid)
-        {
-            Some((_, _, child)) => process = child,
-            None => break,
+        let kinds: BTreeSet<_> = found.iter().map(|(kind, _, _)| *kind).collect();
+        found.sort_by_key(|(_, depth, p)| (*depth, p.pid));
+        let (agent, top_depth, mut process) = *found.first()?;
+        if kinds.len() != 1 {
+            // Mixed kinds: the unique shallowest agent owns the pane, but only when every
+            // agent of another kind runs underneath it (e.g. sigma launching codex).
+            if found
+                .iter()
+                .any(|(other, depth, _)| *depth == top_depth && *other != agent)
+            {
+                return None;
+            }
+            let top_pid = process.pid;
+            let under_top = |start: &Process| {
+                let mut current = start.parent;
+                let mut visited = BTreeSet::new();
+                for _ in 0..64 {
+                    if current == top_pid {
+                        return true;
+                    }
+                    if !visited.insert(current) {
+                        return false;
+                    }
+                    current = match by_id.get(&current) {
+                        Some(p) => p.parent,
+                        None => return false,
+                    };
+                }
+                false
+            };
+            if !found
+                .iter()
+                .all(|(other, _, p)| *other == agent || under_top(p))
+            {
+                return None;
+            }
         }
+        // A shim and the real CLI share a name: report the real child, not the wrapper.
+        while is_shim(process) {
+            match found
+                .iter()
+                .find(|(kind, _, p)| *kind == agent && p.parent == process.pid)
+            {
+                Some((_, _, child)) => process = child,
+                None => break,
+            }
+        }
+        Some(Detection {
+            agent: agent.into(),
+            process_id: process.pid,
+            executable: process.executable.clone(),
+            evidence: "windows-descendant-process",
+        })
     }
-    Some(Detection {
-        agent: agent.into(),
-        process_id: process.pid,
-        executable: process.executable.clone(),
-        evidence: "windows-descendant-process",
-    })
 }
+
+#[cfg(all(test, windows))]
+mod index_tests;
 
 /// Pin candidates before taking the parent snapshot. A reused PID can therefore never
 /// contribute an old PPID edge to a newly captured process object.
@@ -576,6 +695,66 @@ mod tests {
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).into()).collect()
     }
+    #[test]
+    fn listing_trees_leave_out_unreadable_processes_instead_of_failing() {
+        let root = crate::process_tree::fixture(10, 100, "C:/owned/root.exe");
+        let process = |pid: u32, parent: u32, born: Option<u64>| Process {
+            pid,
+            parent,
+            executable: format!("{pid}.exe"),
+            identity: born.map(|born| crate::process_tree::fixture(pid, born, "C:/owned/root.exe")),
+        };
+        let processes = [
+            process(10, 1, Some(100)),
+            process(20, 10, Some(120)),
+            process(30, 10, None),
+        ];
+        assert_eq!(tree_from(&root, &[], &processes), None);
+        let trees = listing_trees(&[(root.clone(), Vec::new())], &processes);
+        let pids: Vec<_> = trees[0].iter().flatten().map(|p| p.identity.pid).collect();
+        assert_eq!(pids, [10, 20]);
+        // An unreadable holder of the root pid still voids the tree.
+        let taken = [process(10, 1, None)];
+        assert_eq!(listing_trees(&[(root, Vec::new())], &taken), [None]);
+    }
+
+    #[test]
+    fn nesting_follows_only_the_candidates_own_parents() {
+        let process = |pid: u32, parent: u32, born: Option<u64>| Process {
+            pid,
+            parent,
+            executable: format!("{pid}.exe"),
+            identity: born.map(|born| crate::process_tree::fixture(pid, born, "C:/owned/root.exe")),
+        };
+        // Hub 10 has shell 20 (with 21 inside) and a child 30 that is still starting.
+        // Terminal 40 with shell 41 is unrelated; 50's parent pid was reused by a newer 51.
+        let processes = [
+            process(10, 1, Some(100)),
+            process(20, 10, Some(120)),
+            process(21, 20, Some(130)),
+            process(30, 10, None),
+            process(31, 30, Some(150)),
+            process(40, 2, Some(90)),
+            process(41, 40, Some(140)),
+            process(50, 51, Some(110)),
+            process(51, 10, Some(160)),
+        ];
+        assert_eq!(descends_from(10, 21, &processes), Some(true));
+        assert_eq!(descends_from(10, 41, &processes), Some(false));
+        assert_eq!(descends_from(10, 50, &processes), Some(false));
+        assert_eq!(
+            descends_from(99, 41, &processes),
+            Some(false),
+            "no such hub"
+        );
+        assert_eq!(descends_from(10, 31, &processes), None, "unreadable parent");
+        assert_eq!(
+            descends_from(10, 77, &processes),
+            None,
+            "unlisted candidate"
+        );
+    }
+
     #[test]
     fn process_matching_does_not_use_printed_text_or_arbitrary_arguments() {
         assert_eq!(classify("/opt/codex", &[]), Some("codex"));
@@ -656,6 +835,60 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Mixed agent kinds nested below an outer agent preserve the outer
+        /// detection, regardless of process-table order (e370d5c, fd2afb0).
+        #[test]
+        fn prop_agent_detection_keeps_outer_agent_for_nested_mixed_kinds(
+            root in 20u32..4000,
+            outer in prop::sample::select(vec!["sigma", "claude", "agy"]),
+            branches in 1u32..7,
+            reverse in any::<bool>(),
+        ) {
+            let process = |pid, parent, executable: &str| Process {
+                pid, parent, executable: executable.into(),
+                identity: Some(crate::process_tree::fixture(pid, u64::from(pid), executable)),
+            };
+            let mut table = vec![process(root, 0, "shell.exe"), process(root + 1, root, &format!("{outer}.exe"))];
+            for i in 0..branches {
+                table.push(process(root + 2 + i, root + 1, "codex.exe"));
+            }
+            table.push(process(root + 20, root + 19, "codex.exe"));
+            if reverse {
+                table.reverse();
+            }
+            let found = select_descendant(root, &table).unwrap();
+            prop_assert_eq!(found.agent, outer);
+            prop_assert_eq!(found.process_id, root + 1);
+        }
+
+        /// A known survivor anchors a detached branch, but a reused PID cannot
+        /// bring that branch under the pane's ownership (aba12af).
+        #[test]
+        fn prop_process_tree_keeps_orphans_only_for_an_unchanged_identity(
+            pid in 100u32..5000,
+            created in 100u64..5000,
+            reused in any::<bool>(),
+        ) {
+            let root = crate::process_tree::fixture(pid - 2, created - 2, "C:/fixtures/root.exe");
+            let old = crate::process_tree::fixture(pid, created, "C:/fixtures/child.exe");
+            let new = crate::process_tree::fixture(pid, created + u64::from(reused), "C:/fixtures/child.exe");
+            let leaf = crate::process_tree::fixture(pid + 1, created + 2, "C:/fixtures/leaf.exe");
+            let known = Survivor { identity: old, executable: "child.exe".into() };
+            let table = [
+                Process { pid, parent: pid - 1, executable: "child.exe".into(), identity: Some(new) },
+                Process { pid: pid + 1, parent: pid, executable: "leaf.exe".into(), identity: Some(leaf) },
+            ];
+            let got: Vec<_> = tree_from(&root, &[known], &table).unwrap().into_iter().map(|p| p.identity.pid).collect();
+            let expected = if reused { Vec::new() } else { vec![pid, pid + 1] };
+            prop_assert_eq!(got, expected);
+        }
     }
 
     #[test]

@@ -35,10 +35,11 @@ impl Host {
 
     pub(super) fn send_final_resize(&mut self, action: GuiAction) {
         self.pane_resize.clear_pending();
-        self.app.send(action.clone());
-        if self.app.local_notice.as_deref() == Some(crate::desktop_model::RESIZE_QUEUE_FULL) {
+        let refused = self.app.deliver(action.clone()).err();
+        if refused.as_deref() == Some(crate::desktop_model::RESIZE_QUEUE_FULL) {
             self.pane_resize.defer(&self.app.state, action);
-            self.app.local_notice = None;
+            // Retried by itself, so there is nothing to report.
+            self.app.clear_info();
         }
     }
 

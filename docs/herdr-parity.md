@@ -50,8 +50,8 @@ Crew 演進自 commit `12be9e307e47a56d3bfd669ab7bddb1ee7466e09`；0.5.0 以
 | t3code `cc8599f9` 截斷保留完整字素 | 本版新增 | 摘要與 stderr 尾端截斷不切開組合字元、ZWJ 序列、國旗與 keycap（無新依賴的 Unicode 17 範圍表） |
 | t3code `1d11acd0` 一題一答 | 本版新增 | Codex `requestUserInput` 與 Claude `AskUserQuestion` 以題目 ID 逐題作答（`respond --answer ID=VALUE`）；多題時不接受未指定 ID 的答案；答錯時請求保留可重試；機密答案不進 journal、transcript 與錄製；桌面卡片可一鍵回答單一非機密單選題，其餘顯示可複製的命令 |
 
-已知限制：根程序結束但子程序仍保留 pane 時，`pane get` 已回到一般狀態，但訂閱者可能漏收
-狀態事件；標題與側欄的 agent 名稱仍取自程序偵測，尚未採用 OSC 7501 的 `app` 標籤。
+pane 標題與側欄名稱依同一優先序採用 OSC 7501 的 `app` 標籤。已知限制：自動分頁名稱、
+原生桌面的 pane 標題與 agent 配色仍不採用 `app`，`auto` 標題列也不會只因程式回報而出現。
 
 ## 行為邊界
 

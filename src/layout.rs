@@ -1,9 +1,14 @@
 //! Binary split layout tree for panes.
+#[cfg(test)]
+mod invariants_tests;
 mod presets;
 pub use presets::Preset;
 
 /// Maximum persisted tree depth, including the root leaf.
 pub const MAX_DEPTH: usize = 64;
+/// Deepest tree a split may create. Each level nests two JSON containers and the decoder stops
+/// at 128, so a saved tree reopens only up to about 60 levels, less than `MAX_DEPTH`.
+pub const MAX_SPLIT_DEPTH: usize = 48;
 
 pub use crewdesk_proto::layout::Dir;
 
@@ -83,6 +88,14 @@ impl Node {
                 a.layout(ar, out);
                 b.layout(br, out);
             }
+        }
+    }
+
+    /// Levels of the tree; a single leaf is 1.
+    pub fn depth(&self) -> usize {
+        match self {
+            Node::Leaf(_) => 1,
+            Node::Split { a, b, .. } => 1 + a.depth().max(b.depth()),
         }
     }
 

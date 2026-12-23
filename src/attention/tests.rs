@@ -5,6 +5,23 @@ use crate::server::{Shared, mock_pane_state};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// A keyword embedded in a word cannot create an attention hint (5ccd485).
+    #[test]
+    fn prop_attention_requires_prompt_word_boundaries(prefix in "[a-z]{1,20}", suffix in "[a-z0-9]{1,12}") {
+        let allow = format!("{prefix}allow?");
+        let numbered = format!("❯ 1. yes{suffix}");
+        let operator = format!("{prefix}> 1. yes");
+        prop_assert_eq!(classify(&[&allow, &numbered, &operator]), None);
+        let prompt = format!("{prefix} finished. Allow?");
+        prop_assert_eq!(classify(&[&allow, &prompt]), Some("allow"));
+    }
+}
+
 fn detected(kind: &str) -> Detection {
     Detection {
         agent: kind.into(),
@@ -457,6 +474,9 @@ fn attention_event_fires_once_per_edge() {
         pane.parser =
             crate::server::PaneParser::new_with_callbacks(12, 80, 100, Default::default());
         pane.parser.process(b"all done\r\n");
+        // A screen replaced without new output reaches the hub as a new pane revision, as
+        // the parser recovery path reports it. A screen nothing reported is not re-read.
+        st.desktop.pane_changed(9, (12, 80), false, true);
     }
     refresh(&shared);
     refresh(&shared);
@@ -475,6 +495,7 @@ fn attention_event_fires_once_per_edge() {
             .unwrap()
             .parser
             .process(b"Continue? [y/n]\r\n");
+        st.desktop.pane_changed(9, (12, 80), false, false);
     }
     refresh(&shared);
     refresh(&shared);
@@ -484,4 +505,51 @@ fn attention_event_fires_once_per_edge() {
         events[2]["data"],
         json!({"pane": "p9", "rule": "yes-no", "active": true})
     );
+}
+
+#[test]
+fn a_quiet_screen_is_read_once_until_something_changes_it() {
+    let shared = setup_pane_with_text(
+        "Run? [y/n]",
+        Duration::from_secs(5),
+        Some(detected("claude")),
+    );
+    let reads = || SCREEN_READS.with(std::cell::Cell::get);
+    let before = reads();
+    for _ in 0..4 {
+        refresh(&shared);
+    }
+    assert_eq!(reads() - before, 1);
+    assert!(lock(&shared).panes[&9].prompt_hint.is_some());
+    assert_eq!(attention_events(&shared).len(), 1);
+
+    // A resize reaches the hub as a new revision, without new output.
+    {
+        let mut st = lock(&shared);
+        st.panes
+            .get_mut(&9)
+            .unwrap()
+            .parser
+            .screen_mut()
+            .set_size(12, 60);
+        st.desktop.pane_changed(9, (12, 60), false, false);
+    }
+    refresh(&shared);
+    refresh(&shared);
+    assert_eq!(reads() - before, 2);
+    assert_eq!(attention_events(&shared).len(), 1);
+
+    // New output is judged again once it is quiet.
+    {
+        let mut st = lock(&shared);
+        let pane = st.panes.get_mut(&9).unwrap();
+        pane.parser
+            .process(b"\r\nbuilding\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6");
+        pane.last_output = Instant::now() - Duration::from_secs(5);
+        st.desktop.pane_changed(9, (12, 60), false, false);
+    }
+    refresh(&shared);
+    refresh(&shared);
+    assert_eq!(reads() - before, 3);
+    assert_eq!(lock(&shared).panes[&9].prompt_hint, None);
 }

@@ -40,7 +40,7 @@ fn painted_ime(view: &PaneView, preedit: Preedit<'_>) -> (Scene, [f32; 4]) {
     pane(&mut canvas, ORIGIN, view, CELL, Some(preedit));
     let body = body_rect(frame_of(view), view, CELL);
     let rect = ime_rect(&mut canvas, body, view, CELL, Some(preedit));
-    (scene, rect)
+    (painted_only(scene), rect)
 }
 
 fn painted_with(
@@ -66,7 +66,20 @@ fn painted_with(
         pane(&mut canvas, origin, view, CELL, preedit);
         canvas.hits
     };
-    (scene, hits)
+    (painted_only(scene), hits)
+}
+
+/// The scene without the quads `paint::pad` adds, which paint nothing and are not what
+/// these tests count.
+fn painted_only(scene: Scene) -> Scene {
+    let padding = paint::rect([0.0; 4]);
+    let mut painted = Scene::new();
+    for command in scene.commands() {
+        if !matches!(command, DrawCommand::Quad(q) if q.rect == padding) {
+            painted.push(command.clone());
+        }
+    }
+    painted
 }
 
 /// Window-space frame of `view` painted at `ORIGIN`.
@@ -108,7 +121,7 @@ fn render_runs(view: &PaneView, grid: [f32; 4], cell: (f32, f32), scale: f32) ->
         view,
         cell,
     );
-    (scene, painter)
+    (painted_only(scene), painter)
 }
 
 fn run_at(row: u16, col: u16, bg: Option<(u8, u8, u8)>) -> Run {
@@ -626,6 +639,59 @@ fn preedit_draws_only_in_the_focused_pane() {
         "unfocused panes ignore IME"
     );
     assert!(composing.validate().is_ok());
+}
+
+#[test]
+fn composition_and_candidates_stay_on_the_grid_at_the_right_edge() {
+    let mut view = focused_view();
+    view.caret_cell.col = view.cols - 2;
+    let body = body_rect(frame_of(&view), &view, CELL);
+    let (left, right) = (body[0], body[0] + body[2]);
+    let (none, _) = painted(&view, ORIGIN, None);
+    // What composing adds: the text's extent and the candidate rect.
+    let spans = |text: &str, cursor| {
+        let (scene, rect) = painted_ime(&view, Preedit { text, cursor });
+        let (from, to) = scene
+            .commands()
+            .iter()
+            .filter(|cmd| !none.commands().contains(cmd))
+            .find_map(|cmd| match cmd {
+                DrawCommand::Text(t) => {
+                    Some(t.glyphs.iter().fold((f32::MAX, f32::MIN), |(from, to), g| {
+                        let at = t.origin.x.get() + g.x;
+                        (from.min(at), to.max(at + g.width))
+                    }))
+                }
+                _ => None,
+            })
+            .expect("the composition is drawn");
+        (from, to, rect)
+    };
+    let on_grid = |rect: [f32; 4]| rect[0] >= left && rect[0] + rect[2] <= right + 1e-3;
+
+    // Fits the grid, but not between the caret and the edge: moved left, whole.
+    let text = "zhongwenshurufa";
+    let end = Some((text.len(), text.len()));
+    let (from, to, rect) = spans(text, end);
+    assert!(
+        from >= left - 1.0 && to <= right + 1.0,
+        "{from}..{to} in {left}..{right}"
+    );
+    assert!(on_grid(rect), "{rect:?}");
+
+    // Wider than the grid: it scrolls to the cursor, and the candidates stay on it.
+    let long = "zhong".repeat(usize::from(view.cols));
+    let (_, to, rect) = spans(&long, Some((long.len(), long.len())));
+    assert!(
+        to <= right + 1.0,
+        "the end being typed is visible: {to} > {right}"
+    );
+    assert!(on_grid(rect), "{rect:?}");
+    let (from, _, rect) = spans(&long, Some((0, 0)));
+    assert!(from >= left - 1.0, "back at the start: {from} < {left}");
+    assert!(on_grid(rect), "{rect:?}");
+    let (_, _, rect) = spans(&long, None);
+    assert!(on_grid(rect), "{rect:?}");
 }
 
 #[test]

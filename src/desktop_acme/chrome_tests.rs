@@ -339,7 +339,11 @@ fn tooltip_text_covers_caption_tab_and_menu_controls() {
             "New tab menu  Ctrl+Shift+Space",
             "新分頁選單  Ctrl+Shift+Space",
         ),
-        (UiAction::ToggleOverflowMenu, "More", "更多"),
+        (
+            UiAction::ToggleOverflowMenu,
+            "More  Ctrl+Shift+P",
+            "更多  Ctrl+Shift+P",
+        ),
     ];
     for (action, en, zh) in cases {
         assert_eq!(tooltip_text(false, &action, &model).as_deref(), Some(en));
@@ -452,6 +456,48 @@ fn agent_tab_chips_keep_their_switch_hit_clear_of_ghost_tools() {
         );
         assert!(scene.validate().is_ok());
     }
+}
+
+#[test]
+fn an_empty_tab_offers_a_new_one_only_while_connected() {
+    for zh in [false, true] {
+        for (connection, lost, expected) in [
+            ("connected", false, vec![UiAction::NewTab]),
+            ("connecting", false, vec![]),
+            ("connecting", true, vec![]),
+            ("disconnected", false, vec![]),
+        ] {
+            let model = ChromeModel {
+                connection,
+                connection_lost: lost,
+                ..Default::default()
+            };
+            let (scene, hits) = run(zh, |c| empty_panes(c, WINDOW, &model));
+            assert_eq!(actions(&hits), expected, "{connection} lost={lost}");
+            assert!(!scene.commands().is_empty());
+        }
+    }
+}
+
+#[test]
+fn connection_words_are_translated_and_a_lost_one_says_so() {
+    for (connection, zh_word) in [
+        ("connected", "已連線"),
+        ("connecting", "連線中"),
+        ("disconnected", "已中斷"),
+        ("unavailable", "無法使用"),
+    ] {
+        assert_eq!(connection_label(false, connection, false), connection);
+        assert_eq!(connection_label(true, connection, false), zh_word);
+    }
+    assert_eq!(
+        connection_label(false, "connecting", true),
+        "connection lost"
+    );
+    assert_eq!(connection_label(true, "connecting", true), "連線中斷");
+    assert_eq!(autofocus_word(true, "off"), "關");
+    assert_eq!(autofocus_word(true, "on"), "開");
+    assert_eq!(autofocus_word(false, "off"), "off");
 }
 
 #[test]

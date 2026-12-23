@@ -14,7 +14,8 @@ pub const HELP: &str = "crewdesk-hub doctor [--json] [--verbose]  Run health che
 
 const DETAIL_HELP: &str = "\
 Checks: daemon, version, paths, config, shim, shim_dir, injection_bundle,
-        agent.claude, agent.codex, agent.agy, mcp, mcp_registered, environment.
+        agent.claude, agent.codex, agent.agy, mcp, mcp_registered, environment, crashes.
+crashes warns about panics recorded in the last 7 days; records never leave this machine.
 mcp_registered only reads ~/.claude.json and ~/.codex/config.toml; it never writes them.
 Colors and glyphs are off when stdout is not a terminal or NO_COLOR is set.
 Status: pass (ok), warn (works, but worth a look), fail (needs fixing), skip (not applicable).
@@ -51,6 +52,10 @@ pub struct Check {
     pub summary: String,
     pub hint: Option<String>,
     pub details: Vec<String>,
+    /// Print the details without `--verbose`.
+    pub pinned: bool,
+    /// Structured form of the details: `records` in JSON.
+    pub records: Option<Value>,
 }
 
 impl Check {
@@ -61,6 +66,8 @@ impl Check {
             summary: summary.into(),
             hint: None,
             details: Vec::new(),
+            pinned: false,
+            records: None,
         }
     }
 
@@ -84,6 +91,9 @@ impl Check {
         if let Some(hint) = &self.hint {
             value["hint"] = hint.clone().into();
             value["fix"] = hint.clone().into();
+        }
+        if let Some(records) = &self.records {
+            value["records"] = records.clone();
         }
         value
     }
@@ -590,6 +600,102 @@ pub fn check_mcp_registered(found: &crate::mcp::registered::Detection) -> Check 
     }
 }
 
+/// A crash younger than this keeps the `crashes` check at warn.
+const CRASH_RECENT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Records listed in the text report; JSON `records` has them all.
+const CRASH_LINES: usize = 5;
+
+/// Panics recorded by the CrewDesk processes of this home (see `crate::crash`).
+pub fn check_crashes(dir: &Path, now_ms: u64) -> Check {
+    let records = match crate::crash::records(dir) {
+        Ok(records) => records,
+        Err(error) => {
+            return Check::new(
+                "crashes",
+                Status::Warn,
+                format!("cannot read {}: {error}", shown(dir)),
+            );
+        }
+    };
+    let recent = |time_unix_ms: u64| now_ms.saturating_sub(time_unix_ms) <= CRASH_RECENT_MS;
+    let crashes: Vec<_> = records.iter().filter(|r| !r.handled).collect();
+    let new = crashes.iter().filter(|r| recent(r.time_unix_ms)).count();
+    let handled = records.len() - crashes.len();
+    let mut check = match crashes.first() {
+        Some(newest) if new > 0 => Check::new(
+            "crashes",
+            Status::Warn,
+            format!(
+                "{new} crash record(s) in the last 7 days, {handled} handled panic(s); newest crash {}",
+                crate::crash::utc(newest.time_unix_ms)
+            ),
+        )
+        .hint(format!(
+            "read {}; records stay on this machine, delete the files in {} to clear this warning",
+            shown(&newest.path),
+            shown(dir)
+        )),
+        _ if records.is_empty() => Check::new(
+            "crashes",
+            Status::Pass,
+            format!("no crash records in {}", shown(dir)),
+        ),
+        _ => Check::new(
+            "crashes",
+            Status::Pass,
+            format!(
+                "no crash in the last 7 days; {} older crash record(s), {handled} handled panic(s) in {}",
+                crashes.len(),
+                shown(dir)
+            ),
+        ),
+    };
+    let kind = |handled| if handled { "handled panic" } else { "crash" };
+    check.details = records
+        .iter()
+        .take(CRASH_LINES)
+        .map(|r| {
+            let message: String = r
+                .message
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(160)
+                .collect();
+            format!(
+                "{} {} in {} thread '{}' at {}: {message} ({})",
+                crate::crash::utc(r.time_unix_ms),
+                kind(r.handled),
+                r.role,
+                r.thread,
+                r.location,
+                shown(&r.path)
+            )
+        })
+        .collect();
+    check.pinned = records.iter().any(|r| recent(r.time_unix_ms));
+    check.records = Some(
+        records
+            .iter()
+            .map(|r| {
+                json!({
+                    "path": shown(&r.path),
+                    "time": crate::crash::utc(r.time_unix_ms),
+                    "time_unix_ms": r.time_unix_ms,
+                    "handled": r.handled,
+                    "version": r.version,
+                    "role": r.role,
+                    "thread": r.thread,
+                    "location": r.location,
+                    "message": r.message,
+                })
+            })
+            .collect(),
+    );
+    check
+}
+
 // ------------------------------------------------------------------ orchestration and output
 
 /// Everything the real run gathers; tests build their own.
@@ -636,6 +742,10 @@ pub fn gather() -> Gathered {
         &crate::mcp::registered::Locations::from_env(),
     )));
     checks.push(check_environment(&snapshot()["environment_hazards"]));
+    checks.push(check_crashes(
+        &paths.home.join(crate::crash::DIR_NAME),
+        crate::crash::now_ms(),
+    ));
     Gathered { daemon, checks }
 }
 
@@ -682,7 +792,7 @@ pub fn render_table(checks: &[Check], unicode: bool, verbose: bool) -> String {
         {
             out.push_str(&format!("       {:<width$}  fix: {hint}\n", ""));
         }
-        if verbose {
+        if verbose || check.pinned {
             for detail in &check.details {
                 out.push_str(&format!("       {:<width$}  - {detail}\n", ""));
             }
@@ -851,6 +961,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Doctor hides Windows verbatim drive syntax and recognizes shim
+        /// directories across slash and case variants (2650c53).
+        #[test]
+        fn prop_doctor_path_display_and_shim_match_are_portable(
+            prefix in "[a-zA-Z]{1,12}",
+            folder in "[a-z0-9字]{1,18}",
+            slash in prop::sample::select(vec!['/', '\\']),
+        ) {
+            let path = format!(r"C:\{prefix}\{folder}");
+            prop_assert_eq!(shown(Path::new(&format!(r"\\?\{path}"))), path);
+            let shim = format!("C:{slash}{prefix}{slash}CrewDesk{slash}SHIMS{slash}{folder}");
+            let ordinary = format!("C:{slash}{prefix}{slash}CrewDesk{slash}tools{slash}{folder}");
+            prop_assert!(is_crewdesk_shim_dir(Path::new(&shim)));
+            prop_assert!(!is_crewdesk_shim_dir(Path::new(&ordinary)));
+        }
+    }
+
     #[test]
     fn agents_resolve_on_path_and_skip_the_shim_dir() {
         let root =
@@ -942,6 +1074,60 @@ mod tests {
             Duration::from_millis(200),
         );
         assert!(missing.is_err());
+    }
+
+    #[test]
+    fn crashes_warn_only_for_recent_unhandled_records_and_show_their_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("crewdesk-doctor-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let day = 24 * 60 * 60 * 1000;
+        let now = 100 * day;
+        let empty = check_crashes(&dir, now);
+        assert_eq!(empty.status, Status::Pass);
+        assert!(
+            empty.summary.contains("no crash records"),
+            "{}",
+            empty.summary
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |prefix: &str, at: u64, message: &str| {
+            let name = format!("{prefix}-{at:013}-1-0000.json");
+            let record =
+                json!({"role": "hub", "thread": "t", "location": "a.rs:1:1", "message": message});
+            std::fs::write(dir.join(&name), record.to_string()).unwrap();
+            name
+        };
+        put("handled", now, "survived");
+        put("crash", now - 8 * day, "long ago");
+        let old = check_crashes(&dir, now);
+        assert_eq!(old.status, Status::Pass);
+        assert!(
+            old.summary.contains("1 older crash record(s), 1 handled"),
+            "{}",
+            old.summary
+        );
+        assert!(render_table(&[old], false, false).contains("handled panic in hub"));
+        let name = put("crash", now - day, "first line\nsecond line");
+        let check = check_crashes(&dir, now);
+        assert_eq!(check.status, Status::Warn);
+        assert!(
+            ok(std::slice::from_ref(&check)),
+            "a crash record never fails doctor"
+        );
+        let table = render_table(std::slice::from_ref(&check), false, false);
+        assert!(table.contains(&name), "{table}");
+        assert!(table.contains("first line") && !table.contains("second line"));
+        let value = check.to_json();
+        assert_eq!(value["records"].as_array().unwrap().len(), 3);
+        assert_eq!(value["records"][0]["handled"], true);
+        assert!(
+            value["records"][1]["path"]
+                .as_str()
+                .unwrap()
+                .contains(&name)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

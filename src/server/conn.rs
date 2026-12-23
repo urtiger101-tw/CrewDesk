@@ -180,7 +180,7 @@ pub(super) fn handle_conn(shared: Shared, cid: usize, stream: interprocess::loca
         Command::List => conn_list(&shared, w),
         Command::Kill { session } => conn_kill(&shared, w, session),
         Command::KillServer => conn_kill_server(&shared, w),
-        Command::Api(req) => conn_api(&shared, w, req),
+        Command::Api(req) => conn_api(&shared, w, req, &|| peer_closed(&stream)),
         Command::Run { line } => conn_run(&shared, w, line),
         Command::Attach {
             session,
@@ -315,7 +315,53 @@ fn conn_kill_server(shared: &Shared, mut w: impl Write) {
     st.finish_shutdown();
 }
 
-fn conn_api(shared: &Shared, mut w: impl Write, req: crate::api::Request) {
+/// True once the client closed its end. Only API waits ask: a request is one hello, so a live
+/// client has nothing more to send and this never consumes anything.
+#[cfg(windows)]
+fn peer_closed(stream: &interprocess::local_socket::Stream) -> bool {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use windows_sys::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED,
+    };
+    let interprocess::local_socket::Stream::NamedPipe(pipe) = stream;
+    // SAFETY: the handle is borrowed from the live accepted pipe, and every out-pointer is
+    // null, so the call only queries the pipe's state.
+    let open = unsafe {
+        windows_sys::Win32::System::Pipes::PeekNamedPipe(
+            pipe.as_handle().as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    open == 0
+        && std::io::Error::last_os_error()
+            .raw_os_error()
+            .is_some_and(|code| {
+                [ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED]
+                    .contains(&(code as u32))
+            })
+}
+
+/// True once the client closed its end. `POLLHUP` needs both directions closed, so a caller
+/// that only finished writing is still waiting for its reply.
+#[cfg(unix)]
+fn peer_closed(stream: &interprocess::local_socket::Stream) -> bool {
+    use std::os::fd::{AsFd, AsRawFd};
+    let interprocess::local_socket::Stream::UdSocket(socket) = stream;
+    let mut poll = libc::pollfd {
+        fd: socket.as_fd().as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for a descriptor the stream owns; a zero timeout never blocks.
+    let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+    ready > 0 && poll.revents & (libc::POLLHUP | libc::POLLERR) != 0
+}
+
+fn conn_api(shared: &Shared, mut w: impl Write, req: crate::api::Request, gone: &dyn Fn() -> bool) {
     let expected_epoch = match &req {
         crate::api::Request::ServerStop => Some(None),
         crate::api::Request::ServerStopForRestart { expected_epoch } => {
@@ -345,7 +391,7 @@ fn conn_api(shared: &Shared, mut w: impl Write, req: crate::api::Request) {
         }
     } else {
         // Other handlers lock `shared` themselves so waits can release it between polls.
-        let reply = crate::api::handle(shared, req);
+        let reply = crate::api::handle_for(shared, req, gone);
         let _ = write_msg(&mut w, &ServerMsg::Api(reply));
     }
 }
@@ -360,19 +406,39 @@ fn conn_run(shared: &Shared, mut w: impl Write, line: String) {
         _ => None,
     };
     let mut st = crate::api::lock(shared);
+    let mut typed = None;
     let res = match (parsed, source) {
         (Ok(Cmd::SourceFile(_)), Some(source)) => source
             .and_then(|source| st.apply_config_source(source))
             .map(|_| String::new()),
+        (
+            Ok(Cmd::SendKeys {
+                target,
+                literal,
+                keys,
+            }),
+            _,
+        ) => st
+            .queue_send_keys(target.as_deref(), literal, &keys, true)
+            .map(|receipt| {
+                typed = Some(receipt);
+                String::new()
+            }),
         (parsed, _) => parsed.and_then(|c| run_cli_command(&mut st, shared, c)),
     };
-    let msg = match res {
+    let mut msg = match res {
         Ok(t) => ServerMsg::Text(t),
         Err(e) => ServerMsg::Error(e),
     };
     // Keep the lock through the reply when no sessions are left (see conn_kill).
     if !st.sessions.is_empty() {
         drop(st);
+    }
+    // send-keys never empties the sessions, so the lock is already released here.
+    if let Some(receipt) = typed
+        && let Err(error) = receipt.wait_timeout(Duration::from_secs(2))
+    {
+        msg = ServerMsg::Error(format!("send-keys was not confirmed: {error}"));
     }
     let _ = write_msg(&mut w, &msg);
 }
@@ -516,6 +582,7 @@ mod tests {
             crate::api::Request::ServerStopForRestart {
                 expected_epoch: "stale".into(),
             },
+            &|| false,
         );
         let message: ServerMsg = crate::proto::read_msg(&mut bytes.as_slice()).unwrap();
         let ServerMsg::Api(Err(error)) = message else {
@@ -559,6 +626,110 @@ mod tests {
         assert!(crate::api::lock(&shared).sessions.is_empty());
         assert!(!w.held.is_empty(), "the reply was written");
         assert!(w.held.iter().all(|&held| held));
+    }
+
+    #[test]
+    fn legacy_send_keys_reports_a_failed_pane_write() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut state, _, _) = crate::server::mock_pane_state();
+        state.panes.get_mut(&9).unwrap().writer =
+            crate::server::input_writer::QueuedWriter::new(Box::new(Broken)).unwrap();
+        let shared = Arc::new(Mutex::new(state));
+        let mut bytes = Vec::new();
+        conn_run(&shared, &mut bytes, "send-keys x".to_string());
+        match crate::proto::read_msg(&mut bytes.as_slice()).unwrap() {
+            ServerMsg::Error(error) => assert!(error.contains("send-keys"), "{error}"),
+            other => panic!("expected an error reply, got {other:?}"),
+        }
+    }
+
+    /// A connected client and the hub's end of its socket.
+    fn socket_pair() -> (
+        interprocess::local_socket::Stream,
+        interprocess::local_socket::Stream,
+    ) {
+        use interprocess::local_socket::{
+            GenericFilePath, GenericNamespaced, ListenerOptions, Stream, prelude::*,
+        };
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let file = format!(
+            "crewdesk-unit-conn-{}-{}.sock",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let name = if GenericNamespaced::is_supported() {
+            file.to_ns_name::<GenericNamespaced>().unwrap()
+        } else {
+            std::env::temp_dir()
+                .join(file)
+                .to_fs_name::<GenericFilePath>()
+                .unwrap()
+        };
+        let listener = ListenerOptions::new()
+            .name(name.clone())
+            .create_sync()
+            .unwrap();
+        let client = std::thread::spawn(move || Stream::connect(name).unwrap());
+        let server = listener.accept().unwrap();
+        (client.join().unwrap(), server)
+    }
+
+    #[test]
+    fn a_wait_stops_when_its_client_disconnects() {
+        use crate::api::{Pattern, ReadSource, Request, Status, Target, WaitSpec};
+        for request in [
+            Request::AgentWait {
+                target: Target::Pane(9),
+                wait: WaitSpec {
+                    until: vec![Status::Working],
+                    timeout_ms: None,
+                },
+            },
+            Request::PaneWaitOutput {
+                pane: 9,
+                pattern: Pattern::Match("never printed".into()),
+                source: ReadSource::Visible,
+                lines: None,
+                timeout_ms: None,
+            },
+        ] {
+            let (mut state, _, _) = crate::server::mock_pane_state();
+            state.panes.get_mut(&9).unwrap().agent = Some(crate::api::AgentInfo {
+                instance: 3,
+                source: "test".into(),
+                agent: "claude".into(),
+                state: Status::Idle,
+                message: None,
+                seq: None,
+                name: None,
+                resume: Vec::new(),
+            });
+            let shared = Arc::new(Mutex::new(state));
+            let (client, server) = socket_pair();
+            let (done, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                handle_conn(shared, 1, server);
+                let _ = done.send(());
+            });
+            let name = format!("{request:?}");
+            write_msg(&mut &client, &ClientMsg::Hello(Command::Api(request))).unwrap();
+            assert!(
+                ended.recv_timeout(Duration::from_millis(500)).is_err(),
+                "{name}: ended while its client was still connected"
+            );
+            drop(client);
+            ended
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{name}: kept waiting after the client left"));
+        }
     }
 
     /// The legacy CLI `split-window --command` / `new-window --command` type the command into a

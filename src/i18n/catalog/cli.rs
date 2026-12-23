@@ -161,6 +161,8 @@ pane wait-output <id> (--match TEXT | --regex PAT) [--source S] [--lines N] [--t
 pane report-agent <id> --source ID --agent LABEL --state idle|working|blocked|unknown
                   [--message TEXT] [--seq N] [-- RESUME_CMD...]
 pane release-agent <id> --source ID --agent LABEL [--seq N]
+pane ports [TARGET]               (listening TCP ports of each pane's processes; no TARGET = every pane.
+                  A server whose parent process has exited may not be attributed to its pane.)
 agent list
 agent get <target>
 agent read <target> [--source visible|recent] [--lines N]
@@ -208,6 +210,8 @@ pane wait-output <id> (--match TEXT | --regex PAT) [--source S] [--lines N] [--t
 pane report-agent <id> --source ID --agent LABEL --state idle|working|blocked|unknown
                   [--message TEXT] [--seq N] [-- RESUME_CMD...]
 pane release-agent <id> --source ID --agent LABEL [--seq N]
+pane ports [TARGET]               （各窗格程序正在監聽的 TCP 連接埠；省略 TARGET = 所有窗格。
+                  父程序已結束的伺服器可能無法歸屬到它的窗格。）
 agent list
 agent get <target>
 agent read <target> [--source visible|recent] [--lines N]
@@ -230,6 +234,16 @@ agent rename <target> <name>  |  agent rename <target> --clear
         "cli.err.start_failed",
         "failed to start server",
         "無法啟動伺服器",
+    ),
+    (
+        "cli.err.no_reply",
+        "the server closed the connection before replying; the command may not have run",
+        "伺服器未回覆就關閉了連線；指令可能沒有執行",
+    ),
+    (
+        "cli.err.reply_cut_off",
+        "the server's reply was cut off ({err})",
+        "伺服器的回覆中斷（{err}）",
     ),
     (
         "cli.err.nested",

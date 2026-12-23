@@ -103,7 +103,10 @@ pub fn pane(
     paint::push_clip(canvas.scene, grid);
     draw_runs(canvas, grid, view, cell);
     draw_selection(canvas, grid, view, cell);
+    // Apps hide and show the cursor as they print: keep its one command either way.
+    let caret = canvas.scene.commands().len();
     draw_caret(canvas, grid, view, cell);
+    paint::pad(canvas.scene, caret, 1);
     if let Some(p) = preedit.filter(|p| view.focused && !p.text.is_empty()) {
         draw_preedit(canvas, grid, view, cell, p);
     }
@@ -391,9 +394,21 @@ fn draw_body_background(canvas: &mut Canvas<'_>, frame: [f32; 4]) {
 }
 
 /// Cell runs, each with an optional background, its glyphs and an optional underline.
+/// Every row takes a whole number of `cols` commands (see [`paint::pad`]; a row rarely
+/// needs a second), so output in one place does not move the commands of everything after
+/// it and repaint all that lies between it and the next change.
 fn draw_runs(canvas: &mut Canvas<'_>, grid: [f32; 4], view: &PaneView, cell: (f32, f32)) {
     let mut baseline_offset = None;
-    for run in &view.runs {
+    let mut runs = view.runs.iter().peekable();
+    for row in 0..view.rows {
+        let start = canvas.scene.commands().len();
+        while let Some(run) = runs.next_if(|run| run.row <= row) {
+            draw_run(canvas, grid, run, cell, &mut baseline_offset);
+        }
+        paint::pad(canvas.scene, start, usize::from(view.cols).max(1));
+    }
+    // A grid may carry rows beyond its stated height.
+    for run in runs {
         draw_run(canvas, grid, run, cell, &mut baseline_offset);
     }
 }
@@ -565,9 +580,29 @@ fn prefix_width(canvas: &mut Canvas<'_>, text: &str, end: usize) -> f32 {
     canvas.painter.measure(&text[..end], spec).width
 }
 
+/// Where the composition starts: at the caret while it fits there. Near the right edge it
+/// moves left to stay whole; wider than the grid, it scrolls so the IME's cursor shows.
+fn preedit_x(
+    canvas: &mut Canvas<'_>,
+    grid: [f32; 4],
+    view: &PaneView,
+    cell: (f32, f32),
+    preedit: Preedit<'_>,
+) -> f32 {
+    let (x, _) = cell_origin(grid, cell, view.caret_cell.row, view.caret_cell.col);
+    let text = preedit.text;
+    let width = prefix_width(canvas, text, text.len());
+    if width <= grid[2] {
+        return x.min(grid[0] + grid[2] - width).max(grid[0]);
+    }
+    let at = preedit.cursor().map_or(text.len(), |(start, _)| start);
+    let cursor = prefix_width(canvas, text, at);
+    grid[0] - (cursor - (grid[2] - BAR_W)).max(0.0).min(width - grid[2])
+}
+
 /// IME candidate rect: under the character the IME is converting (its cursor), so the
 /// candidate list opens next to what is being chosen instead of at the start of the
-/// composition. Without a cursor it is the caret cell.
+/// composition. Without a cursor it is the start of the composition. It stays on the grid.
 pub fn ime_rect(
     canvas: &mut Canvas<'_>,
     body: [f32; 4],
@@ -578,8 +613,9 @@ pub fn ime_rect(
     let mut rect = caret_rect(body, view, cell);
     if let Some(p) = preedit.filter(|p| !p.text.is_empty()) {
         let at = p.cursor().map_or(0, |(start, _)| start);
-        rect[0] += prefix_width(canvas, p.text, at);
+        rect[0] = preedit_x(canvas, body, view, cell, p) + prefix_width(canvas, p.text, at);
     }
+    rect[0] = rect[0].min(body[0] + body[2] - cell.0).max(body[0]);
     rect
 }
 
@@ -596,7 +632,8 @@ fn draw_preedit(
 ) {
     let text = preedit.text;
     let spec = TextSpec::mono(canvas.painter.mono_size);
-    let (x, y) = cell_origin(grid, cell, view.caret_cell.row, view.caret_cell.col);
+    let (_, y) = cell_origin(grid, cell, view.caret_cell.row, view.caret_cell.col);
+    let x = preedit_x(canvas, grid, view, cell, preedit);
     let metrics = canvas.painter.measure(text, spec);
     let colors = canvas.theme.colors;
     let backdrop = canvas.painter.snap_rect([x, y, metrics.width, cell.1]);

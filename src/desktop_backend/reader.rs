@@ -2,6 +2,9 @@
 use super::*;
 use sha2::Digest;
 
+/// Bytes the `{"Grid":...}` envelope adds around each message.
+const GRID_ENVELOPE: usize = r#"{"Grid":}"#.len();
+
 /// Drop a connection whose welcome is missing or invalid.
 fn reject_welcome(
     shared: &Arc<Mutex<Shared>>,
@@ -103,12 +106,15 @@ fn snapshot_step(
     assembler: &mut grid::TransactionAssembler,
     gate: &mut ResyncGate,
     message: grid::GridServerMessage,
+    encoded_bytes: usize,
 ) -> SnapshotStep {
-    let full_begin = matches!(
-        &message,
-        grid::GridServerMessage::SnapshotBegin(begin) if begin.kind == grid::TransactionKind::Full
-    );
-    match assembler.push(message) {
+    let kind = match &message {
+        grid::GridServerMessage::SnapshotBegin(begin) => Some(begin.kind),
+        grid::GridServerMessage::PackedBegin(begin) => Some(begin.kind),
+        _ => None,
+    };
+    let full_begin = kind == Some(grid::TransactionKind::Full);
+    match assembler.push_received(message, encoded_bytes) {
         Ok(Some(applied)) => {
             gate.requested = false;
             SnapshotStep::Applied(applied)
@@ -181,14 +187,17 @@ pub(super) fn reader(
     }
     let mut pending_accumulator = crate::desktop_model::PendingPreviewAccumulator::new();
     let mut resync_gate = ResyncGate::default();
-    while let Ok(ServerMsg::Grid(message)) =
-        grid::read_frame::<ServerMsg>(&mut io, welcome.limits.frame_bytes)
+    while let Ok((ServerMsg::Grid(message), payload)) =
+        grid::read_frame_sized::<ServerMsg>(&mut io, welcome.limits.frame_bytes)
     {
         match *message {
             grid::GridServerMessage::SnapshotBegin(_)
             | grid::GridServerMessage::SnapshotChunk(_)
+            | grid::GridServerMessage::PackedBegin(_)
+            | grid::GridServerMessage::PackedChunk(_)
             | grid::GridServerMessage::SnapshotEnd(_) => {
-                match snapshot_step(&mut assembler, &mut resync_gate, *message) {
+                let encoded = payload.saturating_sub(GRID_ENVELOPE);
+                match snapshot_step(&mut assembler, &mut resync_gate, *message, encoded) {
                     SnapshotStep::Applied(applied) => {
                         if !publish_snapshot(&shared, &outgoing, &assembler, applied) {
                             break;
@@ -485,6 +494,25 @@ mod tests {
         }
     }
 
+    fn sized_step(
+        assembler: &mut grid::TransactionAssembler,
+        gate: &mut ResyncGate,
+        message: grid::GridServerMessage,
+    ) -> SnapshotStep {
+        let bytes = serde_json::to_vec(&message).unwrap().len();
+        snapshot_step(assembler, gate, message, bytes)
+    }
+
+    #[test]
+    fn the_envelope_length_is_what_the_wire_adds() {
+        let message = grid::GridServerMessage::ResyncRequired(grid::GridError::WrongBase);
+        let wire = serde_json::to_vec(&ServerMsg::Grid(Box::new(message.clone()))).unwrap();
+        assert_eq!(
+            wire.len(),
+            serde_json::to_vec(&message).unwrap().len() + GRID_ENVELOPE
+        );
+    }
+
     fn steps(
         assembler: &mut grid::TransactionAssembler,
         gate: &mut ResyncGate,
@@ -493,8 +521,44 @@ mod tests {
         transaction
             .messages
             .into_iter()
-            .map(|message| snapshot_step(assembler, gate, message))
+            .map(|message| sized_step(assembler, gate, message))
             .collect()
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// A burst of obsolete transactions asks for exactly one resync per
+        /// episode. An accepted Full resets that episode (462a467).
+        #[test]
+        fn prop_desktop_requests_one_resync_per_stale_burst(
+            bursts in prop::collection::vec(1usize..6, 2..6),
+            label in "[a-z]{1,3}",
+        ) {
+            let limits = grid::GridLimits::default();
+            let mut assembler = grid::TransactionAssembler::new("epoch".into(), limits.clone()).unwrap();
+            let mut gate = ResyncGate::default();
+            let first = frame(&label);
+            let mut next = frame(&format!("{label}Z"));
+            next.panes[0].revision = 2;
+            let stale = grid::patch_transaction(&first, &next, 1, 2, 1, &limits).unwrap();
+            for (epoch, count) in bursts.into_iter().enumerate() {
+                let mut requested = 0;
+                for _ in 0..count {
+                    let rejected = steps(&mut assembler, &mut gate, stale.clone());
+                    prop_assert!(rejected.iter().all(|step| matches!(
+                        step, SnapshotStep::Resync(_) | SnapshotStep::AwaitingResync
+                    )));
+                    requested += rejected.iter().filter(|step| matches!(step, SnapshotStep::Resync(_))).count();
+                }
+                prop_assert_eq!(requested, 1);
+                let full = grid::full_transaction(&next, epoch as u64 + 2, 1, &limits).unwrap();
+                let applied = steps(&mut assembler, &mut gate, full);
+                prop_assert!(matches!(applied.last(), Some(SnapshotStep::Applied(_))));
+            }
+        }
     }
 
     #[test]
@@ -560,7 +624,7 @@ mod tests {
         // A Full whose Begin is accepted reopens the gate even before it completes.
         let full = grid::full_transaction(&third, 3, 1, &limits).unwrap();
         assert_eq!(
-            snapshot_step(&mut assembler, &mut gate, full.messages[0].clone()),
+            sized_step(&mut assembler, &mut gate, full.messages[0].clone()),
             SnapshotStep::Staged
         );
         assert!(!gate.requested);

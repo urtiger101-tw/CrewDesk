@@ -8,11 +8,11 @@ use acme_text::{
     AtlasFormat, FontSystem, GlyphAtlas, GlyphAtlasConfig, PreparedGlyph, TextConstraints,
     TextLayout, TextStyle, TextWrap,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-/// Shaped strings kept across frames. Terminal rows repeat, so a few thousand is plenty.
+/// Shaped strings in one generation of the shape cache (which keeps two). Terminal rows
+/// repeat, so a few thousand is plenty.
 const SHAPE_CACHE_LIMIT: usize = 4096;
 const ATLAS_EDGE: u32 = 2048;
 /// Atlas pages (2048² each). One page thrashes with many CJK glyphs, zoom levels or a
@@ -20,29 +20,6 @@ const ATLAS_EDGE: u32 = 2048;
 const ATLAS_PAGES: u32 = 4;
 /// Frames in a row that may ask for a repaint after dropping glyphs.
 const REPAINT_RETRIES: u32 = 3;
-/// Frames a glyph upload is sent again after it first appears.
-///
-/// The renderer drops a frame without rendering when the swapchain is outdated or lost
-/// (typically right after a resize, DPI change or font zoom, exactly when many glyphs are
-/// rasterized at once). The atlas has already recorded those glyphs as resident, so later
-/// frames never upload them again and their slots show stale pixels: garbled text that
-/// persists. Repeating each upload for a few frames heals any skipped frame. While the
-/// atlas generation and eviction count are unchanged, a slot holds only one glyph, so the
-/// repeat writes identical pixels.
-const UPLOAD_REPEAT_FRAMES: usize = 4;
-/// Upper bound on repeated upload bytes kept (oldest frames are dropped first).
-const UPLOAD_REPEAT_BYTES: usize = 32 << 20;
-/// Minimum time a glyph upload keeps being repeated, whatever the frame count.
-const UPLOAD_REPEAT_MIN_AGE: Duration = Duration::from_secs(2);
-
-/// Glyph uploads first sent in one frame, repeated for the next few frames.
-struct RecentUploads {
-    born: Instant,
-    /// Frames this entry has been re-sent in.
-    repeats: usize,
-    uploads: Vec<AtlasUpload>,
-}
-
 /// Font role; the concrete family names are chosen per platform in [`Fonts`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Face {
@@ -252,36 +229,66 @@ struct StyleKey {
 
 /// Shaped layouts by style, then by text: a lookup borrows the text (no allocation on a
 /// hit) and a hit hands out a shared layout instead of a deep copy of its glyphs.
+///
+/// Two generations bound it without ever emptying it at once: new and reused layouts live
+/// in `recent`; once that holds [`SHAPE_CACHE_LIMIT`] strings the next frame starts a new
+/// one and keeps the previous as `older`. A string drawn again moves back, so nothing on
+/// screen is shaped twice; the rest goes away one generation later.
 #[derive(Default)]
 struct ShapeCache {
+    recent: Generation,
+    older: Generation,
+}
+
+#[derive(Default)]
+struct Generation {
     by_style: HashMap<StyleKey, HashMap<String, Arc<TextLayout>>>,
     len: usize,
 }
 
-impl ShapeCache {
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn clear(&mut self) {
-        self.by_style.clear();
-        self.len = 0;
-    }
-
-    fn get(&self, style: StyleKey, text: &str) -> Option<Arc<TextLayout>> {
-        self.by_style.get(&style)?.get(text).cloned()
-    }
-
-    fn insert(&mut self, style: StyleKey, text: &str, layout: Arc<TextLayout>) {
+impl Generation {
+    fn insert(&mut self, style: StyleKey, text: String, layout: Arc<TextLayout>) {
         if self
             .by_style
             .entry(style)
             .or_default()
-            .insert(text.to_owned(), layout)
+            .insert(text, layout)
             .is_none()
         {
             self.len += 1;
         }
+    }
+}
+
+impl ShapeCache {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.recent.len + self.older.len
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Start a new generation when the current one is full. Call between frames only.
+    fn age(&mut self) {
+        if self.recent.len >= SHAPE_CACHE_LIMIT {
+            self.older = std::mem::take(&mut self.recent);
+        }
+    }
+
+    fn get(&mut self, style: StyleKey, text: &str) -> Option<Arc<TextLayout>> {
+        if let Some(layout) = self.recent.by_style.get(&style).and_then(|m| m.get(text)) {
+            return Some(Arc::clone(layout));
+        }
+        let (text, layout) = self.older.by_style.get_mut(&style)?.remove_entry(text)?;
+        self.older.len -= 1;
+        self.recent.insert(style, text, Arc::clone(&layout));
+        Some(layout)
+    }
+
+    fn insert(&mut self, style: StyleKey, text: &str, layout: Arc<TextLayout>) {
+        self.recent.insert(style, text.to_owned(), layout);
     }
 }
 
@@ -296,14 +303,6 @@ pub struct Painter {
     dropped_streak: u32,
     /// `mono_size` the caches were last filled at; a zoom clears them.
     frame_mono_size: f32,
-    /// Glyph uploads of the frame being painted.
-    frame_uploads: Vec<AtlasUpload>,
-    /// Uploads of the last few frames, re-sent in case a frame was never rendered.
-    recent_uploads: VecDeque<RecentUploads>,
-    /// See [`UPLOAD_REPEAT_MIN_AGE`]; tests shorten it.
-    repeat_min_age: Duration,
-    /// Atlas (generation, page evictions) the recent uploads belong to.
-    upload_epoch: (u64, u64),
     /// Device scale of the frame being painted.
     pub scale: f32,
     /// Terminal (monospace) font size in logical points; the user zooms it.
@@ -332,10 +331,6 @@ impl Painter {
             shapes: ShapeCache::default(),
             dropped_glyphs: false,
             dropped_streak: 0,
-            frame_uploads: Vec::new(),
-            recent_uploads: VecDeque::new(),
-            repeat_min_age: UPLOAD_REPEAT_MIN_AGE,
-            upload_epoch: (0, 0),
             scale: 1.0,
         }
     }
@@ -362,13 +357,11 @@ impl Painter {
             self.shapes.clear();
             // Glyphs rasterized at the old scale or terminal size are rarely used again;
             // free their space instead of letting them crowd the atlas into evictions.
-            self.clear_atlas();
+            self.atlas.clear();
         }
         self.scale = scale;
         self.frame_mono_size = self.mono_size;
-        if self.shapes.len() > SHAPE_CACHE_LIMIT {
-            self.shapes.clear();
-        }
+        self.shapes.age();
         self.dropped_streak = if self.dropped_glyphs {
             self.dropped_streak.saturating_add(1)
         } else {
@@ -376,8 +369,6 @@ impl Painter {
         };
         self.dropped_glyphs = false;
         self.atlas.begin_frame();
-        self.settle_atlas_epoch();
-        self.frame_uploads.clear();
     }
 
     /// True when the frame just painted lost glyphs because the atlas was full. The atlas
@@ -387,97 +378,6 @@ impl Painter {
     /// keep the window repainting forever.
     pub fn needs_repaint(&self) -> bool {
         self.dropped_glyphs && self.dropped_streak < REPAINT_RETRIES
-    }
-
-    /// Drop every atlas entry and the uploads waiting to be repeated for them.
-    fn clear_atlas(&mut self) {
-        self.atlas.clear();
-        self.recent_uploads.clear();
-        self.upload_epoch = self.atlas_epoch();
-    }
-
-    fn atlas_epoch(&self) -> (u64, u64) {
-        (self.atlas.generation(), self.atlas.page_evictions())
-    }
-
-    /// React to the atlas recycling slots (a page eviction) since the last check. The
-    /// repeated uploads cannot simply be dropped: one that never reached the renderer
-    /// (a skipped frame) belongs to a glyph the atlas still lists as resident, maybe on a
-    /// page that was not evicted, and that slot would show stale pixels (garbled or black
-    /// cells) until the glyph is evicted. Nor can they be re-sent, since slots on the
-    /// evicted page now belong to other glyphs. While a recent upload may still be unseen
-    /// (fewer than [`UPLOAD_REPEAT_FRAMES`] repeats), every glyph is uploaded afresh.
-    fn settle_atlas_epoch(&mut self) {
-        if self.atlas_epoch() == self.upload_epoch {
-            return;
-        }
-        let unseen = self
-            .recent_uploads
-            .iter()
-            .any(|entry| entry.repeats < UPLOAD_REPEAT_FRAMES);
-        if unseen {
-            self.atlas.clear();
-        }
-        self.recent_uploads.clear();
-        self.upload_epoch = self.atlas_epoch();
-    }
-
-    /// End the frame: append the uploads of the previous few frames to `scene` (in an
-    /// empty text primitive), so a frame the renderer skipped cannot leave atlas slots
-    /// without their pixels. Call once on the finished scene of every frame.
-    pub fn finish_frame(&mut self, scene: &mut Scene) {
-        if self.atlas_epoch() != self.upload_epoch {
-            // A page was evicted while painting: slots may have been reassigned, so old
-            // pixels must not be written again (see `settle_atlas_epoch`).
-            let before = self.atlas_epoch();
-            self.settle_atlas_epoch();
-            if self.atlas_epoch() != before {
-                // The atlas was cleared: this frame's uploads name slots that will be
-                // reassigned, so they must not be repeated either.
-                self.frame_uploads.clear();
-            }
-        }
-        let repeat: Vec<AtlasUpload> = self
-            .recent_uploads
-            .iter()
-            .flat_map(|entry| entry.uploads.iter().cloned())
-            .collect();
-        if !repeat.is_empty() {
-            scene.push(DrawCommand::Text(TextPrimitive {
-                origin: Point::new(0.0, 0.0),
-                color: Color::rgba(0.0, 0.0, 0.0, 0.0),
-                glyphs: Vec::new(),
-                uploads: repeat,
-            }));
-        }
-        for entry in &mut self.recent_uploads {
-            entry.repeats += 1;
-        }
-        let current = std::mem::take(&mut self.frame_uploads);
-        if !current.is_empty() {
-            self.recent_uploads.push_back(RecentUploads {
-                born: Instant::now(),
-                repeats: 0,
-                uploads: current,
-            });
-        }
-        // Frames are counted per paint, not per presented frame (the platform does not
-        // say which frames the renderer skipped), so an entry also lives for a minimum
-        // time: a burst of skipped frames (occluded window, screen lock) cannot age it out.
-        let min_age = self.repeat_min_age;
-        self.recent_uploads
-            .retain(|entry| entry.repeats < UPLOAD_REPEAT_FRAMES || entry.born.elapsed() < min_age);
-        let mut bytes: usize = self
-            .recent_uploads
-            .iter()
-            .flat_map(|entry| entry.uploads.iter())
-            .map(|u| u.pixels.len())
-            .sum();
-        while bytes > UPLOAD_REPEAT_BYTES && self.recent_uploads.len() > 1 {
-            if let Some(old) = self.recent_uploads.pop_front() {
-                bytes -= old.uploads.iter().map(|u| u.pixels.len()).sum::<usize>();
-            }
-        }
     }
 
     /// Round a logical coordinate to the nearest physical pixel at the frame's scale.
@@ -497,7 +397,7 @@ impl Painter {
 
     /// The renderer lost its GPU atlas; re-upload every glyph on the next frame.
     pub fn reset_atlas(&mut self) {
-        self.clear_atlas();
+        self.atlas.clear();
     }
 
     fn layout(&mut self, text: &str, spec: TextSpec) -> Arc<TextLayout> {
@@ -653,6 +553,13 @@ impl Painter {
 
     /// Rasterize `layout` and push it with its baseline origin snapped to a physical pixel
     /// (glyph offsets are already whole physical pixels).
+    ///
+    /// A glyph's pixels travel once, in the scene that first draws it. Every frame the host
+    /// builds reaches the renderer's atlas: AcmeUI asks for one only while the window has
+    /// an area, applies its uploads before anything that can skip presenting it, calls
+    /// [`reset_atlas`](Self::reset_atlas) (through the host) after losing a device, and ends
+    /// the app if rendering fails. Sending them again would force the CPU renderer to
+    /// repaint the whole window.
     fn push_layout(
         &mut self,
         scene: &mut Scene,
@@ -680,7 +587,6 @@ impl Painter {
                 pixels: u.pixels,
             })
             .collect::<Vec<_>>();
-        self.frame_uploads.extend(uploads.iter().cloned());
         // Glyph offsets and sizes are physical pixels (as both AcmeUI renderers expect);
         // only the origin is logical.
         let mut glyphs = Vec::with_capacity(prepared.glyphs.len());
@@ -732,6 +638,17 @@ impl Painter {
                 self.text(scene, &shown, spec, origin, color)
             }
         }
+    }
+}
+
+/// Add quads that paint nothing until the commands since `start` are a whole number of
+/// `step`s (at least one). The CPU renderer compares frames command by command: while the
+/// count holds, only the commands that differ are repainted; when it changes, everything
+/// from the first difference to the last is.
+pub fn pad(scene: &mut Scene, start: usize, step: usize) {
+    let used = scene.commands().len() - start;
+    for _ in used..used.max(1).next_multiple_of(step) {
+        quad(scene, [0.0; 4], Color::rgba(0.0, 0.0, 0.0, 0.0), 0.0);
     }
 }
 

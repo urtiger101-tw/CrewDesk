@@ -6,6 +6,7 @@
 
 mod agent_session_float;
 mod app;
+mod attention_flash;
 mod canvas;
 mod caption;
 mod caret;

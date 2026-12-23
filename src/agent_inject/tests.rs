@@ -1,5 +1,5 @@
 use super::agy::agy_hooks_json;
-use super::claude::{claude_hooks_json, claude_plugin_json, mcp_json};
+use super::claude::{claude_hooks_json, claude_plugin_json, claude_recent_hooks_json, mcp_json};
 use super::codex::{CODEX_HOOK_EVENTS, codex_args, codex_trust_hash};
 use super::shims::shim_names;
 use super::*;
@@ -138,13 +138,40 @@ fn claude_hooks_use_quoted_forward_slash_hub() {
     let text = claude_hooks_json(&hub());
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
     let expected = r#""C:/Users/a b/hub.exe" integration subagent-hook claude"#;
-    for event in ["SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse"] {
-        let handler = &value["hooks"][event][0]["hooks"][0];
+    let recent: serde_json::Value =
+        serde_json::from_str(&claude_recent_hooks_json(&hub())).unwrap();
+    let events = [
+        (&value, "SessionStart"),
+        (&value, "SessionEnd"),
+        (&value, "UserPromptSubmit"),
+        (&value, "PermissionRequest"),
+        (&value, "Stop"),
+        (&value, "SubagentStart"),
+        (&value, "SubagentStop"),
+        (&value, "PreToolUse"),
+        (&value, "PostToolUse"),
+        (&value, "PostToolUseFailure"),
+        (&recent, "PostToolBatch"),
+        (&recent, "StopFailure"),
+        (&recent, "Interrupt"),
+        (&recent, "PostCompact"),
+    ];
+    for (file, event) in events {
+        let handler = &file["hooks"][event][0]["hooks"][0];
         assert_eq!(handler["command"], expected, "{event}");
         assert_eq!(handler["type"], "command");
+        // Claude waits for none of the per-call hooks. The rest mark turns, sessions,
+        // requests and children, and run in order.
+        let background = matches!(
+            event,
+            "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PostToolBatch"
+        );
+        assert_eq!(handler["async"] == json!(true), background, "{event}");
+        assert!(handler.get("asyncRewake").is_none(), "{event}");
     }
-    assert_eq!(value["hooks"]["PostToolUse"][0]["matcher"], "Agent|Task");
-    assert!(value["hooks"].get("Stop").is_none());
+    // A matcher would hide the end of an answered tool call.
+    assert!(value["hooks"]["PostToolUse"][0].get("matcher").is_none());
+    assert_eq!(recent["hooks"]["PostCompact"][0]["matcher"], "manual");
     let mcp: serde_json::Value = serde_json::from_str(&mcp_json("C:/Users/a b/hub.exe")).unwrap();
     assert_eq!(
         mcp,
@@ -153,6 +180,12 @@ fn claude_hooks_use_quoted_forward_slash_hub() {
     let plugin: serde_json::Value = serde_json::from_str(&claude_plugin_json()).unwrap();
     assert_eq!(plugin["name"], "crewdesk");
     assert_eq!(plugin["version"], env!("CARGO_PKG_VERSION"));
+    let files: Vec<_> = super::bundle::bundle_files(&hub())
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    let declared = plugin["hooks"].as_str().unwrap().trim_start_matches("./");
+    assert!(files.contains(&format!("claude-plugin/{declared}").as_str()));
 }
 
 #[test]

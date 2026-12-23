@@ -73,82 +73,31 @@ fn uploads_in(scene: &Scene) -> usize {
 }
 
 #[test]
-fn glyph_uploads_are_repeated_for_frames_the_renderer_may_have_skipped() {
+fn a_glyph_is_uploaded_by_the_first_frame_that_draws_it_and_again_after_a_reset() {
     let mut painter = Painter::new(Fonts::platform(false));
-    painter.repeat_min_age = Duration::ZERO;
     let white = Color::rgba(1.0, 1.0, 1.0, 1.0);
-    painter.begin_frame(1.0);
-    let mut first = Scene::new();
-    painter.text(
-        &mut first,
-        "garble",
-        TextSpec::mono(14.0),
-        (0.0, 0.0),
-        white,
-    );
-    let fresh = uploads_in(&first);
+    let draw = |painter: &mut Painter| {
+        painter.begin_frame(1.0);
+        let mut scene = Scene::new();
+        painter.text(
+            &mut scene,
+            "garble",
+            TextSpec::mono(14.0),
+            (0.0, 0.0),
+            white,
+        );
+        assert!(scene.validate().is_ok());
+        uploads_in(&scene)
+    };
+    let fresh = draw(&mut painter);
     assert!(fresh > 0, "first draw rasterizes glyphs");
-    painter.finish_frame(&mut first);
-    assert_eq!(uploads_in(&first), fresh, "nothing to repeat yet");
-
-    // The same text again: the atlas has it, so only the repeat carries pixels.
-    painter.begin_frame(1.0);
-    let mut second = Scene::new();
-    painter.text(
-        &mut second,
-        "garble",
-        TextSpec::mono(14.0),
-        (0.0, 0.0),
-        white,
-    );
-    assert_eq!(uploads_in(&second), 0);
-    painter.finish_frame(&mut second);
-    assert_eq!(
-        uploads_in(&second),
-        fresh,
-        "skipped-frame uploads are re-sent"
-    );
-    assert!(second.validate().is_ok());
-
-    for _ in 0..UPLOAD_REPEAT_FRAMES {
-        painter.begin_frame(1.0);
-        let mut quiet = Scene::new();
-        painter.finish_frame(&mut quiet);
-    }
-    painter.begin_frame(1.0);
-    let mut later = Scene::new();
-    painter.finish_frame(&mut later);
-    assert_eq!(uploads_in(&later), 0, "repeats stop after a few frames");
-
-    painter.begin_frame(1.0);
-    let mut again = Scene::new();
-    painter.text(&mut again, "zz", TextSpec::mono(14.0), (0.0, 0.0), white);
+    assert_eq!(draw(&mut painter), 0, "the renderer keeps what it was sent");
     painter.reset_atlas();
-    painter.begin_frame(1.0);
-    let mut after_reset = Scene::new();
-    painter.finish_frame(&mut after_reset);
     assert_eq!(
-        uploads_in(&after_reset),
-        0,
-        "a cleared atlas drops stale repeats"
+        draw(&mut painter),
+        fresh,
+        "a cleared atlas sends them again"
     );
-}
-
-#[test]
-fn glyph_uploads_outlive_a_burst_of_frames_within_the_minimum_age() {
-    let mut painter = Painter::new(Fonts::platform(false));
-    let white = Color::rgba(1.0, 1.0, 1.0, 1.0);
-    painter.begin_frame(1.0);
-    let mut first = Scene::new();
-    painter.text(&mut first, "zz", TextSpec::mono(14.0), (0.0, 0.0), white);
-    let fresh = uploads_in(&first);
-    painter.finish_frame(&mut first);
-    for _ in 0..(UPLOAD_REPEAT_FRAMES * 5) {
-        painter.begin_frame(1.0);
-        let mut skipped = Scene::new();
-        painter.finish_frame(&mut skipped);
-        assert_eq!(uploads_in(&skipped), fresh, "still repeated within the age");
-    }
 }
 
 /// Painter with one tiny atlas page, so a frame of large glyphs overflows it.
@@ -173,7 +122,6 @@ fn a_frame_that_drops_glyphs_asks_for_another_and_the_next_one_recovers() {
     assert!(!painter.needs_repaint());
     let mut scene = Scene::new();
     painter.text(&mut scene, MANY, TextSpec::mono(40.0), (0.0, 0.0), white);
-    painter.finish_frame(&mut scene);
     assert!(painter.needs_repaint(), "a full atlas dropped glyphs");
 
     // The next frame makes room before painting; a frame that fits drops nothing.
@@ -181,7 +129,6 @@ fn a_frame_that_drops_glyphs_asks_for_another_and_the_next_one_recovers() {
     assert!(!painter.needs_repaint());
     let mut next = Scene::new();
     painter.text(&mut next, "AB", TextSpec::mono(14.0), (0.0, 0.0), white);
-    painter.finish_frame(&mut next);
     assert!(!painter.needs_repaint());
     assert!(uploads_in(&next) > 0);
 
@@ -191,7 +138,6 @@ fn a_frame_that_drops_glyphs_asks_for_another_and_the_next_one_recovers() {
             painter.begin_frame(1.0);
             let mut scene = Scene::new();
             painter.text(&mut scene, MANY, TextSpec::mono(40.0), (0.0, 0.0), white);
-            painter.finish_frame(&mut scene);
             painter.needs_repaint()
         })
         .count();
@@ -199,29 +145,24 @@ fn a_frame_that_drops_glyphs_asks_for_another_and_the_next_one_recovers() {
 }
 
 #[test]
-fn an_eviction_while_uploads_may_be_unseen_uploads_every_glyph_afresh() {
+fn a_glyph_whose_page_was_evicted_is_uploaded_again() {
     let mut painter = tiny_atlas_painter();
     let white = Color::rgba(1.0, 1.0, 1.0, 1.0);
+    let draw = |painter: &mut Painter, text: &str| {
+        let mut scene = Scene::new();
+        painter.text(&mut scene, text, TextSpec::mono(40.0), (0.0, 0.0), white);
+        uploads_in(&scene)
+    };
     painter.begin_frame(1.0);
-    let mut scene = Scene::new();
-    painter.text(&mut scene, MANY, TextSpec::mono(40.0), (0.0, 0.0), white);
-    painter.finish_frame(&mut scene);
-    assert!(
-        !painter.recent_uploads.is_empty(),
-        "uploads wait to be repeated"
-    );
-    let before = painter.atlas_epoch();
+    assert_eq!(draw(&mut painter, "A"), 1);
+    draw(&mut painter, MANY);
+    let before = painter.atlas.page_evictions();
 
-    // The overflow evicts a page at the next frame boundary. Repeats for glyphs on
-    // that page would now overwrite other glyphs; dropping them could leave a glyph
-    // that never reached the renderer resident with a stale slot. Start over instead.
+    // The overflow evicts the page at the next frame boundary; its slots are free for
+    // other glyphs, so the glyph must travel again.
     painter.begin_frame(1.0);
-    assert_ne!(painter.atlas_epoch(), before);
-    assert!(painter.atlas.is_empty(), "every glyph is uploaded afresh");
-    assert!(painter.recent_uploads.is_empty());
-    let mut next = Scene::new();
-    painter.finish_frame(&mut next);
-    assert_eq!(uploads_in(&next), 0, "no stale repeats");
+    assert_ne!(painter.atlas.page_evictions(), before);
+    assert_eq!(draw(&mut painter, "A"), 1);
 }
 
 #[test]
@@ -231,7 +172,6 @@ fn a_terminal_zoom_clears_the_shape_and_glyph_caches() {
     painter.begin_frame(1.0);
     let mut scene = Scene::new();
     painter.text(&mut scene, "zoom", TextSpec::mono(16.0), (0.0, 0.0), white);
-    painter.finish_frame(&mut scene);
     painter.begin_frame(1.0);
     assert_eq!(painter.shapes.len(), 1, "same size keeps the caches");
     assert!(!painter.atlas.is_empty());
@@ -239,7 +179,41 @@ fn a_terminal_zoom_clears_the_shape_and_glyph_caches() {
     painter.begin_frame(1.0);
     assert_eq!(painter.shapes.len(), 0);
     assert!(painter.atlas.is_empty());
-    assert!(painter.recent_uploads.is_empty());
+}
+
+#[test]
+fn a_full_shape_cache_ages_out_only_what_is_no_longer_drawn() {
+    let mut painter = Painter::new(Fonts::platform(false));
+    painter.begin_frame(1.0);
+    let spec = TextSpec::ui(13.0);
+    let kept = painter.layout("kept", spec);
+    let idle = painter.layout("idle", spec);
+    let style = StyleKey {
+        face: spec.face,
+        size: spec.size.to_bits(),
+        bold: false,
+        italic: false,
+        scale: 1.0_f32.to_bits(),
+    };
+    for generation in 0..3 {
+        for i in 0..SHAPE_CACHE_LIMIT {
+            let text = format!("{generation} {i}");
+            painter.shapes.insert(style, &text, Arc::clone(&kept));
+        }
+        painter.begin_frame(1.0);
+        assert!(
+            Arc::ptr_eq(&kept, &painter.layout("kept", spec)),
+            "a string still on screen is not shaped again"
+        );
+        assert!(painter.shapes.len() <= 2 * SHAPE_CACHE_LIMIT + 2, "bounded");
+    }
+    assert!(
+        !Arc::ptr_eq(&idle, &painter.layout("idle", spec)),
+        "a string no longer drawn is dropped"
+    );
+    // Closing a secret field replaces the families to drop its strings: both generations.
+    painter.set_families(Fonts::platform(false));
+    assert_eq!(painter.shapes.len(), 0);
 }
 
 #[test]

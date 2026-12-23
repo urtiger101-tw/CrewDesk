@@ -90,13 +90,23 @@ enum Mode {
 }
 
 #[derive(Debug)]
-struct Resolver(Arc<rustls::sign::CertifiedKey>);
+struct Resolver {
+    first: Arc<rustls::sign::CertifiedKey>,
+    /// Presented from the second handshake on, when set.
+    later: Option<Arc<rustls::sign::CertifiedKey>>,
+    handshakes: AtomicUsize,
+}
 impl rustls::server::ResolvesServerCert for Resolver {
     fn resolve(
         &self,
         _: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        Some(self.0.clone())
+        match &self.later {
+            Some(later) if self.handshakes.fetch_add(1, Ordering::SeqCst) > 0 => {
+                Some(later.clone())
+            }
+            _ => Some(self.first.clone()),
+        }
     }
 }
 
@@ -116,6 +126,18 @@ impl Hub {
         version: &'static rustls::SupportedProtocolVersion,
         bad_signature: bool,
     ) -> Self {
+        Self::build(mode, version, bad_signature, false)
+    }
+    /// A hub whose certificate changes after its first handshake.
+    fn changing_certificate() -> Self {
+        Self::build(Mode::Pair, &rustls::version::TLS13, false, true)
+    }
+    fn build(
+        mode: Mode,
+        version: &'static rustls::SupportedProtocolVersion,
+        bad_signature: bool,
+        changing: bool,
+    ) -> Self {
         let root = Root::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -131,10 +153,23 @@ impl Hub {
         };
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let signer = provider.key_provider.load_private_key(private).unwrap();
-        let resolver = Resolver(Arc::new(rustls::sign::CertifiedKey::new(
-            vec![cert],
-            signer,
-        )));
+        let later = changing.then(|| {
+            let other = rcgen::KeyPair::generate().unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+                .unwrap()
+                .self_signed(&other)
+                .unwrap();
+            let key = PrivateKeyDer::Pkcs8(other.serialize_der().into());
+            Arc::new(rustls::sign::CertifiedKey::new(
+                vec![cert.der().clone()],
+                provider.key_provider.load_private_key(key).unwrap(),
+            ))
+        });
+        let resolver = Resolver {
+            first: Arc::new(rustls::sign::CertifiedKey::new(vec![cert], signer)),
+            later,
+            handshakes: AtomicUsize::new(0),
+        };
         let mut config = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[version])
             .unwrap()
@@ -503,16 +538,93 @@ fn noninteractive_pairing_requires_fingerprint_and_reads_code_from_stdin() {
 }
 
 #[test]
+fn the_pairing_code_may_arrive_after_the_hubs_handshake_deadline() {
+    // The fixture hub, like the real one, drops a connection that sends no hello in time (3 s).
+    let hub = Hub::new(Mode::Pair, &rustls::version::TLS13, false);
+    let client = Root::new();
+    let target = format!("lan://{}", hub.address);
+    let mut child = common::command(&client.0)
+        .env("CREWDESK_SOCKET", client.socket())
+        .env("CREWDESK_LANG", "en")
+        .args(["machine", "add", &target, "--label", "A", "--code", "-"])
+        .args(["--fingerprint", &hub.pin])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // A person reads the code off the other screen.
+    thread::sleep(Duration::from_secs(4));
+    stdin.write_all(b"012345\n").unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn pairing_fails_when_the_certificate_changes_after_it_was_checked() {
+    let hub = Hub::changing_certificate();
+    let client = Root::new();
+    let target = format!("lan://{}", hub.address);
+    let output = client.cli(
+        &[
+            "machine",
+            "add",
+            &target,
+            "--label",
+            "A",
+            "--code",
+            "-",
+            "--fingerprint",
+            &hub.pin,
+        ],
+        Some("012345\n"),
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("fingerprint changed"), "{stderr}");
+    assert!(store::get_at(&client.0.join("lan"), &hub.hub_id).is_err());
+}
+
+#[test]
+fn first_use_pairing_is_pinned_to_the_fingerprint_that_was_confirmed() {
+    let hub = Hub::changing_certificate();
+    let mut shown = None;
+    let error = crew::net::setup::join(
+        &format!("lan://{}", hub.address),
+        None,
+        Some("A"),
+        &client::RemoteControl::default(),
+        |fingerprint| {
+            shown = Some(fingerprint.to_string());
+            Ok("012345".into())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(shown.as_deref(), Some(hub.pin.as_str()));
+    assert!(
+        format!("{error:#}").contains("fingerprint changed"),
+        "{error:#}"
+    );
+}
+
+#[test]
 fn request_timeout_and_shared_cancel_close_actual_tls_reads() {
     let hub = Hub::new(Mode::Stall, &rustls::version::TLS13, false);
     let client = hub.client();
     let start = Instant::now();
+    // Long enough for a debug build to finish the TLS handshake and reach the stalled read.
     assert!(
         client::remote_at(
             &client.0.join("lan"),
             &hub.machine(),
             &Request::ApiSnapshot,
-            Duration::from_millis(250),
+            Duration::from_secs(1),
             None
         )
         .is_err()

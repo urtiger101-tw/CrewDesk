@@ -506,7 +506,7 @@ impl Worker {
                 return;
             };
             let pane = job.pane;
-            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.scan(job)));
+            let ran = crate::crash::catch_handled(std::panic::AssertUnwindSafe(|| self.scan(job)));
             if ran.is_err() {
                 crate::log!(
                     "image links {}: scan panicked; contained",
@@ -557,7 +557,7 @@ impl Worker {
         let result = if matches!(source, Source::Url { .. }) && self.mode() != ImageLinks::All {
             Err("skipped: image-links no longer allows URLs".to_string())
         } else {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.deps.load)(&source)))
+            crate::crash::catch_handled(std::panic::AssertUnwindSafe(|| (self.deps.load)(&source)))
                 .unwrap_or_else(|_| Err("panicked while preparing".into()))
         };
         let panes = lock_memory(&self.memory)

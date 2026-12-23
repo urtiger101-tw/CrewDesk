@@ -60,7 +60,7 @@ fn timestamp() -> Result<String, ApiError> {
 }
 
 /// RFC 3339 UTC text (`YYYY-MM-DDTHH:MM:SS.mmmZ`) for a Unix time, without a date crate.
-fn rfc3339_utc(secs: u64, millis: u32) -> String {
+pub(crate) fn rfc3339_utc(secs: u64, millis: u32) -> String {
     let (days, rem) = (secs / 86_400, secs % 86_400);
     let (year, month, day) = civil_from_days(days as i64);
     format!(

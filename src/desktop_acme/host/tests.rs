@@ -4,6 +4,7 @@ mod chrome_menu;
 mod clipboard_worker;
 mod keys_rename;
 mod pointer_buttons;
+mod render_bench;
 mod resize_gestures;
 mod scrollbar;
 mod subagent_gestures;
@@ -35,6 +36,175 @@ fn host() -> (Host, Arc<Mutex<Vec<GuiAction>>>) {
         Host::new(app, Remote::default(), WindowConfig::default()),
         sent,
     )
+}
+
+thread_local! {
+    static FLASHES: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MINIMIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn flashes() -> Vec<bool> {
+    FLASHES.with_borrow_mut(std::mem::take)
+}
+
+fn focus_event(gained: bool) -> PlatformEvent {
+    PlatformEvent::FocusChanged {
+        window: WindowId(1),
+        gained,
+        node_id: 0,
+    }
+}
+
+#[test]
+fn a_waiting_agent_flashes_the_taskbar_only_while_the_window_is_out_of_sight() {
+    let (mut host, _) = host();
+    host.taskbar = taskbar::Taskbar {
+        minimized: || MINIMIZED.get(),
+        flash: |on| FLASHES.with_borrow_mut(|log| log.push(on)),
+    };
+    host.app.state.connection = ConnectionState::Connected;
+    let set = |host: &mut Host, state: PaneState| {
+        host.app.state.agents[0].state = state;
+        // Keep the tab's combined state out of it: this drives the pane alone.
+        for tab in &mut Arc::make_mut(host.app.state.frame.as_mut().unwrap()).tabs {
+            tab.state = None;
+        }
+        host.wake();
+    };
+    set(&mut host, PaneState::Working);
+    set(&mut host, PaneState::Blocked);
+    assert!(flashes().is_empty(), "the window has focus");
+    set(&mut host, PaneState::Working);
+    host.event(focus_event(false));
+    set(&mut host, PaneState::Blocked);
+    assert_eq!(flashes(), [true]);
+    host.event(focus_event(true));
+    assert_eq!(flashes(), [false], "stops on focus");
+
+    // Minimised counts as unfocused even when focus is reported.
+    let (mut host2, _) = host_fixture_with(host.taskbar);
+    MINIMIZED.set(true);
+    set(&mut host2, PaneState::Working);
+    set(&mut host2, PaneState::Done);
+    host2.event(focus_event(true));
+    assert_eq!(flashes(), [true], "still minimised, still flashing");
+    MINIMIZED.set(false);
+    host2.event(focus_event(true));
+    assert_eq!(flashes(), [false]);
+
+    // A dropped connection takes a new baseline.
+    host2.event(focus_event(false));
+    set(&mut host2, PaneState::Working);
+    host2.app.state.connection = ConnectionState::Disconnected;
+    host2.wake();
+    host2.app.state.connection = ConnectionState::Connected;
+    set(&mut host2, PaneState::Blocked);
+    assert!(flashes().is_empty());
+}
+
+#[test]
+fn a_tab_in_the_background_flashes_through_its_combined_state() {
+    let (mut host, _) = host();
+    host.taskbar = taskbar::Taskbar {
+        minimized: || false,
+        flash: |on| FLASHES.with_borrow_mut(|log| log.push(on)),
+    };
+    host.app.state.connection = ConnectionState::Connected;
+    let set = |host: &mut Host, state| {
+        let frame = Arc::make_mut(host.app.state.frame.as_mut().unwrap());
+        let active = frame.active_tab;
+        let tab = frame
+            .tabs
+            .iter_mut()
+            .find(|tab| Some(tab.tab_id) != active)
+            .expect("the sample has a background tab");
+        tab.state = state;
+        host.wake();
+    };
+    set(&mut host, Some(PaneState::Working));
+    host.event(focus_event(false));
+    set(&mut host, Some(PaneState::Blocked));
+    assert_eq!(flashes(), [true]);
+}
+
+fn host_fixture_with(taskbar: taskbar::Taskbar) -> (Host, Arc<Mutex<Vec<GuiAction>>>) {
+    let (mut host, sent) = host();
+    host.taskbar = taskbar;
+    host.app.state.connection = ConnectionState::Connected;
+    (host, sent)
+}
+
+#[test]
+fn a_clicked_notice_shows_in_full_scrolls_and_can_be_dismissed() {
+    let long = "the pane could not be resized because the daemon refused it ".repeat(40);
+    for source in ["local", "daemon"] {
+        let (mut host, _) = host();
+        host.size = (900.0, 420.0);
+        host.app.state.connection = ConnectionState::Connected;
+        if source == "local" {
+            host.app.local_notice = Some(long.clone());
+        } else {
+            host.app.state.notice = Some(long.clone());
+        }
+        host.run_action(UiAction::ShowNotice);
+        assert_eq!(host.dialog, Dialog::Notice(long.clone()), "{source}");
+        let shown: String = super::super::dialogs::dialog_parts(false, &host.dialog)
+            .iter()
+            .filter_map(|part| match part {
+                super::super::dialogs::DialogPart::Line(
+                    line,
+                    super::super::dialogs::Tone::Body,
+                ) => Some(format!("{line} ")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shown.split_whitespace().collect::<Vec<_>>(),
+            long.split_whitespace().collect::<Vec<_>>(),
+            "every word is there"
+        );
+        assert!(host.scroll((10.0, 100.0), -60.0), "taller than the window");
+        assert_eq!(host.dialog_scroll, 60.0);
+        host.dialog_key(PlatformKey::Home, None, None, false);
+        assert_eq!(host.dialog_scroll, 0.0);
+        host.run_action(UiAction::DismissNotice);
+        assert_eq!(host.dialog, Dialog::None);
+        assert_eq!(host.chrome_model(false).notice, "", "{source}");
+    }
+}
+
+#[test]
+fn a_narrow_window_folds_the_sidebar_without_changing_the_saved_choice() {
+    let (mut host, _) = host();
+    let shown = |host: &mut Host, width| {
+        host.size = (width, 700.0); // `frame` normally sets this before painting.
+        host.paint(width, 700.0);
+        (host.chrome_model(false).sidebar_mode, host.sidebar_mode)
+    };
+    use SidebarMode::{Expanded, Rail};
+    assert_eq!(shown(&mut host, 1280.0), (Expanded, Expanded));
+    let wide = host.bodies.first().map(|(_, rect)| rect[0]).unwrap();
+    assert_eq!(
+        shown(&mut host, 800.0),
+        (Rail, Expanded),
+        "folded, not saved"
+    );
+    assert!(
+        host.bodies.first().unwrap().1[0] < wide,
+        "the panes get the room"
+    );
+    assert_eq!(shown(&mut host, 1280.0), (Expanded, Expanded), "comes back");
+    // In a narrow window the toggle opens and folds it for now.
+    assert_eq!(shown(&mut host, 800.0), (Rail, Expanded));
+    host.run_action(UiAction::ToggleSidebar);
+    assert_eq!(shown(&mut host, 800.0), (Expanded, Expanded));
+    host.run_action(UiAction::ToggleSidebar);
+    assert_eq!(shown(&mut host, 800.0), (Rail, Expanded));
+    // A rail the user chose stays a rail.
+    assert_eq!(shown(&mut host, 1280.0), (Expanded, Expanded));
+    host.run_action(UiAction::ToggleSidebar);
+    assert_eq!(shown(&mut host, 800.0), (Rail, Rail));
+    assert_eq!(shown(&mut host, 1280.0), (Rail, Rail));
 }
 
 #[test]

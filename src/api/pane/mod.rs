@@ -6,7 +6,7 @@
 //! close), `keys` (key specs to bytes, send, submit), `read` (pane text and the wait matcher).
 use super::{
     ApiError, ApiResult, POLL_INTERVAL, Pattern, ReadSource, Reply, Request, lock, pane_id_str,
-    pane_json,
+    pane_json, still_connected,
 };
 use crate::server::{Shared, State};
 use serde_json::json;
@@ -22,7 +22,7 @@ pub(crate) mod submit;
 // Kept public path for `super::pane::key_bytes`; no caller outside this module uses it yet.
 #[allow(unused_imports)]
 pub use keys::key_bytes;
-pub use keys::{send_keys, submit, submit_human};
+pub use keys::{PendingInput, send_keys, submit, submit_human};
 pub use read::read_text;
 pub use resume::{resume, resume_pane};
 
@@ -49,9 +49,16 @@ fn run_enter_delay(shared: &Shared, pid: usize) -> u64 {
     }
 }
 
+/// [`handle_for`] for a caller that cannot disconnect.
+#[cfg(test)]
 pub fn handle(shared: &Shared, req: Request) -> ApiResult {
+    handle_for(shared, req, &|| false)
+}
+
+pub(super) fn handle_for(shared: &Shared, req: Request, gone: &dyn Fn() -> bool) -> ApiResult {
     match req {
         Request::PaneResume { pane } => resume(shared, pane),
+        Request::PanePorts { pane } => crate::ports::handle(shared, pane),
         Request::ApiSnapshot
         | Request::SessionList
         | Request::PaneList { .. }
@@ -71,7 +78,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
         | Request::PaneSendKeys { .. }
         | Request::PaneRun { .. }
         | Request::PaneSubmit { .. }
-        | Request::PaneWaitOutput { .. } => io_op(shared, req),
+        | Request::PaneWaitOutput { .. } => io_op(shared, req, gone),
         other => Err(unexpected(&other)),
     }
 }
@@ -117,7 +124,7 @@ fn pane_reply(st: &State, pid: usize) -> ApiResult {
 // terminal I/O: read, send text/keys, run, wait
 // ---------------------------------------------------------------------------
 
-fn io_op(shared: &Shared, req: Request) -> ApiResult {
+fn io_op(shared: &Shared, req: Request, gone: &dyn Fn() -> bool) -> ApiResult {
     match req {
         Request::PaneRead {
             pane,
@@ -142,7 +149,7 @@ fn io_op(shared: &Shared, req: Request) -> ApiResult {
             source,
             lines,
             timeout_ms,
-        } => wait_output(shared, pane, &pattern, source, lines, timeout_ms),
+        } => wait_output(shared, pane, &pattern, source, lines, timeout_ms, gone),
         other => Err(unexpected(&other)),
     }
 }
@@ -159,19 +166,27 @@ fn read_pane(shared: &Shared, pane: usize, source: ReadSource, lines: Option<usi
 /// the lock on its own: a hold or pause-all that lands in between must still stop this write, so
 /// the guard is re-checked here, under the same lock as the write.
 fn send_text(shared: &Shared, pane: usize, text: &str) -> ApiResult {
-    let mut st = lock(shared);
-    let pid = resolve_pane(&st, Some(pane))?;
-    st.guard.refuse(pid)?;
-    st.write_pane(pid, text.as_bytes());
-    st.mark_dirty();
+    let pending = {
+        let mut st = lock(shared);
+        let pid = resolve_pane(&st, Some(pane))?;
+        st.guard.refuse(pid)?;
+        let pending = PendingInput::write(&mut st, pid, text.as_bytes())?;
+        st.mark_dirty();
+        pending
+    };
+    pending.confirm()?;
     Ok(sent())
 }
 
 fn send_keys_op(shared: &Shared, pane: usize, keys: &[String]) -> ApiResult {
-    let mut st = lock(shared);
-    let pid = resolve_pane(&st, Some(pane))?;
-    send_keys(&mut st, pid, keys)?;
-    st.mark_dirty();
+    let pending = {
+        let mut st = lock(shared);
+        let pid = resolve_pane(&st, Some(pane))?;
+        let pending = send_keys(&mut st, pid, keys)?;
+        st.mark_dirty();
+        pending
+    };
+    pending.confirm()?;
     Ok(sent())
 }
 
@@ -184,10 +199,12 @@ fn wait_output(
     source: ReadSource,
     lines: Option<usize>,
     timeout_ms: Option<u64>,
+    gone: &dyn Fn() -> bool,
 ) -> ApiResult {
     let matcher = Matcher::new(pattern)?;
     let deadline = timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     loop {
+        still_connected(gone)?;
         if let Some(line) = find_line(shared, pane, &matcher, source, lines)? {
             return Ok(Reply::Json(json!({"matched": true, "line": line})));
         }

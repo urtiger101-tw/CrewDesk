@@ -4,6 +4,7 @@ use crate::server::desktop::agent_sessions::{
     Throttle, agent_sessions_update, withhold_unfit_agent_sessions,
 };
 use crate::server::desktop::capture::{PaneView, capture, same_view_metadata};
+use crate::server::desktop::controls::CachedControls;
 use crate::server::desktop::target::request_id;
 use crate::server::desktop::*;
 
@@ -203,6 +204,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
         .iter()
         .any(|c| c == "image_previews");
     let patches = welcome.enabled_capabilities.iter().any(|c| c == "patch");
+    let compact = welcome.enabled_capabilities.iter().any(|c| c == "compact");
     if connection
         .write(GridServerMessage::Welcome(welcome), limits.frame_bytes)
         .is_err()
@@ -233,6 +235,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
     let mut agent_retry: Option<Duration>;
     let wants_image_previews = welcome_image_previews;
     let mut published_image_previews = None;
+    let mut last_frame: Option<Instant> = None;
     'connection: loop {
         if closed.load(Ordering::Acquire) {
             break;
@@ -318,7 +321,15 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                 published_image_previews = Some(rev);
             }
         }
-        if pending.is_none() && dirty.swap(false, Ordering::AcqRel) {
+        // A frame too close behind the previous one is held back, and the client is still
+        // served while it waits.
+        let due = pending.is_none() && dirty.load(Ordering::Acquire);
+        let hold = due
+            .then(|| frame_wait(last_frame, Instant::now()))
+            .flatten();
+        if due && hold.is_none() {
+            // Cleared before the capture: a later change asks for another frame.
+            dirty.swap(false, Ordering::AcqRel);
             let started = Instant::now();
             let prepared = prepare_frame(&shared, id, &limits, baseline.as_ref());
             if let Some((count, max)) = slow_frames.note(started.elapsed(), Instant::now()) {
@@ -342,6 +353,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
             {
                 let revision = model.revision;
                 connection.arm(Some(Instant::now() + ACK_TIMEOUT));
+                let model = GridControls::clone(&model);
                 if connection
                     .write(GridServerMessage::Controls(model), limits.frame_bytes)
                     .is_err()
@@ -356,10 +368,10 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                     .as_ref()
                     .is_some_and(|baseline| same_content(&baseline.frame, &grid.frame))
             {
-                let next = next_transaction(
+                let next = next_transaction_with(
                     baseline.as_ref(),
                     &grid.frame,
-                    patches,
+                    Encoding { patches, compact },
                     &mut stream_id,
                     &limits,
                 );
@@ -385,6 +397,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                         break 'connection;
                     }
                 }
+                last_frame = Some(Instant::now());
                 pending = Some(Pending {
                     stream: transaction_stream,
                     seq: transaction_seq,
@@ -393,23 +406,31 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                 });
             }
         }
-        let wait = pending
-            .as_ref()
-            .map_or(Duration::from_secs(3600), |pending| {
-                pending.deadline.saturating_duration_since(Instant::now())
-            });
-        // A throttled agent session revision wakes the worker when its interval ends.
-        let wait = agent_retry.map_or(wait, |retry| wait.min(retry));
-        let event = match receiver.recv_timeout(wait) {
-            Ok(event) => event,
-            Err(mpsc::RecvTimeoutError::Timeout)
-                if pending
-                    .as_ref()
-                    .is_none_or(|pending| Instant::now() < pending.deadline) =>
-            {
-                continue;
+        let event = if let Some(hold) = hold {
+            match receive_within(&receiver, hold) {
+                Ok(Some(event)) => event,
+                Ok(None) => continue,
+                Err(_) => break,
             }
-            Err(_) => break,
+        } else {
+            let wait = pending
+                .as_ref()
+                .map_or(Duration::from_secs(3600), |pending| {
+                    pending.deadline.saturating_duration_since(Instant::now())
+                });
+            // A throttled agent session revision wakes the worker when its interval ends.
+            let wait = agent_retry.map_or(wait, |retry| wait.min(retry));
+            match receiver.recv_timeout(wait) {
+                Ok(event) => event,
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if pending
+                        .as_ref()
+                        .is_none_or(|pending| Instant::now() < pending.deadline) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
         };
         match event {
             Wake::Closed => break,
@@ -584,6 +605,39 @@ fn spawn_reader(
     })
 }
 
+/// A screen frame follows the previous one no sooner than this, so output that arrives in
+/// pieces travels as one frame. The first frame after a quiet spell is not delayed.
+const FRAME_SPACING: Duration = Duration::from_millis(8);
+
+/// How long a frame due `now` must still wait after the one sent at `last`.
+pub(super) fn frame_wait(last: Option<Instant>, now: Instant) -> Option<Duration> {
+    FRAME_SPACING
+        .checked_sub(now.saturating_duration_since(last?))
+        .filter(|wait| !wait.is_zero())
+}
+
+/// The next event if one arrives within `window`. A timed receive on Windows rounds up to
+/// the system tick, which is longer than the frame spacing, so this looks between short
+/// sleeps instead.
+pub(super) fn receive_within<T>(
+    receiver: &mpsc::Receiver<T>,
+    window: Duration,
+) -> Result<Option<T>, mpsc::TryRecvError> {
+    let due = Instant::now() + window;
+    loop {
+        match receiver.try_recv() {
+            Ok(event) => return Ok(Some(event)),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(error) => return Err(error),
+        }
+        let left = due.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(left.min(Duration::from_millis(1)));
+    }
+}
+
 /// A frame preparation slower than this is counted as slow.
 const SLOW_PREPARE: Duration = Duration::from_millis(5);
 /// Slow frames are reported at most once per this interval per client worker.
@@ -673,13 +727,38 @@ struct PreparedGrid {
 
 struct PreparedFrame {
     grid: Option<PreparedGrid>,
-    controls: Option<GridControls>,
+    controls: Option<Arc<CachedControls>>,
 }
 
 /// Whether two frames show the same thing. The view revision is ignored: every
 /// invalidation bumps it, including ones that change nothing this client sees.
 pub(super) fn same_content(a: &GridFrame, b: &GridFrame) -> bool {
     same_view_metadata(a, b) && a.panes == b.panes
+}
+
+/// What the client negotiated about snapshot messages.
+#[derive(Clone, Copy)]
+pub(super) struct Encoding {
+    /// Patches against the acknowledged frame (`patch`).
+    pub(super) patches: bool,
+    /// Packed cells and Begin (`compact`).
+    pub(super) compact: bool,
+}
+
+/// [`next_transaction_with`] in the plain forms.
+#[cfg(test)]
+pub(super) fn next_transaction(
+    baseline: Option<&Baseline>,
+    frame: &GridFrame,
+    patches: bool,
+    stream_id: &mut u64,
+    limits: &GridLimits,
+) -> Option<grid::DisplayTransaction> {
+    let encoding = Encoding {
+        patches,
+        compact: false,
+    };
+    next_transaction_with(baseline, frame, encoding, stream_id, limits)
 }
 
 /// The next transaction toward `frame`. With the `patch` capability and an acknowledged
@@ -693,13 +772,23 @@ pub(super) fn same_content(a: &GridFrame, b: &GridFrame) -> bool {
 ///
 /// Both `frame` and the baseline's frame come from `prepare_frame`, which already ran
 /// `GridFrame::validate`, so the prevalidated builders skip a second full-frame encode.
-pub(super) fn next_transaction(
+pub(super) fn next_transaction_with(
     baseline: Option<&Baseline>,
     frame: &GridFrame,
-    patches: bool,
+    encoding: Encoding,
     stream_id: &mut u64,
     limits: &GridLimits,
 ) -> Option<grid::DisplayTransaction> {
+    let patch_of = if encoding.compact {
+        grid::compact_patch_transaction_prevalidated
+    } else {
+        grid::patch_transaction_prevalidated
+    };
+    let full_of = if encoding.compact {
+        grid::compact_full_transaction_prevalidated
+    } else {
+        grid::full_transaction_prevalidated
+    };
     debug_assert!(frame.validate(limits).is_ok());
     debug_assert!(baseline.is_none_or(|base| base.frame.validate(limits).is_ok()));
     let fits = |transaction: &grid::DisplayTransaction, applied_frame_bytes| {
@@ -708,23 +797,16 @@ pub(super) fn next_transaction(
                 .staging_bytes(applied_frame_bytes)
                 .is_ok_and(|bytes| bytes <= limits.staging_bytes as usize)
     };
-    if patches
+    if encoding.patches
         && let Some(base) = baseline
         && let Some(seq) = base.seq.checked_add(1)
-        && let Ok(transaction) = grid::patch_transaction_prevalidated(
-            &base.frame,
-            frame,
-            base.stream,
-            seq,
-            base.seq,
-            limits,
-        )
+        && let Ok(transaction) = patch_of(&base.frame, frame, base.stream, seq, base.seq, limits)
         && fits(&transaction, base.encoded_bytes)
     {
         return Some(transaction);
     }
     *stream_id = stream_id.checked_add(1)?;
-    grid::full_transaction_prevalidated(frame, *stream_id, 1, limits)
+    full_of(frame, *stream_id, 1, limits)
         .ok()
         .filter(|transaction| fits(transaction, 0))
 }
@@ -738,13 +820,13 @@ fn prepare_frame(
     let acknowledged = baseline.map(|base| (&base.frame, base.pane_views.as_slice()));
     let capture = capture(shared, id, acknowledged)?;
     let controls = capture.controls;
-    if let Some(model) = &controls {
-        grid::write_frame(
-            &mut io::sink(),
-            &ServerMsg::Grid(Box::new(GridServerMessage::Controls(model.clone()))),
-            limits.frame_bytes,
-        )
-        .map_err(|_| GridError::LimitExceeded)?;
+    // The limit `write_frame` applies.
+    let frame_bytes = limits.frame_bytes.min(MAX_FRAME_BYTES) as usize;
+    if controls
+        .as_ref()
+        .is_some_and(|model| model.wire_bytes > frame_bytes)
+    {
+        return Err(GridError::LimitExceeded);
     }
     let grid = capture
         .grid
@@ -761,134 +843,5 @@ fn prepare_frame(
 }
 
 #[cfg(test)]
-mod capture_bench {
-    use super::*;
-    use std::hint::black_box;
-
-    #[test]
-    #[ignore = "opt-in release timing; use --release --ignored --nocapture"]
-    fn repeated_desktop_capture_timing() {
-        let (mut state, _, _) = crate::server::arrangements::tests::mock_pane_state();
-        let (rows, cols) = (50, 160);
-        let session = &mut state.sessions[0];
-        session.rows = rows;
-        session.cols = cols;
-        let pane = state.panes.get_mut(&9).unwrap();
-        pane.parser.screen_mut().set_size(rows, cols);
-        let fill = format!(
-            "{}\x1b[1;31m{}界a\u{301}\x1b[0m",
-            "text ".repeat(17),
-            "中".repeat(5)
-        );
-        for _ in 0..250 {
-            pane.parser.process(fill.as_bytes());
-            pane.parser.process(b"\r\n");
-        }
-        state.desktop.pane_changed(9, (rows, cols), false, false);
-        let id = state.desktop.insert_test_client(&[]);
-        let shared = Arc::new(Mutex::new(state));
-        let limits = GridLimits::default();
-        let first = prepare_frame(&shared, id, &limits, None)
-            .unwrap()
-            .grid
-            .unwrap();
-        let first_frame = first.frame.clone();
-        let first_encoded = first.encoded_bytes;
-        let baseline = Baseline::acknowledge(1, 1, first);
-
-        sample("idle-check", 100, || {
-            shared.lock().unwrap().desktop.invalidate();
-            let prepared = prepare_frame(black_box(&shared), id, &limits, Some(&baseline)).unwrap();
-            assert!(black_box(prepared).grid.is_none());
-        });
-
-        {
-            let mut state = shared.lock().unwrap();
-            let pane = state.panes.get_mut(&9).unwrap();
-            pane.parser.process(b"\x1b[24;15Htyped!");
-            state.desktop.pane_changed(9, (rows, cols), false, false);
-        }
-        let next = prepare_frame(&shared, id, &limits, Some(&baseline))
-            .unwrap()
-            .grid
-            .unwrap()
-            .frame;
-        let patch_inputs = (0..100).map(|_| first_frame.clone()).collect::<Vec<_>>();
-        sample_batched("first-patch-after-ack", &patch_inputs, |frame| {
-            let baseline = Baseline {
-                frame,
-                stream: 1,
-                seq: 1,
-                pane_views: Vec::new(),
-                encoded_bytes: first_encoded,
-            };
-            let mut stream = 1;
-            let tx = next_transaction(
-                Some(&baseline),
-                black_box(&next),
-                true,
-                &mut stream,
-                &limits,
-            )
-            .unwrap();
-            assert_eq!(black_box(tx).seq, 2);
-            baseline
-        });
-
-        let state = shared.lock().unwrap();
-        let screen = state.panes[&9].parser.screen();
-        let version = state.desktop.panes[&9];
-        for (label, scroll) in [("live-export", 0), ("history-export", 85)] {
-            sample(label, 200, || {
-                black_box(
-                    super::super::export::export_pane(black_box(screen), 9, version, scroll)
-                        .unwrap(),
-                );
-            });
-        }
-    }
-
-    fn sample(label: &str, iterations: usize, mut run: impl FnMut()) {
-        let mut samples = Vec::with_capacity(7);
-        for round in 0..8 {
-            let start = Instant::now();
-            for _ in 0..iterations {
-                run();
-            }
-            let elapsed = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
-            if round > 0 {
-                samples.push(elapsed);
-            }
-        }
-        report(label, samples);
-    }
-
-    fn sample_batched(
-        label: &str,
-        inputs: &[GridFrame],
-        mut run: impl FnMut(GridFrame) -> Baseline,
-    ) {
-        let mut samples = Vec::with_capacity(7);
-        for round in 0..8 {
-            let fresh = inputs.to_vec();
-            let mut outputs = Vec::with_capacity(inputs.len());
-            let start = Instant::now();
-            for input in fresh {
-                outputs.push(black_box(run(black_box(input))));
-            }
-            let elapsed = start.elapsed().as_secs_f64() * 1e6 / inputs.len() as f64;
-            if round > 0 {
-                samples.push(elapsed);
-            }
-        }
-        report(label, samples);
-    }
-
-    fn report(label: &str, mut samples: Vec<f64>) {
-        samples.sort_by(f64::total_cmp);
-        eprintln!(
-            "{label}: median {:.2} us/op, samples {samples:.2?}",
-            samples[samples.len() / 2]
-        );
-    }
-}
+#[path = "capture_bench.rs"]
+mod capture_bench;

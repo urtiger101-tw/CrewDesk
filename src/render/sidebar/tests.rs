@@ -457,6 +457,30 @@ fn overflow_ends_with_more_marker_and_keeps_footer() {
     );
 }
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Closed sessions give up their space before the attached group and its
+    /// focused pane; the overflow chip counts the dropped rows (e3a15a0).
+    #[test]
+    fn prop_sidebar_overflow_keeps_attached_group_and_counts_hidden_rows(
+        count in 12usize..40,
+        index in 0usize..40,
+        height in 10u16..16,
+    ) {
+        let attached = index % count;
+        let groups: Vec<_> = (0..count).map(|i| {
+            group(i, &format!("s{i}"), i == attached, vec![pv(i + 1, Status::Idle, "agent", None, i == attached)])
+        }).collect();
+        let rows = layout_rows(&groups, true, true, 25, height, Lang::En);
+        let visible_groups = rows.iter().filter(|row| matches!(row.kind, SidebarKind::SessionOpen | SidebarKind::SessionClosed)).count();
+        prop_assert!(y_of(&rows, SidebarKind::Pane).is_some());
+        prop_assert_eq!(more_count(&rows), Some(count - visible_groups));
+    }
+}
+
 #[test]
 fn sixteen_sessions_at_height_ten_keep_attached_group_and_focus() {
     let groups = sixteen_groups();

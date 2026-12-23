@@ -42,6 +42,7 @@ Argument errors exit 2 in every command group (an unknown top-level command also
 - **Usage errors** of `peer`, `msg`, `collab` and `task` stay single-line JSON on stderr (`{"error":{"code":"invalid_argument","message":...}}`) and exit 2, so hooks can parse stderr as one JSON value.
 - `--machine` keeps its JSON error shape (`{"error":{"code":"remote_error",...}}` on stderr); a usage error there exits 2, a remote or transport failure exits 1.
 - Every other human-readable error line from the CLI is prefixed `crewdesk-hub: ` (for example `crewdesk-hub: usage: crewdesk-hub kill-session -t NAME`). Read the exit code first, then stderr.
+- A one-shot command (`ls`, `kill-session`, `send-keys`, `split-window`, ...) exits 1 when the daemon's reply is missing or cut off.
 - Tables use Unicode glyphs only on a terminal. When stdout is not a terminal, `NO_COLOR` is set to a non-empty value, or `TERM=dumb`, they fall back to ASCII (`doctor` today).
 - Shell completion: `source <(crewdesk-hub completions bash)`; `crewdesk-hub completions powershell | Out-String | Invoke-Expression`. zsh and fish: redirect the script into your completions directory.
 - Machine-readable shapes: `crewdesk-hub schema --list`, then `crewdesk-hub schema doctor`.
@@ -72,6 +73,7 @@ Non-interactive alternatives: `crewdesk-hub new -d -s NAME` (create in backgroun
 | `agent_blocked` | The agent is waiting for approval or a question. Send no input; read the screen and ask the human. |
 | `agent_prompt_stalled` | The prompt was sent but the agent did not start. `read` before resending. |
 | `invalid_argument` | Fix the arguments and retry. Nothing was sent. |
+| `pane_input_failed` | The pane did not accept the input within 2 s, or its input is gone. The input may be missing or partial, and a later Enter was not sent. `read` before resending. |
 | `session_not_found` | There is no such session. Report it; do not create one implicitly. |
 | `server_not_running` | No daemon is running. API commands print this JSON and exit 1; start one with `new -d -s NAME` only if that is your job. |
 | `message_conflict` | `msg send` reused a `--key` with different content. |
@@ -118,10 +120,25 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 | `pane report-agent <id> --source ID --agent LABEL --state idle\|working\|blocked\|unknown [--message TEXT] [--seq N] [-- RESUME_CMD...]` | Hooks report agent state. |
 | `pane release-agent <id> --source ID --agent LABEL [--seq N]` | Release that report. |
 | `pane report-metadata pN --source ID [--token K=V] ...` | Display metadata; see [metadata-display.md](metadata-display.md). |
+| `pane ports [TARGET]` | Listening TCP ports of the processes in each pane; see [Listening ports](#listening-ports). No target = every pane. |
+
+#### Listening ports
+
+```sh
+crewdesk-hub pane ports p3
+# {"result":{"panes":[{"pane_id":"p3","ports":[{"pid":4242,"process":"node.exe","address":"0.0.0.0","addresses":["0.0.0.0","::"],"port":3000}]}]}}
+```
+
+- One entry per process and port. Its IPv4 and IPv6 sockets are merged: `addresses` has them all, `address` is the first (IPv4 before IPv6, the wildcard before specific addresses). `process` is the executable name (on Linux, the kernel's name of at most 15 characters).
+- It reads the system when you run it; nothing polls or caches. Windows and Linux only; other platforms answer `not_supported`. A pane whose process tree cannot be established has an `error` field.
+- Attribution follows parent process links from the pane's shell. A server whose parent process has exited (for example one started through a launcher that returned) may not be attributed to its pane. Ports opened on a pane's behalf by processes outside its tree are not listed either: Windows HTTP.sys (`HttpListener`, IIS; owned by PID 4), WSL and Docker relays, services. On Linux, sockets of other users' processes (`sudo`) are not visible.
+- For a saved machine use `crewdesk-hub --machine ID pane ports`; the remote hub answers for its own panes and needs a version that has this command.
 
 ### 4.2 Agent (`agent`)
 
 `agent list`, `agent get <target>`, `agent read <target> [--source visible|recent] [--lines N]`, `agent send-keys <target> <key>...`, `agent focus <target>`, `agent prompt <target> <text> [--wait [--until S]... [--timeout MS]]`, `agent wait <target> [--until S]... [--timeout MS]`, `agent rename <target> <name> | --clear`.
+
+An agent that finished its turn while its subagents still run is `working`, so `--until done` waits for them. A subagent that has sent nothing for 30 minutes is no longer counted.
 
 ### 4.3 Session, server, snapshot
 
@@ -158,12 +175,22 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 | `mcp_registered` | Claude Code or Codex config registers CrewDesk's MCP server (read-only; see [mcp.md](mcp.md)) | Never fails; `pass` when registered, otherwise `skip` (with the fix command as a hint; panes get the server injected automatically) |
 | `mcp` | `<this exe> mcp serve` answers `initialize` and `tools/list` over stdio within 5 s | It does not answer |
 | `environment` | Color or terminal hazards (`NO_COLOR`, `TERM=dumb`, `CLICOLOR=0`, `FORCE_COLOR=0`) | Never fails; warns |
+| `crashes` | Panic records of this CrewDesk home (see [Crash records](#crash-records)); paths are listed | Never fails; warns when a crash was recorded in the last 7 days |
 
 Exit code: `0` when no check failed (warnings are fine), `1` when any failed, `2` for a usage error (`doctor --bogus`). `doctor help`, `doctor --help` and `doctor -h` print help and exit 0.
 
 Text output is an aligned table with `✓`, `!`, `✗` and `-` (skipped) markers; when stdout is not a terminal, `NO_COLOR` is set and non-empty, or `TERM=dumb`, it uses `[ok]`, `[!!]`, `[xx]` and `[--]`. `--verbose` adds per-check details. When the daemon is reachable, the older daemon lines (`Client X / daemon Y (PID N)`, `Daemon executable:`, `Pane colors:`, ...) follow the table.
 
 `--json` prints `{"result":{"ok":bool,"checks":[{"id","status","summary","hint","fix","details"}],...}}` on stdout, with the same exit code. `result` also keeps the daemon fields (`version`, `pid`, `socket`, `executable`, `started_at_unix_ms`, `environment_hazards`, ...) when the daemon answered, plus `client_version`, `client_executable` and `client_socket`. Not covered: `crewdesk-hub integration doctor` (per-agent detection) stays a separate command.
+
+#### Crash records
+
+A panic in the hub, the desktop or a CLI process writes one JSON file to `<CrewDesk home>/crashes/` (`%APPDATA%\crewdesk\crashes` by default on Windows): `time`, `time_unix_ms`, `version`, `role` (`hub`, `desktop`, `cli`, `mcp`, `remote-api`), `pid`, `thread`, `location`, `message`, `backtrace` and `handled`. Release builds are stripped, so there the `backtrace` has few names and `location` is the useful field.
+
+- Nothing is sent anywhere. No environment variables, arguments or terminal contents are collected, but a panic message can quote data the program was processing: read a record before you share it.
+- A record is at most 48 KiB. The newest 20 crashes (`crash-*.json`) and, apart from them, 10 handled panics (`handled-*.json`) are kept.
+- `handled` panics are bugs the program survived (for example a failed API request, or a terminal parser failure that reset a pane); doctor lists them and does not warn. Known decoder failures on untrusted JPEG data are not recorded, and neither is the panic from writing to a pipe whose reader has left.
+- `doctor` shows the newest five (`--json`: all, under the check's `records`). Delete the files to clear the warning.
 
 ### 4.3a `status` and event filters
 
@@ -188,7 +215,7 @@ Text output is an aligned table with `✓`, `!`, `✗` and `-` (skipped) markers
 
 `workspace list|get|create|rename|move|focus|close`, `tab list|get|create|rename|move|focus|close` (stable `wN`/`tN` ids, `--workspace ID|NAME`, `--cwd`, `--env K=V` repeatable, `--command TEXT|--profile NAME`, `--account NAME`, creation defaults to `--no-focus`). `tab move ... --to-workspace` transfers a live tab. See [workspace-move.md](workspace-move.md).
 
-`worktree list|create|open|remove [--dry-run]` (`--repo PATH`, `create --path PATH --branch NAME [--base REF] [--no-open]`). Removal refuses active, dirty, locked and primary checkouts. `workspace close`, `tab close`, `pane close`, `worktree remove` and `server stop` accept `--dry-run`; see [Preview with `--dry-run`](#preview-with---dry-run).
+`worktree list|create|open|remove [--dry-run]` (`--repo PATH`, `create --path PATH --branch NAME [--base REF] [--no-open] [--command TEXT|--profile NAME] [--account NAME]`, `remove --path PATH [--discard-build-output] [--delete-merged-branch]`). Removal refuses active, dirty, ignored-file, locked and primary checkouts and keeps the branch unless the flags say otherwise; see [Opt-in cleanup on remove](automation.md#opt-in-cleanup-on-remove). `workspace close`, `tab close`, `pane close`, `worktree remove` and `server stop` accept `--dry-run`; see [Preview with `--dry-run`](#preview-with---dry-run).
 
 ### 4.5 Messages and tasks
 
@@ -295,7 +322,7 @@ crewdesk-hub pane close p3 --dry-run
 # {"result":{"dry_run":true,"would":{"close":[{"pane_id":"p3","agent":"claude","state":"working",...}],"closes_tab":false,"closes_workspace":false}}}
 ```
 
-- `worktree remove --dry-run` runs every removal check and reports `{"remove":{path,branch}}`; refusals keep their codes (`worktree_dirty`, `worktree_in_use`, ...).
+- `worktree remove --dry-run` runs every removal check and reports `{"remove":{path,branch}}`; refusals keep their codes (`worktree_dirty`, `worktree_in_use`, ...). With `--discard-build-output` the plan adds `discarded` and `discarded_count`; with `--delete-merged-branch` it adds `branch_result.would_delete`.
 - `server stop --dry-run` reports the sessions, panes and agents it would end.
 - Every plan has `"stops_server"`: `true` when the hub would exit afterwards (`server stop`, or a close that ends the last workspace), `false` otherwise.
 - A missing target exits 1 with the usual code. `--dry-run` on any other command, given twice, with a value, or after `--` is a usage error (exit 2).
@@ -319,6 +346,7 @@ For other risky actions use the read-only forms: `orchestrator plan FILE`, `work
 
 - `CREWDESK_LOG=/path/to/file` makes the daemon and CLI append timestamped lines (`[epoch ms] message`). The file rotates once to `<file>.1` above 8 MiB. Unset means no logging; a failing write is dropped silently.
 - `crewdesk-hub events list|wait` (with `--kind`/`--pane`) is the structured, resumable stream of state changes.
+- Panics leave local [crash records](#crash-records), which `doctor` reports.
 - `crewdesk-hub doctor --json` returns `ok`, a `checks` list (see 4.3b), `version`, `pid`, `executable`, `socket`, `client_executable`, `client_socket` and `environment_hazards`. Compare `client_socket` with the daemon `socket` when a command seems to reach the wrong hub. It is diagnostic only; do not restart a running daemon because of it.
 - Isolation variables: `CREWDESK_HOME`, `CREWDESK_SOCKET`, `CREWDESK_CONFIG`, `CREWDESK_STATE`, `CREWDESK_PLUGIN_HOME`, `CREWDESK_INBOX_STORE`, `CREWDESK_MACHINES`. See [crewdesk-hub.md](crewdesk-hub.md).
 

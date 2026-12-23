@@ -102,7 +102,11 @@ fn overflow_rows(
     can_restart_hub: bool,
     sidebar: SidebarMode,
 ) -> Vec<MenuRow> {
-    let af_label = format!("{}{autofocus}", pick(zh, "AutoFocus: ", "自動焦點："));
+    let af_label = format!(
+        "{}{}",
+        pick(zh, "AutoFocus: ", "自動焦點："),
+        super::chrome::autofocus_word(zh, autofocus)
+    );
     let af = MenuItem {
         checked: autofocus != "off",
         ..plain_item(&af_label, UiAction::ToggleAutofocus)
@@ -232,6 +236,10 @@ pub(super) fn menu_rows(kind: MenuKind, model: &ChromeModel) -> Vec<MenuRow> {
                         },
                     ]
                 }
+                ContextTarget::WorkspaceRow(id) => vec![plain_item(
+                    pick(zh, "Rename workspace", "重新命名工作區"),
+                    UiAction::RenameWorkspace(id),
+                )],
                 ContextTarget::Workspace => vec![
                     plain_item(pick(zh, "New pane", "新增窗格"), UiAction::NewPane),
                     plain_item(pick(zh, "New tab", "新增分頁"), UiAction::NewTab),

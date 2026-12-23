@@ -9,6 +9,7 @@ use super::{
     Request, Status, Target, WaitSpec, clean_text, is_agent_name, lock, pane_id_str, pane_json,
 };
 use crate::config::Config;
+use crate::integrations::claude_status::{self, HookEvent, Update};
 use crate::server::{Pane, Shared, State};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +21,24 @@ const SUBMIT_ENTER_DELAY_MS: u64 = 150;
 const PROMPT_START_LIMIT: Duration = Duration::from_millis(5000);
 /// Default wait set when a request names no statuses.
 const DEFAULT_UNTIL: [Status; 3] = [Status::Idle, Status::Done, Status::Blocked];
+
+/// Work reports a pane has received. A turn can start and end between two polls, so a waited
+/// prompt compares these counts instead of only sampling the state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Turns {
+    working: u64,
+    blocked: u64,
+}
+
+impl Turns {
+    fn count(&mut self, reported: Status) {
+        match reported {
+            Status::Working => self.working = self.working.saturating_add(1),
+            Status::Blocked => self.blocked = self.blocked.saturating_add(1),
+            _ => {}
+        }
+    }
+}
 
 /// Zero is reserved for a restored, not-yet-reported occupant. Tokens are local to one
 /// server process: no request or wait survives a server restart.
@@ -76,8 +95,25 @@ fn missing_agent(pane: usize) -> ApiError {
     )
 }
 
-/// Effective status of a pane.
+/// A running subagent silent for this long no longer holds its parent in `working`: its
+/// completion report was probably lost, and a wait must not hang on it.
+pub(crate) const SUBAGENT_SILENCE_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// Effective status of a pane. A finished agent whose subagents still run is still working.
 pub fn status(p: &Pane, cfg: &Config) -> Status {
+    match own_status(p, cfg) {
+        Status::Idle | Status::Done
+            if p.subagent_hold.is_some_and(|until| Instant::now() < until)
+                && p.effective_agent_kind().is_some() =>
+        {
+            Status::Working
+        }
+        state => state,
+    }
+}
+
+/// The agent's own state, from its reports or the terminal, without its subagents.
+fn own_status(p: &Pane, cfg: &Config) -> Status {
     if p.agent.is_none()
         && let Some(program) = p.program_status()
     {
@@ -89,6 +125,25 @@ pub fn status(p: &Pane, cfg: &Config) -> Status {
         p.attention,
         p.active_prompt_hint(cfg).is_some(),
     )
+}
+
+impl State {
+    /// Refresh what a pane's subagents mean for its status. Call after they changed.
+    pub(crate) fn sync_subagent_hold(&mut self, pid: usize) {
+        let until = self
+            .subagents
+            .running_activity(pid)
+            .and_then(|at| at.checked_add(SUBAGENT_SILENCE_LIMIT));
+        let Some(p) = self.panes.get_mut(&pid) else {
+            return;
+        };
+        let held = p.subagent_hold.is_some();
+        p.subagent_hold = until;
+        if held != until.is_some() {
+            self.mark_dirty();
+            self.autofocus_update(Instant::now());
+        }
+    }
 }
 
 /// Pure decision table behind [`status`].
@@ -138,8 +193,14 @@ struct Report {
     resume: Vec<String>,
 }
 
-/// Dispatch for agent requests. Other requests are routed by `api::handle`.
+/// [`handle_for`] for a caller that cannot disconnect.
+#[cfg(test)]
 pub fn handle(shared: &Shared, req: Request) -> ApiResult {
+    handle_for(shared, req, &|| false)
+}
+
+/// Dispatch for agent requests. Other requests are routed by `api::handle`.
+pub(super) fn handle_for(shared: &Shared, req: Request, gone: &dyn Fn() -> bool) -> ApiResult {
     let start = Instant::now();
     let value = match req {
         Request::PaneReportAgent {
@@ -168,6 +229,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
             agent,
             seq,
         } => release_agent(shared, pane, &source, &agent, seq),
+        Request::PaneClaudeHook { pane, event } => claude_hook(shared, pane, &event),
         Request::AgentList => Ok(agent_list(&lock(shared))),
         Request::AgentGet { target } => {
             let st = lock(shared);
@@ -181,9 +243,9 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
         } => return read_agent(shared, &target, source, lines),
         Request::AgentSendKeys { target, keys } => send_keys_to(shared, &target, &keys),
         Request::AgentPrompt { target, text, wait } => {
-            agent_prompt(shared, &target, &text, wait.as_ref(), start)
+            agent_prompt(shared, &target, &text, wait.as_ref(), start, gone)
         }
-        Request::AgentWait { target, wait } => agent_wait(shared, &target, &wait, start),
+        Request::AgentWait { target, wait } => agent_wait(shared, &target, &wait, start, gone),
         Request::AgentRename { target, name } => rename_agent(shared, &target, name),
         Request::AgentFocus { target } => focus_agent(shared, &target),
         other => {
@@ -345,57 +407,108 @@ fn report_agent(shared: &Shared, pid: usize, mut r: Report) -> Result<Value, Api
     validate_report(&r)?;
     r.agent = normalize_label(&r.agent)?;
     let mut st = lock(shared);
-    let p = st
-        .panes
-        .get_mut(&pid)
-        .ok_or_else(|| ApiError::pane_not_found(pid))?;
-    let applied = !is_stale(p.agent.as_ref(), &r.source, r.seq);
-    if applied {
-        let turned_blocked = r.state == Status::Blocked
-            && !p.agent.as_ref().is_some_and(|a| a.state == Status::Blocked);
-        let agent = merge_info(p.agent.as_ref(), r)?;
-        if agent.state == Status::Idle && p.attention {
-            if p.agent.as_ref().is_none_or(|old| old.state != Status::Idle) {
-                p.done_since = Some(Instant::now());
-            }
-        } else {
-            p.done_since = None;
-        }
-        let event = json!({"instance": agent.instance, "source": agent.source, "agent": agent.agent, "state": agent.state.as_str()});
-        p.agent = Some(agent);
-        st.events.record("agent.status", Some(pid), event);
-        st.relayout_pane(pid);
-        st.autofocus_update(Instant::now());
-        if turned_blocked {
-            crate::commands::notify_blocked(&mut st, pid);
-        }
-    }
+    let applied = apply_report(&mut st, pid, r)?;
     Ok(json!({"applied": applied, "pane": pane_obj(&st, pid)?}))
 }
 
-fn release_agent(
-    shared: &Shared,
-    pid: usize,
-    source: &str,
-    agent: &str,
-    seq: Option<u64>,
-) -> Result<Value, ApiError> {
-    let agent = normalize_label(agent)?;
-    let mut guard = lock(shared);
-    let st = &mut *guard;
+/// Store a validated report unless it is stale.
+fn apply_report(st: &mut State, pid: usize, r: Report) -> Result<bool, ApiError> {
     let p = st
         .panes
         .get_mut(&pid)
         .ok_or_else(|| ApiError::pane_not_found(pid))?;
-    if !may_release(p.agent.as_ref(), source, &agent) {
-        return Err(ApiError::new(
-            "agent_not_found",
-            format!("no agent {agent:?} from {source:?} on {}", pane_id_str(pid)),
-        ));
+    if is_stale(p.agent.as_ref(), &r.source, r.seq) {
+        return Ok(false);
     }
-    if is_stale(p.agent.as_ref(), source, seq) {
-        return Ok(json!({"released": false}));
+    let turned_blocked =
+        r.state == Status::Blocked && !p.agent.as_ref().is_some_and(|a| a.state == Status::Blocked);
+    let agent = merge_info(p.agent.as_ref(), r)?;
+    if agent.state == Status::Idle && p.attention {
+        if p.agent.as_ref().is_none_or(|old| old.state != Status::Idle) {
+            p.done_since = Some(Instant::now());
+        }
+    } else {
+        p.done_since = None;
     }
+    let event = json!({"instance": agent.instance, "source": agent.source, "agent": agent.agent, "state": agent.state.as_str()});
+    p.turns.count(agent.state);
+    p.agent = Some(agent);
+    st.events.record("agent.status", Some(pid), event);
+    st.relayout_pane(pid);
+    st.autofocus_update(Instant::now());
+    if turned_blocked {
+        crate::commands::notify_blocked(st, pid);
+    }
+    Ok(true)
+}
+
+/// Fold one injected Claude hook event into the pane's tracker and agent record.
+fn claude_hook(shared: &Shared, pid: usize, event: &HookEvent) -> Result<Value, ApiError> {
+    let mut st = lock(shared);
+    let p = st
+        .panes
+        .get_mut(&pid)
+        .ok_or_else(|| ApiError::pane_not_found(pid))?;
+    // A Claude that another agent started in this pane is not the pane's agent.
+    if p.detected_agent
+        .as_ref()
+        .is_some_and(|d| d.agent != claude_status::AGENT)
+    {
+        return Ok(json!({"applied": false}));
+    }
+    let applied = match p.claude_hooks.apply(event) {
+        None => false,
+        Some(Update::Release) => release_claude_hooks(&mut st, pid),
+        Some(Update::Report { state, session }) => {
+            let resume = vec![claude_status::AGENT.into(), "--resume".into(), session];
+            // Every tool call reports; only a change is an event, a redraw or a notice.
+            let unchanged = p.agent.as_ref().is_some_and(|a| {
+                a.source == claude_status::SOURCE && a.state == state && a.resume == resume
+            });
+            let taken = p
+                .agent
+                .as_ref()
+                .is_some_and(|a| claude_status::yields_to(&a.source, &a.agent));
+            if taken {
+                false
+            } else if unchanged {
+                true
+            } else {
+                apply_report(
+                    &mut st,
+                    pid,
+                    Report {
+                        source: claude_status::SOURCE.into(),
+                        agent: claude_status::AGENT.into(),
+                        state,
+                        message: None,
+                        seq: None,
+                        resume,
+                    },
+                )?
+            }
+        }
+    };
+    Ok(json!({"applied": applied}))
+}
+
+/// Drop the record the Claude hooks own; any other reporter's record stays.
+pub(crate) fn release_claude_hooks(st: &mut State, pid: usize) -> bool {
+    let owned = st.panes.get(&pid).is_some_and(|p| {
+        p.agent
+            .as_ref()
+            .is_some_and(|a| a.source == claude_status::SOURCE)
+    });
+    if owned {
+        remove_record(st, pid);
+    }
+    owned
+}
+
+fn remove_record(st: &mut State, pid: usize) {
+    let Some(p) = st.panes.get_mut(&pid) else {
+        return;
+    };
     let event = p
         .agent
         .as_ref()
@@ -408,11 +521,38 @@ fn release_agent(
     if p.program_status().is_some() {
         record_program_change(p, &st.cfg, &mut st.events, pid, before);
     }
-    if st.subagents.parent_ended(pid) {
-        st.desktop.invalidate();
-    }
     st.relayout_pane(pid);
     st.autofocus_update(Instant::now());
+}
+
+fn release_agent(
+    shared: &Shared,
+    pid: usize,
+    source: &str,
+    agent: &str,
+    seq: Option<u64>,
+) -> Result<Value, ApiError> {
+    let agent = normalize_label(agent)?;
+    let mut st = lock(shared);
+    let p = st
+        .panes
+        .get(&pid)
+        .ok_or_else(|| ApiError::pane_not_found(pid))?;
+    if !may_release(p.agent.as_ref(), source, &agent) {
+        return Err(ApiError::new(
+            "agent_not_found",
+            format!("no agent {agent:?} from {source:?} on {}", pane_id_str(pid)),
+        ));
+    }
+    if is_stale(p.agent.as_ref(), source, seq) {
+        return Ok(json!({"released": false}));
+    }
+    if st.subagents.parent_ended(pid) {
+        st.desktop.invalidate();
+        st.sync_subagent_hold(pid);
+    }
+    // Relayouts after the pane's subagent views are gone.
+    remove_record(&mut st, pid);
     Ok(json!({"released": true}))
 }
 
@@ -448,9 +588,12 @@ fn read_agent(
 }
 
 fn send_keys_to(shared: &Shared, target: &Target, keys: &[String]) -> Result<Value, ApiError> {
-    let mut st = lock(shared);
-    let pid = resolve_target(&st, target)?;
-    pane_api::send_keys(&mut st, pid, keys)?;
+    let pending = {
+        let mut st = lock(shared);
+        let pid = resolve_target(&st, target)?;
+        pane_api::send_keys(&mut st, pid, keys)?
+    };
+    pending.confirm()?;
     Ok(json!({"sent": true}))
 }
 
@@ -529,13 +672,15 @@ fn poll_until(
     shared: &Shared,
     occupant: Occupant,
     deadline: Option<Instant>,
-    hit: impl Fn(Status) -> bool,
+    gone: &dyn Fn() -> bool,
+    hit: impl Fn(Status, &State) -> bool,
 ) -> Result<Outcome, ApiError> {
     loop {
+        super::still_connected(gone)?;
         {
             let st = lock(shared);
             let status = occupant.check(&st)?;
-            if hit(status) {
+            if hit(status, &st) {
                 return Ok(Outcome::Matched(status, pane_obj(&st, occupant.pane)?));
             }
         }
@@ -551,14 +696,18 @@ fn timeout_error(pid: usize, what: &str) -> ApiError {
     ApiError::new("timeout", format!("{}: {what}", pane_id_str(pid)))
 }
 
-/// Wait until the pane reaches one of `until`, or fail with `timeout`.
+/// Wait until the pane reaches one of `until`, or `passed` says a wanted state already came and
+/// went; fail with `timeout` otherwise.
 fn wait_for(
     shared: &Shared,
     occupant: Occupant,
     deadline: Option<Instant>,
+    gone: &dyn Fn() -> bool,
     until: &[Status],
+    passed: impl Fn(&State) -> bool,
 ) -> Result<(Status, Value), ApiError> {
-    match poll_until(shared, occupant, deadline, |s| matches_until(until, s))? {
+    let hit = |s, st: &State| matches_until(until, s) || passed(st);
+    match poll_until(shared, occupant, deadline, gone, hit)? {
         Outcome::Matched(s, agent) => Ok((s, agent)),
         Outcome::Expired => Err(timeout_error(
             occupant.pane,
@@ -572,25 +721,34 @@ fn agent_wait(
     target: &Target,
     wait: &WaitSpec,
     start: Instant,
+    gone: &dyn Fn() -> bool,
 ) -> Result<Value, ApiError> {
     let occupant = Occupant::resolve(&lock(shared), target)?;
     let until = until_set(&wait.until);
-    let (status, agent) = wait_for(shared, occupant, deadline(start, wait.timeout_ms), &until)?;
+    let end = deadline(start, wait.timeout_ms);
+    let (status, agent) = wait_for(shared, occupant, end, gone, &until, |_| false)?;
     Ok(json!({"agent": agent, "status": status.as_str()}))
 }
 
-/// Phase 1 of a waited prompt: the agent must start working (or block) in time. The caller's
-/// timeout, when shorter than the start limit, takes the `timeout` code instead.
+/// Phase 1 of a waited prompt: the agent must start working (or block) in time. A report since
+/// `sent` counts even when the turn is already over. The caller's timeout, when shorter than the
+/// start limit, takes the `timeout` code instead.
 fn await_start(
     shared: &Shared,
     occupant: Occupant,
     caller: Option<Instant>,
+    sent: Turns,
+    gone: &dyn Fn() -> bool,
 ) -> Result<(), ApiError> {
     let stall = Instant::now() + PROMPT_START_LIMIT;
     let caller_first = caller.is_some_and(|c| c <= stall);
     let deadline = if caller_first { caller } else { Some(stall) };
-    let started = |s: Status| matches!(s, Status::Working | Status::Blocked);
-    match poll_until(shared, occupant, deadline, started)? {
+    // Only the agent's own work: a running subagent does not mean the prompt started.
+    let started = |_: Status, st: &State| {
+        let pane = &st.panes[&occupant.pane];
+        matches!(own_status(pane, &st.cfg), Status::Working | Status::Blocked) || pane.turns != sent
+    };
+    match poll_until(shared, occupant, deadline, gone, started)? {
         Outcome::Matched(..) => Ok(()),
         Outcome::Expired if caller_first => {
             Err(timeout_error(occupant.pane, "prompt not started in time"))
@@ -611,13 +769,13 @@ fn agent_prompt(
     text: &str,
     wait: Option<&WaitSpec>,
     start: Instant,
+    gone: &dyn Fn() -> bool,
 ) -> Result<Value, ApiError> {
     let caller = wait.and_then(|wait| deadline(start, wait.timeout_ms));
-    let (occupant, before) = {
+    let (occupant, was_working, turns, pasted) = {
         let mut st = lock(shared);
         let occupant = Occupant::resolve(&st, target)?;
-        let before = occupant.check(&st)?;
-        if before == Status::Blocked {
+        if occupant.check(&st)? == Status::Blocked {
             return Err(ApiError::new(
                 "agent_blocked",
                 format!(
@@ -637,15 +795,20 @@ fn agent_prompt(
         st.guard.refuse(occupant.pane)?;
         // The identity check and text write share a lock. Do not delegate to pane::submit,
         // which is intentionally identity-agnostic for ordinary shell commands.
-        st.paste(occupant.pane, text);
+        let pane = &st.panes[&occupant.pane];
+        let was_working = own_status(pane, &st.cfg) == Status::Working;
+        let turns = pane.turns;
+        let pasted = pane_api::PendingInput::paste(&mut st, occupant.pane, text)?;
         st.mark_dirty();
-        (occupant, before)
+        (occupant, was_working, turns, pasted)
     };
+    // Enter follows only a paste the pane accepted.
+    pasted.confirm()?;
     let delay = Duration::from_millis(SUBMIT_ENTER_DELAY_MS);
     std::thread::sleep(caller.map_or(delay, |end| {
         delay.min(end.saturating_duration_since(Instant::now()))
     }));
-    {
+    let (entered, agent) = {
         let mut st = lock(shared);
         if occupant.check(&st)? == Status::Blocked {
             return Err(ApiError::new(
@@ -666,20 +829,23 @@ fn agent_prompt(
         // the pasted text stays in the composer, unsent.
         st.guard.refuse(occupant.pane)?;
         // A replacement after paste must never receive the delayed Enter.
-        st.write_pane(occupant.pane, b"\r");
+        let entered = pane_api::PendingInput::write(&mut st, occupant.pane, b"\r")?;
         st.mark_dirty();
-        if wait.is_none() {
-            return Ok(json!({"sent": true, "agent": pane_obj(&st, occupant.pane)?}));
-        }
-    }
-    let Some(wait) = wait else {
-        unreachable!("non-waiting prompt returned after Enter")
+        (entered, pane_obj(&st, occupant.pane)?)
     };
-    if before != Status::Working {
-        await_start(shared, occupant, caller)?;
+    entered.confirm()?;
+    let Some(wait) = wait else {
+        return Ok(json!({"sent": true, "agent": agent}));
+    };
+    if !was_working {
+        await_start(shared, occupant, caller, turns, gone)?;
     }
     let until = until_set(&wait.until);
-    let (status, agent) = wait_for(shared, occupant, caller, &until)?;
+    // `working` can be over before the first poll: the report is the evidence.
+    let worked = |st: &State| {
+        until.contains(&Status::Working) && st.panes[&occupant.pane].turns.working > turns.working
+    };
+    let (status, agent) = wait_for(shared, occupant, caller, gone, &until, worked)?;
     Ok(json!({"sent": true, "agent": agent, "status": status.as_str()}))
 }
 

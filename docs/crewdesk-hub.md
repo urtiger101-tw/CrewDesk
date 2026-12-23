@@ -72,7 +72,7 @@ crewdesk-hub machine add lan://192.168.1.20:7420 --label Lab --code -
 crewdesk-hub --machine Lab workspace list
 ```
 
-The transport requires TLS 1.3 and uses a self-signed certificate. Before confirming the first connection, compare the complete SHA-256 certificate fingerprint shown by the client with the hub's screen. Later connections require the saved fingerprint to match. Noninteractive pairing must pass `--fingerprint sha256:FULL_64_HEX_DIGEST`; a display name alone does not verify a hub. If you confirm a rogue hub's fingerprint, it can try all six-digit codes offline; the network attempt limit cannot protect a code given to the wrong hub.
+The transport requires TLS 1.3 and uses a self-signed certificate. Before confirming the first connection, compare the complete SHA-256 certificate fingerprint shown by the client with the hub's screen. You can take your time: the client disconnects while you compare the fingerprint and type the code, then reconnects and pairs only if the certificate is still the one you were shown. Later connections require the saved fingerprint to match. Noninteractive pairing must pass `--fingerprint sha256:FULL_64_HEX_DIGEST`; a display name alone does not verify a hub. If you confirm a rogue hub's fingerprint, it can try all six-digit codes offline; the network attempt limit cannot protect a code given to the wrong hub.
 
 The six-digit pairing code expires after five minutes. It can succeed on the first four submitted attempts. The fifth submission invalidates it even if the code is correct; generate a new code after that. Capacity or local-connection failures leave the code available for retry.
 

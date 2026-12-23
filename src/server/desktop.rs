@@ -58,6 +58,7 @@ const CAPABILITIES: &[&str] = &[
     "image_previews",
     "patch",
     "agent_sessions",
+    "compact",
 ];
 const METADATA_ITEMS: usize = 256;
 const METADATA_BYTES: usize = 256;
@@ -206,6 +207,8 @@ pub(crate) struct Hub {
     /// May go stale (closed, or every follower moved itself); `State::followed_workspace_id`
     /// checks it is live and still followed.
     followed: Option<usize>,
+    /// The controls model last built; see `controls::cached_controls`.
+    controls: Option<Arc<controls::CachedControls>>,
 }
 
 impl Hub {
@@ -294,6 +297,12 @@ impl Hub {
         version.size = size;
         version.alternate = alternate;
         self.invalidate();
+    }
+
+    /// Advances with every parser operation and resize of `pane`: an unchanged value
+    /// means an unchanged screen.
+    pub(crate) fn pane_revision(&self, pane: usize) -> Option<u64> {
+        self.panes.get(&pane).map(|version| version.revision)
     }
 
     pub(crate) fn native_viewport(&self, workspace: usize) -> Option<Viewport> {

@@ -1,4 +1,4 @@
-use super::keys_rename::open_new_tab_menu;
+use super::keys_rename::{ime_commit, open_new_tab_menu};
 use super::*;
 
 #[test]
@@ -275,7 +275,7 @@ fn tab_context_menu_routes_rename_and_close_without_executing_on_open() {
         host.select_menu_item(choice);
         if choice == 1 {
             assert!(matches!(host.dialog, Dialog::Rename(_)));
-            assert_eq!(host.app.rename_tab, Some(1));
+            assert_eq!(host.app.rename_id, Some(1));
         } else {
             assert!(matches!(host.dialog, Dialog::CloseTab { tab_id: 1, .. }));
         }
@@ -807,6 +807,7 @@ fn restart_hub_consumes_confirmation_and_rejects_stale_epoch() {
     host.app.state.connection = ConnectionState::Connected;
     let epoch = host.app.state.frame.as_ref().unwrap().daemon_epoch.clone();
     host.run_action(UiAction::OpenRestartHub);
+    host.dialog_key(PlatformKey::Tab, None, None, false);
     host.dialog_key(PlatformKey::Enter, None, None, false);
     host.run_action(UiAction::ConfirmRestartHub);
     assert!(
@@ -815,6 +816,7 @@ fn restart_hub_consumes_confirmation_and_rejects_stale_epoch() {
     sent.lock().unwrap().clear();
     host.run_action(UiAction::OpenRestartHub);
     Arc::make_mut(host.app.state.frame.as_mut().unwrap()).daemon_epoch = "new epoch".into();
+    host.dialog_key(PlatformKey::Tab, None, None, false);
     host.dialog_key(PlatformKey::Enter, None, None, false);
     assert!(sent.lock().unwrap().is_empty());
     assert_eq!(host.dialog, Dialog::None);
@@ -855,6 +857,7 @@ fn held_enter_after_restart_confirmation_never_reaches_terminal() {
     let (mut host, sent) = host();
     host.app.state.connection = ConnectionState::Connected;
     host.run_action(UiAction::OpenRestartHub);
+    host.event(key_event(PlatformKey::Tab));
     host.event(key_event(PlatformKey::Enter));
     let mut repeat = key_event(PlatformKey::Enter);
     if let PlatformEvent::Key { repeat, .. } = &mut repeat {
@@ -902,11 +905,203 @@ fn held_enter_opening_restart_from_menu_does_not_confirm_it() {
         *pressed = false;
     }
     host.event(release);
+    host.event(key_event(PlatformKey::Tab));
     host.event(key_event(PlatformKey::Enter));
     assert!(matches!(
         sent.lock().unwrap().as_slice(),
         [GuiAction::RestartHub { .. }]
     ));
+}
+
+fn repeat_of(key: PlatformKey) -> PlatformEvent {
+    let mut event = key_event(key);
+    if let PlatformEvent::Key { repeat, .. } = &mut event {
+        *repeat = true;
+    }
+    event
+}
+
+#[test]
+fn held_enter_never_confirms_quit() {
+    // Opened from the menu by the same press, and opened any other way while Enter is down.
+    for from_menu in [true, false] {
+        let (mut host, sent) = host();
+        if from_menu {
+            host.run_action(UiAction::ToggleOverflowMenu);
+            let quit = host
+                .current_menu_items()
+                .iter()
+                .position(|item| item.action == UiAction::OpenQuit)
+                .unwrap();
+            host.set_menu_selection(quit);
+            host.event(key_event(PlatformKey::Enter));
+        } else {
+            host.run_action(UiAction::OpenQuit);
+        }
+        assert_eq!(host.dialog, Dialog::Quit, "from_menu={from_menu}");
+        sent.lock().unwrap().clear();
+        for _ in 0..3 {
+            host.event(repeat_of(PlatformKey::Enter));
+        }
+        assert_eq!(host.dialog, Dialog::Quit, "from_menu={from_menu}");
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(!host.requests.contains(&WindowRequest::Close));
+    }
+}
+
+#[test]
+fn held_enter_that_closed_a_dialog_never_reaches_the_terminal() {
+    for dialog in [
+        Dialog::About,
+        Dialog::Settings,
+        Dialog::ClosePane {
+            pane_id: 1,
+            title: "p".into(),
+        },
+        Dialog::CloseTab {
+            tab_id: 1,
+            title: "t".into(),
+            panes: None,
+            is_last: false,
+        },
+    ] {
+        let (mut host, sent) = host();
+        host.set_dialog(dialog.clone());
+        host.event(key_event(PlatformKey::Enter));
+        assert_eq!(host.dialog, Dialog::None, "{dialog:?}");
+        sent.lock().unwrap().clear();
+        host.event(repeat_of(PlatformKey::Enter));
+        assert!(sent.lock().unwrap().is_empty(), "{dialog:?}");
+    }
+}
+
+#[test]
+fn destructive_dialogs_start_on_the_safe_button_and_tab_reaches_the_other() {
+    for key in [PlatformKey::Enter, PlatformKey::Space] {
+        for back in [false, true] {
+            let (mut host, sent) = host();
+            host.run_action(UiAction::OpenQuit);
+            assert_eq!(host.dialog_focus, Some(UiAction::CloseDialog));
+            host.event(key_event(key));
+            assert_eq!(host.dialog, Dialog::None, "{key:?} cancels by default");
+            assert!(sent.lock().unwrap().is_empty());
+            host.event(release(key));
+            host.run_action(UiAction::OpenQuit);
+            host.shift = back;
+            host.dialog_key(PlatformKey::Tab, None, None, false);
+            assert_eq!(host.dialog_focus, Some(UiAction::QuitAll));
+            host.dialog_key(key, None, None, false);
+            assert!(matches!(
+                sent.lock().unwrap().as_slice(),
+                [GuiAction::QuitAll]
+            ));
+        }
+    }
+    for dialog in [
+        Dialog::ClosePane {
+            pane_id: 1,
+            title: "p".into(),
+        },
+        Dialog::CloseTab {
+            tab_id: 1,
+            title: "t".into(),
+            panes: None,
+            is_last: false,
+        },
+    ] {
+        let (mut host, sent) = host();
+        host.set_dialog(dialog.clone());
+        host.dialog_key(PlatformKey::Enter, None, None, false);
+        assert_eq!(host.dialog, Dialog::None, "{dialog:?}");
+        assert!(sent.lock().unwrap().is_empty());
+        host.set_dialog(dialog.clone());
+        host.dialog_key(PlatformKey::Tab, None, None, false);
+        host.dialog_key(PlatformKey::Enter, None, None, false);
+        assert_eq!(sent.lock().unwrap().len(), 1, "{dialog:?}");
+    }
+}
+
+#[test]
+fn tab_walks_a_field_and_its_buttons_and_typing_returns_to_the_field() {
+    let (mut host, sent) = host();
+    host.run_action(UiAction::RenameTab(1));
+    assert_eq!(host.dialog_focus, None, "starts in the field");
+    let tab = |host: &mut Host, back| {
+        host.shift = back;
+        host.dialog_key(PlatformKey::Tab, None, None, false);
+        host.dialog_focus.clone()
+    };
+    assert_eq!(tab(&mut host, false), Some(UiAction::CloseDialog));
+    assert_eq!(tab(&mut host, false), Some(UiAction::SubmitRename));
+    assert_eq!(tab(&mut host, false), None, "around to the field");
+    assert_eq!(tab(&mut host, true), Some(UiAction::SubmitRename));
+    host.shift = false;
+    host.dialog_key(PlatformKey::Other, Some("x"), None, false);
+    assert_eq!(host.dialog_focus, None);
+    let Dialog::Rename(field) = &host.dialog else {
+        panic!("still renaming")
+    };
+    assert!(field.text.ends_with('x'));
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(tab(&mut host, false), Some(UiAction::CloseDialog));
+    host.dialog_key(PlatformKey::Enter, None, None, false);
+    assert_eq!(host.dialog, Dialog::None);
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn ctrl_shift_p_opens_the_overflow_menu_without_reaching_the_terminal() {
+    let (mut host, sent) = host();
+    let mut chord = key_event(PlatformKey::Other);
+    if let PlatformEvent::Key {
+        ctrl,
+        shift,
+        character,
+        ..
+    } = &mut chord
+    {
+        *ctrl = true;
+        *shift = true;
+        *character = Some("P".into());
+    }
+    host.event(chord);
+    assert_eq!(host.menu.map(|open| open.kind), Some(MenuKind::Overflow));
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn right_clicking_a_workspace_row_renames_that_workspace() {
+    let (mut host, sent) = host();
+    host.paint(1280.0, 800.0);
+    let row = host
+        .hits
+        .iter()
+        .find(|hit| hit.action == UiAction::SelectWorkspace(2))
+        .expect("the sidebar lists workspace 2")
+        .rect;
+    host.pointer_button(true, (row[0] + row[2] / 2.0, row[1] + row[3] / 2.0), 1);
+    let items = host.current_menu_items();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].action, UiAction::RenameWorkspace(2));
+    sent.lock().unwrap().clear();
+    host.event(key_event(PlatformKey::Enter));
+    let Dialog::RenameWorkspace(field) = &host.dialog else {
+        panic!("no rename dialog: {:?}", host.dialog)
+    };
+    assert_eq!(field.text, "Luna");
+    host.event(release(PlatformKey::Enter));
+    host.event(ime_commit("2"));
+    host.event(key_event(PlatformKey::Enter));
+    assert!(matches!(sent.lock().unwrap().as_slice(),
+        [GuiAction::RenameWorkspace { workspace_id: 2, name }] if name == "Luna2"));
+}
+
+fn release(key: PlatformKey) -> PlatformEvent {
+    let mut event = key_event(key);
+    if let PlatformEvent::Key { pressed, .. } = &mut event {
+        *pressed = false;
+    }
+    event
 }
 
 fn click_hit(host: &mut Host, action: &UiAction) {

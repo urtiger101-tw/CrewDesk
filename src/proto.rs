@@ -114,6 +114,34 @@ mod tests {
         assert!(matches!(m, ServerMsg::Text(s) if s == "hi"));
     }
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// The framing limit is checked against encoded bytes before sending the
+        /// length prefix, even when escaping expands the message (fd2afb0).
+        #[test]
+        fn prop_wire_limits_encoded_size_before_writing_any_bytes(
+            message in "[a-z界\"\\\\\n]{1,40}",
+            adjustment in -2i32..=2,
+        ) {
+            let size = serde_json::to_vec(&message).unwrap().len();
+            let limit = (size as i32 + adjustment) as usize;
+            let mut bytes = Vec::new();
+            let result = write_limited(&mut bytes, &message, limit);
+            if adjustment < 0 {
+                let error = result.unwrap_err();
+                prop_assert_eq!(error.to_string(), "message too large");
+                prop_assert!(bytes.is_empty());
+            } else {
+                result.unwrap();
+                let decoded: String = read_msg(&mut bytes.as_slice()).unwrap();
+                prop_assert_eq!(decoded, message);
+            }
+        }
+    }
+
     #[test]
     fn oversized_message_is_refused_before_any_byte_is_written() {
         let msg = ServerMsg::Text("x".repeat(100));

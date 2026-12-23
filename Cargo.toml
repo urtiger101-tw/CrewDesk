@@ -12,13 +12,22 @@ members = ["crates/crewdesk-sessions", "crates/crewdesk-proto", "crates/crewdesk
 default-members = [".", "crates/crewdesk-sessions", "crates/crewdesk-proto", "crates/crewdesk-agent-protocol"]
 resolver = "2"
 
+[workspace.dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+proptest.workspace = true
+# The frame benchmark and the partial-repaint check drive the CPU renderer offscreen.
+# It is already in the graph through acme-platform and is not linked into any binary.
+acme-render-cpu = { package = "acmeui-render-cpu", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "3bb98c1c717003426e97a913b8f31e049901085d" }
+
 [patch.crates-io]
 vt100 = { path = "vendor/vt100" }
 
 [features]
 default = ["desktop"]
 # AcmeUI-Native desktop shell.
-desktop = ["dep:acme-core", "dep:acme-text", "dep:acme-theme", "dep:acme-platform"]
+desktop = ["dep:acme-core", "dep:acme-text", "dep:acme-theme", "dep:acme-platform", "dep:unicode-segmentation"]
 
 [[bin]]
 name = "crewdesk"
@@ -57,6 +66,8 @@ serde_json = "1.0.151"
 sha2 = "0.10.9"
 toml = "1.1.8"
 unicode-width = "0.2.2"
+# IME cursors arrive as grapheme indices; already in the graph through AcmeUI.
+unicode-segmentation = { version = "1", optional = true }
 vt100 = "0.16.2"
 crewdesk-sessions = { path = "crates/crewdesk-sessions" }
 crewdesk-agent-protocol = { path = "crates/crewdesk-agent-protocol" }
@@ -76,10 +87,10 @@ ureq = { version = "~3.4", default-features = false, features = ["rustls"] }
 
 # Desktop shell: AcmeUI-Native (wgpu with a CPU fallback; system fonts only).
 # Sibling checkout during development; pin a git rev before CI.
-acme-core = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "58874a32c7509de11d647de1dcab290287eb7ac2", optional = true }
-acme-text = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "58874a32c7509de11d647de1dcab290287eb7ac2", optional = true }
-acme-theme = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "58874a32c7509de11d647de1dcab290287eb7ac2", optional = true }
-acme-platform = { git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "58874a32c7509de11d647de1dcab290287eb7ac2", optional = true }
+acme-core = { package = "acmeui-core", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "3bb98c1c717003426e97a913b8f31e049901085d", optional = true }
+acme-text = { package = "acmeui-text", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "3bb98c1c717003426e97a913b8f31e049901085d", optional = true }
+acme-theme = { package = "acmeui-theme", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "3bb98c1c717003426e97a913b8f31e049901085d", optional = true }
+acme-platform = { package = "acmeui-platform", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "3bb98c1c717003426e97a913b8f31e049901085d", optional = true }
 
 
 [target.'cfg(unix)'.dependencies]
@@ -91,4 +102,4 @@ codegen-units = 1
 strip = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }

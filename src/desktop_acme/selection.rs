@@ -269,6 +269,27 @@ mod tests {
         assert_eq!(sel((0, 2), (0, 4)).text(&p), "音a");
     }
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// A copy selection intersects a width-two cell even if it starts in
+        /// the second column of that cell (fd2afb0).
+        #[test]
+        fn prop_selection_keeps_a_wide_character_at_either_edge(
+            prefix in "[a-z]{0,16}",
+            glyph in "[注音中]",
+            last in "[A-Z]",
+        ) {
+            let col = prefix.len() as u16;
+            let p = pane(vec![row(0, &format!("{prefix}{glyph}{last}"), false)]);
+            let expected = format!("{glyph}{last}");
+            prop_assert_eq!(sel((0, col + 1), (0, col + 2)).text(&p), expected.as_str());
+            prop_assert_eq!(sel((0, col + 2), (0, col + 1)).text(&p), expected);
+        }
+    }
+
     #[test]
     fn selection_starting_inside_a_wide_cell_keeps_the_character() {
         let p = pane(vec![row(0, "注音ab", false)]);

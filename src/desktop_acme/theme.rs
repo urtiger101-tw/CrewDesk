@@ -28,6 +28,7 @@ pub fn colors() -> ColorTokens {
         secondary_foreground: hex(0xe8edf5),
         accent: hex(0x6cc4ff),
         accent_foreground: hex(0x0b1018),
+        selection_foreground: hex(0x0b1018),
         muted: hex(0x181c23),
         muted_foreground: hex(0xa7afbd),
         border: hex(0x252a33),
@@ -64,6 +65,7 @@ pub fn theme_for(mode: ThemeMode) -> Theme {
             primary_pressed: hex(0x1e40af),
             accent: hex(0x1e66a5),
             accent_foreground: hex(0xffffff),
+            selection_foreground: hex(0xffffff),
             info: hex(0x1e66a5),
             success: hex(0x1d6b45),
             warning: hex(0x8a530a),
@@ -132,19 +134,32 @@ pub fn state_color(theme: &Theme, state: PaneState) -> ThemeColor {
 /// Working animation is repainted by the host's existing working-only clock.
 pub fn state_glyph(state: PaneState) -> &'static str {
     match state {
-        PaneState::Working => {
-            let phase = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                % 4;
-            ["◐", "◓", "◑", "◒"][phase as usize]
-        }
+        PaneState::Working => ["◐", "◓", "◑", "◒"][spin_phase() % 4],
         PaneState::Blocked => "!",
         PaneState::Done => "●",
         PaneState::Idle => "○",
         PaneState::Unknown => "?",
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's fixed working phase, so frames do not depend on the wall clock.
+    pub(super) static PINNED_PHASE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The working glyph advances once a second.
+fn spin_phase() -> usize {
+    #[cfg(test)]
+    if let Some(phase) = PINNED_PHASE.with(std::cell::Cell::get) {
+        return phase;
+    }
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    (seconds % 4) as usize
 }
 
 pub fn to_color(c: ThemeColor) -> Color {

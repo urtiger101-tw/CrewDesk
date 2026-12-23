@@ -37,6 +37,32 @@ fn second_button_press_releases_the_first_pane_button() {
     );
 }
 
+use proptest::prelude::*;
+
+/// A stream of sub-line wheel input has the same total movement as its
+/// accumulated displacement (fd2afb0).
+#[test]
+fn prop_desktop_wheel_accumulates_fractional_lines() {
+    // A Host loads platform fonts. Reuse it and reset the wheel state for
+    // each case, including when proptest shrinks a failure.
+    let host = std::cell::RefCell::new(host().0);
+    let cases = (prop::collection::vec(1u8..=8, 4..24), any::<bool>());
+    proptest::test_runner::TestRunner::new(crate::property_tests::config())
+        .run(&cases, |(distances, down)| {
+            let mut host = host.borrow_mut();
+            host.wheel_carry = 0.0;
+            let sign = if down { -1 } else { 1 };
+            let total: i32 = distances.iter().map(|n| i32::from(*n)).sum();
+            let actual: i32 = distances
+                .into_iter()
+                .map(|n| host.wheel_lines(f32::from(n) * sign as f32))
+                .sum();
+            prop_assert_eq!(actual, total * 3 / 32 * sign);
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[test]
 fn small_wheel_deltas_accumulate_into_lines() {
     let (mut host, _sent) = host();

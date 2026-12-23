@@ -717,6 +717,23 @@ fn dollar_and_backtick_in_file_paths_are_powershell_literals() {
         GuiAction::Paste { text, .. } if text == "'C:/copied files/$price`one''s.png' "));
 }
 
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// PowerShell treats typographic quotes as delimiters too. The displayed
+    /// file paths must remain literal through the chosen quoting form (fd2afb0).
+    #[test]
+    fn prop_desktop_path_quoting_keeps_typographic_quotes_literal(
+        name in "[a-z]{1,12}",
+        double in prop::sample::select(vec!['“', '”', '„']),
+        single in prop::sample::select(vec!['\'', '‘', '’', '‚', '‛']),
+    ) {
+        let path = format!(r"C:\fixtures\{name}{double}{single}.txt");
+        let expected = format!(r"'C:\fixtures\{name}{double}{single}{single}.txt'");
+        prop_assert_eq!(quote_path(&path), expected);
+    }
+}
+
 #[test]
 fn pasted_paths_with_smart_quotes_cannot_leave_their_quotes() {
     // Follows PowerShell's tokenizer rules; not run against a live shell.
@@ -772,7 +789,7 @@ fn stale_rename_outcome_does_not_close_a_reopened_prompt() {
         &mut app,
         rename_state(tab, RenameTarget::Window, RenameReply::Applied),
     );
-    assert_eq!(app.rename_tab, Some(tab));
+    assert_eq!(app.rename_id, Some(tab));
 }
 
 #[test]
@@ -785,7 +802,7 @@ fn rename_outcome_for_a_workspace_does_not_settle_a_tab_prompt() {
         &mut app,
         rename_state(tab, RenameTarget::Session, RenameReply::Applied),
     );
-    assert_eq!(app.rename_tab, Some(tab));
+    assert_eq!(app.rename_id, Some(tab));
 }
 
 #[test]
@@ -798,7 +815,28 @@ fn rename_reply_after_submit_still_settles() {
         &mut app,
         rename_state(tab, RenameTarget::Window, RenameReply::Applied),
     );
-    assert_eq!(app.rename_tab, None);
+    assert_eq!(app.rename_id, None);
+}
+
+#[test]
+fn a_workspace_rename_is_sent_and_settles_only_on_its_own_reply() {
+    let (mut app, sent) = app();
+    assert_eq!(app.begin_rename_workspace(2).as_deref(), Some("Luna"));
+    app.submit_rename("Sol");
+    assert!(matches!(&sent.lock().unwrap()[0],
+        GuiAction::RenameWorkspace { workspace_id: 2, name } if name == "Sol"));
+    // A tab that happens to have the same number does not answer for it.
+    deliver(
+        &mut app,
+        rename_state(2, RenameTarget::Window, RenameReply::Applied),
+    );
+    assert_eq!(app.rename_id, Some(2));
+    deliver(
+        &mut app,
+        rename_state(2, RenameTarget::Session, RenameReply::Applied),
+    );
+    assert_eq!(app.rename_id, None);
+    assert_eq!(app.begin_rename_workspace(99), None);
 }
 
 #[test]
@@ -1060,6 +1098,97 @@ fn viewport_refits_window_changes_deferred_during_restart() {
 }
 
 #[test]
+fn a_lost_connection_is_told_apart_from_a_first_one() {
+    let (mut app, _sent) = app();
+    let mut waiting = GuiState {
+        connection: ConnectionState::Connecting,
+        active_hub: "local".into(),
+        ..GuiState::default()
+    };
+    waiting.frame = None;
+    deliver(&mut app, waiting.clone());
+    assert!(!app.connection_lost(), "not connected yet");
+    let mut up = sample_state();
+    up.connection = ConnectionState::Connected;
+    up.active_hub = "local".into();
+    deliver(&mut app, up.clone());
+    assert!(!app.connection_lost());
+    // A resync keeps the frame; a dropped connection starts over without one.
+    let mut resync = up.clone();
+    resync.connection = ConnectionState::Connecting;
+    deliver(&mut app, resync);
+    assert!(!app.connection_lost());
+    deliver(&mut app, waiting.clone());
+    assert!(app.connection_lost());
+    let mut down = up.clone();
+    down.connection = ConnectionState::Disconnected;
+    deliver(&mut app, down);
+    assert!(app.connection_lost());
+    waiting.active_hub = "other".into();
+    deliver(&mut app, waiting);
+    assert!(!app.connection_lost(), "that hub never answered");
+}
+
+#[test]
+fn an_error_stays_until_dismissed_or_replaced() {
+    struct RefusesToggle;
+    impl DesktopBackend for RefusesToggle {
+        fn poll(&mut self) -> Option<GuiState> {
+            None
+        }
+        fn send(&mut self, action: GuiAction) -> Result<(), String> {
+            match action {
+                GuiAction::ToggleAutofocus => Err("toggle refused".into()),
+                GuiAction::NewPane => Err("pane refused".into()),
+                _ => Ok(()),
+            }
+        }
+    }
+    let mut app = App::new(Box::new(RefusesToggle), false);
+    app.send(GuiAction::ToggleAutofocus);
+    app.send(GuiAction::NewTab);
+    app.inform("nothing to do".into());
+    assert_eq!(app.local_notice.as_deref(), Some("toggle refused"));
+    app.send(GuiAction::NewPane);
+    assert_eq!(
+        app.local_notice.as_deref(),
+        Some("pane refused"),
+        "replaced"
+    );
+    app.dismiss_notice("toggle refused");
+    assert_eq!(
+        app.local_notice.as_deref(),
+        Some("pane refused"),
+        "only what was read is cleared"
+    );
+    app.dismiss_notice("pane refused");
+    assert_eq!(app.local_notice, None);
+    // An informational message still goes away by itself.
+    app.inform("nothing to do".into());
+    assert_eq!(app.local_notice.as_deref(), Some("nothing to do"));
+    app.send(GuiAction::NewTab);
+    assert_eq!(app.local_notice, None);
+}
+
+#[test]
+fn a_daemon_refusal_outlives_the_frame_that_clears_it() {
+    let (mut app, _sent) = app();
+    let mut state = sample_state();
+    state.connection = ConnectionState::Connected;
+    state.notice = Some("Desktop action rejected".into());
+    deliver(&mut app, state.clone());
+    state.notice = None;
+    deliver(&mut app, state.clone());
+    assert_eq!(app.local_notice.as_deref(), Some("Desktop action rejected"));
+    // Losing the connection is a state, not an event: it is not kept after it ends.
+    app.dismiss_notice("Desktop action rejected");
+    state.connection = ConnectionState::Disconnected;
+    state.notice = Some("Desktop connection lost".into());
+    deliver(&mut app, state);
+    assert_eq!(app.local_notice, None);
+}
+
+#[test]
 fn scrollbar_redraws_when_a_send_error_first_becomes_visible() {
     struct RefusesHistory;
     impl DesktopBackend for RefusesHistory {
@@ -1117,6 +1246,42 @@ fn next_viewport_handles_area_change_and_monotonicity() {
     assert_eq!(next_viewport(Some((83, 32)), (87, 32), false), None);
     assert_eq!(next_viewport(Some((83, 32)), (87, 34), false), None);
     assert_eq!(next_viewport(Some((83, 32)), (83, 32), false), None);
+}
+
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// A minimized rectangle and identical subsequent restore must not
+    /// invalidate the PTY viewport (5e14dfe).
+    #[test]
+    fn prop_desktop_minimize_and_restore_preserve_the_viewport(
+        width in 500u16..1700,
+        height in 350u16..1050,
+        states in prop::collection::vec(0u8..3, 1..12),
+    ) {
+        let (mut app, sent) = app();
+        let area = (f32::from(width), f32::from(height));
+        app.cell_changed(10.0, 18.0);
+        app.area_changed(area.0, area.1);
+        let viewport = app.viewport;
+        prop_assert!(viewport.is_some());
+        sent.lock().unwrap().clear();
+        for state in states {
+            let minimized = match state {
+                0 => (0.0, 0.0),
+                1 => (area.0, 0.0),
+                _ => (0.0, area.1),
+            };
+            app.area_changed(minimized.0, minimized.1);
+            prop_assert_eq!(app.viewport, viewport);
+            prop_assert_eq!(app.area, Some(area));
+            app.area_changed(area.0, area.1);
+        }
+        let resized = sent.lock().unwrap().iter().any(|action| matches!(action, GuiAction::Resize { .. }));
+        prop_assert!(!resized);
+    }
 }
 
 #[test]

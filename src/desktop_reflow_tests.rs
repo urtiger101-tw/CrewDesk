@@ -1,5 +1,117 @@
 //! Public-parser regressions for ConPTY's cursor movement and logical-line reflow.
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 128, ..crate::property_tests::config() })]
+
+    #[test]
+    fn prop_invariant_terminal_grid_bounds_after_writes_controls_and_resizes(
+        steps in prop::collection::vec((0usize..14, 1u16..=8, 2u16..=16), 1..=48),
+    ) {
+        let mut parser = vt100::Parser::new(5, 8, 16);
+        let controls = [
+            "ab界c", "\u{301}", "\r\n", "\x1b[2;4H", "\x1b[2;5r", "\x1b[?6h", "\x1b[?6l",
+            "\x1b7", "\x1b8", "\x1b[?1049h", "\x1b[?1049l", "\x1b[2J", "\x1bM",
+        ];
+        for (index, rows, cols) in steps {
+            if let Some(control) = controls.get(index) {
+                parser.process(control.as_bytes());
+            } else {
+                parser.screen_mut().set_size(rows, cols);
+                prop_assert_eq!(parser.screen().size(), (rows, cols));
+            }
+            let screen = parser.screen();
+            let (rows, cols) = screen.size();
+            let (cursor_row, cursor_col) = screen.cursor_position();
+            // Exactly `cols` is allowed for a delayed wrap.
+            prop_assert!(cursor_row < rows && cursor_col <= cols);
+            for row in 0..rows {
+                for col in 0..cols {
+                    let cell = screen.cell(row, col);
+                    prop_assert!(cell.is_some(), "missing in-bounds cell ({row}, {col})");
+                }
+                prop_assert!(screen.cell(row, cols).is_none());
+            }
+            prop_assert!(screen.cell(rows, 0).is_none());
+        }
+    }
+}
+
+#[test]
+fn counterexample_terminal_width_one_accepts_a_wide_character() {
+    let mut parser = vt100::Parser::new(2, 2, 0);
+    parser.screen_mut().set_size(2, 1);
+    assert_eq!(parser.screen().size(), (2, 1));
+    parser.process("界".as_bytes());
+    assert_eq!(parser.screen().size(), (2, 1));
+}
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Back-tab follows the terminal's eight-column stops and cancels delayed
+    /// line wrapping when its CSI arrives in multiple reads (de0ff0a).
+    #[test]
+    fn prop_terminal_backtab_moves_to_previous_stop(
+        width in 9u16..96,
+        offset in 0u16..96,
+        stops in 0u16..18,
+        split in 0usize..6,
+    ) {
+        let column = offset % width;
+        let mut parser = vt100::Parser::new(3, width, 0);
+        parser.process(format!("\x1b[2;{}H", column + 1).as_bytes());
+        let sequence = format!("\x1b[{stops}Z");
+        let split = split.min(sequence.len());
+        parser.process(&sequence.as_bytes()[..split]);
+        parser.process(&sequence.as_bytes()[split..]);
+        let previous = column.saturating_sub(1) / 8;
+        let expected = previous.saturating_sub(stops.max(1) - 1) * 8;
+        prop_assert_eq!(parser.screen().cursor_position(), (1, expected));
+    }
+
+    /// Shrinking the main screen preserves the cursor line and puts precisely
+    /// the clipped upper rows into history (6768f1e).
+    #[test]
+    fn prop_terminal_height_shrink_keeps_the_cursor_and_history(
+        rows in 4u16..24,
+        shrink in 0u16..24,
+        prefix in "[a-z]{1,6}",
+    ) {
+        let kept = 1 + shrink % (rows - 1);
+        let lines: Vec<_> = (0..rows).map(|row| format!("{prefix}{row:02}")).collect();
+        let mut parser = vt100::Parser::new(rows, 16, 32);
+        parser.process(lines.join("\r\n").as_bytes());
+        parser.screen_mut().set_size(kept, 16);
+        prop_assert_eq!(parser.screen().contents(), lines[usize::from(rows - kept)..].join("\n"));
+        prop_assert_eq!(parser.screen().cursor_position(), (kept - 1, prefix.len() as u16 + 2));
+        parser.screen_mut().set_scrollback(usize::MAX);
+        prop_assert_eq!(parser.screen().scrollback(), usize::from(rows - kept));
+    }
+
+    /// Widening a viewport ending in a short prompt must retain the old top
+    /// logical line, even if the first part of that line was in history (6768f1e).
+    #[test]
+    fn prop_terminal_widening_keeps_top_logical_line(
+        narrow in 4u16..16,
+        tail in 1u16..4,
+        first in "[a-z]",
+        second in "[A-Z]",
+    ) {
+        let line_len = usize::from(narrow + tail);
+        let text = format!("{}\r\n{}\r\n> ", first.repeat(line_len), second.repeat(line_len));
+        let mut parser = vt100::Parser::new(4, narrow, 16);
+        parser.process(text.as_bytes());
+        let screen = parser.screen().contents();
+        let first_tail = first.repeat(usize::from(tail));
+        prop_assert_eq!(screen.lines().next(), Some(first_tail.as_str()));
+        parser.screen_mut().set_size(4, narrow + tail + 1);
+        prop_assert_eq!(parser.screen().contents(), text.replace("\r\n", "\n"));
+        prop_assert_eq!(parser.screen().cursor_position(), (2, 2));
+    }
+}
+
 #[test]
 fn conpty_backward_tabs_keep_the_composer_text_contiguous() {
     let mut parser = vt100::Parser::new(30, 123, 0);
@@ -377,4 +489,60 @@ fn alternate_screen_height_shrink_still_clips() {
     parser.process(b"\x1b[?1049ha\r\nb\r\nc\r\nd");
     parser.screen_mut().set_size(2, 10);
     assert_eq!(parser.screen().contents(), "a\nb");
+}
+
+/// Every retained history row followed by the live screen, without reflowing.
+fn retained(parser: &mut vt100::Parser) -> (usize, String) {
+    parser.screen_mut().set_scrollback(usize::MAX);
+    let rows = parser.screen().scrollback();
+    let oldest = parser.screen().contents();
+    parser.screen_mut().set_scrollback(0);
+    (rows, oldest)
+}
+
+#[test]
+fn wide_wrap_in_a_one_row_pane_keeps_history_and_its_soft_wrap() {
+    for (cols, live) in [(2, "c"), (3, "界c")] {
+        let mut parser = vt100::Parser::new(1, cols, 16);
+        parser.process("ab界c".as_bytes());
+        assert_eq!(parser.screen().contents(), live, "cols {cols}");
+        assert!(retained(&mut parser).0 > 0, "cols {cols}");
+        // The rows that left the screen stay soft wrapped, so widening rejoins them.
+        parser.screen_mut().set_size(3, 10);
+        assert_eq!(parser.screen().contents(), "ab界c", "cols {cols}");
+    }
+}
+
+#[test]
+fn wide_wrap_in_a_one_row_alternate_screen_leaves_primary_history_alone() {
+    let mut parser = vt100::Parser::new(1, 2, 16);
+    parser.process(b"hi\r\n");
+    parser.process("\x1b[?1049hab界c".as_bytes());
+    assert_eq!(parser.screen().contents(), "c");
+    parser.process(b"\x1b[?1049l");
+    assert_eq!(retained(&mut parser), (1, "hi".to_owned()));
+}
+
+#[test]
+fn wide_characters_in_a_one_column_pane_are_skipped_without_losing_history() {
+    let mut parser = vt100::Parser::new(2, 1, 16);
+    parser.process("a\r\nb\r\n界c界d".as_bytes());
+    assert_eq!(parser.screen().contents(), "cd");
+    assert_eq!(retained(&mut parser), (2, "a\nb".to_owned()));
+
+    let mut parser = vt100::Parser::new(1, 1, 16);
+    parser.process("a界b".as_bytes());
+    assert_eq!(parser.screen().contents(), "b");
+    parser.screen_mut().set_size(3, 10);
+    assert_eq!(parser.screen().contents(), "ab");
+
+    // History recorded before a pane was squeezed to one column survives it.
+    let mut parser = vt100::Parser::new(2, 6, 16);
+    parser.process("中文\r\nkeep\r\n\r\n".as_bytes());
+    parser.screen_mut().set_size(2, 1);
+    parser.process("界x界y".as_bytes());
+    parser.screen_mut().set_size(2, 6);
+    let (rows, oldest) = retained(&mut parser);
+    assert!(rows >= 2);
+    assert!(oldest.starts_with("中文\nkeep"), "{oldest:?}");
 }

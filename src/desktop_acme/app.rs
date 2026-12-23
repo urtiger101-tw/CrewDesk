@@ -9,7 +9,8 @@ use super::selection::Selection;
 /// every half second is not worth it while nobody is typing.
 const BLINK_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 use crate::desktop_model::{
-    ConnectionState, DesktopBackend, GuiAction, GuiState, HubRestartStatus, RenameReply,
+    ConnectionState, DesktopBackend, GuiAction, GuiState, HubRestartStatus, RESIZE_QUEUE_FULL,
+    RenameReply,
 };
 use crate::desktop_protocol::{
     GridTarget, MouseProtocol, PaneGrid, PointerButton, PointerKind, RenameTarget,
@@ -45,13 +46,23 @@ pub struct App {
     backend: Box<dyn DesktopBackend>,
     pub state: GuiState,
     pub zh: bool,
+    /// The status-bar message from this side. An error stays until the user dismisses it
+    /// or a newer one replaces it; only [`App::inform`] messages go away by themselves.
     pub local_notice: Option<String>,
+    /// `local_notice` while it only informs: the next accepted send clears it.
+    notice_info: Option<String>,
+    /// The notice the user cleared, so a source that still reports it stays quiet.
+    pub dismissed_notice: Option<String>,
+    /// Hubs that have been connected since the window opened.
+    connected_hubs: std::collections::BTreeSet<String>,
     viewport: Option<(u16, u16)>,
     history: HashMap<u64, u32>,
     /// Last grid epoch and history row count seen per pane, so the local offset can follow
     /// the rows the hub's scroll pin adds as new output pushes rows into history.
     history_seen: HashMap<u64, (u64, u32)>,
-    pub rename_tab: Option<u64>,
+    /// The tab or workspace being renamed, as `rename_target` says.
+    pub rename_id: Option<u64>,
+    rename_target: RenameTarget,
     pub rename_error: String,
     /// The open rename prompt has sent its request, so a backend outcome can answer it. The
     /// backend keeps the last outcome until the next send, so an earlier one must not settle
@@ -113,10 +124,14 @@ impl App {
             state: GuiState::default(),
             zh,
             local_notice: None,
+            notice_info: None,
+            dismissed_notice: None,
+            connected_hubs: Default::default(),
             viewport: None,
             history: HashMap::new(),
             history_seen: HashMap::new(),
-            rename_tab: None,
+            rename_id: None,
+            rename_target: RenameTarget::Window,
             rename_error: String::new(),
             rename_sent: false,
             cell: None,
@@ -204,15 +219,27 @@ impl App {
             self.viewport_area = None;
             self.viewport_layout = None;
         }
+        // A refused action is reported once and the next frame clears it, so keep it.
+        let refused = state.notice.clone().filter(|notice| {
+            state.connection == ConnectionState::Connected
+                && self.state.notice.as_ref() != Some(notice)
+        });
+        // A source that moved on may say the same thing again, as news.
+        if state.notice != self.state.notice || state.hub_restart != self.state.hub_restart {
+            self.dismissed_notice = None;
+        }
         self.state = state;
-        if let (Some(outcome), Some(tab)) = (&self.state.rename_outcome, self.rename_tab)
+        if self.state.connection == ConnectionState::Connected {
+            self.connected_hubs.insert(self.state.active_hub.clone());
+        }
+        if let (Some(outcome), Some(id)) = (&self.state.rename_outcome, self.rename_id)
             && self.rename_sent
-            && outcome.attempt.target == RenameTarget::Window
-            && outcome.attempt.id == tab
+            && outcome.attempt.target == self.rename_target
+            && outcome.attempt.id == id
         {
             match &outcome.reply {
                 RenameReply::Applied => {
-                    self.rename_tab = None;
+                    self.rename_id = None;
                     self.rename_sent = false;
                     self.rename_error.clear();
                 }
@@ -228,6 +255,9 @@ impl App {
         }
         if restart_finished {
             self.local_notice = None;
+        }
+        if refused.is_some() {
+            self.local_notice = refused;
         }
         // Focus can arrive or leave with a frame; keep the caret phase in step.
         self.sync_caret();
@@ -255,6 +285,17 @@ impl App {
         if self.window_focused && self.pane_on_screen(copy.pane_id) {
             self.copy_request = Some(copy.text.clone());
         }
+    }
+
+    /// The active hub was connected and is not any more, as opposed to not yet.
+    pub fn connection_lost(&self) -> bool {
+        self.connected_hubs.contains(&self.state.active_hub)
+            && match self.state.connection {
+                ConnectionState::Connected => false,
+                // A resync keeps its panes on screen; a reconnect starts from nothing.
+                ConnectionState::Connecting => self.state.frame.is_none(),
+                _ => true,
+            }
     }
 
     fn pane_on_screen(&self, pane_id: u64) -> bool {
@@ -319,6 +360,12 @@ impl App {
     }
 
     pub fn send(&mut self, action: GuiAction) {
+        // A refusal is already in the notice.
+        let _ = self.deliver(action);
+    }
+
+    /// Hand `action` to the backend. A refusal becomes the notice and is returned.
+    pub fn deliver(&mut self, action: GuiAction) -> Result<(), String> {
         // The daemon returns to live output when it accepts terminal input.
         let input_pane = match &action {
             GuiAction::Key { target, .. }
@@ -327,13 +374,48 @@ impl App {
             | GuiAction::Pointer { target, .. } => Some(target.pane_id),
             _ => None,
         };
-        self.local_notice = self.backend.send(action).err();
-        if self.local_notice.is_none()
-            && let Some(pane_id) = input_pane
+        if let Err(error) = self.backend.send(action) {
+            // A full resize queue only means "later": the next accepted send clears it.
+            if error == RESIZE_QUEUE_FULL {
+                self.inform(error.clone());
+            } else {
+                self.local_notice = Some(error.clone());
+            }
+            return Err(error);
+        }
+        self.clear_info();
+        if let Some(pane_id) = input_pane
             && self.history.remove(&pane_id).is_some()
         {
             self.sync_caret();
         }
+        Ok(())
+    }
+
+    /// Show a message that needs no answer. An unread error keeps its place.
+    pub fn inform(&mut self, text: String) {
+        if self.local_notice.is_none() || self.local_notice == self.notice_info {
+            self.notice_info = Some(text.clone());
+            self.local_notice = Some(text);
+        }
+    }
+
+    /// Remove an informational message; an error stays.
+    pub(super) fn clear_info(&mut self) {
+        if let Some(info) = self.notice_info.take()
+            && self.local_notice.as_ref() == Some(&info)
+        {
+            self.local_notice = None;
+        }
+    }
+
+    /// The user read `shown` and cleared it. A newer message is left alone.
+    pub fn dismiss_notice(&mut self, shown: &str) {
+        if self.local_notice.as_deref() == Some(shown) {
+            self.local_notice = None;
+            self.notice_info = None;
+        }
+        self.dismissed_notice = Some(shown.to_owned());
     }
 
     pub(super) fn pane(&self, pane_id: u64) -> Option<(GridTarget, &PaneGrid)> {
@@ -457,7 +539,7 @@ impl App {
     pub fn paste_finished(&mut self, pasted: bool) {
         self.paste_armed = false;
         if !pasted {
-            self.local_notice = Some(if self.zh {
+            self.inform(if self.zh {
                 "剪貼簿沒有可貼上的文字、圖片或檔案".into()
             } else {
                 "No text, image or files could be read from the clipboard".into()
@@ -491,7 +573,7 @@ impl App {
     /// Text stays local; other formats need the exact pane's canonical occupant.
     pub fn request_paste(&mut self, target: GridTarget) {
         self.selection = None;
-        self.local_notice = None;
+        self.clear_info();
         self.paste_armed = false;
         let kind = (self.clipboard_probe)();
         if kind == ClipboardKind::Text {
@@ -545,7 +627,7 @@ impl App {
             PasteRoute::Raw(key) => {
                 let notice = format!("{content} → {name} ({})", key.shortcut());
                 self.paste_request = None;
-                self.send(GuiAction::Key {
+                let sent = self.deliver(GuiAction::Key {
                     target,
                     key: crate::desktop_protocol::TerminalKey::Character('v'),
                     modifiers: crate::desktop_protocol::KeyModifiers {
@@ -555,8 +637,8 @@ impl App {
                     },
                     repeat: false,
                 });
-                if self.local_notice.is_none() {
-                    self.local_notice = Some(notice);
+                if sent.is_ok() {
+                    self.inform(notice);
                 }
                 self.wake_caret();
             }
@@ -579,12 +661,12 @@ impl App {
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
-                self.send(GuiAction::Paste {
+                let sent = self.deliver(GuiAction::Paste {
                     target,
                     text: format!("{text} "),
                 });
                 self.wake_caret();
-                self.local_notice.is_none()
+                sent.is_ok()
             }
             // The clipboard changed between the probe and read: try its current text.
             Ok(_) => {
@@ -897,12 +979,12 @@ impl App {
         if next == self.pane_history_offset(pane) {
             return false;
         }
-        let previous_notice = self.local_notice.take();
-        self.send(GuiAction::History {
+        let previous_notice = self.local_notice.clone();
+        let sent = self.deliver(GuiAction::History {
             target,
             offset: next,
         });
-        if self.local_notice.is_some() {
+        if sent.is_err() {
             return self.local_notice != previous_notice;
         }
         self.history.insert(pane_id, next);
@@ -983,14 +1065,29 @@ impl App {
     pub fn begin_rename(&mut self, tab_id: u64) -> Option<String> {
         let frame = self.state.frame.as_ref()?;
         let tab = frame.tabs.iter().find(|t| t.tab_id == tab_id)?;
-        self.rename_tab = Some(tab_id);
+        let title = tab.title.clone();
+        self.start_rename(RenameTarget::Window, tab_id);
+        Some(title)
+    }
+
+    pub fn begin_rename_workspace(&mut self, workspace_id: u64) -> Option<String> {
+        let frame = self.state.frame.as_ref()?;
+        let mut workspaces = frame.workspaces.iter();
+        let found = workspaces.find(|w| w.workspace_id == workspace_id)?;
+        let name = found.name.clone();
+        self.start_rename(RenameTarget::Session, workspace_id);
+        Some(name)
+    }
+
+    fn start_rename(&mut self, target: RenameTarget, id: u64) {
+        self.rename_target = target;
+        self.rename_id = Some(id);
         self.rename_sent = false;
         self.rename_error.clear();
-        Some(tab.title.clone())
     }
 
     pub fn submit_rename(&mut self, name: &str) {
-        let Some(tab_id) = self.rename_tab else {
+        let Some(id) = self.rename_id else {
             return;
         };
         let name = name.trim();
@@ -1002,11 +1099,15 @@ impl App {
             };
             return;
         }
-        self.send(GuiAction::RenameTab {
-            tab_id,
-            name: name.into(),
+        let name = name.to_owned();
+        let sent = self.deliver(match self.rename_target {
+            RenameTarget::Window => GuiAction::RenameTab { tab_id: id, name },
+            RenameTarget::Session => GuiAction::RenameWorkspace {
+                workspace_id: id,
+                name,
+            },
         });
-        self.rename_sent = self.local_notice.is_none();
+        self.rename_sent = sent.is_ok();
     }
 }
 
