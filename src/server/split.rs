@@ -113,6 +113,14 @@ impl State {
             dir,
             opts.ratio.unwrap_or(0.5).clamp(0.05, 0.95),
         );
+        // Refused before anything is spawned: a deeper tree is saved but cannot be reopened.
+        let depth = layout.depth();
+        if depth > crate::layout::MAX_SPLIT_DEPTH && depth > current.layout.depth() {
+            return Err(anyhow!(
+                "this tab already nests {} splits, the limit; open a new tab instead",
+                crate::layout::MAX_SPLIT_DEPTH - 1
+            ));
+        }
         let preview = Window {
             id: current.id,
             name: current.name.clone(),
@@ -204,5 +212,32 @@ impl State {
         }
         self.relayout(si);
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{MAX_SPLIT_DEPTH, Node};
+
+    #[test]
+    fn a_split_that_could_not_be_reopened_is_refused_before_it_spawns() {
+        let (mut state, _, _) = crate::server::mock_pane_state();
+        let mut layout = Node::Leaf(9);
+        for id in 0..MAX_SPLIT_DEPTH - 1 {
+            assert!(layout.split_with(9, 1000 + id, Dir::H, 0.5));
+        }
+        assert_eq!(layout.depth(), MAX_SPLIT_DEPTH);
+        let (si, wi) = state.locate(9).unwrap();
+        state.sessions[si].windows[wi].layout = layout.clone();
+        let panes = state.panes.len();
+        let shared: Shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+        let mut state = shared.lock().unwrap();
+        let error = state
+            .split_pane(&shared, 9, Dir::H, SplitOptions::default())
+            .unwrap_err();
+        assert!(error.to_string().contains("open a new tab"), "{error}");
+        assert_eq!(state.panes.len(), panes);
+        assert_eq!(state.sessions[si].windows[wi].layout, layout);
     }
 }

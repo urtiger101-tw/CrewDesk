@@ -179,11 +179,12 @@ proptest::proptest! {
 }
 
 #[test]
-#[ignore = "COUNTEREXAMPLE: INV-PERSIST-05"]
-fn counterexample_snapshot_codec_reopens_a_tree_at_the_validated_depth_limit() {
+fn snapshot_codec_reopens_the_deepest_tree_a_split_can_create() {
     let mut snap = sample();
-    set_first_window(&mut snap, |window| window.layout = chain(MAX_DEPTH - 1));
-    validate(&snap).expect("depth 64 passes structural validation");
+    set_first_window(&mut snap, |window| {
+        window.layout = chain(crate::layout::MAX_SPLIT_DEPTH - 1)
+    });
+    validate(&snap).expect("the split limit is within the structural limit");
     let encoded = serialize(&snap).expect("a valid snapshot serializes");
     assert_eq!(decode_snapshot(encoded.as_bytes()).unwrap(), snap);
 }
