@@ -351,17 +351,41 @@ fn listing_trees(
 #[cfg(windows)]
 pub(crate) fn process_descends_from(root: u32, candidate: u32) -> Option<bool> {
     let (processes, _pinned) = windows_owned_processes()?;
-    let Some(root) = processes.iter().find(|process| process.pid == root) else {
-        // An absent old daemon cannot own a newly attached client. An entry whose
-        // identity could not be queried remains uncertain and retains the nesting guard.
+    descends_from(root, candidate, &processes)
+}
+
+/// Follows the candidate's own parents instead of listing the root's whole tree, so another
+/// child of the root that is just starting, or that cannot be read, does not matter.
+/// `None` means the root is an ancestor by pid but its identity could not be confirmed.
+#[cfg(any(windows, test))]
+fn descends_from(root: u32, candidate: u32, processes: &[Process]) -> Option<bool> {
+    let find = |pid: u32| processes.iter().find(|process| process.pid == pid);
+    // An absent old daemon cannot own a newly attached client.
+    if find(root).is_none() {
         return Some(false);
+    }
+    let Some(mut current) = find(candidate) else {
+        return None;
     };
-    let root = root.identity.as_ref()?;
-    Some(
-        tree_from(root, &[], &processes)?
-            .iter()
-            .any(|p| p.identity.pid == candidate),
-    )
+    let mut certain = true;
+    // A chain is never longer than the process list; a loop of reused pids ends here too.
+    for _ in 0..processes.len() {
+        certain &= current.identity.is_some();
+        if current.pid == root {
+            return certain.then_some(true);
+        }
+        let Some(parent) = find(current.parent).filter(|p| p.pid != current.pid) else {
+            return Some(false);
+        };
+        // A parent born after its child is another process that was given the same pid.
+        if let (Some(child), Some(parent)) = (&current.identity, &parent.identity)
+            && parent.created > child.created
+        {
+            return Some(false);
+        }
+        current = parent;
+    }
+    Some(false)
 }
 
 #[cfg(any(windows, test))]
@@ -638,6 +662,43 @@ mod tests {
         // An unreadable holder of the root pid still voids the tree.
         let taken = [process(10, 1, None)];
         assert_eq!(listing_trees(&[(root, Vec::new())], &taken), [None]);
+    }
+
+    #[test]
+    fn nesting_follows_only_the_candidates_own_parents() {
+        let process = |pid: u32, parent: u32, born: Option<u64>| Process {
+            pid,
+            parent,
+            executable: format!("{pid}.exe"),
+            identity: born.map(|born| crate::process_tree::fixture(pid, born, "C:/owned/root.exe")),
+        };
+        // Hub 10 has shell 20 (with 21 inside) and a child 30 that is still starting.
+        // Terminal 40 with shell 41 is unrelated; 50's parent pid was reused by a newer 51.
+        let processes = [
+            process(10, 1, Some(100)),
+            process(20, 10, Some(120)),
+            process(21, 20, Some(130)),
+            process(30, 10, None),
+            process(31, 30, Some(150)),
+            process(40, 2, Some(90)),
+            process(41, 40, Some(140)),
+            process(50, 51, Some(110)),
+            process(51, 10, Some(160)),
+        ];
+        assert_eq!(descends_from(10, 21, &processes), Some(true));
+        assert_eq!(descends_from(10, 41, &processes), Some(false));
+        assert_eq!(descends_from(10, 50, &processes), Some(false));
+        assert_eq!(
+            descends_from(99, 41, &processes),
+            Some(false),
+            "no such hub"
+        );
+        assert_eq!(descends_from(10, 31, &processes), None, "unreadable parent");
+        assert_eq!(
+            descends_from(10, 77, &processes),
+            None,
+            "unlisted candidate"
+        );
     }
 
     #[test]
