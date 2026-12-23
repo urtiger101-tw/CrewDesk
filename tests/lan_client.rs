@@ -618,12 +618,13 @@ fn request_timeout_and_shared_cancel_close_actual_tls_reads() {
     let hub = Hub::new(Mode::Stall, &rustls::version::TLS13, false);
     let client = hub.client();
     let start = Instant::now();
+    // Long enough for a debug build to finish the TLS handshake and reach the stalled read.
     assert!(
         client::remote_at(
             &client.0.join("lan"),
             &hub.machine(),
             &Request::ApiSnapshot,
-            Duration::from_millis(250),
+            Duration::from_secs(1),
             None
         )
         .is_err()

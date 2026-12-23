@@ -439,12 +439,9 @@ fn client(stream: Stream, log: Arc<Mutex<ClientLog>>) {
     };
     let mut assembler =
         grid::TransactionAssembler::new(welcome.daemon_epoch, welcome.limits.clone()).unwrap();
-    loop {
-        let Ok((ServerMsg::Grid(message), payload)) =
-            grid::read_frame_sized(&mut reader, welcome.limits.frame_bytes)
-        else {
-            break;
-        };
+    while let Ok((ServerMsg::Grid(message), payload)) =
+        grid::read_frame_sized(&mut reader, welcome.limits.frame_bytes)
+    {
         let bytes = payload + 4;
         let message = *message;
         let mut log = log.lock().unwrap();
