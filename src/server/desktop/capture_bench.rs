@@ -82,8 +82,7 @@ fn repeated_desktop_capture_timing() {
     for (label, scroll) in [("live-export", 0), ("history-export", 85)] {
         sample(label, 200, || {
             black_box(
-                super::super::export::export_pane(black_box(screen), 9, version, scroll)
-                    .unwrap(),
+                super::super::export::export_pane(black_box(screen), 9, version, scroll).unwrap(),
             );
         });
     }
@@ -104,11 +103,7 @@ fn sample(label: &str, iterations: usize, mut run: impl FnMut()) {
     report(label, samples);
 }
 
-fn sample_batched(
-    label: &str,
-    inputs: &[GridFrame],
-    mut run: impl FnMut(GridFrame) -> Baseline,
-) {
+fn sample_batched(label: &str, inputs: &[GridFrame], mut run: impl FnMut(GridFrame) -> Baseline) {
     let mut samples = Vec::with_capacity(7);
     for round in 0..8 {
         let fresh = inputs.to_vec();
@@ -206,7 +201,9 @@ fn typing() -> Vec<Step> {
 
 /// An agent CLI's spinner and status line, redrawn ten times a second.
 fn spinner(width: u16, row: u16) -> Vec<Step> {
-    const GLYPHS: [char; 6] = ['\u{b7}', '\u{2722}', '\u{2733}', '\u{2736}', '\u{273b}', '\u{273d}'];
+    const GLYPHS: [char; 6] = [
+        '\u{b7}', '\u{2722}', '\u{2733}', '\u{2736}', '\u{273b}', '\u{273d}',
+    ];
     let word = "Germinating\u{2026}";
     every(
         Duration::from_millis(100),
@@ -242,11 +239,20 @@ fn spinner(width: u16, row: u16) -> Vec<Step> {
 
 fn log_line(index: usize, width: u16) -> String {
     let line = match index % 5 {
-        0 => format!("\x1b[1;32m   Compiling\x1b[0m crewdesk-proto v0.22.0 (F:/CrewDesk/crates/{index})"),
-        1 => format!("\x1b[38;5;244m{index:5} \x1b[38;5;81mfn\x1b[0m export_pane(screen: &vt100::Screen, id: usize) -> Result<PaneGrid> {{"),
+        0 => format!(
+            "\x1b[1;32m   Compiling\x1b[0m crewdesk-proto v0.22.0 (F:/CrewDesk/crates/{index})"
+        ),
+        1 => format!(
+            "\x1b[38;5;244m{index:5} \x1b[38;5;81mfn\x1b[0m export_pane(screen: &vt100::Screen, id: usize) -> Result<PaneGrid> {{"
+        ),
         2 => format!("test server::desktop::tests::case_{index:04} ... \x1b[32mok\x1b[0m"),
-        3 => format!("\x1b[33mwarning\x1b[0m: unused variable `value_{index}` \u{4e2d}\u{6587}\u{8a0a}\u{606f}"),
-        _ => format!("      {{\"id\": {index}, \"status\": \"working\", \"elapsed_ms\": {}}}", index * 37 % 9000),
+        3 => format!(
+            "\x1b[33mwarning\x1b[0m: unused variable `value_{index}` \u{4e2d}\u{6587}\u{8a0a}\u{606f}"
+        ),
+        _ => format!(
+            "      {{\"id\": {index}, \"status\": \"working\", \"elapsed_ms\": {}}}",
+            index * 37 % 9000
+        ),
     };
     debug_assert!(width >= 80);
     line
@@ -335,7 +341,9 @@ fn bench_state(split: bool) -> crate::server::State {
     let mut second = crate::server::test_session("odin-code-intelligence", COLS, ROWS, 7);
     second.id = 2;
     second.windows = vec![window(3, "codex review", &[if split { 3 } else { 7 }])];
-    second.windows.push(window(4, "agy implementer", &[if split { 3 } else { 11 }]));
+    second
+        .windows
+        .push(window(4, "agy implementer", &[if split { 3 } else { 11 }]));
     second.last_used = Instant::now() - Duration::from_secs(60);
     state.sessions.push(second);
     for id in [9, 3, 7, 11, 12] {
@@ -411,7 +419,10 @@ fn thread_cycles(thread: std::os::windows::io::RawHandle) -> u64 {
     }
     let mut cycles = 0;
     // SAFETY: the handle belongs to a live thread this test owns and `cycles` is writable.
-    assert_ne!(unsafe { QueryThreadCycleTime(thread.cast(), &mut cycles) }, 0);
+    assert_ne!(
+        unsafe { QueryThreadCycleTime(thread.cast(), &mut cycles) },
+        0
+    );
     cycles
 }
 
