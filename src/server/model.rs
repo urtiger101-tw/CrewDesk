@@ -385,6 +385,8 @@ pub struct Pane {
     pub copy: Option<CopyState>,
     /// reported agent state (herdr-style `pane report-agent`)
     pub agent: Option<crate::api::AgentInfo>,
+    /// Counts of the agent's work reports, for waits that poll.
+    pub(crate) turns: crate::api::agent::Turns,
     /// A saved agent command was submitted in this daemon lifetime; repeated resume
     /// actions must not submit it again while waiting for a live agent report.
     pub resume_requested: bool,

@@ -21,6 +21,24 @@ const PROMPT_START_LIMIT: Duration = Duration::from_millis(5000);
 /// Default wait set when a request names no statuses.
 const DEFAULT_UNTIL: [Status; 3] = [Status::Idle, Status::Done, Status::Blocked];
 
+/// Work reports a pane has received. A turn can start and end between two polls, so a waited
+/// prompt compares these counts instead of only sampling the state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Turns {
+    working: u64,
+    blocked: u64,
+}
+
+impl Turns {
+    fn count(&mut self, reported: Status) {
+        match reported {
+            Status::Working => self.working = self.working.saturating_add(1),
+            Status::Blocked => self.blocked = self.blocked.saturating_add(1),
+            _ => {}
+        }
+    }
+}
+
 /// Zero is reserved for a restored, not-yet-reported occupant. Tokens are local to one
 /// server process: no request or wait survives a server restart.
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
@@ -362,6 +380,7 @@ fn report_agent(shared: &Shared, pid: usize, mut r: Report) -> Result<Value, Api
             p.done_since = None;
         }
         let event = json!({"instance": agent.instance, "source": agent.source, "agent": agent.agent, "state": agent.state.as_str()});
+        p.turns.count(agent.state);
         p.agent = Some(agent);
         st.events.record("agent.status", Some(pid), event);
         st.relayout_pane(pid);
@@ -532,13 +551,13 @@ fn poll_until(
     shared: &Shared,
     occupant: Occupant,
     deadline: Option<Instant>,
-    hit: impl Fn(Status) -> bool,
+    hit: impl Fn(Status, &State) -> bool,
 ) -> Result<Outcome, ApiError> {
     loop {
         {
             let st = lock(shared);
             let status = occupant.check(&st)?;
-            if hit(status) {
+            if hit(status, &st) {
                 return Ok(Outcome::Matched(status, pane_obj(&st, occupant.pane)?));
             }
         }
@@ -554,14 +573,17 @@ fn timeout_error(pid: usize, what: &str) -> ApiError {
     ApiError::new("timeout", format!("{}: {what}", pane_id_str(pid)))
 }
 
-/// Wait until the pane reaches one of `until`, or fail with `timeout`.
+/// Wait until the pane reaches one of `until`, or `passed` says a wanted state already came and
+/// went; fail with `timeout` otherwise.
 fn wait_for(
     shared: &Shared,
     occupant: Occupant,
     deadline: Option<Instant>,
     until: &[Status],
+    passed: impl Fn(&State) -> bool,
 ) -> Result<(Status, Value), ApiError> {
-    match poll_until(shared, occupant, deadline, |s| matches_until(until, s))? {
+    let hit = |s, st: &State| matches_until(until, s) || passed(st);
+    match poll_until(shared, occupant, deadline, hit)? {
         Outcome::Matched(s, agent) => Ok((s, agent)),
         Outcome::Expired => Err(timeout_error(
             occupant.pane,
@@ -578,21 +600,26 @@ fn agent_wait(
 ) -> Result<Value, ApiError> {
     let occupant = Occupant::resolve(&lock(shared), target)?;
     let until = until_set(&wait.until);
-    let (status, agent) = wait_for(shared, occupant, deadline(start, wait.timeout_ms), &until)?;
+    let end = deadline(start, wait.timeout_ms);
+    let (status, agent) = wait_for(shared, occupant, end, &until, |_| false)?;
     Ok(json!({"agent": agent, "status": status.as_str()}))
 }
 
-/// Phase 1 of a waited prompt: the agent must start working (or block) in time. The caller's
-/// timeout, when shorter than the start limit, takes the `timeout` code instead.
+/// Phase 1 of a waited prompt: the agent must start working (or block) in time. A report since
+/// `sent` counts even when the turn is already over. The caller's timeout, when shorter than the
+/// start limit, takes the `timeout` code instead.
 fn await_start(
     shared: &Shared,
     occupant: Occupant,
     caller: Option<Instant>,
+    sent: Turns,
 ) -> Result<(), ApiError> {
     let stall = Instant::now() + PROMPT_START_LIMIT;
     let caller_first = caller.is_some_and(|c| c <= stall);
     let deadline = if caller_first { caller } else { Some(stall) };
-    let started = |s: Status| matches!(s, Status::Working | Status::Blocked);
+    let started = |s, st: &State| {
+        matches!(s, Status::Working | Status::Blocked) || st.panes[&occupant.pane].turns != sent
+    };
     match poll_until(shared, occupant, deadline, started)? {
         Outcome::Matched(..) => Ok(()),
         Outcome::Expired if caller_first => {
@@ -616,7 +643,7 @@ fn agent_prompt(
     start: Instant,
 ) -> Result<Value, ApiError> {
     let caller = wait.and_then(|wait| deadline(start, wait.timeout_ms));
-    let (occupant, before, pasted) = {
+    let (occupant, before, turns, pasted) = {
         let mut st = lock(shared);
         let occupant = Occupant::resolve(&st, target)?;
         let before = occupant.check(&st)?;
@@ -640,9 +667,10 @@ fn agent_prompt(
         st.guard.refuse(occupant.pane)?;
         // The identity check and text write share a lock. Do not delegate to pane::submit,
         // which is intentionally identity-agnostic for ordinary shell commands.
+        let turns = st.panes[&occupant.pane].turns;
         let pasted = pane_api::PendingInput::paste(&mut st, occupant.pane, text)?;
         st.mark_dirty();
-        (occupant, before, pasted)
+        (occupant, before, turns, pasted)
     };
     // Enter follows only a paste the pane accepted.
     pasted.confirm()?;
@@ -680,10 +708,14 @@ fn agent_prompt(
         return Ok(json!({"sent": true, "agent": agent}));
     };
     if before != Status::Working {
-        await_start(shared, occupant, caller)?;
+        await_start(shared, occupant, caller, turns)?;
     }
     let until = until_set(&wait.until);
-    let (status, agent) = wait_for(shared, occupant, caller, &until)?;
+    // `working` can be over before the first poll: the report is the evidence.
+    let worked = |st: &State| {
+        until.contains(&Status::Working) && st.panes[&occupant.pane].turns.working > turns.working
+    };
+    let (status, agent) = wait_for(shared, occupant, caller, &until, worked)?;
     Ok(json!({"sent": true, "agent": agent, "status": status.as_str()}))
 }
 
