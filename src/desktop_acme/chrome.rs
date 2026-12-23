@@ -108,6 +108,15 @@ pub fn layout(width: f32, height: f32, mode: SidebarMode) -> ShellLayout {
     }
 }
 
+/// Narrowest pane area an open sidebar may leave.
+const PANES_MIN_W: f32 = 600.0;
+
+/// True when an open sidebar would squeeze the panes of a window `width` wide. A width of
+/// zero means no frame has been drawn yet, which says nothing.
+pub fn too_narrow_for_sidebar(width: f32) -> bool {
+    width > 0.0 && width - 2.0 * PAD - SIDEBAR_W - SPACING < PANES_MIN_W
+}
+
 /// Pick the label for the active language.
 pub(super) fn pick(zh: bool, en: &'static str, zh_text: &'static str) -> &'static str {
     if zh { zh_text } else { en }
@@ -358,7 +367,7 @@ pub(super) fn tooltip_text(zh: bool, action: &UiAction, model: &ChromeModel) -> 
             UiAction::WindowClose => ("Close", "關閉", "Alt+F4"),
             UiAction::CloseTab(_) => ("Close tab", "關閉分頁", ""),
             UiAction::ToggleNewTabMenu => ("New tab menu", "新分頁選單", "Ctrl+Shift+Space"),
-            UiAction::ToggleOverflowMenu => ("More", "更多", ""),
+            UiAction::ToggleOverflowMenu => ("More", "更多", "Ctrl+Shift+P"),
             UiAction::SwitchTab(id) => {
                 return model.tabs.iter().find(|tab| tab.tab_id == *id).map(|tab| {
                     match &tab.host {
@@ -584,15 +593,75 @@ pub fn empty_panes_message(zh: bool, connected: bool) -> &'static str {
     }
 }
 
-/// Centred message for a tab with no panes, or while the daemon is still connecting.
+/// Centred message for a tab with no panes, or while there is no daemon to show one. An
+/// empty tab also gets the button that fills it.
 pub fn empty_panes(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) {
-    let text = empty_panes_message(canvas.zh, model.connection == "connected");
+    let zh = canvas.zh;
+    let connected = model.connection == "connected";
+    let text = match model.connection {
+        _ if model.connection_lost => pick(
+            zh,
+            "Connection to the CrewDesk daemon lost",
+            "與 CrewDesk 常駐程式的連線中斷",
+        ),
+        "disconnected" | "unavailable" => pick(
+            zh,
+            "Cannot connect to the CrewDesk daemon",
+            "無法連線 CrewDesk 常駐程式",
+        ),
+        _ => empty_panes_message(zh, connected),
+    };
     let color = canvas.theme.colors.muted_foreground;
-    canvas.label_centered(rect, text, TextSpec::ui(UI_SIZE), color);
+    if !connected {
+        canvas.label_centered(rect, text, TextSpec::ui(UI_SIZE), color);
+        return;
+    }
+    let middle = rect[1] + rect[3] / 2.0;
+    let line = [rect[0], middle - CONTROL_H, rect[2], CONTROL_H];
+    canvas.label_centered(line, text, TextSpec::ui(UI_SIZE), color);
+    // A new tab needs no pane to split, so it always works here.
+    let button = ChromeButton::new(
+        pick(zh, "+ New tab", "+ 新分頁"),
+        ButtonKind::Accent,
+        UiAction::NewTab,
+    );
+    let w = button.width(canvas).min(rect[2]);
+    button.draw(
+        canvas,
+        [
+            rect[0] + (rect[2] - w) / 2.0,
+            middle + SPACING,
+            w,
+            CONTROL_H,
+        ],
+    );
+}
+
+/// The connection chip's word. A connection that was lost says so while it is retried.
+pub fn connection_label(zh: bool, connection: &'static str, lost: bool) -> &'static str {
+    if lost {
+        return pick(zh, "connection lost", "連線中斷");
+    }
+    match connection {
+        "connected" => pick(zh, "connected", "已連線"),
+        "connecting" => pick(zh, "connecting", "連線中"),
+        "disconnected" => pick(zh, "disconnected", "已中斷"),
+        "unavailable" => pick(zh, "unavailable", "無法使用"),
+        other => other,
+    }
+}
+
+/// The daemon's AutoFocus value as shown; only on and off have words of their own.
+pub(super) fn autofocus_word(zh: bool, value: &str) -> &str {
+    match value {
+        "on" if zh => "開",
+        "off" if zh => "關",
+        other => other,
+    }
 }
 
 /// Bottom strip: connection, AutoFocus, font and agent count on the left; the notice and the
-/// keyboard hint and version on the right. Only the AutoFocus switch registers a hit.
+/// keyboard hint and version on the right. The AutoFocus switch and the notice are clickable.
 pub fn statusbar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) {
     let c = canvas.theme.colors;
     let radius = canvas.theme.radii.md;
@@ -704,14 +773,20 @@ fn status_chips(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) ->
     let chip_y = rect[1] + (rect[3] - CHIP_H) / 2.0;
     let mut x = rect[0] + PAD;
     let conn_color = match model.connection {
+        _ if model.connection_lost => c.warning,
         "connected" => c.success,
         "connecting" => c.info,
         _ => c.warning,
     };
-    let conn_w = canvas.chip_width(model.connection);
-    canvas.chip([x, chip_y, conn_w, CHIP_H], conn_color, model.connection);
+    let conn = connection_label(canvas.zh, model.connection, model.connection_lost);
+    let conn_w = canvas.chip_width(conn);
+    canvas.chip([x, chip_y, conn_w, CHIP_H], conn_color, conn);
     x += conn_w + CHIP_GAP;
-    let af_text = format!("{}{}", canvas.t("AutoFocus ", "自動焦點 "), model.autofocus);
+    let af_text = format!(
+        "{}{}",
+        canvas.t("AutoFocus ", "自動焦點 "),
+        autofocus_word(canvas.zh, &model.autofocus)
+    );
     let af_color = if model.autofocus == "off" {
         c.muted_foreground
     } else {
@@ -743,13 +818,21 @@ fn status_chips(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) ->
 }
 
 /// Warning text pushed to the right edge of `area`, elided on the left side of the space.
+/// A click opens it in full.
 fn draw_notice(canvas: &mut Canvas<'_>, area: [f32; 4], text: &str) {
     let spec = TextSpec::ui(SMALL_SIZE);
     let natural = canvas.painter.measure(text, spec).width;
     let w = natural.min(area[2]);
     let x = area[0] + area[2] - w;
-    let warning = canvas.theme.colors.warning;
-    canvas.label([x, area[1], w, area[3]], text, spec, warning);
+    let c = canvas.theme.colors;
+    let rect = [x, area[1], w, area[3]];
+    if canvas.hovered(rect) {
+        let alpha = if canvas.pointer.pressed { 0.5 } else { 0.2 };
+        let radius = canvas.theme.radii.sm;
+        canvas.panel(rect, c.ghost_hover.with_alpha(alpha), c.ring, radius);
+    }
+    canvas.label(rect, text, spec, c.warning);
+    canvas.hit(rect, UiAction::ShowNotice);
 }
 
 #[cfg(test)]

@@ -8,11 +8,13 @@ mod pacer;
 mod panes;
 mod pointer;
 mod resize;
+mod taskbar;
 #[cfg(test)]
 mod tests;
 
 use super::agent_session_float;
 use super::app::{App, PasteRequest, tab_pane_key};
+use super::attention_flash::AttentionFlash;
 use super::canvas::{self, Canvas, Direction, Hit, Pointer, UiAction};
 use super::chrome;
 use super::controller;
@@ -169,7 +171,12 @@ pub struct Host {
     pointer: Pointer,
     cursor: CursorIcon,
     shift: bool,
-    restart_enter_held: bool,
+    /// Enter went to a menu or dialog and has not been released, so its repeats are dead.
+    enter_held: bool,
+    /// The dialog button that Enter and Space press; `None` in a text field.
+    dialog_focus: Option<UiAction>,
+    /// How far a dialog that is only text (the full notice, About) is scrolled.
+    dialog_scroll: f32,
     hits: Vec<Hit>,
     /// Grid rects of the panes painted last frame, for pointer -> cell mapping.
     bodies: Vec<(u64, [f32; 4])>,
@@ -179,6 +186,8 @@ pub struct Host {
     pane_resize: ResizeState,
     last_tab_click: Option<(u64, Instant)>,
     sidebar_mode: SidebarMode,
+    /// The user opened the sidebar in a window too narrow to keep it open by itself.
+    sidebar_peek: bool,
     dialog: Dialog,
     /// Bumped whenever a different dialog (or none) opens, so a late clipboard read for a
     /// closed dialog never reaches a reopened one of the same kind.
@@ -235,6 +244,8 @@ pub struct Host {
     /// A repaint was skipped to coalesce motion; `pacer` wakes the loop to paint it.
     redraw_deferred: bool,
     pacer: pacer::Pacer,
+    attention_flash: AttentionFlash,
+    taskbar: taskbar::Taskbar,
 }
 
 impl Host {
@@ -251,7 +262,9 @@ impl Host {
             pointer: Pointer::default(),
             cursor: CursorIcon::Default,
             shift: false,
-            restart_enter_held: false,
+            enter_held: false,
+            dialog_focus: None,
+            dialog_scroll: 0.0,
             hits: Vec::new(),
             bodies: Vec::new(),
             sidebar: None,
@@ -259,6 +272,7 @@ impl Host {
             pane_resize: ResizeState::default(),
             last_tab_click: None,
             sidebar_mode: SidebarMode::Expanded,
+            sidebar_peek: false,
             dialog: Dialog::None,
             dialog_generation: 0,
             lan_jobs: lan::Jobs::default(),
@@ -295,6 +309,8 @@ impl Host {
             last_frame: None,
             redraw_deferred: false,
             pacer: pacer::Pacer::default(),
+            attention_flash: AttentionFlash::default(),
+            taskbar: taskbar::Taskbar::default(),
         }
     }
 
@@ -505,7 +521,7 @@ impl Host {
                 }
                 ClipboardResult::Paths(target, notice, result) => {
                     if self.app.paths_ready(target, result) {
-                        self.app.local_notice = Some(notice);
+                        self.app.inform(notice);
                     }
                 }
             }
@@ -536,6 +552,7 @@ impl Host {
             self.app.local_notice = notice;
         }
         changed |= self.app.poll();
+        self.sync_attention_flash(Instant::now());
         self.retry_resize();
         if let Some(Press::Resize(drag)) = &self.press
             && !drag.valid(&self.app.state, self.resize_blocked())
@@ -590,15 +607,17 @@ impl Host {
                 self.shift = shift;
                 let mut key_redraw = true;
                 if key == PlatformKey::Enter && !repeat {
-                    self.restart_enter_held = false;
+                    self.enter_held = false;
                 }
                 if key == PlatformKey::Enter
                     && repeat
-                    && (self.restart_enter_held || matches!(self.dialog, Dialog::RestartHub { .. }))
+                    && (self.enter_held || self.menu.is_some() || self.modal())
                 {
-                    // A held Enter must neither confirm restart nor reach the terminal.
+                    // A held Enter must neither confirm a dialog (quit, restart, ...) nor
+                    // reach the terminal once the dialog or menu it went to is gone.
                 } else if self.menu.is_some() {
                     // An open menu takes every key, so none reaches the terminal or the dialog.
+                    self.enter_held |= key == PlatformKey::Enter;
                     self.menu_key(key);
                 } else if key == PlatformKey::Escape && self.cancel_drag() {
                     // Escape only cancels the drag; it does not reach the terminal.
@@ -611,10 +630,7 @@ impl Host {
                 {
                     // Handled by the shell.
                 } else if self.modal() {
-                    if key == PlatformKey::Enter && matches!(self.dialog, Dialog::RestartHub { .. })
-                    {
-                        self.restart_enter_held = true;
-                    }
+                    self.enter_held |= key == PlatformKey::Enter;
                     self.dialog_key(key, text.as_deref(), character.as_deref(), ctrl);
                 } else if self.agent_cards.typing() {
                     // The prompt field of an agent-session card has the keyboard. Enter
@@ -637,7 +653,7 @@ impl Host {
             }
             PlatformEvent::Key { key, shift, .. } => {
                 if key == PlatformKey::Enter {
-                    self.restart_enter_held = false;
+                    self.enter_held = false;
                 }
                 self.shift = shift;
                 false
@@ -646,7 +662,7 @@ impl Host {
             // guards fall through to `_ => false`, so there is no redraw either.
             PlatformEvent::ImePreedit { text, cursor, .. } if self.menu.is_none() => {
                 match &mut self.dialog {
-                    Dialog::Rename(field) => field.preedit = text,
+                    Dialog::Rename(field) | Dialog::RenameWorkspace(field) => field.preedit = text,
                     Dialog::Machines(state) if !state.busy => state.field.preedit = text,
                     Dialog::Controller(panel) if panel.editing() => {
                         panel.field_mut().preedit = text;
@@ -673,7 +689,7 @@ impl Host {
             }
             PlatformEvent::ImeCommit { text, .. } if self.menu.is_none() => {
                 match &mut self.dialog {
-                    Dialog::Rename(field) => {
+                    Dialog::Rename(field) | Dialog::RenameWorkspace(field) => {
                         field.preedit.clear();
                         insert(field, &text);
                     }
@@ -742,6 +758,7 @@ impl Host {
                     self.painter.reset_atlas();
                 }
                 self.app.window_focused = true;
+                self.stop_attention_flash();
                 self.app.wake_caret();
                 true
             }
@@ -765,11 +782,20 @@ impl Host {
     fn run_app_action(&mut self, action: UiAction) {
         match action {
             UiAction::ToggleSidebar => {
-                self.sidebar_mode = self.sidebar_mode.toggled();
-                self.save_prefs();
+                if self.sidebar_mode == SidebarMode::Expanded
+                    && chrome::too_narrow_for_sidebar(self.size.0)
+                {
+                    // Folded by the window: open or fold it without touching the choice.
+                    self.sidebar_peek = !self.sidebar_peek;
+                } else {
+                    self.sidebar_mode = self.sidebar_mode.toggled();
+                    self.sidebar_peek = self.sidebar_mode == SidebarMode::Expanded;
+                    self.save_prefs();
+                }
             }
             UiAction::SetSidebar(mode) => {
                 self.sidebar_mode = mode;
+                self.sidebar_peek = mode == SidebarMode::Expanded;
                 self.save_prefs();
             }
             UiAction::ToggleLanguage => {
@@ -820,8 +846,11 @@ impl Host {
                             .is_some_and(|frame| frame.daemon_epoch == expected_epoch);
                     self.set_dialog(Dialog::None);
                     if valid {
-                        self.app.send(GuiAction::RestartHub { expected_epoch });
-                        if self.app.local_notice.is_none() {
+                        if self
+                            .app
+                            .deliver(GuiAction::RestartHub { expected_epoch })
+                            .is_ok()
+                        {
                             self.app.poll();
                         }
                     } else {
@@ -837,8 +866,21 @@ impl Host {
                 }
             }
             UiAction::CloseDialog => {
-                self.app.rename_tab = None;
+                self.app.rename_id = None;
                 self.set_dialog(Dialog::None);
+            }
+            UiAction::ShowNotice => {
+                let notice = self.chrome_model(false).notice;
+                if !notice.is_empty() {
+                    self.set_dialog(Dialog::Notice(notice));
+                }
+            }
+            UiAction::DismissNotice => {
+                if let Dialog::Notice(shown) = &self.dialog {
+                    let shown = shown.clone();
+                    self.app.dismiss_notice(&shown);
+                    self.set_dialog(Dialog::None);
+                }
             }
             UiAction::QuitAll => {
                 self.set_dialog(Dialog::None);
@@ -940,6 +982,7 @@ impl Host {
             | UiAction::CopyPane(_)
             | UiAction::PastePane(_)
             | UiAction::RenameTab(_)
+            | UiAction::RenameWorkspace(_)
             | UiAction::ToggleAutofocus
             | UiAction::SwitchTab(_)
             | UiAction::SelectWorkspace(_)

@@ -3,7 +3,7 @@ use super::*;
 use crate::desktop_acme::canvas::SMALL_SIZE;
 use crate::desktop_acme::dialogs::{
     DIALOG_MARGIN, DIALOG_MAX_W, DIALOG_PAD, DialogPart, Tone, about_parts, card_height,
-    dialog_parts, fit_parts, last_tab_lines,
+    dialog_parts, fit_parts, last_tab_lines, scroll_text,
 };
 use crate::desktop_acme::model::RenameField;
 use crate::desktop_acme::paint::TextSpec;
@@ -18,6 +18,106 @@ fn close_tab(panes: Option<usize>, is_last: bool) -> Dialog {
 }
 
 /// Text of the danger-toned lines, in order.
+#[test]
+fn about_scrolls_to_every_shortcut_in_a_short_window() {
+    for zh in [false, true] {
+        let drawn = |height: f32, dialog_scroll: f32| {
+            let model = ChromeModel {
+                dialog: Dialog::About,
+                dialog_scroll,
+                ..Default::default()
+            };
+            let (scene, hits) = run(zh, |c| {
+                dialog(c, [0.0, 0.0, 900.0, height], &model);
+            });
+            let texts = scene
+                .commands()
+                .iter()
+                .filter(|cmd| matches!(cmd, DrawCommand::Text(_)))
+                .count();
+            (texts, hits)
+        };
+        let (all, _) = drawn(2_000.0, 0.0);
+        let (short, hits) = drawn(400.0, 0.0);
+        assert_eq!(short, all, "no line is dropped, zh={zh}");
+        let close = hits.last().unwrap();
+        assert_eq!(close.action, UiAction::CloseDialog);
+        assert!(close.rect[1] + close.rect[3] <= 400.0);
+        let mut offset = 0.0;
+        assert!(scroll_text(
+            &Dialog::About,
+            &mut offset,
+            440.0,
+            -10_000.0,
+            zh
+        ));
+        assert!(offset > 0.0);
+        assert!(
+            !scroll_text(&Dialog::About, &mut offset, 440.0, -10.0, zh),
+            "at the end"
+        );
+    }
+}
+
+#[test]
+fn the_focused_button_is_outlined() {
+    let outlines = |dialog_focus: Option<UiAction>| {
+        let model = ChromeModel {
+            dialog: Dialog::Quit,
+            dialog_focus,
+            ..Default::default()
+        };
+        let (scene, hits) = run(false, |c| {
+            dialog(c, [0.0, 0.0, 900.0, 700.0], &model);
+        });
+        let quit = hits
+            .iter()
+            .find(|hit| hit.action == UiAction::QuitAll)
+            .unwrap()
+            .rect;
+        scene
+            .commands()
+            .iter()
+            .filter(|cmd| {
+                matches!(cmd, DrawCommand::Quad(q)
+                    if q.rect.origin.x.get() == quit[0] - 2.0
+                        && q.rect.size.width.get() == quit[2] + 4.0)
+            })
+            .count()
+    };
+    assert_eq!(outlines(None), 0);
+    assert_eq!(outlines(Some(UiAction::CloseDialog)), 0);
+    assert_eq!(outlines(Some(UiAction::QuitAll)), 1);
+}
+
+#[test]
+fn dialog_errors_wrap_instead_of_being_cut() {
+    for error in [
+        "the daemon refused the new name because another tab already uses it, try a different one",
+        "無法重新命名分頁因為常駐程式拒絕了這個名稱請換一個再試一次並確認沒有重複的名稱存在於工作區",
+    ] {
+        let dialog = Dialog::Rename(RenameField {
+            error: error.into(),
+            ..Default::default()
+        });
+        let lines: Vec<String> = dialog_parts(false, &dialog)
+            .into_iter()
+            .filter_map(|part| match part {
+                DialogPart::Line(line, Tone::Danger) => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert!(lines.len() > 1, "{lines:?}");
+        for line in &lines {
+            let columns: usize = line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+            assert!(columns <= 52, "{line}");
+        }
+        let joined = lines.join(" ");
+        let squash = |text: &str| text.split_whitespace().collect::<String>();
+        assert_eq!(squash(&joined), squash(error));
+    }
+}
+
 fn danger_lines(parts: &[DialogPart]) -> Vec<&str> {
     parts
         .iter()

@@ -1,6 +1,24 @@
 //! Window chrome, preferences, dialogs and painting of the desktop host.
 use super::*;
 use crate::desktop_acme::caret::Caret;
+use crate::desktop_model::{AgentRow, GuiState};
+
+/// What a pane row shows: its state, its agent's name and its running subagents.
+/// Children lift the parent to Working only while the parent agent is still there; a shell
+/// left behind by an exited agent shows its own state.
+pub(super) fn agent_state(s: &GuiState, row: &AgentRow) -> (PaneState, Option<String>, usize) {
+    let running = s.subagents.as_deref().map_or(0, |snap| {
+        crate::subagent::running_children(snap, row.pane_id)
+    });
+    let agent = s
+        .frame
+        .as_deref()
+        .and_then(|f| f.pane_metadata.iter().find(|p| p.pane_id == row.pane_id))
+        .and_then(|p| p.agent.clone());
+    let lifting = if agent.is_some() { running } else { 0 };
+    let state = super::super::model::effective_state(row.state, lifting);
+    (state, agent, running)
+}
 
 impl Host {
     /// CrewDesk draws its own caption buttons, resize edges and titlebar drag only on Windows,
@@ -100,7 +118,9 @@ impl Host {
         if std::mem::discriminant(&self.dialog) != std::mem::discriminant(&dialog) {
             // Another dialog (or none) opens: a late clipboard read for this one is stale.
             self.dialog_generation += 1;
+            self.dialog_scroll = 0.0;
         }
+        self.dialog_focus = super::super::dialogs::default_focus(&dialog);
         self.dialog = dialog;
         self.app.modal = self.modal();
         self.app.sync_caret();
@@ -123,21 +143,7 @@ impl Host {
             .agents
             .iter()
             .map(|a| {
-                let subagents_running = s
-                    .subagents
-                    .as_deref()
-                    .map_or(0, |snap| crate::subagent::running_children(snap, a.pane_id));
-                let agent = frame
-                    .and_then(|f| f.pane_metadata.iter().find(|p| p.pane_id == a.pane_id))
-                    .and_then(|p| p.agent.clone());
-                // Children lift the parent to Working only while the parent agent is still
-                // there; a shell left behind by an exited agent shows its own state.
-                let lifting = if agent.is_some() {
-                    subagents_running
-                } else {
-                    0
-                };
-                let state = super::super::model::effective_state(a.state, lifting);
+                let (state, agent, subagents_running) = agent_state(s, a);
                 let observation = self
                     .agent_observations
                     .1
@@ -187,24 +193,23 @@ impl Host {
         // A settled success must not mask later daemon notices; a failure
         // still outranks the daemon's "connection unavailable" notice.
         let settled_ok = s.hub_restart == HubRestartStatus::Completed;
+        // What the user cleared stays cleared while its source repeats it.
+        let unread = |text: &String| self.app.dismissed_notice.as_ref() != Some(text);
+        let restart_notice = restart_notice.filter(unread);
+        let daemon = s.notice.clone().filter(unread);
         let notice = if s.hub_restart == HubRestartStatus::Restarting {
-            restart_notice.or_else(|| s.notice.clone())
+            restart_notice.or(daemon)
         } else {
             let (early, late) = if settled_ok {
                 (None, restart_notice)
             } else {
                 (restart_notice, None)
             };
-            self.app
-                .local_notice
-                .clone()
-                .or(early)
-                .or_else(|| s.notice.clone())
-                .or(late)
+            self.app.local_notice.clone().or(early).or(daemon).or(late)
         }
         .unwrap_or_default();
         let mut dialog = self.dialog.clone();
-        if let Dialog::Rename(field) = &mut dialog {
+        if let Dialog::Rename(field) | Dialog::RenameWorkspace(field) = &mut dialog {
             field.error = self.app.rename_error.clone();
         }
         let tab_host = s
@@ -217,9 +222,10 @@ impl Host {
             });
         ChromeModel {
             zh: self.app.zh,
-            sidebar_mode: self.sidebar_mode,
+            sidebar_mode: self.shown_sidebar(),
             snap: self.app.snap,
             connection: view::connection_name(s.connection),
+            connection_lost: self.app.connection_lost(),
             autofocus: if s.autofocus.is_empty() {
                 "off".into()
             } else {
@@ -265,6 +271,8 @@ impl Host {
             new_tab_menu: NewTabMenu::from_hubs(&s.hubs),
             no_panes,
             dialog,
+            dialog_scroll: self.dialog_scroll,
+            dialog_focus: self.dialog_focus.clone(),
         }
     }
 
@@ -310,9 +318,25 @@ impl Host {
         }
     }
 
+    /// The sidebar this window shows: an open one folds to the rail while it would squeeze
+    /// the panes. The saved choice is not changed, so it comes back with the room.
+    pub(super) fn shown_sidebar(&self) -> SidebarMode {
+        if self.sidebar_mode == SidebarMode::Expanded
+            && !self.sidebar_peek
+            && chrome::too_narrow_for_sidebar(self.size.0)
+        {
+            SidebarMode::Rail
+        } else {
+            self.sidebar_mode
+        }
+    }
+
     pub(super) fn paint(&mut self, width: f32, height: f32) -> Scene {
         let cell = self.sync_cell();
-        let layout = chrome::layout(width, height, self.sidebar_mode);
+        if !chrome::too_narrow_for_sidebar(width) {
+            self.sidebar_peek = false;
+        }
+        let layout = chrome::layout(width, height, self.shown_sidebar());
         self.sync_area(layout.panes);
         // An idle caret stays solid even before the blink timer has started.
         let blink = self.app.blink;

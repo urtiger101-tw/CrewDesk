@@ -1,5 +1,6 @@
 //! Plain data the chrome draws, built once per frame from the controller. Chrome painting
 //! depends only on this, so it is unit tested without a daemon or a window.
+use super::canvas::UiAction;
 use crate::desktop_model::{ConnectionState, HubInfo};
 use crate::desktop_protocol::PaneState;
 
@@ -126,7 +127,10 @@ pub enum MenuKind {
 pub enum ContextTarget {
     Pane(u64),
     Tab(u64),
+    /// Empty space: actions on the active workspace.
     Workspace,
+    /// A workspace's own row in the sidebar.
+    WorkspaceRow(u64),
 }
 
 /// One open popup menu and its keyboard selection.
@@ -227,11 +231,14 @@ pub enum Dialog {
     },
     About,
     Settings,
+    /// The status bar's message, in full.
+    Notice(String),
     Machines(super::lan::MachinesDialog),
     Lan(super::lan::HubDialog),
     Controller(Box<super::controller::Panel>),
     Launch(super::launch::LaunchDialog),
     Rename(RenameField),
+    RenameWorkspace(RenameField),
     /// Confirm closing one pane (its process is killed).
     ClosePane {
         pane_id: u64,
@@ -263,7 +270,7 @@ pub struct RenameField {
 /// Reuse the existing char-indexed field editor and IME path.
 pub(super) fn editable_field(dialog: &mut Dialog) -> Option<&mut RenameField> {
     match dialog {
-        Dialog::Rename(field) => Some(field),
+        Dialog::Rename(field) | Dialog::RenameWorkspace(field) => Some(field),
         Dialog::Machines(state) if !state.busy => Some(&mut state.field),
         Dialog::Controller(panel) if panel.editing() => Some(panel.field_mut()),
         Dialog::Launch(state) => Some(&mut state.field),
@@ -320,6 +327,8 @@ pub struct ChromeModel {
     pub sidebar_mode: SidebarMode,
     /// "connecting" | "connected" | "disconnected" | "unavailable"
     pub connection: &'static str,
+    /// This hub was connected before and is not now.
+    pub connection_lost: bool,
     /// AutoFocus mode label; "off" when disabled.
     pub autofocus: String,
     /// Notice text for the status bar (empty = none).
@@ -361,6 +370,10 @@ pub struct ChromeModel {
     /// Snap (magnetic) pane mode is on.
     pub snap: bool,
     pub dialog: Dialog,
+    /// The dialog button keys act on, which gets a focus outline.
+    pub dialog_focus: Option<UiAction>,
+    /// Scroll offset of a dialog that is only text.
+    pub dialog_scroll: f32,
 }
 
 /// PTY activity says Done/Idle while a subagent still runs; the parent is then Working.

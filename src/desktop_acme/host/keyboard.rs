@@ -1,5 +1,7 @@
 //! Keyboard routing of the desktop host: named keys, terminal keys and dialog keys.
 use super::*;
+use crate::desktop_acme::controller::FieldId;
+use crate::desktop_acme::model::editable_field;
 
 impl Host {
     // ── Keyboard ────────────────────────────────────────────────────────────────────
@@ -100,6 +102,67 @@ impl Host {
         }
     }
 
+    /// Scroll whichever open dialog can; true when it moved.
+    pub(super) fn scroll_dialog(&mut self, delta: f32) -> bool {
+        let (height, zh) = (self.size.1, self.app.zh);
+        super::super::dialogs::scroll_lan(&mut self.dialog, height, delta, zh)
+            || super::super::dialogs::scroll_text(
+                &self.dialog,
+                &mut self.dialog_scroll,
+                height,
+                delta,
+                zh,
+            )
+    }
+
+    /// Tab and Shift+Tab walk the text fields, then the buttons, and wrap around.
+    fn tab_dialog(&mut self, back: bool) {
+        const FIELDS: [FieldId; 3] = [FieldId::Objective, FieldId::Cwd, FieldId::Scopes];
+        let buttons = super::super::dialogs::focusable(self.app.zh, &self.dialog);
+        let has_field = editable_field(&mut self.dialog).is_some();
+        let (fields, at_field) = match &self.dialog {
+            Dialog::Controller(panel) if panel.editing() => {
+                let at = FIELDS.iter().position(|field| *field == panel.active);
+                (FIELDS.len(), at.unwrap_or(0))
+            }
+            _ => (usize::from(has_field), 0),
+        };
+        let stops = fields + buttons.len();
+        if stops == 0 {
+            return;
+        }
+        let focused = self
+            .dialog_focus
+            .as_ref()
+            .and_then(|focus| buttons.iter().position(|button| button == focus));
+        let current = match focused {
+            Some(at) => Some(fields + at),
+            None => (fields > 0).then_some(at_field),
+        };
+        let next = match current {
+            Some(at) if back => (at + stops - 1) % stops,
+            Some(at) => (at + 1) % stops,
+            None if back => stops - 1,
+            None => 0,
+        };
+        if next < fields {
+            self.dialog_focus = None;
+            if let Dialog::Controller(panel) = &mut self.dialog {
+                panel.active = FIELDS[next];
+            }
+            return;
+        }
+        let focus = buttons[next - fields].clone();
+        super::super::dialogs::reveal(
+            &mut self.dialog,
+            &mut self.dialog_scroll,
+            self.size.1,
+            &focus,
+            self.app.zh,
+        );
+        self.dialog_focus = Some(focus);
+    }
+
     pub(super) fn dialog_key(
         &mut self,
         key: PlatformKey,
@@ -117,8 +180,23 @@ impl Host {
             self.run_action(UiAction::CloseDialog);
             return;
         }
+        if key == PlatformKey::Tab {
+            self.tab_dialog(self.shift);
+            return;
+        }
+        if matches!(key, PlatformKey::Enter | PlatformKey::Space)
+            && let Some(focus) = self.dialog_focus.clone()
+            && super::super::dialogs::focusable(self.app.zh, &self.dialog).contains(&focus)
+        {
+            self.run_action(focus);
+            return;
+        }
+        // Any other key in a dialog with a text field goes back to the field.
+        if editable_field(&mut self.dialog).is_some() {
+            self.dialog_focus = None;
+        }
         match &mut self.dialog {
-            Dialog::Rename(field) => {
+            Dialog::Rename(field) | Dialog::RenameWorkspace(field) => {
                 if key == PlatformKey::Enter {
                     self.submit_rename();
                 } else {
@@ -143,13 +221,9 @@ impl Host {
                 if panel.editing()
                     && !matches!(key, PlatformKey::PageUp | PlatformKey::PageDown) =>
             {
-                if key == PlatformKey::Tab {
-                    panel.next_field();
-                } else {
-                    rename_key(panel.field_mut(), key, if ctrl { None } else { text });
-                }
+                rename_key(panel.field_mut(), key, if ctrl { None } else { text });
             }
-            Dialog::Lan(_) | Dialog::Controller(_) => {
+            Dialog::Lan(_) | Dialog::Controller(_) | Dialog::Notice(_) | Dialog::About => {
                 let delta = match key {
                     PlatformKey::ArrowUp => 32.0,
                     PlatformKey::ArrowDown => -32.0,
@@ -159,22 +233,7 @@ impl Host {
                     PlatformKey::End => -f32::MAX,
                     _ => 0.0,
                 };
-                super::super::dialogs::scroll_lan(
-                    &mut self.dialog,
-                    self.size.1,
-                    delta,
-                    self.app.zh,
-                );
-            }
-            Dialog::Quit if key == PlatformKey::Enter => self.run_action(UiAction::QuitAll),
-            Dialog::RestartHub { .. } if key == PlatformKey::Enter => {
-                self.run_action(UiAction::ConfirmRestartHub);
-            }
-            Dialog::About | Dialog::Settings if key == PlatformKey::Enter => {
-                self.run_action(UiAction::CloseDialog);
-            }
-            Dialog::ClosePane { .. } | Dialog::CloseTab { .. } if key == PlatformKey::Enter => {
-                self.run_action(UiAction::CloseDialog);
+                self.scroll_dialog(delta);
             }
             _ => {}
         }

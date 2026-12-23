@@ -8,8 +8,9 @@ use super::super::theme::{agent_color, state_color};
 use super::{AGENT_ROW_H, Column, end_section, section_header};
 use crate::desktop_protocol::PaneState;
 
-/// Done / Working (including Blocked) / Idle (including Unknown), with an independent
-/// clip so a long agent list cannot displace Recent or the bottom controls.
+/// Needs you (Blocked, only when some agent is) / Done / Working / Idle (including
+/// Unknown), with an independent clip so a long agent list cannot displace Recent or the
+/// bottom controls.
 pub(super) fn agent_section(
     canvas: &mut Canvas<'_>,
     col: Column,
@@ -31,7 +32,11 @@ pub(super) fn agent_section(
     paint::push_clip(canvas.scene, area);
     for state in AGENT_GROUPS {
         let agents = group_agents(model, state);
+        if state == PaneState::Blocked && agents.is_empty() {
+            continue;
+        }
         let group = match state {
+            PaneState::Blocked => canvas.t("Needs you", "需要你"),
             PaneState::Done => canvas.t("Done", "完成"),
             PaneState::Working => canvas.t("Working", "進行中"),
             _ => canvas.t("Idle", "閒置"),
@@ -57,15 +62,19 @@ pub(super) fn agent_section(
 }
 
 /// Agent groups in the order the sidebar (and the rail) lists them.
-const AGENT_GROUPS: [PaneState; 3] = [PaneState::Done, PaneState::Working, PaneState::Idle];
+const AGENT_GROUPS: [PaneState; 4] = [
+    PaneState::Blocked,
+    PaneState::Done,
+    PaneState::Working,
+    PaneState::Idle,
+];
 
-/// Agents of one group: Working includes Blocked, Idle includes Unknown.
+/// Agents of one group: Idle includes Unknown.
 fn group_agents(model: &ChromeModel, group: PaneState) -> Vec<&AgentModel> {
     model
         .agents
         .iter()
         .filter(|a| match group {
-            PaneState::Working => matches!(a.state, PaneState::Working | PaneState::Blocked),
             PaneState::Idle => matches!(a.state, PaneState::Idle | PaneState::Unknown),
             _ => a.state == group,
         })

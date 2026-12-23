@@ -27,7 +27,7 @@ impl Host {
                 } else {
                     "No agent is waiting for you"
                 };
-                self.app.local_notice = Some(text.into());
+                self.app.inform(text.into());
             }
         }
     }
@@ -229,8 +229,19 @@ impl Host {
         }
     }
 
+    pub(super) fn begin_rename_workspace(&mut self, workspace_id: u64) {
+        if let Some(name) = self.app.begin_rename_workspace(workspace_id) {
+            let caret = name.chars().count();
+            self.set_dialog(Dialog::RenameWorkspace(RenameField {
+                text: name,
+                caret,
+                ..RenameField::default()
+            }));
+        }
+    }
+
     pub(super) fn submit_rename(&mut self) {
-        let Dialog::Rename(field) = &self.dialog else {
+        let (Dialog::Rename(field) | Dialog::RenameWorkspace(field)) = &self.dialog else {
             return;
         };
         let text = field.text.clone();
@@ -262,7 +273,9 @@ impl Host {
     }
     /// Close the rename dialog once the daemon applied the new name.
     pub(super) fn sync_rename(&mut self) {
-        if matches!(self.dialog, Dialog::Rename(_)) && self.app.rename_tab.is_none() {
+        if matches!(self.dialog, Dialog::Rename(_) | Dialog::RenameWorkspace(_))
+            && self.app.rename_id.is_none()
+        {
             self.set_dialog(Dialog::None);
         }
     }

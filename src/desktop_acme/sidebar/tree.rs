@@ -227,7 +227,17 @@ fn pane_row(canvas: &mut Canvas<'_>, clip: [f32; 4], r: [f32; 4], pane: &PaneNod
         pane_id: pane.pane_id,
     };
     canvas.hit(vis, action);
-    let word = state_name(pane.state);
+    let word = if canvas.zh {
+        match pane.state {
+            PaneState::Working => "進行中",
+            PaneState::Blocked => "需要你",
+            PaneState::Done => "完成",
+            PaneState::Idle => "閒置",
+            PaneState::Unknown => "未知",
+        }
+    } else {
+        state_name(pane.state)
+    };
     let chip_w = canvas.chip_width(word);
     let chip_x = r[0] + r[2] - 8.0 - chip_w;
     let chip_rect = [chip_x, r[1] + (r[3] - CHIP_H) / 2.0, chip_w, CHIP_H];
