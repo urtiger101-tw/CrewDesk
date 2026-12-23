@@ -592,7 +592,7 @@ pub fn empty_panes(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel)
 }
 
 /// Bottom strip: connection, AutoFocus, font and agent count on the left; the notice and the
-/// keyboard hint and version on the right. Only the AutoFocus switch registers a hit.
+/// keyboard hint and version on the right. The AutoFocus switch and the notice are clickable.
 pub fn statusbar(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) {
     let c = canvas.theme.colors;
     let radius = canvas.theme.radii.md;
@@ -743,13 +743,21 @@ fn status_chips(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) ->
 }
 
 /// Warning text pushed to the right edge of `area`, elided on the left side of the space.
+/// A click opens it in full.
 fn draw_notice(canvas: &mut Canvas<'_>, area: [f32; 4], text: &str) {
     let spec = TextSpec::ui(SMALL_SIZE);
     let natural = canvas.painter.measure(text, spec).width;
     let w = natural.min(area[2]);
     let x = area[0] + area[2] - w;
-    let warning = canvas.theme.colors.warning;
-    canvas.label([x, area[1], w, area[3]], text, spec, warning);
+    let c = canvas.theme.colors;
+    let rect = [x, area[1], w, area[3]];
+    if canvas.hovered(rect) {
+        let alpha = if canvas.pointer.pressed { 0.5 } else { 0.2 };
+        let radius = canvas.theme.radii.sm;
+        canvas.panel(rect, c.ghost_hover.with_alpha(alpha), c.ring, radius);
+    }
+    canvas.label(rect, text, spec, c.warning);
+    canvas.hit(rect, UiAction::ShowNotice);
 }
 
 #[cfg(test)]

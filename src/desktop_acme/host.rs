@@ -173,6 +173,8 @@ pub struct Host {
     shift: bool,
     /// Enter went to a menu or dialog and has not been released, so its repeats are dead.
     enter_held: bool,
+    /// How far a dialog that is only text (the full notice, About) is scrolled.
+    dialog_scroll: f32,
     hits: Vec<Hit>,
     /// Grid rects of the panes painted last frame, for pointer -> cell mapping.
     bodies: Vec<(u64, [f32; 4])>,
@@ -257,6 +259,7 @@ impl Host {
             cursor: CursorIcon::Default,
             shift: false,
             enter_held: false,
+            dialog_scroll: 0.0,
             hits: Vec::new(),
             bodies: Vec::new(),
             sidebar: None,
@@ -512,7 +515,7 @@ impl Host {
                 }
                 ClipboardResult::Paths(target, notice, result) => {
                     if self.app.paths_ready(target, result) {
-                        self.app.local_notice = Some(notice);
+                        self.app.inform(notice);
                     }
                 }
             }
@@ -828,8 +831,11 @@ impl Host {
                             .is_some_and(|frame| frame.daemon_epoch == expected_epoch);
                     self.set_dialog(Dialog::None);
                     if valid {
-                        self.app.send(GuiAction::RestartHub { expected_epoch });
-                        if self.app.local_notice.is_none() {
+                        if self
+                            .app
+                            .deliver(GuiAction::RestartHub { expected_epoch })
+                            .is_ok()
+                        {
                             self.app.poll();
                         }
                     } else {
@@ -847,6 +853,19 @@ impl Host {
             UiAction::CloseDialog => {
                 self.app.rename_tab = None;
                 self.set_dialog(Dialog::None);
+            }
+            UiAction::ShowNotice => {
+                let notice = self.chrome_model(false).notice;
+                if !notice.is_empty() {
+                    self.set_dialog(Dialog::Notice(notice));
+                }
+            }
+            UiAction::DismissNotice => {
+                if let Dialog::Notice(shown) = &self.dialog {
+                    let shown = shown.clone();
+                    self.app.dismiss_notice(&shown);
+                    self.set_dialog(Dialog::None);
+                }
             }
             UiAction::QuitAll => {
                 self.set_dialog(Dialog::None);

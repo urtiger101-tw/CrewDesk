@@ -1060,6 +1060,65 @@ fn viewport_refits_window_changes_deferred_during_restart() {
 }
 
 #[test]
+fn an_error_stays_until_dismissed_or_replaced() {
+    struct RefusesToggle;
+    impl DesktopBackend for RefusesToggle {
+        fn poll(&mut self) -> Option<GuiState> {
+            None
+        }
+        fn send(&mut self, action: GuiAction) -> Result<(), String> {
+            match action {
+                GuiAction::ToggleAutofocus => Err("toggle refused".into()),
+                GuiAction::NewPane => Err("pane refused".into()),
+                _ => Ok(()),
+            }
+        }
+    }
+    let mut app = App::new(Box::new(RefusesToggle), false);
+    app.send(GuiAction::ToggleAutofocus);
+    app.send(GuiAction::NewTab);
+    app.inform("nothing to do".into());
+    assert_eq!(app.local_notice.as_deref(), Some("toggle refused"));
+    app.send(GuiAction::NewPane);
+    assert_eq!(
+        app.local_notice.as_deref(),
+        Some("pane refused"),
+        "replaced"
+    );
+    app.dismiss_notice("toggle refused");
+    assert_eq!(
+        app.local_notice.as_deref(),
+        Some("pane refused"),
+        "only what was read is cleared"
+    );
+    app.dismiss_notice("pane refused");
+    assert_eq!(app.local_notice, None);
+    // An informational message still goes away by itself.
+    app.inform("nothing to do".into());
+    assert_eq!(app.local_notice.as_deref(), Some("nothing to do"));
+    app.send(GuiAction::NewTab);
+    assert_eq!(app.local_notice, None);
+}
+
+#[test]
+fn a_daemon_refusal_outlives_the_frame_that_clears_it() {
+    let (mut app, _sent) = app();
+    let mut state = sample_state();
+    state.connection = ConnectionState::Connected;
+    state.notice = Some("Desktop action rejected".into());
+    deliver(&mut app, state.clone());
+    state.notice = None;
+    deliver(&mut app, state.clone());
+    assert_eq!(app.local_notice.as_deref(), Some("Desktop action rejected"));
+    // Losing the connection is a state, not an event: it is not kept after it ends.
+    app.dismiss_notice("Desktop action rejected");
+    state.connection = ConnectionState::Disconnected;
+    state.notice = Some("Desktop connection lost".into());
+    deliver(&mut app, state);
+    assert_eq!(app.local_notice, None);
+}
+
+#[test]
 fn scrollbar_redraws_when_a_send_error_first_becomes_visible() {
     struct RefusesHistory;
     impl DesktopBackend for RefusesHistory {

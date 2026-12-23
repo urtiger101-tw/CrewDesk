@@ -227,6 +227,8 @@ pub enum Dialog {
     },
     About,
     Settings,
+    /// The status bar's message, in full.
+    Notice(String),
     Machines(super::lan::MachinesDialog),
     Lan(super::lan::HubDialog),
     Controller(Box<super::controller::Panel>),
@@ -361,6 +363,8 @@ pub struct ChromeModel {
     /// Snap (magnetic) pane mode is on.
     pub snap: bool,
     pub dialog: Dialog,
+    /// Scroll offset of a dialog that is only text.
+    pub dialog_scroll: f32,
 }
 
 /// PTY activity says Done/Idle while a subagent still runs; the parent is then Working.

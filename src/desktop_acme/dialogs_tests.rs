@@ -18,6 +18,34 @@ fn close_tab(panes: Option<usize>, is_last: bool) -> Dialog {
 }
 
 /// Text of the danger-toned lines, in order.
+#[test]
+fn dialog_errors_wrap_instead_of_being_cut() {
+    for error in [
+        "the daemon refused the new name because another tab already uses it, try a different one",
+        "無法重新命名分頁因為常駐程式拒絕了這個名稱請換一個再試一次並確認沒有重複的名稱存在於工作區",
+    ] {
+        let dialog = Dialog::Rename(RenameField {
+            error: error.into(),
+            ..Default::default()
+        });
+        let lines: Vec<String> = dialog_parts(false, &dialog)
+            .into_iter()
+            .filter_map(|part| match part {
+                DialogPart::Line(line, Tone::Danger) => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert!(lines.len() > 1, "{lines:?}");
+        for line in &lines {
+            let columns: usize = line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+            assert!(columns <= 52, "{line}");
+        }
+        let joined = lines.join(" ");
+        let squash = |text: &str| text.split_whitespace().collect::<String>();
+        assert_eq!(squash(&joined), squash(error));
+    }
+}
+
 fn danger_lines(parts: &[DialogPart]) -> Vec<&str> {
     parts
         .iter()

@@ -100,6 +100,19 @@ impl Host {
         }
     }
 
+    /// Scroll whichever open dialog can; true when it moved.
+    pub(super) fn scroll_dialog(&mut self, delta: f32) -> bool {
+        let (height, zh) = (self.size.1, self.app.zh);
+        super::super::dialogs::scroll_lan(&mut self.dialog, height, delta, zh)
+            || super::super::dialogs::scroll_text(
+                &self.dialog,
+                &mut self.dialog_scroll,
+                height,
+                delta,
+                zh,
+            )
+    }
+
     pub(super) fn dialog_key(
         &mut self,
         key: PlatformKey,
@@ -149,7 +162,10 @@ impl Host {
                     rename_key(panel.field_mut(), key, if ctrl { None } else { text });
                 }
             }
-            Dialog::Lan(_) | Dialog::Controller(_) => {
+            Dialog::Notice(_) if key == PlatformKey::Enter => {
+                self.run_action(UiAction::CloseDialog);
+            }
+            Dialog::Lan(_) | Dialog::Controller(_) | Dialog::Notice(_) => {
                 let delta = match key {
                     PlatformKey::ArrowUp => 32.0,
                     PlatformKey::ArrowDown => -32.0,
@@ -159,12 +175,7 @@ impl Host {
                     PlatformKey::End => -f32::MAX,
                     _ => 0.0,
                 };
-                super::super::dialogs::scroll_lan(
-                    &mut self.dialog,
-                    self.size.1,
-                    delta,
-                    self.app.zh,
-                );
+                self.scroll_dialog(delta);
             }
             Dialog::Quit if key == PlatformKey::Enter => self.run_action(UiAction::QuitAll),
             Dialog::RestartHub { .. } if key == PlatformKey::Enter => {

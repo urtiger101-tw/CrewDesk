@@ -176,6 +176,8 @@ impl Host {
             | UiAction::OpenRestartHub
             | UiAction::ConfirmRestartHub
             | UiAction::CloseDialog
+            | UiAction::ShowNotice
+            | UiAction::DismissNotice
             | UiAction::QuitAll
             | UiAction::ToggleSnap
             | UiAction::ToggleRecent

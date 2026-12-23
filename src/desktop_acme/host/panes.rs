@@ -27,7 +27,7 @@ impl Host {
                 } else {
                     "No agent is waiting for you"
                 };
-                self.app.local_notice = Some(text.into());
+                self.app.inform(text.into());
             }
         }
     }

@@ -9,7 +9,8 @@ use super::selection::Selection;
 /// every half second is not worth it while nobody is typing.
 const BLINK_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 use crate::desktop_model::{
-    ConnectionState, DesktopBackend, GuiAction, GuiState, HubRestartStatus, RenameReply,
+    ConnectionState, DesktopBackend, GuiAction, GuiState, HubRestartStatus, RESIZE_QUEUE_FULL,
+    RenameReply,
 };
 use crate::desktop_protocol::{
     GridTarget, MouseProtocol, PaneGrid, PointerButton, PointerKind, RenameTarget,
@@ -45,7 +46,13 @@ pub struct App {
     backend: Box<dyn DesktopBackend>,
     pub state: GuiState,
     pub zh: bool,
+    /// The status-bar message from this side. An error stays until the user dismisses it
+    /// or a newer one replaces it; only [`App::inform`] messages go away by themselves.
     pub local_notice: Option<String>,
+    /// `local_notice` while it only informs: the next accepted send clears it.
+    notice_info: Option<String>,
+    /// The notice the user cleared, so a source that still reports it stays quiet.
+    pub dismissed_notice: Option<String>,
     viewport: Option<(u16, u16)>,
     history: HashMap<u64, u32>,
     /// Last grid epoch and history row count seen per pane, so the local offset can follow
@@ -113,6 +120,8 @@ impl App {
             state: GuiState::default(),
             zh,
             local_notice: None,
+            notice_info: None,
+            dismissed_notice: None,
             viewport: None,
             history: HashMap::new(),
             history_seen: HashMap::new(),
@@ -204,6 +213,15 @@ impl App {
             self.viewport_area = None;
             self.viewport_layout = None;
         }
+        // A refused action is reported once and the next frame clears it, so keep it.
+        let refused = state.notice.clone().filter(|notice| {
+            state.connection == ConnectionState::Connected
+                && self.state.notice.as_ref() != Some(notice)
+        });
+        // A source that moved on may say the same thing again, as news.
+        if state.notice != self.state.notice || state.hub_restart != self.state.hub_restart {
+            self.dismissed_notice = None;
+        }
         self.state = state;
         if let (Some(outcome), Some(tab)) = (&self.state.rename_outcome, self.rename_tab)
             && self.rename_sent
@@ -228,6 +246,9 @@ impl App {
         }
         if restart_finished {
             self.local_notice = None;
+        }
+        if refused.is_some() {
+            self.local_notice = refused;
         }
         // Focus can arrive or leave with a frame; keep the caret phase in step.
         self.sync_caret();
@@ -319,6 +340,12 @@ impl App {
     }
 
     pub fn send(&mut self, action: GuiAction) {
+        // A refusal is already in the notice.
+        let _ = self.deliver(action);
+    }
+
+    /// Hand `action` to the backend. A refusal becomes the notice and is returned.
+    pub fn deliver(&mut self, action: GuiAction) -> Result<(), String> {
         // The daemon returns to live output when it accepts terminal input.
         let input_pane = match &action {
             GuiAction::Key { target, .. }
@@ -327,13 +354,48 @@ impl App {
             | GuiAction::Pointer { target, .. } => Some(target.pane_id),
             _ => None,
         };
-        self.local_notice = self.backend.send(action).err();
-        if self.local_notice.is_none()
-            && let Some(pane_id) = input_pane
+        if let Err(error) = self.backend.send(action) {
+            // A full resize queue only means "later": the next accepted send clears it.
+            if error == RESIZE_QUEUE_FULL {
+                self.inform(error.clone());
+            } else {
+                self.local_notice = Some(error.clone());
+            }
+            return Err(error);
+        }
+        self.clear_info();
+        if let Some(pane_id) = input_pane
             && self.history.remove(&pane_id).is_some()
         {
             self.sync_caret();
         }
+        Ok(())
+    }
+
+    /// Show a message that needs no answer. An unread error keeps its place.
+    pub fn inform(&mut self, text: String) {
+        if self.local_notice.is_none() || self.local_notice == self.notice_info {
+            self.notice_info = Some(text.clone());
+            self.local_notice = Some(text);
+        }
+    }
+
+    /// Remove an informational message; an error stays.
+    pub(super) fn clear_info(&mut self) {
+        if let Some(info) = self.notice_info.take()
+            && self.local_notice.as_ref() == Some(&info)
+        {
+            self.local_notice = None;
+        }
+    }
+
+    /// The user read `shown` and cleared it. A newer message is left alone.
+    pub fn dismiss_notice(&mut self, shown: &str) {
+        if self.local_notice.as_deref() == Some(shown) {
+            self.local_notice = None;
+            self.notice_info = None;
+        }
+        self.dismissed_notice = Some(shown.to_owned());
     }
 
     pub(super) fn pane(&self, pane_id: u64) -> Option<(GridTarget, &PaneGrid)> {
@@ -457,7 +519,7 @@ impl App {
     pub fn paste_finished(&mut self, pasted: bool) {
         self.paste_armed = false;
         if !pasted {
-            self.local_notice = Some(if self.zh {
+            self.inform(if self.zh {
                 "剪貼簿沒有可貼上的文字、圖片或檔案".into()
             } else {
                 "No text, image or files could be read from the clipboard".into()
@@ -491,7 +553,7 @@ impl App {
     /// Text stays local; other formats need the exact pane's canonical occupant.
     pub fn request_paste(&mut self, target: GridTarget) {
         self.selection = None;
-        self.local_notice = None;
+        self.clear_info();
         self.paste_armed = false;
         let kind = (self.clipboard_probe)();
         if kind == ClipboardKind::Text {
@@ -545,7 +607,7 @@ impl App {
             PasteRoute::Raw(key) => {
                 let notice = format!("{content} → {name} ({})", key.shortcut());
                 self.paste_request = None;
-                self.send(GuiAction::Key {
+                let sent = self.deliver(GuiAction::Key {
                     target,
                     key: crate::desktop_protocol::TerminalKey::Character('v'),
                     modifiers: crate::desktop_protocol::KeyModifiers {
@@ -555,8 +617,8 @@ impl App {
                     },
                     repeat: false,
                 });
-                if self.local_notice.is_none() {
-                    self.local_notice = Some(notice);
+                if sent.is_ok() {
+                    self.inform(notice);
                 }
                 self.wake_caret();
             }
@@ -579,12 +641,12 @@ impl App {
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
-                self.send(GuiAction::Paste {
+                let sent = self.deliver(GuiAction::Paste {
                     target,
                     text: format!("{text} "),
                 });
                 self.wake_caret();
-                self.local_notice.is_none()
+                sent.is_ok()
             }
             // The clipboard changed between the probe and read: try its current text.
             Ok(_) => {
@@ -897,12 +959,12 @@ impl App {
         if next == self.pane_history_offset(pane) {
             return false;
         }
-        let previous_notice = self.local_notice.take();
-        self.send(GuiAction::History {
+        let previous_notice = self.local_notice.clone();
+        let sent = self.deliver(GuiAction::History {
             target,
             offset: next,
         });
-        if self.local_notice.is_some() {
+        if sent.is_err() {
             return self.local_notice != previous_notice;
         }
         self.history.insert(pane_id, next);
@@ -1002,11 +1064,11 @@ impl App {
             };
             return;
         }
-        self.send(GuiAction::RenameTab {
+        let sent = self.deliver(GuiAction::RenameTab {
             tab_id,
             name: name.into(),
         });
-        self.rename_sent = self.local_notice.is_none();
+        self.rename_sent = sent.is_ok();
     }
 }
 

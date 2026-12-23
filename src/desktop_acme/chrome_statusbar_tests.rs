@@ -1,6 +1,15 @@
 //! Tests for the status bar in `chrome.rs`: state dots, hint text, notice elision and the font chip.
 use super::*;
 
+/// The status bar's hits: the AutoFocus switch, and the notice while there is one.
+fn status_actions(notice: &str) -> Vec<UiAction> {
+    let mut actions = vec![UiAction::ToggleAutofocus];
+    if !notice.is_empty() {
+        actions.push(UiAction::ShowNotice);
+    }
+    actions
+}
+
 #[test]
 fn version_is_rendered_without_colliding_at_minimum_window_width() {
     let version = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -84,7 +93,7 @@ fn version_is_rendered_without_colliding_at_minimum_window_width() {
                     "notice remains visible"
                 );
             }
-            assert_eq!(actions(&hits), vec![UiAction::ToggleAutofocus]);
+            assert_eq!(actions(&hits), status_actions(notice));
             assert!(scene.validate().is_ok());
         }
     }
@@ -180,14 +189,35 @@ fn status_dots_are_bounded_and_yield_space_to_a_notice() {
                         && dot.rect.origin.y.get() + dot.rect.size.height.get() <= 790.0
                 );
             }
-            assert_eq!(actions(&hits), vec![UiAction::ToggleAutofocus]);
+            assert_eq!(actions(&hits), status_actions(notice));
             assert!(scene.validate().is_ok());
         }
     }
 }
 
 #[test]
-fn statusbar_has_only_the_autofocus_hit_and_a_valid_scene() {
+fn clicking_the_notice_asks_for_it_in_full() {
+    for zh in [false, true] {
+        let model = ChromeModel {
+            connection: "connected",
+            autofocus: "off".into(),
+            font_size: 16.0,
+            notice: "a message far too long for the status bar ".repeat(8),
+            ..Default::default()
+        };
+        let area = layout(720.0, 800.0, SidebarMode::Hidden).statusbar;
+        let (_, hits) = run(zh, |c| statusbar(c, area, &model));
+        let notice = hits
+            .iter()
+            .find(|hit| hit.action == UiAction::ShowNotice)
+            .expect("the notice is clickable");
+        assert!(notice.rect[2] > 0.0);
+        assert!(notice.rect[0] >= area[0] && notice.rect[0] + notice.rect[2] <= area[0] + area[2]);
+    }
+}
+
+#[test]
+fn statusbar_hits_are_the_autofocus_switch_and_the_notice() {
     let model = ChromeModel {
         connection: "connected",
         autofocus: "off".into(),
@@ -195,7 +225,7 @@ fn statusbar_has_only_the_autofocus_hit_and_a_valid_scene() {
         ..Default::default()
     };
     let (scene, hits) = run(true, |c| statusbar(c, [10.0, 760.0, 1180.0, 30.0], &model));
-    assert_eq!(actions(&hits), vec![UiAction::ToggleAutofocus]);
+    assert_eq!(actions(&hits), status_actions("warning text"));
     assert!(!scene.commands().is_empty());
     assert!(scene.validate().is_ok());
 }
@@ -230,7 +260,7 @@ fn status_bar_elides_hint_and_keeps_the_notice_when_narrow() {
     for width in [60.0, 200.0, 420.0] {
         let (scene, hits) = run(false, |c| statusbar(c, [10.0, 760.0, width, 30.0], &model));
         for hit in hits {
-            assert_eq!(hit.action, UiAction::ToggleAutofocus);
+            assert!(status_actions(&model.notice).contains(&hit.action));
             assert!(hit.rect[0] >= 10.0 && hit.rect[0] + hit.rect[2] <= 10.0 + width);
         }
         assert!(scene.validate().is_ok(), "width {width}");

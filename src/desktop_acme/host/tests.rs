@@ -134,6 +134,45 @@ fn host_fixture_with(taskbar: taskbar::Taskbar) -> (Host, Arc<Mutex<Vec<GuiActio
 }
 
 #[test]
+fn a_clicked_notice_shows_in_full_scrolls_and_can_be_dismissed() {
+    let long = "the pane could not be resized because the daemon refused it ".repeat(40);
+    for source in ["local", "daemon"] {
+        let (mut host, _) = host();
+        host.size = (900.0, 420.0);
+        host.app.state.connection = ConnectionState::Connected;
+        if source == "local" {
+            host.app.local_notice = Some(long.clone());
+        } else {
+            host.app.state.notice = Some(long.clone());
+        }
+        host.run_action(UiAction::ShowNotice);
+        assert_eq!(host.dialog, Dialog::Notice(long.clone()), "{source}");
+        let shown: String = super::super::dialogs::dialog_parts(false, &host.dialog)
+            .iter()
+            .filter_map(|part| match part {
+                super::super::dialogs::DialogPart::Line(
+                    line,
+                    super::super::dialogs::Tone::Body,
+                ) => Some(format!("{line} ")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shown.split_whitespace().collect::<Vec<_>>(),
+            long.split_whitespace().collect::<Vec<_>>(),
+            "every word is there"
+        );
+        assert!(host.scroll((10.0, 100.0), -60.0), "taller than the window");
+        assert_eq!(host.dialog_scroll, 60.0);
+        host.dialog_key(PlatformKey::Home, None, None, false);
+        assert_eq!(host.dialog_scroll, 0.0);
+        host.run_action(UiAction::DismissNotice);
+        assert_eq!(host.dialog, Dialog::None);
+        assert_eq!(host.chrome_model(false).notice, "", "{source}");
+    }
+}
+
+#[test]
 fn clicking_a_recent_session_opens_that_session_in_a_pane() {
     let (mut host, sent) = host();
     let id = "a".repeat(64);

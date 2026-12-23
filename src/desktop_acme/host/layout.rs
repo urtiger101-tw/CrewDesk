@@ -118,6 +118,7 @@ impl Host {
         if std::mem::discriminant(&self.dialog) != std::mem::discriminant(&dialog) {
             // Another dialog (or none) opens: a late clipboard read for this one is stale.
             self.dialog_generation += 1;
+            self.dialog_scroll = 0.0;
         }
         self.dialog = dialog;
         self.app.modal = self.modal();
@@ -191,20 +192,19 @@ impl Host {
         // A settled success must not mask later daemon notices; a failure
         // still outranks the daemon's "connection unavailable" notice.
         let settled_ok = s.hub_restart == HubRestartStatus::Completed;
+        // What the user cleared stays cleared while its source repeats it.
+        let unread = |text: &String| self.app.dismissed_notice.as_ref() != Some(text);
+        let restart_notice = restart_notice.filter(unread);
+        let daemon = s.notice.clone().filter(unread);
         let notice = if s.hub_restart == HubRestartStatus::Restarting {
-            restart_notice.or_else(|| s.notice.clone())
+            restart_notice.or(daemon)
         } else {
             let (early, late) = if settled_ok {
                 (None, restart_notice)
             } else {
                 (restart_notice, None)
             };
-            self.app
-                .local_notice
-                .clone()
-                .or(early)
-                .or_else(|| s.notice.clone())
-                .or(late)
+            self.app.local_notice.clone().or(early).or(daemon).or(late)
         }
         .unwrap_or_default();
         let mut dialog = self.dialog.clone();
@@ -269,6 +269,7 @@ impl Host {
             new_tab_menu: NewTabMenu::from_hubs(&s.hubs),
             no_panes,
             dialog,
+            dialog_scroll: self.dialog_scroll,
         }
     }
 

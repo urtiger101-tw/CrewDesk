@@ -433,9 +433,8 @@ impl Host {
                     return true;
                 }
                 if let Some(action) = drag.moved(point, Instant::now()) {
-                    self.app.send(action);
                     // Only a delivered newer motion supersedes an older final position.
-                    if self.app.local_notice.is_none() {
+                    if self.app.deliver(action).is_ok() {
                         self.pane_resize.clear_pending();
                     }
                 }
@@ -588,12 +587,7 @@ impl Host {
             return false;
         }
         if self.modal() {
-            return super::super::dialogs::scroll_lan(
-                &mut self.dialog,
-                self.size.1,
-                delta_y,
-                self.app.zh,
-            );
+            return self.scroll_dialog(delta_y);
         }
         if let Some(changed) = self.image_floats.wheel(point, delta_y) {
             return changed;

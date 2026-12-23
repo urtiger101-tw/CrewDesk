@@ -45,10 +45,84 @@ fn part_height(part: &DialogPart) -> f32 {
     }
 }
 
-/// The content of each dialog, in top-to-bottom order.
+/// Columns a wrapped line may take; a non-ASCII character counts two.
+const WRAP_COLUMNS: usize = 52;
+
+/// Break `text` into lines of at most `columns`, at a space where there is one. Nothing
+/// but the spaces at a break is dropped.
+pub(super) fn wrap_columns(text: &str, columns: usize) -> Vec<String> {
+    let wide = |c: char| if c.is_ascii() { 1 } else { 2 };
+    let mut lines = Vec::new();
+    for source in text.lines() {
+        let (mut line, mut width) = (String::new(), 0);
+        for c in source.chars() {
+            while width + wide(c) > columns && !line.is_empty() {
+                // Carry the unfinished word over, unless it fills the line by itself.
+                let carry = match line.rfind(' ') {
+                    Some(at) if c != ' ' && at > 0 && at + 1 < line.len() => line.split_off(at + 1),
+                    _ => String::new(),
+                };
+                lines.push(std::mem::replace(&mut line, carry).trim_end().to_owned());
+                width = line.chars().map(wide).sum();
+            }
+            if c != ' ' || !line.is_empty() || lines.is_empty() {
+                line.push(c);
+                width += wide(c);
+            }
+        }
+        if !line.trim().is_empty() {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// The content of each dialog, in top-to-bottom order. Errors are wrapped, never cut.
 pub(super) fn dialog_parts(zh: bool, dialog: &Dialog) -> Vec<DialogPart> {
+    let mut wrapped = Vec::new();
+    for part in unwrapped_parts(zh, dialog) {
+        match part {
+            DialogPart::Line(text, Tone::Danger) => wrapped.extend(
+                wrap_columns(&text, WRAP_COLUMNS)
+                    .into_iter()
+                    .map(|line| DialogPart::Line(line, Tone::Danger)),
+            ),
+            part => wrapped.push(part),
+        }
+    }
+    wrapped
+}
+
+/// The full status-bar message, with a way to clear it.
+fn notice_parts(zh: bool, text: &str) -> Vec<DialogPart> {
+    let mut parts = vec![DialogPart::Line(
+        pick(zh, "Message", "訊息").into(),
+        Tone::Title,
+    )];
+    parts.extend(
+        wrap_columns(text, WRAP_COLUMNS)
+            .into_iter()
+            .map(|line| DialogPart::Line(line, Tone::Body)),
+    );
+    parts.push(DialogPart::Buttons(vec![
+        ChromeButton::new(
+            pick(zh, "Dismiss", "清除"),
+            ButtonKind::Ghost,
+            UiAction::DismissNotice,
+        ),
+        ChromeButton::new(
+            pick(zh, "Close", "關閉"),
+            ButtonKind::Metal,
+            UiAction::CloseDialog,
+        ),
+    ]));
+    parts
+}
+
+fn unwrapped_parts(zh: bool, dialog: &Dialog) -> Vec<DialogPart> {
     match dialog {
         Dialog::None => Vec::new(),
+        Dialog::Notice(text) => notice_parts(zh, text),
         Dialog::CloseTab {
             tab_id,
             title,
@@ -342,6 +416,8 @@ pub fn dialog(canvas: &mut Canvas<'_>, window: [f32; 4], model: &ChromeModel) ->
     let scroll = match &model.dialog {
         Dialog::Lan(state) => Some(state.scroll),
         Dialog::Controller(panel) => Some(panel.scroll),
+        // Dropping lines, as `fit_parts` does, would cut the message.
+        Dialog::Notice(_) => Some(model.dialog_scroll),
         _ => None,
     };
     let scrolling = scroll.is_some();
@@ -437,17 +513,33 @@ fn draw_scrollable(
 /// Wheel and PageUp/PageDown exclude the title bar, just like host's dialog body.
 pub(super) fn scroll_lan(dialog: &mut Dialog, window_height: f32, delta: f32, zh: bool) -> bool {
     let parts = dialog_parts(zh, dialog);
-    let body_height = (window_height - super::chrome::TITLEBAR_H).max(0.0);
-    let available = (body_height - 2.0 * DIALOG_MARGIN).max(0.0);
-    let max = (card_height(&parts) - available).max(0.0);
     let scroll = match dialog {
         Dialog::Lan(state) => &mut state.scroll,
         Dialog::Controller(panel) => &mut panel.scroll,
         _ => return false,
     };
-    let next = (*scroll - delta).clamp(0.0, max);
-    let changed = next != *scroll;
-    *scroll = next;
+    scroll_by(scroll, &parts, window_height, delta)
+}
+
+/// The same for a dialog that is only text, whose offset lives in the host.
+pub(super) fn scroll_text(
+    dialog: &Dialog,
+    offset: &mut f32,
+    window_height: f32,
+    delta: f32,
+    zh: bool,
+) -> bool {
+    matches!(dialog, Dialog::Notice(_))
+        && scroll_by(offset, &dialog_parts(zh, dialog), window_height, delta)
+}
+
+fn scroll_by(offset: &mut f32, parts: &[DialogPart], window_height: f32, delta: f32) -> bool {
+    let body_height = (window_height - super::chrome::TITLEBAR_H).max(0.0);
+    let available = (body_height - 2.0 * DIALOG_MARGIN).max(0.0);
+    let max = (card_height(parts) - available).max(0.0);
+    let next = (*offset - delta).clamp(0.0, max);
+    let changed = next != *offset;
+    *offset = next;
     changed
 }
 

@@ -31,6 +31,10 @@ pub enum UiAction {
     ConfirmRestartHub,
     /// Close whichever dialog is open.
     CloseDialog,
+    /// Open the status bar's message in full.
+    ShowNotice,
+    /// Clear the message that dialog shows.
+    DismissNotice,
     QuitAll,
     SubmitRename,
     SwitchTab(u64),
