@@ -70,6 +70,10 @@ impl State {
             );
         }
         let _ = p.child.kill();
+        // Closing a pseudo console waits until its output is read, and the pane's reader
+        // needs the state lock the caller holds to do that: closed here, a pane that is
+        // still printing would freeze the whole hub.
+        std::thread::spawn(move || drop(p));
         true
     }
 
@@ -137,5 +141,66 @@ impl State {
         );
         self.drop_clients_of(&s.name, "session killed");
         self.mark_dirty();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use portable_pty::{MasterPty, PtySize};
+    use std::io::{Read, Write};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Duration;
+
+    /// A console that, like ConPTY, closes only once somebody else has made progress.
+    struct SlowClose {
+        released: Receiver<()>,
+        closed: Sender<bool>,
+    }
+
+    impl Drop for SlowClose {
+        fn drop(&mut self) {
+            let released = self.released.recv_timeout(Duration::from_secs(10)).is_ok();
+            let _ = self.closed.send(released);
+        }
+    }
+
+    impl MasterPty for SlowClose {
+        fn resize(&self, _: PtySize) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn get_size(&self) -> anyhow::Result<PtySize> {
+            Ok(PtySize::default())
+        }
+        fn try_clone_reader(&self) -> anyhow::Result<Box<dyn Read + Send>> {
+            Ok(Box::new(std::io::empty()))
+        }
+        fn take_writer(&self) -> anyhow::Result<Box<dyn Write + Send>> {
+            Ok(Box::new(std::io::sink()))
+        }
+        #[cfg(unix)]
+        fn process_group_leader(&self) -> Option<libc::pid_t> {
+            None
+        }
+        #[cfg(unix)]
+        fn as_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+            None
+        }
+        #[cfg(unix)]
+        fn tty_name(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_console_that_is_slow_to_close_does_not_hold_the_state() {
+        let (mut st, _, _) = crate::server::arrangements::tests::mock_pane_state();
+        let (release, released) = channel();
+        let (closed, done) = channel();
+        st.panes.get_mut(&3).unwrap().master = Box::new(SlowClose { released, closed });
+        st.pane_exited(3);
+        assert!(!st.panes.contains_key(&3));
+        // Only now, with the state free again, can the console finish closing.
+        release.send(()).unwrap();
+        assert_eq!(done.recv_timeout(Duration::from_secs(20)), Ok(true));
     }
 }
