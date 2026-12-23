@@ -388,6 +388,51 @@ fn retained_pane_loses_root_authority_and_new_pane_starts_empty() {
     assert!(fresh.panes[&9].program_status().is_none());
 }
 
+// Only Windows keeps a pane whose root exited: the mock has no process identity, so
+// its tree cannot be verified and the pane stays as if programs survived.
+#[cfg(windows)]
+#[test]
+fn root_exit_with_survivors_announces_the_cleared_program_status() {
+    let (mut st, _, _) = mock_pane_state();
+    st.panes.get_mut(&9).unwrap().last_output = Instant::now() - Duration::from_secs(30);
+    let mut stream = ProgramOsc::default();
+    process_pane_output(
+        &mut st,
+        9,
+        &mut stream,
+        b"\x1b]7501;state=blocked:app=codex\x07",
+    );
+    st.pane_root_exited(9);
+    assert!(st.panes[&9].root_exited.is_some());
+    // The later EOF clears again, which must not announce anything twice.
+    st.clear_program_status(9);
+    let shared = Arc::new(Mutex::new(st));
+    let events = response(
+        &shared,
+        Request::Events(crate::events::Request::Read {
+            after: 0,
+            limit: 32,
+            epoch: None,
+            timeout_ms: 0,
+            kinds: vec!["agent.status".into()],
+            pane: Some(9),
+        }),
+    );
+    let seen: Vec<_> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["data"]["state"].clone(), e["data"]["agent"].clone()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (json!("blocked"), json!("codex")),
+            (json!("idle"), Value::Null)
+        ]
+    );
+}
+
 #[test]
 fn program_status_does_not_change_saved_layout() {
     // RuntimePaths is initialized once. Scope the production save to a fresh path in

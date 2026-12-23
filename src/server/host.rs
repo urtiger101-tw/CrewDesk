@@ -72,9 +72,14 @@ impl State {
             Vec::new()
         });
         crate::log!("pane {id}: root process exited; still running {survivors:?}");
+        // The program status ends with the root process. Clear it while the root still
+        // counts, so that the change of status is announced.
+        self.clear_program_status(id);
         if let Some(p) = self.panes.get_mut(&id) {
             p.root_exited = Some(survivors);
         }
+        self.autofocus_update(Instant::now());
+        self.mark_dirty();
     }
 
     /// Housekeeping for panes whose host was lost or whose root exited: refresh what still
