@@ -235,6 +235,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
     let mut agent_retry: Option<Duration>;
     let wants_image_previews = welcome_image_previews;
     let mut published_image_previews = None;
+    let mut last_frame: Option<Instant> = None;
     'connection: loop {
         if closed.load(Ordering::Acquire) {
             break;
@@ -320,7 +321,13 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                 published_image_previews = Some(rev);
             }
         }
-        if pending.is_none() && dirty.swap(false, Ordering::AcqRel) {
+        // A frame too close behind the previous one is held back, and the client is still
+        // served while it waits.
+        let due = pending.is_none() && dirty.load(Ordering::Acquire);
+        let hold = due.then(|| frame_wait(last_frame, Instant::now())).flatten();
+        if due && hold.is_none() {
+            // Cleared before the capture: a later change asks for another frame.
+            dirty.swap(false, Ordering::AcqRel);
             let started = Instant::now();
             let prepared = prepare_frame(&shared, id, &limits, baseline.as_ref());
             if let Some((count, max)) = slow_frames.note(started.elapsed(), Instant::now()) {
@@ -388,6 +395,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                         break 'connection;
                     }
                 }
+                last_frame = Some(Instant::now());
                 pending = Some(Pending {
                     stream: transaction_stream,
                     seq: transaction_seq,
@@ -396,23 +404,31 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
                 });
             }
         }
-        let wait = pending
-            .as_ref()
-            .map_or(Duration::from_secs(3600), |pending| {
-                pending.deadline.saturating_duration_since(Instant::now())
-            });
-        // A throttled agent session revision wakes the worker when its interval ends.
-        let wait = agent_retry.map_or(wait, |retry| wait.min(retry));
-        let event = match receiver.recv_timeout(wait) {
-            Ok(event) => event,
-            Err(mpsc::RecvTimeoutError::Timeout)
-                if pending
-                    .as_ref()
-                    .is_none_or(|pending| Instant::now() < pending.deadline) =>
-            {
-                continue;
+        let event = if let Some(hold) = hold {
+            match receive_within(&receiver, hold) {
+                Ok(Some(event)) => event,
+                Ok(None) => continue,
+                Err(_) => break,
             }
-            Err(_) => break,
+        } else {
+            let wait = pending
+                .as_ref()
+                .map_or(Duration::from_secs(3600), |pending| {
+                    pending.deadline.saturating_duration_since(Instant::now())
+                });
+            // A throttled agent session revision wakes the worker when its interval ends.
+            let wait = agent_retry.map_or(wait, |retry| wait.min(retry));
+            match receiver.recv_timeout(wait) {
+                Ok(event) => event,
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if pending
+                        .as_ref()
+                        .is_none_or(|pending| Instant::now() < pending.deadline) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
         };
         match event {
             Wake::Closed => break,
@@ -585,6 +601,39 @@ fn spawn_reader(
         }
         reader_connection.close();
     })
+}
+
+/// A screen frame follows the previous one no sooner than this, so output that arrives in
+/// pieces travels as one frame. The first frame after a quiet spell is not delayed.
+const FRAME_SPACING: Duration = Duration::from_millis(8);
+
+/// How long a frame due `now` must still wait after the one sent at `last`.
+pub(super) fn frame_wait(last: Option<Instant>, now: Instant) -> Option<Duration> {
+    FRAME_SPACING
+        .checked_sub(now.saturating_duration_since(last?))
+        .filter(|wait| !wait.is_zero())
+}
+
+/// The next event if one arrives within `window`. A timed receive on Windows rounds up to
+/// the system tick, which is longer than the frame spacing, so this looks between short
+/// sleeps instead.
+pub(super) fn receive_within<T>(
+    receiver: &mpsc::Receiver<T>,
+    window: Duration,
+) -> Result<Option<T>, mpsc::TryRecvError> {
+    let due = Instant::now() + window;
+    loop {
+        match receiver.try_recv() {
+            Ok(event) => return Ok(Some(event)),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(error) => return Err(error),
+        }
+        let left = due.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(left.min(Duration::from_millis(1)));
+    }
 }
 
 /// A frame preparation slower than this is counted as slow.

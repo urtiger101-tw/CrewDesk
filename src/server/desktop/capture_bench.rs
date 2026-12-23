@@ -563,6 +563,97 @@ fn breakdown(delivery: &Delivery, out: &mut BTreeMap<String, usize>) {
     add(kind, rest);
 }
 
+/// One attached client over a private pipe, fed the way the hub's output threads feed panes.
+struct Session {
+    shared: Shared,
+    log: Arc<Mutex<ClientLog>>,
+    worker: std::thread::JoinHandle<()>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl Session {
+    /// Attach at the bench viewport and wait for the first frame.
+    fn start(shared: &Shared) -> Self {
+        Self::start_sized(
+            shared,
+            Viewport {
+                cols: COLS,
+                rows: ROWS,
+            },
+        )
+    }
+
+    fn start_sized(shared: &Shared, viewport: Viewport) -> Self {
+        let (server, peer) = socket_pair();
+        let log = Arc::new(Mutex::new(ClientLog::default()));
+        let client_log = log.clone();
+        let reader = std::thread::spawn(move || client(peer, client_log));
+        let worker_shared = shared.clone();
+        let hello = GridHello {
+            optional_capabilities: HELLO_CAPABILITIES.iter().map(|c| (*c).into()).collect(),
+            viewport,
+            ..Default::default()
+        };
+        let worker = std::thread::spawn(move || attach(hello, server, worker_shared, true));
+        let start = Instant::now();
+        while log.lock().unwrap().applied < 1 {
+            assert!(start.elapsed() < Duration::from_secs(5), "no frame");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        log.lock().unwrap().recording = true;
+        Self {
+            shared: shared.clone(),
+            log,
+            worker,
+            reader,
+        }
+    }
+
+    fn feed(&self, pane: usize, bytes: &[u8]) {
+        let mut state = self.shared.lock().unwrap();
+        let state = &mut *state;
+        let parser = &mut state.panes.get_mut(&pane).unwrap().parser;
+        parser.process(bytes);
+        let screen = parser.screen();
+        state
+            .desktop
+            .pane_changed(pane, screen.size(), screen.alternate_screen(), false);
+    }
+
+    /// Let deliveries finish. Returns the transactions since `start`, the time from `start`
+    /// to the last of them, and the frame the client holds.
+    fn settle(&self, start: Instant) -> (u64, Duration, GridFrame) {
+        std::thread::sleep(Duration::from_millis(300));
+        let log = self.log.lock().unwrap();
+        (
+            log.applied - 1,
+            log.applied_at.unwrap().saturating_duration_since(start),
+            log.latest.clone().unwrap(),
+        )
+    }
+
+    /// Print the end mark, which makes the client detach, and join both ends.
+    fn finish(self) {
+        self.log.lock().unwrap().recording = false;
+        self.feed(9, format!("\x1b[1;1H{END_MARK}").as_bytes());
+        self.reader.join().unwrap();
+        self.worker.join().unwrap();
+    }
+}
+
+/// The frame a new client would be sent now.
+fn exported(shared: &Shared) -> GridFrame {
+    let observer = shared
+        .lock()
+        .unwrap()
+        .desktop
+        .insert_test_client(&["controls"]);
+    let frame = capture(shared, observer, None).unwrap().grid.unwrap().0;
+    shared.lock().unwrap().desktop.clients.remove(&observer);
+    frame
+}
+
 /// Cursor and cells of every pane: what the viewer sees.
 fn shown(frame: &GridFrame) -> Vec<(u64, GridCursor, Vec<GridRow>)> {
     frame
@@ -576,78 +667,29 @@ fn shown(frame: &GridFrame) -> Vec<(u64, GridCursor, Vec<GridRow>)> {
 fn replay(scenario: &Scenario, cycles_per_ms: f64) {
     use std::os::windows::io::AsRawHandle;
     let shared = Arc::new(Mutex::new(bench_state(scenario.split)));
-    let (server, peer) = socket_pair();
-    let log = Arc::new(Mutex::new(ClientLog::default()));
-    let client_log = log.clone();
-    let reader = std::thread::spawn(move || client(peer, client_log));
-    let worker_shared = shared.clone();
-    let hello = GridHello {
-        optional_capabilities: HELLO_CAPABILITIES.iter().map(|c| (*c).into()).collect(),
-        viewport: Viewport {
-            cols: COLS,
-            rows: ROWS,
-        },
-        ..Default::default()
-    };
-    let worker = std::thread::spawn(move || attach(hello, server, worker_shared, true));
-    let wait_applied = |count: u64| {
-        let start = Instant::now();
-        while log.lock().unwrap().applied < count {
-            assert!(start.elapsed() < Duration::from_secs(5), "no frame");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    };
-    wait_applied(1);
-    std::thread::sleep(Duration::from_millis(100));
-    log.lock().unwrap().recording = true;
-    let cpu_start = thread_cycles(worker.as_raw_handle());
-    let client_cpu_start = thread_cycles(reader.as_raw_handle());
-    let feed = |pane: usize, bytes: &[u8]| {
-        let mut state = shared.lock().unwrap();
-        let state = &mut *state;
-        let parser = &mut state.panes.get_mut(&pane).unwrap().parser;
-        parser.process(bytes);
-        let screen = parser.screen();
-        state
-            .desktop
-            .pane_changed(pane, screen.size(), screen.alternate_screen(), false);
-    };
+    let session = Session::start(&shared);
+    let cpu = |thread: &std::thread::JoinHandle<()>| thread_cycles(thread.as_raw_handle());
+    let (cpu_start, client_cpu_start) = (cpu(&session.worker), cpu(&session.reader));
     let start = Instant::now();
     for step in &scenario.steps {
         if let Some(wait) = step.at.checked_sub(start.elapsed()) {
             std::thread::sleep(wait);
         }
-        feed(step.pane, &step.bytes);
+        session.feed(step.pane, &step.bytes);
     }
     let fed = start.elapsed();
-    std::thread::sleep(Duration::from_millis(300));
-    let cpu = (thread_cycles(worker.as_raw_handle()) - cpu_start) as f64 / cycles_per_ms;
-    let client_cpu =
-        (thread_cycles(reader.as_raw_handle()) - client_cpu_start) as f64 / cycles_per_ms;
-    let (deliveries, latest, transactions, last_applied) = {
-        let mut log = log.lock().unwrap();
-        log.recording = false;
-        (
-            std::mem::take(&mut log.deliveries),
-            log.latest.clone().unwrap(),
-            log.applied - 1,
-            log.applied_at.unwrap(),
-        )
-    };
+    let (transactions, last_applied, latest) = session.settle(start);
+    let client_cpu = (cpu(&session.reader) - client_cpu_start) as f64 / cycles_per_ms;
+    let cpu = (cpu(&session.worker) - cpu_start) as f64 / cycles_per_ms;
+    let deliveries = std::mem::take(&mut session.log.lock().unwrap().deliveries);
     // The final state always arrives: what the client holds equals a fresh export.
-    {
-        let observer = shared
-            .lock()
-            .unwrap()
-            .desktop
-            .insert_test_client(&["controls"]);
-        let fresh = capture(&shared, observer, None).unwrap().grid.unwrap().0;
-        assert_eq!(shown(&latest), shown(&fresh), "{}: stale", scenario.name);
-        shared.lock().unwrap().desktop.clients.remove(&observer);
-    }
-    feed(9, format!("\x1b[1;1H{END_MARK}").as_bytes());
-    reader.join().unwrap();
-    worker.join().unwrap();
+    assert_eq!(
+        shown(&latest),
+        shown(&exported(&shared)),
+        "{}: stale",
+        scenario.name
+    );
+    session.finish();
 
     let wire: usize = deliveries.iter().map(|d| d.bytes).sum();
     let mut sizes = Vec::new();
@@ -682,7 +724,7 @@ fn replay(scenario: &Scenario, cycles_per_ms: f64) {
         "   hub CPU {cpu:.1} ms total, {:.0} us/transaction, {:.0} us/chunk; client CPU {client_cpu:.1} ms; last frame {:.0} ms after start",
         per(cpu * 1e3),
         cpu * 1e3 / scenario.steps.len() as f64,
-        last_applied.saturating_duration_since(start).as_secs_f64() * 1e3,
+        last_applied.as_secs_f64() * 1e3,
     );
     let fields: Vec<_> = fields
         .iter()
@@ -703,4 +745,90 @@ fn replay_timing() {
             replay(&scenario, cycles_per_ms);
         }
     }
+}
+
+#[test]
+fn only_a_frame_close_behind_another_waits() {
+    let now = Instant::now();
+    assert_eq!(frame_wait(None, now), None);
+    assert_eq!(
+        frame_wait(Some(now - Duration::from_millis(3)), now),
+        Some(Duration::from_millis(5))
+    );
+    for idle in [8, 80, 5_000] {
+        assert_eq!(
+            frame_wait(Some(now - Duration::from_millis(idle)), now),
+            None
+        );
+    }
+}
+
+/// Each change lands as soon as the previous frame was applied, so each is held back. The
+/// panes are small: preparing and applying one takes far less than the spacing.
+#[test]
+fn a_change_right_behind_a_frame_waits_for_the_spacing() {
+    let (state, _, _) = crate::server::arrangements::tests::mock_pane_state();
+    let shared = Arc::new(Mutex::new(state));
+    let session = Session::start_sized(&shared, Viewport { cols: 40, rows: 11 });
+    let applied = || session.log.lock().unwrap().applied;
+    let start = Instant::now();
+    for index in 0..25 {
+        let before = applied();
+        session.feed(9, format!("\r{index}").as_bytes());
+        while applied() == before {
+            assert!(start.elapsed() < Duration::from_secs(5), "no frame");
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    }
+    // The first goes at once; each later one follows its predecessor by the spacing.
+    assert!(
+        start.elapsed() >= FRAME_SPACING * 24,
+        "{:?}",
+        start.elapsed()
+    );
+    session.finish();
+}
+
+/// Output faster than the spacing is coalesced, and the client still ends on the last screen.
+#[test]
+fn frames_of_a_burst_are_spaced_and_the_final_screen_arrives() {
+    let shared = Arc::new(Mutex::new(bench_state(false)));
+    let session = Session::start(&shared);
+    let start = Instant::now();
+    for index in 0..150 {
+        session.feed(9, format!("\r\nburst line {index}").as_bytes());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    session.feed(9, b"\r\nlast");
+    let (frames, elapsed, latest) = session.settle(start);
+    let most = elapsed.as_millis() / FRAME_SPACING.as_millis() + 2;
+    assert!(
+        frames > 0 && u128::from(frames) <= most,
+        "{frames} frames in {elapsed:?}"
+    );
+    assert_eq!(shown(&latest), shown(&exported(&shared)));
+    session.finish();
+}
+
+#[test]
+fn a_held_frame_still_takes_events_as_they_arrive() {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let start = Instant::now();
+    let window = Duration::from_millis(8);
+    assert_eq!(receive_within::<u8>(&receiver, window), Ok(None));
+    assert!(start.elapsed() >= window);
+    let other = sender.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(2));
+        other.send(7u8).unwrap();
+    });
+    let start = Instant::now();
+    assert_eq!(receive_within(&receiver, Duration::from_secs(5)), Ok(Some(7)));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    writer.join().unwrap();
+    drop(sender);
+    assert_eq!(
+        receive_within(&receiver, window),
+        Err(mpsc::TryRecvError::Disconnected)
+    );
 }
