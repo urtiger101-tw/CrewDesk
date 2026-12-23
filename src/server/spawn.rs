@@ -185,6 +185,8 @@ impl State {
             started: Instant::now(),
             copy: None,
             agent: None,
+            turns: Default::default(),
+            subagent_hold: None,
             resume_requested: false,
             restored_shell: false,
             profile: None,

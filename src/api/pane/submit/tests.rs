@@ -1201,3 +1201,23 @@ fn qa1846_regular_sigma_top_with_full_instruction_label_is_accepted() {
     let before = composer_for_enter(&draft, (1, 9), "hello", false).unwrap();
     assert!(sigma_box_cleared(&clear, (1, 4), &before));
 }
+
+#[test]
+fn submit_reads_crlf_as_a_newline_and_still_rejects_a_lone_carriage_return() {
+    let (mut state, _, _) = crate::server::mock_pane_state();
+    let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pane = state.panes.get_mut(&9).unwrap();
+    pane.parser.process("\x1b[?2004h\x1b[2J\x1b[H› ".as_bytes());
+    pane.writer = crate::server::input_writer::QueuedWriter::new(Box::new(RecordingWriter {
+        inner: Box::new(std::io::sink()),
+        bytes: bytes.clone(),
+    }))
+    .unwrap();
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+    for lone in ["first\rsecond", "first\r\r\nsecond", "first\n\r"] {
+        assert!(submit_checked(&shared, 9, lone, Some(0)).is_err());
+    }
+    assert!(bytes.lock().unwrap().is_empty());
+    submit_checked(&shared, 9, "first\r\nsecond", Some(0)).expect("CRLF is a newline");
+    assert_eq!(*bytes.lock().unwrap(), b"\x1b[200~first\rsecond\x1b[201~");
+}

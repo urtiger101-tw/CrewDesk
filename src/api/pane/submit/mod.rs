@@ -52,6 +52,8 @@ fn submit_with_settle(
     if settle_ms > MAX_SETTLE_MS {
         return Err(ApiError::invalid("settle_ms must be in 0..=10000"));
     }
+    // A CRLF line ending is one newline; a lone carriage return stays a control character.
+    let text = &text.replace("\r\n", "\n");
     let (agent_instance, detected_agent, had_placeholder, paste) = {
         let mut st = lock(shared);
         ensure_pane(&st, pane)?;

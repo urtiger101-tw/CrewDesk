@@ -15,6 +15,8 @@ pub(super) fn frame_paste(text: &str, bracketed: bool) -> String {
 }
 
 impl State {
+    /// Human input, typed or pasted: a keystroke has no reply to carry a failure, so nothing
+    /// waits for the write. API input uses [`State::write_pane_checked`] and reports it.
     pub(crate) fn write_pane(&mut self, pid: usize, bytes: &[u8]) {
         if let Some(p) = self.panes.get_mut(&pid) {
             if !bytes.is_empty() {
@@ -43,7 +45,31 @@ impl State {
         self.write_pane(pid, data.as_bytes());
     }
 
-    /// Checked writes for pane submit, which must distinguish partial delivery from success.
+    /// Legacy tmux `send-keys`: queue the bytes for the target's active pane. `guarded` applies
+    /// the input guard. A caller that replies waits on the receipt after releasing the lock.
+    pub(crate) fn queue_send_keys(
+        &mut self,
+        target: Option<&str>,
+        literal: bool,
+        keys: &[String],
+        guarded: bool,
+    ) -> Result<input_writer::Receipt, String> {
+        let si = self.target_session(target)?;
+        let pid = self.active_pane(si);
+        if guarded {
+            self.guard
+                .refuse_text(pid)
+                .map_err(|e| format!("{e}; send-keys was not delivered"))?;
+        }
+        let bytes: Vec<u8> = keys
+            .iter()
+            .flat_map(|k| commands::send_key_bytes(k, literal))
+            .collect();
+        self.write_pane_checked(pid, &bytes)
+            .map_err(|e| format!("send-keys was not delivered: {e}"))
+    }
+
+    /// Checked writes, for input that must distinguish partial delivery from success.
     pub(crate) fn write_pane_checked(
         &mut self,
         pid: usize,

@@ -4,7 +4,7 @@ use crate::proto::{ClientMsg, Command, ServerMsg, read_msg, write_msg};
 use anyhow::{Result, anyhow};
 use crossterm::{event, execute, terminal};
 use interprocess::local_socket::{Stream, prelude::*};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -135,17 +135,53 @@ pub fn connect_to(base: Option<&str>, start: bool, lang: Lang) -> Result<Stream>
 
 /// One-shot command (ls, kill...). Prints the server's reply.
 pub fn simple(cmd: Command) -> Result<()> {
-    let s = connect(false, lang())?;
+    let lang = lang();
+    let s = connect(false, lang)?;
     let (mut r, mut w) = s.split();
     write_msg(&mut w, &ClientMsg::Hello(cmd))?;
+    // Every hub, old or new, answers with whole frames and then closes, so no end marker is
+    // needed: the reply is complete if it has a frame and ends between frames.
+    let mut answered = false;
     loop {
-        match read_msg::<ServerMsg>(&mut r) {
-            Ok(ServerMsg::Text(t)) => print!("{t}"),
-            Ok(ServerMsg::Error(e)) => return Err(anyhow!(e)),
-            Ok(_) => {}
-            Err(_) => return Ok(()),
+        match next_reply(&mut r) {
+            Ok(Some(ServerMsg::Text(t))) => print!("{t}"),
+            Ok(Some(ServerMsg::Error(e))) => return Err(anyhow!(e)),
+            Ok(Some(_)) => {}
+            Ok(None) if answered => return Ok(()),
+            Ok(None) => return Err(anyhow!(tr(lang, "cli.err.no_reply"))),
+            Err(err) => {
+                return Err(anyhow!(trf(
+                    lang,
+                    "cli.err.reply_cut_off",
+                    &[("err", &err)]
+                )));
+            }
+        }
+        answered = true;
+    }
+}
+
+/// The next reply frame, or `None` when the hub closed the connection between frames. An end of
+/// stream inside a frame is an error.
+fn next_reply(r: &mut dyn Read) -> io::Result<Option<ServerMsg>> {
+    let mut first = [0; 1];
+    loop {
+        match r.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
         }
     }
+    read_msg(&mut (&first[..]).chain(r)).map(Some)
 }
 
 /// `new -d`: create a session in the background and return.
