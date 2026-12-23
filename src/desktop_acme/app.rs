@@ -60,7 +60,9 @@ pub struct App {
     /// Last grid epoch and history row count seen per pane, so the local offset can follow
     /// the rows the hub's scroll pin adds as new output pushes rows into history.
     history_seen: HashMap<u64, (u64, u32)>,
-    pub rename_tab: Option<u64>,
+    /// The tab or workspace being renamed, as `rename_target` says.
+    pub rename_id: Option<u64>,
+    rename_target: RenameTarget,
     pub rename_error: String,
     /// The open rename prompt has sent its request, so a backend outcome can answer it. The
     /// backend keeps the last outcome until the next send, so an earlier one must not settle
@@ -128,7 +130,8 @@ impl App {
             viewport: None,
             history: HashMap::new(),
             history_seen: HashMap::new(),
-            rename_tab: None,
+            rename_id: None,
+            rename_target: RenameTarget::Window,
             rename_error: String::new(),
             rename_sent: false,
             cell: None,
@@ -229,14 +232,14 @@ impl App {
         if self.state.connection == ConnectionState::Connected {
             self.connected_hubs.insert(self.state.active_hub.clone());
         }
-        if let (Some(outcome), Some(tab)) = (&self.state.rename_outcome, self.rename_tab)
+        if let (Some(outcome), Some(id)) = (&self.state.rename_outcome, self.rename_id)
             && self.rename_sent
-            && outcome.attempt.target == RenameTarget::Window
-            && outcome.attempt.id == tab
+            && outcome.attempt.target == self.rename_target
+            && outcome.attempt.id == id
         {
             match &outcome.reply {
                 RenameReply::Applied => {
-                    self.rename_tab = None;
+                    self.rename_id = None;
                     self.rename_sent = false;
                     self.rename_error.clear();
                 }
@@ -1062,14 +1065,29 @@ impl App {
     pub fn begin_rename(&mut self, tab_id: u64) -> Option<String> {
         let frame = self.state.frame.as_ref()?;
         let tab = frame.tabs.iter().find(|t| t.tab_id == tab_id)?;
-        self.rename_tab = Some(tab_id);
+        let title = tab.title.clone();
+        self.start_rename(RenameTarget::Window, tab_id);
+        Some(title)
+    }
+
+    pub fn begin_rename_workspace(&mut self, workspace_id: u64) -> Option<String> {
+        let frame = self.state.frame.as_ref()?;
+        let mut workspaces = frame.workspaces.iter();
+        let found = workspaces.find(|w| w.workspace_id == workspace_id)?;
+        let name = found.name.clone();
+        self.start_rename(RenameTarget::Session, workspace_id);
+        Some(name)
+    }
+
+    fn start_rename(&mut self, target: RenameTarget, id: u64) {
+        self.rename_target = target;
+        self.rename_id = Some(id);
         self.rename_sent = false;
         self.rename_error.clear();
-        Some(tab.title.clone())
     }
 
     pub fn submit_rename(&mut self, name: &str) {
-        let Some(tab_id) = self.rename_tab else {
+        let Some(id) = self.rename_id else {
             return;
         };
         let name = name.trim();
@@ -1081,9 +1099,13 @@ impl App {
             };
             return;
         }
-        let sent = self.deliver(GuiAction::RenameTab {
-            tab_id,
-            name: name.into(),
+        let name = name.to_owned();
+        let sent = self.deliver(match self.rename_target {
+            RenameTarget::Window => GuiAction::RenameTab { tab_id: id, name },
+            RenameTarget::Session => GuiAction::RenameWorkspace {
+                workspace_id: id,
+                name,
+            },
         });
         self.rename_sent = sent.is_ok();
     }

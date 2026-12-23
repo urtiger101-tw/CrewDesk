@@ -127,7 +127,10 @@ pub enum MenuKind {
 pub enum ContextTarget {
     Pane(u64),
     Tab(u64),
+    /// Empty space: actions on the active workspace.
     Workspace,
+    /// A workspace's own row in the sidebar.
+    WorkspaceRow(u64),
 }
 
 /// One open popup menu and its keyboard selection.
@@ -235,6 +238,7 @@ pub enum Dialog {
     Controller(Box<super::controller::Panel>),
     Launch(super::launch::LaunchDialog),
     Rename(RenameField),
+    RenameWorkspace(RenameField),
     /// Confirm closing one pane (its process is killed).
     ClosePane {
         pane_id: u64,
@@ -266,7 +270,7 @@ pub struct RenameField {
 /// Reuse the existing char-indexed field editor and IME path.
 pub(super) fn editable_field(dialog: &mut Dialog) -> Option<&mut RenameField> {
     match dialog {
-        Dialog::Rename(field) => Some(field),
+        Dialog::Rename(field) | Dialog::RenameWorkspace(field) => Some(field),
         Dialog::Machines(state) if !state.busy => Some(&mut state.field),
         Dialog::Controller(panel) if panel.editing() => Some(panel.field_mut()),
         Dialog::Launch(state) => Some(&mut state.field),

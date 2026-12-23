@@ -196,7 +196,7 @@ impl Host {
             self.dialog_focus = None;
         }
         match &mut self.dialog {
-            Dialog::Rename(field) => {
+            Dialog::Rename(field) | Dialog::RenameWorkspace(field) => {
                 if key == PlatformKey::Enter {
                     self.submit_rename();
                 } else {

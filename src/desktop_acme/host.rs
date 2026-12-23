@@ -662,7 +662,7 @@ impl Host {
             // guards fall through to `_ => false`, so there is no redraw either.
             PlatformEvent::ImePreedit { text, cursor, .. } if self.menu.is_none() => {
                 match &mut self.dialog {
-                    Dialog::Rename(field) => field.preedit = text,
+                    Dialog::Rename(field) | Dialog::RenameWorkspace(field) => field.preedit = text,
                     Dialog::Machines(state) if !state.busy => state.field.preedit = text,
                     Dialog::Controller(panel) if panel.editing() => {
                         panel.field_mut().preedit = text;
@@ -689,7 +689,7 @@ impl Host {
             }
             PlatformEvent::ImeCommit { text, .. } if self.menu.is_none() => {
                 match &mut self.dialog {
-                    Dialog::Rename(field) => {
+                    Dialog::Rename(field) | Dialog::RenameWorkspace(field) => {
                         field.preedit.clear();
                         insert(field, &text);
                     }
@@ -866,7 +866,7 @@ impl Host {
                 }
             }
             UiAction::CloseDialog => {
-                self.app.rename_tab = None;
+                self.app.rename_id = None;
                 self.set_dialog(Dialog::None);
             }
             UiAction::ShowNotice => {
@@ -982,6 +982,7 @@ impl Host {
             | UiAction::CopyPane(_)
             | UiAction::PastePane(_)
             | UiAction::RenameTab(_)
+            | UiAction::RenameWorkspace(_)
             | UiAction::ToggleAutofocus
             | UiAction::SwitchTab(_)
             | UiAction::SelectWorkspace(_)

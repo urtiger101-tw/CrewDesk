@@ -1,4 +1,4 @@
-use super::keys_rename::open_new_tab_menu;
+use super::keys_rename::{ime_commit, open_new_tab_menu};
 use super::*;
 
 #[test]
@@ -275,7 +275,7 @@ fn tab_context_menu_routes_rename_and_close_without_executing_on_open() {
         host.select_menu_item(choice);
         if choice == 1 {
             assert!(matches!(host.dialog, Dialog::Rename(_)));
-            assert_eq!(host.app.rename_tab, Some(1));
+            assert_eq!(host.app.rename_id, Some(1));
         } else {
             assert!(matches!(host.dialog, Dialog::CloseTab { tab_id: 1, .. }));
         }
@@ -1067,6 +1067,33 @@ fn ctrl_shift_p_opens_the_overflow_menu_without_reaching_the_terminal() {
     host.event(chord);
     assert_eq!(host.menu.map(|open| open.kind), Some(MenuKind::Overflow));
     assert!(sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn right_clicking_a_workspace_row_renames_that_workspace() {
+    let (mut host, sent) = host();
+    host.paint(1280.0, 800.0);
+    let row = host
+        .hits
+        .iter()
+        .find(|hit| hit.action == UiAction::SelectWorkspace(2))
+        .expect("the sidebar lists workspace 2")
+        .rect;
+    host.pointer_button(true, (row[0] + row[2] / 2.0, row[1] + row[3] / 2.0), 1);
+    let items = host.current_menu_items();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].action, UiAction::RenameWorkspace(2));
+    sent.lock().unwrap().clear();
+    host.event(key_event(PlatformKey::Enter));
+    let Dialog::RenameWorkspace(field) = &host.dialog else {
+        panic!("no rename dialog: {:?}", host.dialog)
+    };
+    assert_eq!(field.text, "Luna");
+    host.event(release(PlatformKey::Enter));
+    host.event(ime_commit("2"));
+    host.event(key_event(PlatformKey::Enter));
+    assert!(matches!(sent.lock().unwrap().as_slice(),
+        [GuiAction::RenameWorkspace { workspace_id: 2, name }] if name == "Luna2"));
 }
 
 fn release(key: PlatformKey) -> PlatformEvent {

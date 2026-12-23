@@ -19,6 +19,7 @@ pub enum UiAction {
     CopyPane(u64),
     PastePane(u64),
     RenameTab(u64),
+    RenameWorkspace(u64),
     ToggleAutofocus,
     ToggleLanguage,
     OpenAbout,

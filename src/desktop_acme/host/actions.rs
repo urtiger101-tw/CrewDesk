@@ -16,6 +16,7 @@ impl Host {
             | UiAction::CopyPane(_)
             | UiAction::PastePane(_)
             | UiAction::RenameTab(_)
+            | UiAction::RenameWorkspace(_)
             | UiAction::ToggleAutofocus
             | UiAction::SwitchTab(_)
             | UiAction::SelectWorkspace(_)
@@ -60,6 +61,7 @@ impl Host {
                 }
             }
             UiAction::RenameTab(tab_id) => self.begin_rename(tab_id),
+            UiAction::RenameWorkspace(id) => self.begin_rename_workspace(id),
             UiAction::ToggleAutofocus => self.app.send(GuiAction::ToggleAutofocus),
             UiAction::SubmitRename => self.submit_rename(),
             UiAction::SwitchTab(tab_id) => self.switch_tab(tab_id),

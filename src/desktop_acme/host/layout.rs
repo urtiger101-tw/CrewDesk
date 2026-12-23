@@ -209,7 +209,7 @@ impl Host {
         }
         .unwrap_or_default();
         let mut dialog = self.dialog.clone();
-        if let Dialog::Rename(field) = &mut dialog {
+        if let Dialog::Rename(field) | Dialog::RenameWorkspace(field) = &mut dialog {
             field.error = self.app.rename_error.clone();
         }
         let tab_host = s

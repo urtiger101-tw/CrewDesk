@@ -233,6 +233,9 @@ impl Host {
                     | UiAction::CloseTab(id)
                     | UiAction::ToggleNode(NodeKey::Tab(id)),
                 ) => Some(ContextTarget::Tab(id)),
+                Some(
+                    UiAction::SelectWorkspace(id) | UiAction::ToggleNode(NodeKey::Workspace(id)),
+                ) => Some(ContextTarget::WorkspaceRow(id)),
                 None => Some(ContextTarget::Workspace),
                 Some(UiAction::CloseMenu) => {
                     self.menu = None;

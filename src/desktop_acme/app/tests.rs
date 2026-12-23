@@ -772,7 +772,7 @@ fn stale_rename_outcome_does_not_close_a_reopened_prompt() {
         &mut app,
         rename_state(tab, RenameTarget::Window, RenameReply::Applied),
     );
-    assert_eq!(app.rename_tab, Some(tab));
+    assert_eq!(app.rename_id, Some(tab));
 }
 
 #[test]
@@ -785,7 +785,7 @@ fn rename_outcome_for_a_workspace_does_not_settle_a_tab_prompt() {
         &mut app,
         rename_state(tab, RenameTarget::Session, RenameReply::Applied),
     );
-    assert_eq!(app.rename_tab, Some(tab));
+    assert_eq!(app.rename_id, Some(tab));
 }
 
 #[test]
@@ -798,7 +798,28 @@ fn rename_reply_after_submit_still_settles() {
         &mut app,
         rename_state(tab, RenameTarget::Window, RenameReply::Applied),
     );
-    assert_eq!(app.rename_tab, None);
+    assert_eq!(app.rename_id, None);
+}
+
+#[test]
+fn a_workspace_rename_is_sent_and_settles_only_on_its_own_reply() {
+    let (mut app, sent) = app();
+    assert_eq!(app.begin_rename_workspace(2).as_deref(), Some("Luna"));
+    app.submit_rename("Sol");
+    assert!(matches!(&sent.lock().unwrap()[0],
+        GuiAction::RenameWorkspace { workspace_id: 2, name } if name == "Sol"));
+    // A tab that happens to have the same number does not answer for it.
+    deliver(
+        &mut app,
+        rename_state(2, RenameTarget::Window, RenameReply::Applied),
+    );
+    assert_eq!(app.rename_id, Some(2));
+    deliver(
+        &mut app,
+        rename_state(2, RenameTarget::Session, RenameReply::Applied),
+    );
+    assert_eq!(app.rename_id, None);
+    assert_eq!(app.begin_rename_workspace(99), None);
 }
 
 #[test]

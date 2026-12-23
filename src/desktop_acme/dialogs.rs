@@ -289,7 +289,11 @@ fn unwrapped_parts(zh: bool, dialog: &Dialog) -> Vec<DialogPart> {
         Dialog::Lan(state) => super::lan::hub_parts(zh, state),
         Dialog::Controller(panel) => super::controller::parts(zh, panel),
         Dialog::Launch(state) => super::launch::dialog_parts(zh, state),
-        Dialog::Rename(field) => rename_parts(zh, field),
+        Dialog::Rename(field) => rename_parts(zh, pick(zh, "Rename tab", "重新命名分頁"), field),
+        Dialog::RenameWorkspace(field) => {
+            let title = pick(zh, "Rename workspace", "重新命名工作區");
+            rename_parts(zh, title, field)
+        }
         Dialog::ClosePane { pane_id, title } => close_pane_parts(zh, *pane_id, title),
     }
 }
@@ -438,9 +442,9 @@ pub(super) fn about_parts(zh: bool) -> Vec<DialogPart> {
     parts
 }
 
-fn rename_parts(zh: bool, field: &RenameField) -> Vec<DialogPart> {
+fn rename_parts(zh: bool, title: &str, field: &RenameField) -> Vec<DialogPart> {
     let mut parts = vec![
-        DialogPart::Line(pick(zh, "Rename tab", "重新命名分頁").into(), Tone::Title),
+        DialogPart::Line(title.into(), Tone::Title),
         DialogPart::Field(field.clone()),
     ];
     if !field.error.is_empty() {
