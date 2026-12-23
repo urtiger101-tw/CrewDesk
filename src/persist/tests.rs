@@ -117,6 +117,77 @@ fn chain(splits: usize) -> LayoutSnap {
     node
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config { cases: 128, ..crate::property_tests::config() })]
+
+    #[test]
+    fn prop_invariant_snapshot_restores_edited_tree_and_focus(
+        steps in proptest::collection::vec((0usize..64, 0usize..64, 5u16..=95, proptest::bool::ANY), 1..=24),
+    ) {
+        use proptest::{prop_assert, prop_assert_eq};
+
+        let mut session = three_pane_session();
+        session.windows.push(Window { id: 2, layout: Node::Leaf(4), active: 4, ..three_pane_session().windows.remove(0) });
+        // Labels give the restore callback an observable record of every original leaf.
+        let leaf = |id| LeafSnap { label: Some(format!("pane-{id}")), ..lookup(id) };
+        let offset = 10_000;
+        for (step, (tab, selected, ratio, horizontal)) in steps.into_iter().enumerate() {
+            session.active = tab % session.windows.len();
+            let window = &mut session.windows[session.active];
+            let before = window.panes();
+            let target = before[selected % before.len()];
+            let pane = step + 5;
+            let axis = if horizontal { Dir::H } else { Dir::V };
+            prop_assert!(window.layout.split_with(target, pane, axis, f32::from(ratio) / 100.0));
+            window.active = if step % 2 == 0 { target } else { pane };
+
+            let saved = snapshot_of(std::slice::from_ref(&session), &leaf);
+            let mut decoded = decode_snapshot(serialize(&saved).unwrap().as_bytes()).unwrap();
+            assign_legacy_ids(&mut decoded).unwrap();
+            prop_assert_eq!(&decoded, &saved);
+            let stored_session = &decoded.sessions[0];
+            prop_assert_eq!(stored_session.active_window, session.active);
+
+            let mut restored = three_pane_session();
+            restored.active = stored_session.active_window;
+            restored.windows.clear();
+            for (window, stored_window) in session.windows.iter().zip(&stored_session.windows) {
+                let expected_ids = window.panes();
+                let mut ids = expected_ids.iter().copied();
+                let layout = rebuild(&stored_window.layout, &mut |data| {
+                    let id = ids.next().ok_or("unexpected restored leaf")?;
+                    if *data != leaf(id) {
+                        return Err(format!("wrong saved leaf at pane {id}"));
+                    }
+                    Ok(id + offset)
+                }).unwrap();
+                prop_assert_eq!(ids.next(), None);
+                let mut rebuilt_ids = Vec::new();
+                layout.leaves(&mut rebuilt_ids);
+                prop_assert_eq!(&rebuilt_ids, &expected_ids.iter().map(|id| id + offset).collect::<Vec<_>>());
+                let active = rebuilt_ids[stored_window.active];
+                prop_assert_eq!(active, window.active + offset);
+                restored.windows.push(Window {
+                    layout, active, id: stored_window.id, name: stored_window.name.clone(),
+                    manual_name: stored_window.manual_name, zoomed: stored_window.zoomed,
+                    layout_preset: stored_window.layout_preset,
+                });
+            }
+            prop_assert_eq!(snapshot_of(&[restored], &|id| leaf(id - offset)), saved);
+        }
+    }
+}
+
+#[test]
+#[ignore = "COUNTEREXAMPLE: INV-PERSIST-05"]
+fn counterexample_snapshot_codec_reopens_a_tree_at_the_validated_depth_limit() {
+    let mut snap = sample();
+    set_first_window(&mut snap, |window| window.layout = chain(MAX_DEPTH - 1));
+    validate(&snap).expect("depth 64 passes structural validation");
+    let encoded = serialize(&snap).expect("a valid snapshot serializes");
+    assert_eq!(decode_snapshot(encoded.as_bytes()).unwrap(), snap);
+}
+
 /// Fresh directory for one test, so parallel tests never share files.
 fn scratch_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("crew-persist-{tag}-{}", std::process::id()));
@@ -1133,6 +1204,50 @@ fn names_in(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// Delayed autosave plans never recreate cleared state or overwrite a
+    /// later manual save (8f9f980).
+    #[test]
+    fn prop_persist_latest_save_or_clear_supersedes_queued_plans(
+        names in prop::collection::vec("[a-z]{1,10}", 1..5),
+        current_name in "[a-z]{1,10}",
+        clear in any::<bool>(),
+    ) {
+        let dir = std::env::temp_dir().join(format!("crew-persist-prop-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let mut history = Vec::new();
+        let mut state = one_session_state();
+        for (i, name) in names.iter().enumerate() {
+            state.sessions[0].name = format!("queued-{i}-{name}");
+            history.push(plan_autosave_at(Some(&path), &state, None));
+        }
+        state.sessions[0].name = format!("current-{current_name}");
+        save_now_at(Some(&path), &state).unwrap();
+        let expected = if clear {
+            clear_at(Some(&path));
+            None
+        } else {
+            Some(fs::read(&path).unwrap())
+        };
+        let mut last = None;
+        for plan in history.into_iter().rev() {
+            commit_autosave(plan, &mut last);
+        }
+        let actual = fs::read(&path).ok();
+        if path.is_file() {
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir(&dir).unwrap();
+        prop_assert_eq!(actual, expected);
+        prop_assert!(last.is_none());
+    }
 }
 
 #[test]

@@ -271,6 +271,33 @@ mod tests {
         }
     }
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Closing any chosen workspace would stop the daemon precisely when it
+        /// is the last workspace. Reading the plan leaves the topology intact (33c7104).
+        #[test]
+        fn prop_dry_run_predicts_last_workspace_without_a_mutation(
+            count in 1usize..10,
+            offset in 0usize..10,
+        ) {
+            let names: Vec<_> = (0..count).map(|i| format!("workspace-{i}")).collect();
+            let refs: Vec<_> = names.iter().map(String::as_str).collect();
+            let shared = hub(&refs);
+            let request = Request::Workspace(WorkspaceRequest::WorkspaceClose {
+                workspace: format!("w{}", offset % count + 1),
+            });
+            let Reply::Json(reply) = plan(&shared, request).unwrap() else {
+                unreachable!("expected JSON plan");
+            };
+            prop_assert_eq!(&reply["would"]["stops_server"], &Value::Bool(count == 1));
+            let actual: Vec<_> = lock(&shared).sessions.iter().map(|s| s.name.clone()).collect();
+            prop_assert_eq!(actual, names);
+        }
+    }
+
     #[test]
     fn closing_the_last_workspace_reports_that_the_server_stops() {
         let shared = hub(&["only"]);

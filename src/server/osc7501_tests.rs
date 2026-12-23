@@ -388,6 +388,142 @@ fn retained_pane_loses_root_authority_and_new_pane_starts_empty() {
     assert!(fresh.panes[&9].program_status().is_none());
 }
 
+// Only Windows keeps a pane whose root exited: the mock has no process identity, so
+// its tree cannot be verified and the pane stays as if programs survived.
+#[cfg(windows)]
+#[test]
+fn root_exit_with_survivors_announces_the_cleared_program_status() {
+    let (mut st, _, _) = mock_pane_state();
+    st.panes.get_mut(&9).unwrap().last_output = Instant::now() - Duration::from_secs(30);
+    let mut stream = ProgramOsc::default();
+    process_pane_output(
+        &mut st,
+        9,
+        &mut stream,
+        b"\x1b]7501;state=blocked:app=codex\x07",
+    );
+    st.pane_root_exited(9);
+    assert!(st.panes[&9].root_exited.is_some());
+    // The later EOF clears again, which must not announce anything twice.
+    st.clear_program_status(9);
+    let shared = Arc::new(Mutex::new(st));
+    let events = response(
+        &shared,
+        Request::Events(crate::events::Request::Read {
+            after: 0,
+            limit: 32,
+            epoch: None,
+            timeout_ms: 0,
+            kinds: vec!["agent.status".into()],
+            pane: Some(9),
+        }),
+    );
+    let seen: Vec<_> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["data"]["state"].clone(), e["data"]["agent"].clone()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (json!("blocked"), json!("codex")),
+            (json!("idle"), Value::Null)
+        ]
+    );
+}
+
+#[test]
+fn program_app_names_the_pane_title_and_sidebar() {
+    let (mut st, _, _) = mock_pane_state();
+    st.panes.get_mut(&9).unwrap().label = Some("build".into());
+    let display =
+        |st: &State| crate::metadata::display::pane(st, 9, crate::i18n::Lang::En).unwrap();
+    assert_eq!(display(&st).title, "build");
+    let mut stream = ProgramOsc::default();
+    process_pane_output(
+        &mut st,
+        9,
+        &mut stream,
+        b"\x1b]7501;state=working:app=codex\x07",
+    );
+    let shown = display(&st);
+    assert_eq!(
+        (shown.title.as_str(), shown.sidebar.as_str()),
+        ("codex", "codex")
+    );
+    assert_eq!(shown.agent.as_deref(), Some("codex"));
+    assert_eq!(shown.kind_source, "program-status");
+    // Process detection is the weaker source.
+    st.panes.get_mut(&9).unwrap().detected_agent = Some(crate::agent_detection::Detection {
+        agent: "gemini".into(),
+        executable: "gemini".into(),
+        process_id: 101,
+        evidence: "test",
+    });
+    assert_eq!(display(&st).title, "codex");
+    process_pane_output(&mut st, 9, &mut stream, b"\x1b]7501;state=clear\x07");
+    let shown = display(&st);
+    assert_eq!(
+        (shown.title.as_str(), shown.kind_source),
+        ("gemini", "process-detection")
+    );
+}
+
+#[test]
+fn a_terminal_query_split_across_reads_is_answered_once() {
+    // The 7501 support query closes each round: its reply ends what is under test.
+    const MARK: &[u8] = b"\x1b]7501;?\x07";
+    let mark_reply = [PROGRAM_REPLY, b"\x07"].concat();
+    let (mut st, _, _) = mock_pane_state();
+    let (tx, rx) = mpsc::channel();
+    st.panes.get_mut(&9).unwrap().writer =
+        input_writer::QueuedWriter::new(Box::new(Capture(tx))).unwrap();
+    let mut stream = ProgramOsc::default();
+    let mut answers = |chunks: &[&[u8]]| {
+        for chunk in chunks {
+            process_pane_output(&mut st, 9, &mut stream, chunk);
+        }
+        process_pane_output(&mut st, 9, &mut stream, MARK);
+        let mut got = Vec::new();
+        while !got.ends_with(&mark_reply) {
+            got.extend(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        got.truncate(got.len() - mark_reply.len());
+        String::from_utf8(got).unwrap()
+    };
+    for (query, reply) in [
+        ("\x1b[6n", "\x1b[10;1R"),
+        ("\x1b[5n", "\x1b[0n"),
+        ("\x1b[c", "\x1b[?62;22c"),
+        ("\x1b[0c", "\x1b[?62;22c"),
+        ("\x1b[>0c", "\x1b[>0;10;1c"),
+    ] {
+        for split in 0..=query.len() {
+            let (a, b) = query.as_bytes().split_at(split);
+            assert_eq!(answers(&[a, b]), reply, "{query:?} split at {split}");
+        }
+        let bytes: Vec<_> = query.as_bytes().chunks(1).collect();
+        assert_eq!(answers(&bytes), reply, "{query:?} byte by byte");
+    }
+    // Complete queries ahead of a cut-off one are not answered again.
+    assert_eq!(
+        answers(&[b"\x1b[5n\x1b[c\x1b[", b"5n"]),
+        "\x1b[0n\x1b[?62;22c\x1b[0n"
+    );
+    assert_eq!(answers(&[b"\x1b[5", b"\x1b[5n"]), "\x1b[0n");
+    // A cut-off query that turns out to be something else gets no reply.
+    for chunks in [
+        [b"\x1b[5".as_slice(), b"h n".as_slice()],
+        [b"\x1b[5", b"\x1b]2;title\x07n"],
+        [b"\x1b[5", b"\x1b]7501;state=idle\x07n"],
+        [b"\x1b[123", b"4n"],
+        [b"\x1b[?2", b"5n"],
+    ] {
+        assert_eq!(answers(&chunks), "", "{chunks:?}");
+    }
+}
+
 #[test]
 fn program_status_does_not_change_saved_layout() {
     // RuntimePaths is initialized once. Scope the production save to a fresh path in

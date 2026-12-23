@@ -147,7 +147,10 @@ impl Utf8Stream {
     }
 }
 
-fn spawn_reader(mut stream: impl Read + Send + 'static, sender: SyncSender<String>) {
+/// Output is tagged with the index of its stream, stdout or stderr.
+type Chunk = (usize, String);
+
+fn spawn_reader(index: usize, mut stream: impl Read + Send + 'static, sender: SyncSender<Chunk>) {
     let reader = move || {
         let mut decoder = Utf8Stream::default();
         let mut bytes = [0; READ_BYTES];
@@ -156,7 +159,7 @@ fn spawn_reader(mut stream: impl Read + Send + 'static, sender: SyncSender<Strin
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
                     let text = decoder.push(&bytes[..count]);
-                    if !text.is_empty() && sender.send(text).is_err() {
+                    if !text.is_empty() && sender.send((index, text)).is_err() {
                         return;
                     }
                 }
@@ -164,7 +167,7 @@ fn spawn_reader(mut stream: impl Read + Send + 'static, sender: SyncSender<Strin
         }
         let rest = decoder.finish();
         if !rest.is_empty() {
-            let _ = sender.send(rest);
+            let _ = sender.send((index, rest));
         }
     };
     // Without a reader the child still runs and still reports its real exit.
@@ -178,14 +181,30 @@ struct Pump<'a> {
     sink: &'a dyn Sink,
     key: &'a ChildKey,
     sequence: u64,
+    /// Complete lines waiting to be sent, each ending in a newline.
     buffer: String,
+    /// The unfinished line of stdout and of stderr.
+    partial: [String; 2],
     flushed: Instant,
     beat: Instant,
     /// With no parent there is no view, and the child must not run on unseen.
     parent_gone: bool,
 }
 
-impl Pump<'_> {
+impl<'a> Pump<'a> {
+    fn new(sink: &'a dyn Sink, key: &'a ChildKey) -> Self {
+        Self {
+            sink,
+            key,
+            sequence: 0,
+            buffer: String::new(),
+            partial: Default::default(),
+            flushed: Instant::now(),
+            beat: Instant::now(),
+            parent_gone: false,
+        }
+    }
+
     fn deliver(&mut self, event: Event) {
         let request = Request::Event {
             key: self.key.clone(),
@@ -213,23 +232,74 @@ impl Pump<'_> {
 
     fn flush(&mut self) {
         self.flushed = Instant::now();
-        if self.buffer.is_empty() {
+        // The daemon trims the end of an event and starts the next one on a new line, so
+        // trailing blank lines wait for the line that follows them.
+        let end = self.buffer.trim_end().len();
+        if end == 0 {
             return;
         }
+        let mut held = self.buffer.split_off(end);
+        // The newline ending the last line sent is the one the daemon supplies.
+        held.drain(..held.find('\n').map_or(held.len(), |newline| newline + 1));
         self.sequence += 1;
         let event = Event::Output {
             event_id: format!("o{}", self.sequence),
-            text: std::mem::take(&mut self.buffer),
+            text: std::mem::replace(&mut self.buffer, held),
         };
         self.deliver(event);
     }
 
-    fn push(&mut self, text: &str) {
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        if self.buffer.len() + text.len() > MAX_CHUNK_BYTES {
-            self.flush();
+    /// Takes one stream's text and keeps its unfinished line back: the daemon puts every
+    /// event on lines of its own, so an event must not end inside a line.
+    fn push(&mut self, stream: usize, text: &str) {
+        let mut lines = std::mem::take(&mut self.partial[stream]);
+        lines.push_str(text);
+        // A final "\r" may be the first half of "\r\n": the next read decides.
+        let seen = lines.strip_suffix('\r').unwrap_or(&lines);
+        let rest = match seen.rfind(['\n', '\r']) {
+            Some(end) => lines.split_off(end + 1),
+            None => std::mem::take(&mut lines),
+        };
+        for line in lines.replace("\r\n", "\n").replace('\r', "\n").lines() {
+            self.queue(line);
         }
-        self.buffer.push_str(&text);
+        // An endless line is cut, so that what is held stays bounded.
+        if rest.len() > MAX_CHUNK_BYTES {
+            self.queue(rest.trim_end_matches('\r'));
+        } else {
+            self.partial[stream] = rest;
+        }
+    }
+
+    /// Adds one whole line, first sending what waits when it would not fit one event.
+    fn queue(&mut self, mut line: &str) {
+        loop {
+            let (head, rest) = line.split_at(line.floor_char_boundary(MAX_CHUNK_BYTES));
+            if self.buffer.len() + head.len() > MAX_CHUNK_BYTES {
+                self.flush();
+            }
+            // Only blank lines can still be waiting; an endless run of them is dropped.
+            if self.buffer.len() + head.len() > MAX_CHUNK_BYTES {
+                self.buffer.clear();
+            }
+            self.buffer.push_str(head);
+            self.buffer.push('\n');
+            if rest.is_empty() {
+                return;
+            }
+            line = rest;
+        }
+    }
+
+    /// The output has ended, so the unfinished lines are complete.
+    fn finish(&mut self) {
+        for stream in 0..self.partial.len() {
+            let rest = std::mem::take(&mut self.partial[stream]);
+            if !rest.is_empty() {
+                self.queue(rest.trim_end_matches('\r'));
+            }
+        }
+        self.flush();
     }
 
     fn flush_if_due(&mut self) {
@@ -292,22 +362,22 @@ fn not_started(sink: &dyn Sink, key: &ChildKey, reason: String) -> Report {
     }
 }
 
-fn drain(receiver: &Receiver<String>, pump: &mut Pump<'_>) {
+fn drain(receiver: &Receiver<Chunk>, pump: &mut Pump<'_>) {
     let deadline = Instant::now() + DRAIN_GRACE;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match receiver.recv_timeout(left) {
-            Ok(text) => pump.push(&text),
+            Ok((stream, text)) => pump.push(stream, &text),
             Err(_) => break,
         }
     }
-    pump.flush();
+    pump.finish();
 }
 
 /// Follows the child until it exits. Returns its status and whether cancel was requested.
 fn follow(
     child: &mut Child,
-    receiver: &Receiver<String>,
+    receiver: &Receiver<Chunk>,
     pump: &mut Pump<'_>,
     cancel: &AtomicBool,
 ) -> (std::io::Result<ExitStatus>, bool) {
@@ -319,7 +389,7 @@ fn follow(
             kill_tree(child, root.as_ref());
         }
         match receiver.recv_timeout(POLL) {
-            Ok(text) => pump.push(&text),
+            Ok((stream, text)) => pump.push(stream, &text),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
         }
@@ -383,21 +453,13 @@ pub fn run(
     };
     let (sender, receiver) = sync_channel(CHUNK_QUEUE);
     if let Some(stdout) = child.stdout.take() {
-        spawn_reader(stdout, sender.clone());
+        spawn_reader(0, stdout, sender.clone());
     }
     if let Some(stderr) = child.stderr.take() {
-        spawn_reader(stderr, sender.clone());
+        spawn_reader(1, stderr, sender.clone());
     }
     drop(sender);
-    let mut pump = Pump {
-        sink,
-        key: &spec.key,
-        sequence: 0,
-        buffer: String::new(),
-        flushed: Instant::now(),
-        beat: Instant::now(),
-        parent_gone: false,
-    };
+    let mut pump = Pump::new(sink, &spec.key);
     let (status, cancelled) = follow(&mut child, &receiver, &mut pump, cancel);
     drain(&receiver, &mut pump);
     if pump.parent_gone && status.is_ok() {

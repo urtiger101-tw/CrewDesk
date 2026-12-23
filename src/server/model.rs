@@ -157,6 +157,8 @@ impl OscFrame {
 pub(super) struct ProgramOsc {
     frame: OscFrame,
     payload: Vec<u8>,
+    /// A terminal query cut off at the end of the last read of this stream.
+    pub(super) query_tail: crate::keys::QueryTail,
 }
 
 impl ProgramOsc {

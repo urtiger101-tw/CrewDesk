@@ -1259,6 +1259,33 @@ fn git_short_options_with_attached_values_parse_per_subcommand() {
 
 /// Admission → guard change → real handler: the two steps `api::handle` runs, driven in the
 /// order the reviewer reproduced as a race. `PaneSendText` must write nothing.
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// A hold or global pause that lands after admission prevents any bytes
+    /// from being written by the pane handler (e98eafa).
+    #[test]
+    fn prop_guard_rechecks_late_holds_at_the_write(
+        text in "note [a-z0-9字]{1,28}",
+        paused in any::<bool>(),
+    ) {
+        let (shared, bytes) = plain_fixture();
+        let request = ApiRequest::PaneSendText { pane: 9, text };
+        admit(&shared, &request).unwrap();
+        let halt = if paused {
+            Request::PauseAll { reason: None, caller: None }
+        } else {
+            Request::Hold { pane: 9, reason: None, caller: None }
+        };
+        crate::api::handle(&shared, ApiRequest::Guard(halt)).unwrap();
+        let refused = crate::api::pane::handle(&shared, request).unwrap_err();
+        prop_assert_eq!(refused.code, if paused { "guard_paused" } else { "pane_held" });
+        prop_assert!(bytes.lock().unwrap().is_empty());
+    }
+}
+
 #[test]
 fn send_text_rechecks_after_admission() {
     for paused in [false, true] {

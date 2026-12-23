@@ -686,6 +686,173 @@ fn seeded_random_full_then_patch_reproduces_next_frame() {
     assert!(refused > 0 && split > 0, "refused {refused} split {split}");
 }
 
+use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 128,
+        rng_seed: RngSeed::Fixed(0x4352_4557_4445_534b),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn prop_invariant_grid_stream_commits_only_complete_transactions_and_recovers(
+        steps in prop::collection::vec((0u8..4, any::<u64>()), 2..=16),
+    ) {
+        let limits = GridLimits::default();
+        let mut expected = AppliedFrame { stream_id: 1, seq: 1, frame: dense_frame(11, 3, 5) };
+        let mut receiver = TransactionAssembler::new(expected.frame.daemon_epoch.clone(), limits.clone()).unwrap();
+        apply(&mut receiver, &full_transaction(&expected.frame, 1, 1, &limits).unwrap());
+        prop_assert_eq!(receiver.current(), Some(&expected));
+
+        for (kind, seed) in steps {
+            if receiver.is_stale() {
+                let old_stream = patch_transaction(
+                    &expected.frame, &expected.frame, expected.stream_id, expected.seq + 1, expected.seq, &limits,
+                ).unwrap();
+                prop_assert_eq!(receiver.push(old_stream.messages[0].clone()), Err(GridError::WrongBase));
+                prop_assert_eq!(receiver.current(), Some(&expected));
+
+                expected.stream_id += 1;
+                expected.seq = 1;
+                apply(&mut receiver, &full_transaction(&expected.frame, expected.stream_id, 1, &limits).unwrap());
+                prop_assert_eq!(receiver.current(), Some(&expected));
+                prop_assert!(!receiver.is_stale());
+            }
+
+            let (next, refusal) = mutate(&mut Lcg(seed), &expected.frame);
+            let patch = patch_transaction(
+                &expected.frame, &next, expected.stream_id, expected.seq + 1, expected.seq, &limits,
+            );
+            if let Some(refusal) = refusal {
+                prop_assert_eq!(patch.unwrap_err(), refusal);
+                continue;
+            }
+            let patch = patch.unwrap();
+            let mut bytes = Vec::new();
+            for mut message in patch.messages {
+                if let GridServerMessage::SnapshotEnd(end) = &mut message {
+                    if kind == 2 {
+                        end.cells += 1;
+                    } else if kind == 3 {
+                        break;
+                    }
+                }
+                prop_assert!(fits_frame(&message, limits.frame_bytes));
+                write_frame(&mut bytes, &message, limits.frame_bytes).unwrap();
+            }
+
+            let mut remaining = bytes.as_slice();
+            let mut committed = false;
+            while !remaining.is_empty() {
+                let message = read_frame(&mut remaining, limits.frame_bytes).unwrap();
+                if matches!(message, GridServerMessage::SnapshotEnd(_)) {
+                    if kind == 2 {
+                        prop_assert_eq!(receiver.push(message), Err(GridError::MissingChunk));
+                    } else {
+                        expected.seq += 1;
+                        prop_assert_eq!(receiver.push(message), Ok(Some(AppliedTransaction {
+                            stream_id: expected.stream_id, seq: expected.seq,
+                        })));
+                        committed = true;
+                    }
+                } else {
+                    prop_assert_eq!(receiver.push(message), Ok(None));
+                }
+                if !committed {
+                    prop_assert_eq!(receiver.current(), Some(&expected));
+                }
+            }
+            if kind == 3 {
+                prop_assert_eq!(receiver.finish_eof(), Err(GridError::IncompleteTransaction));
+            }
+            prop_assert_eq!(committed, kind < 2);
+            prop_assert_eq!(receiver.is_stale(), kind >= 2);
+            if committed {
+                expected.frame = next;
+            }
+            prop_assert_eq!(receiver.current(), Some(&expected));
+            assert_wire_cache(&receiver);
+        }
+    }
+}
+
+#[test]
+#[ignore = "COUNTEREXAMPLE: INV-GRID-04"]
+fn counterexample_grid_frame_requires_the_active_pane_to_belong_to_the_active_tab() {
+    let limits = GridLimits::default();
+    let mut frame = dense_frame(11, 1, 2);
+    frame.tabs.push(TabMeta {
+        tab_id: 102,
+        workspace_id: 1,
+        title: "other".into(),
+        state: None,
+    });
+    assert!(frame.validate(&limits).is_ok());
+    frame.active_tab = Some(102);
+    assert!(
+        frame.validate(&limits).is_err(),
+        "the active pane still belongs to tab 101"
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        rng_seed: RngSeed::Fixed(0x4352_4557_4445_534b),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Removing embedded paste terminators cannot create a new terminator at a
+    /// join. This uses only inert synthetic text (fd2afb0).
+    #[test]
+    fn prop_protocol_paste_removes_markers_to_a_fixed_point(
+        text in "[a-z界]{1,24}",
+        nesting in 1usize..25,
+    ) {
+        let wrapped = format!("{}\x1b[201~{}", "\x1b[20".repeat(nesting), "1~".repeat(nesting));
+        let input = format!("{text}{wrapped}{text}");
+        let expected = format!("{text}{text}");
+        let cleaned = strip_paste_end(&input);
+        prop_assert_eq!(cleaned, expected);
+    }
+
+    /// Cursor-only patches preserve the grid without re-encoding the baseline
+    /// frame whose cursor they change (51421ef).
+    #[test]
+    fn prop_protocol_cursor_patch_does_not_reencode_the_frame(
+        seed in any::<u64>(),
+        rows in 5u16..8,
+        cols in 8u16..13,
+        step in 1u16..8,
+    ) {
+        let limits = GridLimits::default();
+        let baseline = dense_frame(seed, rows, cols);
+        let mut cache = TransactionAssembler::new(baseline.daemon_epoch.clone(), limits.clone()).unwrap();
+        for message in full_transaction(&baseline, 1, 1, &limits).unwrap().messages {
+            cache.push(message).unwrap();
+        }
+        let mut next = baseline.clone();
+        next.view_revision = 2;
+        next.panes[0].cursor.col = (next.panes[0].cursor.col + step) % cols;
+        let patch = patch_transaction(&baseline, &next, 1, 2, 1, &limits).unwrap();
+        prop_assert_eq!(chunk_count(&patch), 0);
+        let full_size = serde_json::to_vec(&baseline).unwrap().len();
+        ENCODED_BYTES.with(|bytes| bytes.set(0));
+        let mut applied = None;
+        for message in patch.messages {
+            applied = cache.push(message).unwrap().or(applied);
+        }
+        let measured = ENCODED_BYTES.with(|bytes| bytes.replace(0));
+        let wanted = AppliedTransaction { stream_id: 1, seq: 2 };
+        prop_assert_eq!(applied, Some(wanted));
+        prop_assert!(measured < full_size, "patch encoded {} bytes, frame is {}", measured, full_size);
+        prop_assert_eq!(&cache.current().unwrap().frame, &next);
+    }
+}
+
 #[test]
 fn applying_a_one_row_patch_does_not_encode_the_whole_frame() {
     let limits = GridLimits::default();

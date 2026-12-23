@@ -869,7 +869,18 @@ impl Grid {
             let mut prev_pos = self.pos;
             self.pos.col = 0;
             let scrolled = self.row_inc_scroll(1);
-            prev_pos.row -= scrolled;
+            let Some(prev_row) = prev_pos.row.checked_sub(scrolled) else {
+                // The wrapped row itself left the screen (a one-row grid). It
+                // is now the newest history row, unless a scroll region
+                // discarded it; a grid without history has no row to mark.
+                if !self.scroll_region_active() {
+                    if let Some(row) = self.scrollback.back_mut() {
+                        row.wrap(wrap);
+                    }
+                }
+                return;
+            };
+            prev_pos.row = prev_row;
             let new_pos = self.pos;
             self.drawing_row_mut(prev_pos.row)
                 // we assume self.pos.row is always valid, and so prev_pos.row

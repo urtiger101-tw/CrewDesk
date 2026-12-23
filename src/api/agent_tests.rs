@@ -113,6 +113,29 @@ fn stale_seq_only_for_same_source_and_older_or_equal_seq() {
     ));
 }
 
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(crate::property_tests::config())]
+
+    /// An unsequenced update from the same source must retain replay protection
+    /// and cannot suppress the next higher sequence number (fd85db6).
+    #[test]
+    fn prop_agent_report_preserves_same_source_sequence(
+        stored in 2u64..u64::MAX,
+        distance in 0u64..100,
+        source in "[a-z]{1,15}",
+    ) {
+        let old = info(&source, "claude", Some(stored));
+        let quiet = Report { source: source.clone(), seq: None, ..report("claude", vec![]) };
+        let merged = merge_info(Some(&old), quiet).unwrap();
+        let stale = stored.saturating_sub(distance);
+        prop_assert_eq!(merged.seq, Some(stored));
+        prop_assert!(is_stale(Some(&merged), &source, Some(stale)));
+        prop_assert!(!is_stale(Some(&merged), &source, Some(stored + 1)));
+    }
+}
+
 #[test]
 fn report_without_seq_keeps_stored_seq_from_same_source() {
     let old = info("hook", "claude", Some(5));

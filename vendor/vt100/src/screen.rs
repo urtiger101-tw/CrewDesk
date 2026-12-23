@@ -704,6 +704,12 @@ impl Screen {
             // width() can only return 0, 1, or 2
             .unwrap();
 
+        // A wide character has no representation in a one-column grid. Drop
+        // it: every column computation below assumes the glyph fits a row.
+        if width > size.cols {
+            return;
+        }
+
         // Preserve a soft wrap when a wide character leaves one empty cell
         // at the right edge, so a later resize can rejoin the logical line.
         let mut wrap = false;

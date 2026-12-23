@@ -380,6 +380,64 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// An adjacent option cannot supply a missing event option value (8a9b731).
+        #[test]
+        fn prop_events_reject_an_option_in_place_of_a_value(
+            key in prop::sample::select(vec!["--kind", "--epoch", "--after", "--limit", "--timeout", "--pane"]),
+            other in "--[a-z]{1,16}",
+            sub in prop::sample::select(vec!["list", "wait"]),
+        ) {
+            let args = [key.to_owned(), other];
+            let message = parse(sub, &args).unwrap_err();
+            let expected = format!("missing value for {key}");
+            prop_assert!(message.starts_with(&expected), "{message}");
+        }
+
+        /// Both the wire and CLI filters cap kind count and UTF-8 byte length (33c7104).
+        #[test]
+        fn prop_events_limit_filter_count_and_bytes(
+            count in 28usize..38,
+            size in 18usize..25,
+            wide in any::<bool>(),
+        ) {
+            let atom = if wide { "界" } else { "a" };
+            let kinds: Vec<_> = (0..count).map(|i| format!("{i}.{}", atom.repeat(size))).collect();
+            let args: Vec<_> = kinds.iter().map(|kind| format!("--kind={kind}")).collect();
+            let fits = count <= 32 && kinds.iter().all(|kind| kind.len() <= 64);
+            prop_assert_eq!(kinds_error(&kinds).is_none(), fits);
+            prop_assert_eq!(parse("list", &args).is_ok(), fits);
+        }
+
+        /// Filtered readers require a daemon acknowledgement regardless of the event payload (33c7104).
+        #[test]
+        fn prop_events_require_ack_for_filtered_replies(
+            cursor in any::<u64>(),
+            filtered in any::<bool>(),
+            flag in prop::option::of(any::<bool>()),
+        ) {
+            let mut reply = serde_json::json!({ "cursor": cursor, "events": [] });
+            if let Some(flag) = flag {
+                reply["filter_applied"] = flag.into();
+            }
+            match check_filter_applied(filtered, Ok(Reply::Json(reply.clone()))) {
+                Err(error) => {
+                    prop_assert!(filtered && flag != Some(true));
+                    prop_assert_eq!(error.code, "unsupported_by_daemon");
+                }
+                Ok(Reply::Json(result)) => {
+                    prop_assert!(!filtered || flag == Some(true));
+                    prop_assert_eq!(result, reply);
+                }
+                Ok(other) => prop_assert!(false, "unexpected reply: {other:?}"),
+            }
+        }
+    }
+
     fn all() -> Filter {
         Filter::new(Vec::new(), None)
     }
@@ -415,6 +473,36 @@ mod tests {
         assert_eq!(j.read(88, 1, None, &all()).unwrap()["events_lost"], false);
         assert_eq!(j.read(87, 1, None, &all()).unwrap()["events_lost"], true);
         assert_eq!(j.entries.len(), CAPACITY);
+    }
+
+    proptest! {
+        #![proptest_config(crate::property_tests::config())]
+
+        /// Output bursts retain the newest event per pane and keep lifecycle
+        /// events without reporting cursor loss (f0e8583).
+        #[test]
+        fn prop_events_coalesce_latest_output_without_losing_lifecycle(
+            panes in prop::collection::vec(1usize..=8, 2..28),
+            extra in 1usize..14,
+        ) {
+            let mut journal = Journal::default();
+            journal.record("agent.status", Some(1), json!({"state": "working"}));
+            let mut newest = std::collections::BTreeMap::new();
+            for (i, &pane) in panes.iter().cycle().take(CAPACITY + extra).enumerate() {
+                journal.record("pane.output", Some(pane), json!({"index": i}));
+                newest.insert(format!("p{pane}"), i);
+            }
+            let reply = journal.read(0, CAPACITY, None, &all()).unwrap();
+            prop_assert_eq!(&reply["events_lost"], &Value::Bool(false));
+            let events = reply["events"].as_array().unwrap();
+            prop_assert_eq!(&events[0]["kind"], "agent.status");
+            prop_assert_eq!(events.len(), newest.len() + 1);
+            for event in &events[1..] {
+                let pane = event["pane_id"].as_str().unwrap();
+                prop_assert_eq!(event["data"]["index"].as_u64().unwrap(), newest.remove(pane).unwrap() as u64);
+            }
+            prop_assert!(newest.is_empty());
+        }
     }
 
     #[test]
