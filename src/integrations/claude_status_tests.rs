@@ -336,6 +336,8 @@ fn a_blocked_stop_continues_the_turn_but_a_plugin_call_does_not() {
     let mut claude = Claude::new();
     claude.prompt("turn-1");
     claude.stop();
+    // Continuing takes another model request first.
+    claude.clock += 2 * SETTLE_MICROS;
     assert_eq!(
         claude.state("PreToolUse", tool("toolu_plugin_1", "Bash", "x")),
         Status::Idle
@@ -409,6 +411,166 @@ fn a_process_scan_releases_only_a_claude_it_saw_and_lost() {
     );
 }
 
+// The per-call hooks run in the background, so they can be delivered in any order.
+
+#[test]
+fn a_permission_request_that_overtakes_its_tool_start_is_the_same_call() {
+    let mut claude = Claude::new();
+    claude.prompt("turn-1");
+    for (id, name) in [("t1", "Bash"), ("q1", "AskUserQuestion")] {
+        assert_eq!(
+            claude.state("PermissionRequest", permission(name, "go")),
+            Status::Blocked
+        );
+        assert_eq!(
+            claude.state("PreToolUse", tool(id, name, "go")),
+            Status::Blocked
+        );
+        // An answered question's result carries the answers, so its input differs.
+        assert_eq!(
+            claude.state("PostToolUse", tool(id, name, "go, answered")),
+            Status::Working
+        );
+    }
+    // Beside a sibling of the same tool.
+    claude.hook("PreToolUse", tool("b1", "Bash", "ls"));
+    assert_eq!(
+        claude.state("PermissionRequest", permission("Bash", "rm x")),
+        Status::Blocked
+    );
+    assert_eq!(
+        claude.state("PreToolUse", tool("b2", "Bash", "rm x")),
+        Status::Blocked
+    );
+    assert_eq!(
+        claude.state("PostToolUse", tool("b1", "Bash", "ls")),
+        Status::Blocked
+    );
+    assert_eq!(
+        claude.state("PostToolUse", tool("b2", "Bash", "rm x")),
+        Status::Working
+    );
+    // The sibling ends before the asking call's own start is delivered.
+    claude.hook("PreToolUse", tool("b3", "Bash", "ls"));
+    claude.hook("PermissionRequest", permission("Bash", "rm y"));
+    claude.hook("PostToolUse", tool("b3", "Bash", "ls"));
+    assert_eq!(
+        claude.state("PreToolUse", tool("b4", "Bash", "rm y")),
+        Status::Blocked
+    );
+    assert_eq!(
+        claude.state("PostToolUse", tool("b4", "Bash", "rm y")),
+        Status::Working
+    );
+}
+
+#[test]
+fn a_tool_end_that_overtakes_its_start_leaves_nothing_open() {
+    let mut claude = Claude::new();
+    claude.prompt("turn-1");
+    // A fast tool.
+    assert_eq!(
+        claude.state("PostToolUse", tool("r1", "Read", "a")),
+        Status::Working
+    );
+    assert_eq!(claude.hook("PreToolUse", tool("r1", "Read", "a")), None);
+    // An answered question must not wait again, with or without its request between.
+    let answered = tool("q1", "AskUserQuestion", "which, answered");
+    assert_eq!(claude.state("PostToolUse", answered), Status::Working);
+    assert_eq!(
+        claude.hook("PreToolUse", tool("q1", "AskUserQuestion", "which")),
+        None
+    );
+    claude.hook("PermissionRequest", permission("AskUserQuestion", "again"));
+    let answered = tool("q2", "AskUserQuestion", "again, answered");
+    assert_eq!(claude.state("PostToolUse", answered), Status::Working);
+    assert_eq!(
+        claude.hook("PreToolUse", tool("q2", "AskUserQuestion", "again")),
+        None
+    );
+    // A call that only its batch reports, such as a denied one.
+    claude.hook(
+        "PostToolBatch",
+        json!({"tool_calls": [{"tool_use_id": "q3"}]}),
+    );
+    assert_eq!(
+        claude.hook("PreToolUse", tool("q3", "AskUserQuestion", "denied")),
+        None
+    );
+    // An end never claims an empty pane: it can be late.
+    let mut fresh = Claude::new();
+    assert_eq!(fresh.hook("PostToolUse", tool("r1", "Read", "a")), None);
+    assert_eq!(fresh.hook("PostToolBatch", json!({"tool_calls": []})), None);
+}
+
+#[test]
+fn hooks_that_the_end_of_a_turn_overtook_do_not_restart_it() {
+    let mut claude = Claude::new();
+    claude.prompt("turn-1");
+    claude.hook("PreToolUse", tool("t0", "Bash", "x"));
+    claude.hook("PostToolUse", tool("t0", "Bash", "x"));
+    claude.clock = 10 * SETTLE_MICROS;
+    assert_eq!(claude.stop(), Status::Idle);
+    let stopped = claude.clock;
+    for late in [stopped - 5, stopped + 5, stopped + SETTLE_MICROS - 1] {
+        for call in [tool("t1", "Bash", "x"), tool("q1", "AskUserQuestion", "x")] {
+            assert_eq!(claude.at(late, "PreToolUse", call), None, "{late}");
+        }
+        let batch = claude.at(
+            late,
+            "PostToolBatch",
+            json!({"tool_calls": [{"tool_use_id": "t2"}]}),
+        );
+        assert!(
+            batch.is_none() || batch == report(Status::Idle, SESSION),
+            "{late}: {batch:?}"
+        );
+    }
+    // A call known to be over is late however late it is.
+    assert_eq!(
+        claude.at(
+            stopped + 9 * SETTLE_MICROS,
+            "PreToolUse",
+            tool("t0", "Bash", "x")
+        ),
+        None
+    );
+    claude.clock = stopped + 10 * SETTLE_MICROS;
+    claude.prompt("turn-2");
+    claude.hook("Interrupt", json!({"source": "user"}));
+    assert_eq!(claude.hook("PreToolUse", tool("t3", "Bash", "x")), None);
+    // A call of another turn is not the ended turn's.
+    claude.turn = "turn-3";
+    assert_eq!(
+        claude.state("PreToolUse", tool("t4", "Bash", "x")),
+        Status::Working
+    );
+}
+
+#[test]
+fn a_late_batch_end_leaves_the_next_call_waiting() {
+    let mut claude = Claude::new();
+    claude.prompt("turn-1");
+    claude.hook("PreToolUse", tool("r1", "Read", "a"));
+    claude.hook("PreToolUse", tool("q1", "AskUserQuestion", "which"));
+    let ended = |id: &str| json!({"tool_calls": [{"tool_use_id": id}]});
+    // The first batch's hook, stamped after the next call opened.
+    assert_eq!(claude.state("PostToolBatch", ended("r1")), Status::Blocked);
+    assert_eq!(claude.state("PostToolBatch", ended("q1")), Status::Working);
+    // A listed call ends even when its start was stamped after the batch.
+    claude.at(500, "PreToolUse", tool("q2", "AskUserQuestion", "x"));
+    assert_eq!(
+        claude.at(490, "PostToolBatch", ended("q2")),
+        report(Status::Working, SESSION)
+    );
+    // An unlisted call that is clearly older lost its own end.
+    claude.at(600, "PreToolUse", tool("q3", "AskUserQuestion", "y"));
+    assert_eq!(
+        claude.at(600 + 2 * SETTLE_MICROS, "PostToolBatch", ended("zz")),
+        report(Status::Working, SESSION)
+    );
+}
+
 #[test]
 fn events_carry_no_prompt_or_tool_input() {
     for (name, extra) in [
@@ -419,6 +581,11 @@ fn events_carry_no_prompt_or_tool_input() {
             "PostToolUse",
             json!({"tool_name": "Bash", "tool_input": {"command": "SECRET"},
                 "tool_response": {"stdout": "SECRET"}, "tool_use_id": "t"}),
+        ),
+        (
+            "PostToolBatch",
+            json!({"tool_calls": [{"tool_name": "Bash", "tool_use_id": "t",
+                "tool_input": {"command": "SECRET"}, "tool_response": "SECRET"}]}),
         ),
         (
             "Stop",

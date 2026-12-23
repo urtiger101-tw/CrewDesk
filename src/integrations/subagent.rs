@@ -10,11 +10,15 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// Hook JSON can carry whole tool inputs; anything longer is refused, not truncated.
 const MAX_HOOK_INPUT: u64 = 2 * 1024 * 1024;
 /// Bound for Claude's status events, which keep only ids and a digest.
 const MAX_STATUS_INPUT: u64 = 16 * 1024 * 1024;
+/// Longest a hook process waits for the hub. Claude does not time out a background hook, and
+/// plugin `SessionEnd` hooks share a budget of 1.5 seconds.
+const DELIVERY_LIMIT: Duration = Duration::from_secs(1);
 const MAX_SUMMARY_CHARS: usize = 200;
 /// Tool-input fields that describe a step without exposing a raw command line.
 const SUMMARY_FIELDS: [&str; 4] = ["description", "file_path", "path", "pattern"];
@@ -460,23 +464,49 @@ fn deliver(provider: Provider, current: Option<usize>) -> Result<(), String> {
     }
     let input: Value =
         serde_json::from_slice(&raw).map_err(|_| "hook input is not valid JSON".to_string())?;
-    let send = |request| {
-        super::query(request)
-            .map(drop)
-            .map_err(|error| error.message)
-    };
-    let status = match provider {
-        Provider::Claude => claude_status::request(&input, current, at).map_or(Ok(()), send),
-        _ => Ok(()),
-    };
-    if let Some(request) = map_hook(provider, &input, current)? {
-        // Only an event the view would show is refused: most tools' ends are not for it.
-        if length > MAX_HOOK_INPUT {
-            return Err("hook input is too large".into());
-        }
-        send(request)?;
+    let mut requests = Vec::new();
+    if provider == Provider::Claude {
+        requests.extend(claude_status::request(&input, current, at));
     }
-    status
+    let view = map_hook(provider, &input, current).and_then(|request| match request {
+        // Only an event the view would show is refused: most tools' ends are not for it.
+        Some(_) if length > MAX_HOOK_INPUT => Err("hook input is too large".into()),
+        // Claude runs some of its hooks in the background: the hub orders what they send.
+        Some(ApiRequest::Subagent(Request::Event { key, event }))
+            if provider == Provider::Claude =>
+        {
+            Ok(Some(ApiRequest::Subagent(Request::Stamped {
+                at,
+                key,
+                event,
+            })))
+        }
+        request => Ok(request),
+    });
+    let view = view.map(|request| requests.extend(request));
+    send_all(requests).and(view)
+}
+
+/// Send on a worker thread and give up after [`DELIVERY_LIMIT`]: neither a connect to a busy
+/// pipe nor a reply from a stuck hub has a timeout of its own. The process then just exits.
+fn send_all(requests: Vec<ApiRequest>) -> Result<(), String> {
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // One refused request does not keep the next from being sent.
+        let mut first = Ok(());
+        for request in requests {
+            let sent = super::query(request)
+                .map(drop)
+                .map_err(|error| error.message);
+            first = first.and(sent);
+        }
+        let _ = done.send(first);
+    });
+    wait.recv_timeout(DELIVERY_LIMIT)
+        .unwrap_or_else(|_| Err("the hub did not answer in time".into()))
 }
 
 /// Always exits 0 and prints nothing to stdout: hook status and stdout can steer the

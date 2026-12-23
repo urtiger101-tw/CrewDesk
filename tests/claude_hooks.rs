@@ -291,6 +291,53 @@ fn a_claude_that_dies_without_session_end_leaves_no_state() {
 }
 
 #[test]
+fn a_hub_that_is_absent_or_never_answers_does_not_hang_claude() {
+    use interprocess::local_socket::{GenericNamespaced, ListenerOptions, prelude::*};
+    let root = std::env::temp_dir().join(format!("crewdesk-hung-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let absent = format!("crewdesk-absent-{}.sock", std::process::id());
+    let hung = format!("crewdesk-hung-{}.sock", std::process::id());
+    // It accepts nothing: the first hook connects and gets no reply, and the next finds
+    // the pipe busy.
+    let _listener = ListenerOptions::new()
+        .name(hung.as_str().to_ns_name::<GenericNamespaced>().unwrap())
+        .create_sync()
+        .unwrap();
+    for (socket, stuck) in [(&absent, false), (&hung, true), (&hung, true)] {
+        let mut child = common::command(&root)
+            .args(["integration", "subagent-hook", "claude"])
+            .env("CREWDESK_SOCKET", socket)
+            .env("CREWDESK_LOG", root.join("server.log"))
+            .env("CREWDESK_PANE_ID", "p1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"session_id":"s","hook_event_name":"UserPromptSubmit","prompt":"x"}"#)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("the hook hung on {socket}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{error}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(error.contains("did not answer"), stuck, "{error}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn hooks_never_fail_claude() {
     let hub = Hub::new();
     for (pane, input) in [

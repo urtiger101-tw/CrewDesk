@@ -160,8 +160,14 @@ fn claude_hooks_use_quoted_forward_slash_hub() {
         let handler = &file["hooks"][event][0]["hooks"][0];
         assert_eq!(handler["command"], expected, "{event}");
         assert_eq!(handler["type"], "command");
-        // Synchronous and unconditional: hooks only observe, in order.
-        assert!(handler.get("async").is_none(), "{event}");
+        // Claude waits for none of the per-call hooks. The rest mark turns, sessions,
+        // requests and children, and run in order.
+        let background = matches!(
+            event,
+            "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PostToolBatch"
+        );
+        assert_eq!(handler["async"] == json!(true), background, "{event}");
+        assert!(handler.get("asyncRewake").is_none(), "{event}");
     }
     // A matcher would hide the end of an answered tool call.
     assert!(value["hooks"]["PostToolUse"][0].get("matcher").is_none());

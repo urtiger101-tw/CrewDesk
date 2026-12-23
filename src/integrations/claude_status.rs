@@ -16,6 +16,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) const SOURCE: &str = "crewdesk-claude-hooks";
 /// `AgentInfo::agent`, and the kind process detection reports for Claude.
 pub(crate) const AGENT: &str = "claude";
+/// The per-call hooks run in the background and every hook process starts with some jitter,
+/// so one stamped this soon after another can still have fired before it.
+pub(crate) const SETTLE_MICROS: u64 = 1_000_000;
 
 /// Unfinished tool calls remembered per pane; a waiting one is dropped last.
 const MAX_CALLS: usize = 64;
@@ -70,7 +73,9 @@ pub enum Kind {
         input: u64,
     },
     /// Every call of the agent's batch is resolved, denied ones included.
-    BatchEnd,
+    BatchEnd {
+        calls: Vec<String>,
+    },
     Stop {
         background: bool,
     },
@@ -190,7 +195,16 @@ pub(crate) fn from_hook(input: &Value, at: u64) -> Option<HookEvent> {
             tool: tool()?,
             input: tool_input(),
         },
-        "PostToolBatch" => Kind::BatchEnd,
+        "PostToolBatch" => Kind::BatchEnd {
+            calls: input["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|call| call["tool_use_id"].as_str())
+                .take(MAX_CALLS)
+                .map(short)
+                .collect(),
+        },
         "Stop" => Kind::Stop {
             background: background_running(&input["background_tasks"]),
         },
@@ -258,6 +272,12 @@ pub(crate) struct Tracker {
     working: bool,
     calls: Vec<Call>,
     finished: VecDeque<Call>,
+    /// Turn and hook time of the last turn end; its background hooks can still arrive.
+    stopped: Option<(Option<String>, u64)>,
+    /// Ids of calls known to be over; a `PreToolUse` for one is late.
+    resolved: VecDeque<String>,
+    /// Permission requests dropped by inference, in case their `PreToolUse` is yet to come.
+    dropped: VecDeque<Call>,
     ended_sessions: VecDeque<String>,
     ended_turns: VecDeque<String>,
     seen_process: bool,
@@ -354,7 +374,9 @@ impl Tracker {
         self.clear(at);
         self.turn = None;
         self.boundary = at;
+        self.stopped = None;
         self.finished.clear();
+        self.resolved.clear();
         self.ended_turns.clear();
     }
 
@@ -362,15 +384,30 @@ impl Tracker {
     fn clear(&mut self, at: u64) {
         self.working = false;
         self.calls.clear();
+        self.dropped.clear();
         self.cleared_at = at;
+    }
+
+    /// True for a hook that the end of its turn has overtaken. Claude continues an ended
+    /// turn only after another model request, which takes longer than this.
+    fn overtaken(&self, event: &HookEvent) -> bool {
+        self.stopped.as_ref().is_some_and(|(turn, at)| {
+            event.at < at.saturating_add(SETTLE_MICROS)
+                && (turn.is_none() || event.turn.is_none() || *turn == event.turn)
+        })
     }
 
     fn step(&mut self, event: &HookEvent) -> Option<Update> {
         let main = event.agent.is_none();
         if self.session.as_deref() != Some(event.session.as_str()) {
             // Without its `SessionStart`, a new session takes over only an empty pane, or
-            // with a prompt.
-            if (self.session.is_some() && event.kind != Kind::Prompt)
+            // with a prompt. The end of something never does: it can be a late hook.
+            let ends = matches!(
+                event.kind,
+                Kind::ToolEnd { .. } | Kind::BatchEnd { .. } | Kind::SubagentEnd
+            );
+            if ends
+                || (self.session.is_some() && event.kind != Kind::Prompt)
                 || self.ended_sessions.contains(&event.session)
                 || event.at < self.session_at
             {
@@ -403,6 +440,7 @@ impl Tracker {
                 self.calls.retain(|call| call.agent.is_some());
                 self.working = true;
                 self.boundary = event.at;
+                self.stopped = None;
             }
             Kind::ToolStart {
                 call,
@@ -410,6 +448,11 @@ impl Tracker {
                 input,
                 waits,
             } => {
+                let over = call.as_ref().is_some_and(|id| self.resolved.contains(id));
+                // This hook runs in the background: its call or its turn may be over.
+                if main && (over || self.overtaken(event)) {
+                    return None;
+                }
                 let plugin = call
                     .as_deref()
                     .is_some_and(|id| id.starts_with(PLUGIN_CALL_PREFIX));
@@ -421,16 +464,8 @@ impl Tracker {
                         .calls
                         .iter()
                         .any(|open| open.id == *call && open.agent == event.agent);
-                if !known {
-                    self.open(Call {
-                        id: call.clone(),
-                        agent: event.agent.clone(),
-                        tool: tool.clone(),
-                        input: *input,
-                        at: event.at,
-                        waiting: *waits,
-                        asked: false,
-                    });
+                if !over && !known {
+                    self.start_call(event, call.clone(), tool, *input, *waits);
                 }
             }
             Kind::Permission { tool, input } => {
@@ -448,9 +483,23 @@ impl Tracker {
             Kind::ToolEnd { call, tool, input } => {
                 self.finish(event, call.as_deref(), tool, *input);
             }
-            Kind::BatchEnd => self
-                .calls
-                .retain(|call| call.agent != event.agent || call.at > event.at),
+            Kind::BatchEnd { calls } => {
+                self.calls.retain(|call| {
+                    call.agent != event.agent
+                        || match &call.id {
+                            // A later call's hook can overtake this one: drop what this
+                            // batch lists, and only clearly older calls besides.
+                            Some(id) if !calls.is_empty() => {
+                                !calls.contains(id)
+                                    && call.at.saturating_add(SETTLE_MICROS) > event.at
+                            }
+                            _ => call.at > event.at,
+                        }
+                });
+                for id in calls {
+                    remember(&mut self.resolved, id.clone());
+                }
+            }
             Kind::SubagentEnd if !main => self.calls.retain(|call| call.agent != event.agent),
             Kind::Stop { background } if main => {
                 if *background {
@@ -461,15 +510,18 @@ impl Tracker {
                 }
                 self.working = *background;
                 self.boundary = event.at;
+                self.stopped = Some((event.turn.clone(), event.at));
             }
             Kind::Abort if main => {
                 self.clear(event.at);
                 self.boundary = event.at;
+                self.stopped = Some((event.turn.clone(), event.at));
             }
             Kind::Compacted if main => {
                 self.calls.retain(|call| call.agent.is_some());
                 self.working = false;
                 self.boundary = event.at;
+                self.stopped = Some((event.turn.clone(), event.at));
             }
             _ => return None,
         }
@@ -502,25 +554,55 @@ impl Tracker {
         self.calls.push(call);
     }
 
-    /// A permission request names no call id: attach it to the only call it can mean, or
+    /// The call of a `PreToolUse`. Its `PermissionRequest` can have arrived first.
+    fn start_call(
+        &mut self,
+        event: &HookEvent,
+        id: Option<String>,
+        tool: &str,
+        input: u64,
+        waits: bool,
+    ) {
+        if let Some(request) = self
+            .calls
+            .iter_mut()
+            .find(|open| open.id.is_none() && open.is(&event.agent, tool) && open.input == input)
+        {
+            request.id = id;
+            request.waiting |= waits;
+            return;
+        }
+        // Or the end of a sibling call took the request for its own.
+        let asked = self.dropped.iter().position(|request| {
+            request.is(&event.agent, tool)
+                && request.input == input
+                && request.at.abs_diff(event.at) <= SETTLE_MICROS
+        });
+        if let Some(index) = asked {
+            self.dropped.remove(index);
+        }
+        self.open(Call {
+            id,
+            agent: event.agent.clone(),
+            tool: tool.to_owned(),
+            input,
+            at: event.at,
+            waiting: waits || asked.is_some(),
+            asked: asked.is_some(),
+        });
+    }
+
+    /// A permission request names no call id: attach it to a call with the same input, or
     /// else keep it on its own, so that no other call's end can answer it.
     fn ask(&mut self, event: &HookEvent, tool: &str, input: u64) {
-        let free = |call: &Call| !call.asked && call.is(&event.agent, tool);
         let found = self
             .calls
-            .iter()
-            .position(|call| free(call) && call.input == input)
-            .or_else(|| {
-                let mut same = self.calls.iter().enumerate().filter(|(_, call)| free(call));
-                match (same.next(), same.next()) {
-                    (Some((index, _)), None) => Some(index),
-                    _ => None,
-                }
-            });
+            .iter_mut()
+            .find(|call| !call.asked && call.is(&event.agent, tool) && call.input == input);
         match found {
-            Some(index) => {
-                self.calls[index].waiting = true;
-                self.calls[index].asked = true;
+            Some(call) => {
+                call.waiting = true;
+                call.asked = true;
             }
             None => self.open(Call {
                 id: None,
@@ -551,14 +633,25 @@ impl Tracker {
         if let Some(index) = found {
             self.calls.remove(index);
         }
-        // A request that matched no call ends with the last call of its tool.
+        // A request that matched no call ends with the last call of its tool. That is an
+        // inference, so keep it aside in case its own `PreToolUse` is still on the way.
         if !self
             .calls
             .iter()
             .any(|call| call.id.is_some() && call.is(agent, tool))
         {
-            self.calls
-                .retain(|call| call.id.is_some() || !call.is(agent, tool));
+            let mut index = 0;
+            while index < self.calls.len() {
+                if self.calls[index].id.is_none() && self.calls[index].is(agent, tool) {
+                    let request = self.calls.remove(index);
+                    remember(&mut self.dropped, request);
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        if let Some(id) = id {
+            remember(&mut self.resolved, id.to_owned());
         }
         remember(
             &mut self.finished,

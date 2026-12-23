@@ -61,7 +61,7 @@ impl Recording {
             .iter()
             .filter_map(|request| match request {
                 Request::Event { event, .. } => Some(event.clone()),
-                Request::List { .. } => None,
+                Request::Stamped { .. } | Request::List { .. } => None,
             })
             .collect()
     }
