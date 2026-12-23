@@ -471,6 +471,60 @@ fn program_app_names_the_pane_title_and_sidebar() {
 }
 
 #[test]
+fn a_terminal_query_split_across_reads_is_answered_once() {
+    // The 7501 support query closes each round: its reply ends what is under test.
+    const MARK: &[u8] = b"\x1b]7501;?\x07";
+    let mark_reply = [PROGRAM_REPLY, b"\x07"].concat();
+    let (mut st, _, _) = mock_pane_state();
+    let (tx, rx) = mpsc::channel();
+    st.panes.get_mut(&9).unwrap().writer =
+        input_writer::QueuedWriter::new(Box::new(Capture(tx))).unwrap();
+    let mut stream = ProgramOsc::default();
+    let mut answers = |chunks: &[&[u8]]| {
+        for chunk in chunks {
+            process_pane_output(&mut st, 9, &mut stream, chunk);
+        }
+        process_pane_output(&mut st, 9, &mut stream, MARK);
+        let mut got = Vec::new();
+        while !got.ends_with(&mark_reply) {
+            got.extend(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        got.truncate(got.len() - mark_reply.len());
+        String::from_utf8(got).unwrap()
+    };
+    for (query, reply) in [
+        ("\x1b[6n", "\x1b[10;1R"),
+        ("\x1b[5n", "\x1b[0n"),
+        ("\x1b[c", "\x1b[?62;22c"),
+        ("\x1b[0c", "\x1b[?62;22c"),
+        ("\x1b[>0c", "\x1b[>0;10;1c"),
+    ] {
+        for split in 0..=query.len() {
+            let (a, b) = query.as_bytes().split_at(split);
+            assert_eq!(answers(&[a, b]), reply, "{query:?} split at {split}");
+        }
+        let bytes: Vec<_> = query.as_bytes().chunks(1).collect();
+        assert_eq!(answers(&bytes), reply, "{query:?} byte by byte");
+    }
+    // Complete queries ahead of a cut-off one are not answered again.
+    assert_eq!(
+        answers(&[b"\x1b[5n\x1b[c\x1b[", b"5n"]),
+        "\x1b[0n\x1b[?62;22c\x1b[0n"
+    );
+    assert_eq!(answers(&[b"\x1b[5", b"\x1b[5n"]), "\x1b[0n");
+    // A cut-off query that turns out to be something else gets no reply.
+    for chunks in [
+        [b"\x1b[5".as_slice(), b"h n".as_slice()],
+        [b"\x1b[5", b"\x1b]2;title\x07n"],
+        [b"\x1b[5", b"\x1b]7501;state=idle\x07n"],
+        [b"\x1b[123", b"4n"],
+        [b"\x1b[?2", b"5n"],
+    ] {
+        assert_eq!(answers(&chunks), "", "{chunks:?}");
+    }
+}
+
+#[test]
 fn program_status_does_not_change_saved_layout() {
     // RuntimePaths is initialized once. Scope the production save to a fresh path in
     // a child test process, without changing the environment of parallel tests.

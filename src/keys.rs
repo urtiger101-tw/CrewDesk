@@ -118,37 +118,93 @@ pub fn encode(k: &KeyEvent, app_cursor: bool) -> Vec<u8> {
     finish(out, alt_prefix)
 }
 
+/// The start of a terminal query that a PTY read cut off, kept for the next read.
+#[derive(Default)]
+pub struct QueryTail {
+    /// `ESC`, `[` and the parameters seen so far. The answered queries take at most two
+    /// parameter bytes (`>0`), so a longer sequence is dropped rather than kept.
+    bytes: [u8; 4],
+    len: usize,
+}
+
+impl QueryTail {
+    fn keep(&mut self, partial: &[u8]) {
+        if let Some(room) = self.bytes.get_mut(..partial.len()) {
+            room.copy_from_slice(partial);
+            self.len = partial.len();
+        }
+    }
+}
+
+fn is_query_param(byte: u8) -> bool {
+    byte.is_ascii_digit() || matches!(byte, b';' | b'>' | b'?')
+}
+
+fn answer_query(out: &mut Vec<u8>, params: &[u8], last: u8, cursor: (u16, u16)) {
+    match (last, params) {
+        (b'n', b"6") => {
+            out.extend_from_slice(format!("\x1b[{};{}R", cursor.0 + 1, cursor.1 + 1).as_bytes())
+        }
+        (b'n', b"5") => out.extend_from_slice(b"\x1b[0n"),
+        (b'c', b"") | (b'c', b"0") => out.extend_from_slice(b"\x1b[?62;22c"),
+        (b'c', b">") | (b'c', b">0") => out.extend_from_slice(b"\x1b[>0;10;1c"),
+        _ => {}
+    }
+}
+
 /// Replies to terminal queries found in program output: DSR (5n/6n), DA1 (c / 0c), DA2 (>c).
-pub fn query_replies(data: &[u8], cursor: (u16, u16)) -> Vec<u8> {
+/// `tail` carries a query split between two reads of the same stream.
+pub fn query_replies(data: &[u8], cursor: (u16, u16), tail: &mut QueryTail) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0;
-    while i + 1 < data.len() {
-        if data[i] == 0x1b && data[i + 1] == b'[' {
-            let mut j = i + 2;
-            while j < data.len()
-                && (data[j].is_ascii_digit()
-                    || data[j] == b';'
-                    || data[j] == b'>'
-                    || data[j] == b'?')
-            {
-                j += 1;
+    // Finish the sequence the previous read left open.
+    while tail.len > 0 && i < data.len() {
+        let byte = data[i];
+        if tail.len == 1 {
+            if byte != b'[' {
+                tail.len = 0;
+                break;
             }
-            if j < data.len() {
-                let params = &data[i + 2..j];
-                match (data[j], params) {
-                    (b'n', b"6") => out.extend_from_slice(
-                        format!("\x1b[{};{}R", cursor.0 + 1, cursor.1 + 1).as_bytes(),
-                    ),
-                    (b'n', b"5") => out.extend_from_slice(b"\x1b[0n"),
-                    (b'c', b"") | (b'c', b"0") => out.extend_from_slice(b"\x1b[?62;22c"),
-                    (b'c', b">") | (b'c', b">0") => out.extend_from_slice(b"\x1b[>0;10;1c"),
-                    _ => {}
-                }
-            }
-            i = j;
-        } else {
-            i += 1;
+        } else if !is_query_param(byte) {
+            answer_query(&mut out, &tail.bytes[2..tail.len], byte, cursor);
+            // The final byte is scanned again below: it may start the next query.
+            tail.len = 0;
+            break;
         }
+        if tail.len == tail.bytes.len() {
+            tail.len = 0;
+            break;
+        }
+        tail.bytes[tail.len] = byte;
+        tail.len += 1;
+        i += 1;
+    }
+    while i < data.len() {
+        if data[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        match data.get(i + 1) {
+            None => {
+                tail.keep(&data[i..]);
+                break;
+            }
+            Some(b'[') => {}
+            Some(_) => {
+                i += 1;
+                continue;
+            }
+        }
+        let mut j = i + 2;
+        while j < data.len() && is_query_param(data[j]) {
+            j += 1;
+        }
+        if j == data.len() {
+            tail.keep(&data[i..]);
+            break;
+        }
+        answer_query(&mut out, &data[i + 2..j], data[j], cursor);
+        i = j;
     }
     out
 }
@@ -166,14 +222,28 @@ mod tests {
     fn k(code: KeyCode, m: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, m)
     }
+    /// Replies to one read with nothing cut off before it.
+    fn replies(data: &[u8], cursor: (u16, u16)) -> Vec<u8> {
+        query_replies(data, cursor, &mut QueryTail::default())
+    }
     #[test]
     fn queries() {
-        assert_eq!(query_replies(b"abc\x1b[6n", (2, 4)), b"\x1b[3;5R");
+        assert_eq!(replies(b"abc\x1b[6n", (2, 4)), b"\x1b[3;5R");
         assert_eq!(
-            query_replies(b"\x1b[c\x1b[>c", (0, 0)),
+            replies(b"\x1b[c\x1b[>c", (0, 0)),
             b"\x1b[?62;22c\x1b[>0;10;1c"
         );
-        assert!(query_replies(b"\x1b[?25h\x1b[2J\x1b[1;1H", (0, 0)).is_empty());
+        assert!(replies(b"\x1b[?25h\x1b[2J\x1b[1;1H", (0, 0)).is_empty());
+    }
+
+    #[test]
+    fn a_query_cut_off_by_a_read_is_completed_by_the_next() {
+        let mut tail = QueryTail::default();
+        for part in [b"text\x1b".as_slice(), b"[", b"", b"6"] {
+            assert!(query_replies(part, (0, 0), &mut tail).is_empty());
+        }
+        assert_eq!(query_replies(b"n", (2, 4), &mut tail), b"\x1b[3;5R");
+        assert!(query_replies(b"n", (2, 4), &mut tail).is_empty());
     }
 
     #[test]

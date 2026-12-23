@@ -340,12 +340,14 @@ fn process_pane_output(st: &mut State, id: usize, stream: &mut ProgramOsc, bytes
     };
     let mut reset = false;
     let mut replies = Vec::new();
+    let mut query_tail = std::mem::take(&mut stream.query_tail);
     stream.process(bytes, |part| match part {
         PaneOutput::Terminal(data) => {
             reset |= p.vt(st.cfg.scrollback, |vt| vt.process(data)).is_none();
             replies.extend(crate::keys::query_replies(
                 data,
                 p.parser.screen().cursor_position(),
+                &mut query_tail,
             ));
             p.last_output = Instant::now();
             if p.started.elapsed() >= ATTENTION_GRACE {
@@ -353,6 +355,8 @@ fn process_pane_output(st: &mut State, id: usize, stream: &mut ProgramOsc, bytes
             }
         }
         PaneOutput::ProgramStart => {
+            // The report also interrupts a query that was cut off before it.
+            query_tail = Default::default();
             // Cancel an incomplete preceding VT sequence without feeding the unbounded
             // payload to vt100. Protocol traffic alone is not visible pane activity.
             reset |= p
@@ -369,6 +373,7 @@ fn process_pane_output(st: &mut State, id: usize, stream: &mut ProgramOsc, bytes
             replies.extend_from_slice(end);
         }
     });
+    stream.query_tail = query_tail;
     if !replies.is_empty()
         && let Err(err) = p.writer.submit(replies)
     {
