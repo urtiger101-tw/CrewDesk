@@ -2,6 +2,7 @@
 use crate::api::ApiError;
 use crate::process_path::for_child;
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -88,7 +89,8 @@ pub(super) fn new_target(path: &str) -> Result<PathBuf, ApiError> {
     Ok(target)
 }
 
-fn run(repo: &Path, args: &[&str]) -> Result<Output, ApiError> {
+/// Git with hooks, fsmonitor, prompts and inherited repository variables switched off.
+fn command(repo: &Path, args: &[&str]) -> Result<Command, ApiError> {
     let mut command = Command::new("git");
     // An existing executable is a file, so no post-checkout hook can exist below it.
     // This avoids relying on platform-specific /dev/null or creating temporary hook dirs.
@@ -101,7 +103,11 @@ fn run(repo: &Path, args: &[&str]) -> Result<Output, ApiError> {
         .arg(for_child(repo)?)
         .arg("-c")
         .arg(no_hooks)
-        .args(["-c", "core.fsmonitor=false", "-c", "core.quotePath=false"])
+        .args(["-c", "core.fsmonitor=false", "-c", "core.quotePath=false"]);
+    // Without this, Git for Windows skips deep build directories with only a warning.
+    #[cfg(windows)]
+    command.args(["-c", "core.longpaths=true"]);
+    command
         .args(args)
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0");
@@ -122,16 +128,47 @@ fn run(repo: &Path, args: &[&str]) -> Result<Output, ApiError> {
     }
     crate::brand::configure_child(&mut command)
         .map_err(|error| ApiError::new("git_failed", error.to_string()))?;
-    command.output().map_err(|e| {
-        ApiError::new(
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "git_not_found"
-            } else {
-                "git_failed"
-            },
-            format!("cannot run Git: {e}"),
-        )
-    })
+    Ok(command)
+}
+
+fn spawn_error(e: std::io::Error) -> ApiError {
+    ApiError::new(
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "git_not_found"
+        } else {
+            "git_failed"
+        },
+        format!("cannot run Git: {e}"),
+    )
+}
+
+pub(super) fn run(repo: &Path, args: &[&str]) -> Result<Output, ApiError> {
+    command(repo, args)?.output().map_err(spawn_error)
+}
+
+/// `git <producer> | git <consumer>`, without buffering the producer's output here.
+pub(super) fn pipe(repo: &Path, producer: &[&str], consumer: &[&str]) -> Result<Vec<u8>, ApiError> {
+    let mut first = command(repo, producer)?
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(spawn_error)?;
+    let output = match first.stdout.take() {
+        Some(stdout) => command(repo, consumer)?.stdin(stdout).output(),
+        None => Err(std::io::Error::other("missing pipe")),
+    };
+    let status = first.wait().map_err(spawn_error)?;
+    let output = output.map_err(spawn_error)?;
+    if !output.status.success() {
+        return Err(failure(&output));
+    }
+    if !status.success() {
+        return Err(ApiError::new(
+            "git_failed",
+            format!("Git exited with {status}"),
+        ));
+    }
+    Ok(output.stdout)
 }
 
 fn failure(output: &Output) -> ApiError {
@@ -146,7 +183,7 @@ fn failure(output: &Output) -> ApiError {
     )
 }
 
-fn success(repo: &Path, args: &[&str]) -> Result<Vec<u8>, ApiError> {
+pub(super) fn success(repo: &Path, args: &[&str]) -> Result<Vec<u8>, ApiError> {
     let output = run(repo, args)?;
     if output.status.success() {
         Ok(output.stdout)
@@ -175,7 +212,7 @@ pub(super) fn list(repo: &Path) -> Result<Vec<Entry>, ApiError> {
     parse(&success(repo, &["worktree", "list", "--porcelain", "-z"])?)
 }
 
-fn git_path(repo: &Path, flag: &str) -> Result<PathBuf, ApiError> {
+pub(super) fn git_path(repo: &Path, flag: &str) -> Result<PathBuf, ApiError> {
     let output = success(repo, &["rev-parse", "--path-format=absolute", flag])?;
     let text = std::str::from_utf8(&output)
         .map_err(|_| ApiError::new("invalid_git_output", "Git returned a non-UTF-8 directory"))?;
@@ -336,19 +373,102 @@ pub(super) fn create(
     Ok(())
 }
 
-pub(super) fn dirty(path: &Path) -> Result<bool, ApiError> {
-    // Ignored files can contain valuable local data; never discard them implicitly.
-    Ok(!success(
+/// One `git status` record. `path` is `/`-separated, without the directory's trailing slash.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Change {
+    pub path: String,
+    pub ignored: bool,
+}
+
+/// Modified, untracked and ignored paths. `ignored` is the `--ignored` argument: `--ignored`
+/// lists every ignored file, `--ignored=matching` one record for an ignored directory.
+pub(super) fn status(path: &Path, ignored: &str) -> Result<Vec<Change>, ApiError> {
+    let output = command(
         path,
         &[
             "status",
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
-            "--ignored",
+            ignored,
         ],
     )?
-    .is_empty())
+    // The warning checked below must not be translated.
+    .env("LC_ALL", "C")
+    .output()
+    .map_err(spawn_error)?;
+    if !output.status.success() {
+        return Err(failure(&output));
+    }
+    if skipped_directory(path, &String::from_utf8_lossy(&output.stderr)) {
+        return Err(ApiError::new(
+            "worktree_unverified",
+            "Git could not read every directory of this worktree; nothing was removed",
+        ));
+    }
+    parse_status(&output.stdout)
+}
+
+/// Git reports success after skipping a directory it cannot read; that listing proves nothing.
+/// A link (say, a junction whose target is gone) is the exception: links are never followed,
+/// so nothing behind one is at stake.
+fn skipped_directory(root: &Path, stderr: &str) -> bool {
+    stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("warning: could not open directory '"))
+        .any(|rest| {
+            let Some((directory, _)) = rest.rsplit_once("': ") else {
+                return true;
+            };
+            let mut path = root.to_path_buf();
+            path.extend(directory.split('/').filter(|part| !part.is_empty()));
+            !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        })
+}
+
+fn parse_status(bytes: &[u8]) -> Result<Vec<Change>, ApiError> {
+    let invalid = || {
+        ApiError::new(
+            "worktree_unverified",
+            "Git returned a status record that cannot be checked; nothing was removed",
+        )
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    let mut fields = text.split('\0').filter(|field| !field.is_empty());
+    let mut changes = Vec::new();
+    while let Some(field) = fields.next() {
+        let state = field.get(..2).ok_or_else(invalid)?;
+        let path = field.get(3..).ok_or_else(invalid)?;
+        // Renames and copies carry their source path in the next field.
+        if state.contains(['R', 'C']) {
+            fields.next().ok_or_else(invalid)?;
+        }
+        changes.push(Change {
+            path: path.trim_end_matches('/').into(),
+            ignored: state == "!!",
+        });
+    }
+    Ok(changes)
+}
+
+/// Every tracked path, lowercased so that a case-only difference on disk still matches, and
+/// the lowercased paths of the submodule entries among them.
+pub(super) fn tracked(path: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>), ApiError> {
+    let output = success(path, &["ls-files", "-z", "--stage"])?;
+    // Lossy matches the lossy names of the directory walk.
+    let text = String::from_utf8_lossy(&output);
+    let (mut files, mut submodules) = (BTreeSet::new(), BTreeSet::new());
+    for record in text.split('\0').filter(|record| !record.is_empty()) {
+        let (info, name) = record
+            .split_once('\t')
+            .ok_or_else(|| ApiError::new("invalid_git_output", "Git returned an invalid index"))?;
+        let name = name.to_lowercase();
+        if info.starts_with("160000 ") {
+            submodules.insert(name.clone());
+        }
+        files.insert(name);
+    }
+    Ok((files, submodules))
 }
 
 pub(super) fn remove(repo: &Path, target: &Path) -> Result<(), ApiError> {
@@ -371,6 +491,45 @@ mod tests {
         assert!(entries[1].detached);
         assert_eq!(entries[1].locked.as_deref(), Some("reason with spaces"));
         assert_eq!(entries[1].prunable.as_deref(), Some("stale record"));
+    }
+    #[test]
+    fn status_records_keep_names_and_consume_rename_sources() {
+        let changes = parse_status(
+            "R  new\0old\0!! node_modules/\0?? 中文 name\nline\0 M a.txt\0".as_bytes(),
+        )
+        .unwrap();
+        let paths: Vec<_> = changes
+            .iter()
+            .map(|c| (c.path.as_str(), c.ignored))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                ("new", false),
+                ("node_modules", true),
+                ("中文 name\nline", false),
+                ("a.txt", false),
+            ]
+        );
+        for bytes in [b"R  new\0".as_slice(), b"x\0", b"?? bad\xff\0"] {
+            assert_eq!(parse_status(bytes).unwrap_err().code, "worktree_unverified");
+        }
+    }
+    #[test]
+    fn an_unreadable_directory_makes_the_listing_unproven() {
+        let root = std::env::temp_dir();
+        let warning = |name: &str| {
+            format!("warning: could not open directory '{name}/': Permission denied\n")
+        };
+        assert!(skipped_directory(&root, &warning("no-such-link")));
+        assert!(skipped_directory(
+            &root,
+            "warning: could not open directory 'x"
+        ));
+        assert!(!skipped_directory(
+            &root,
+            "warning: in the working copy of 'a', LF will be replaced by CRLF\n"
+        ));
     }
     #[test]
     fn invalid_porcelain_is_not_a_successful_empty_list() {

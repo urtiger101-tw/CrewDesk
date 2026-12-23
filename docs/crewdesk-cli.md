@@ -188,7 +188,7 @@ Text output is an aligned table with `✓`, `!`, `✗` and `-` (skipped) markers
 
 `workspace list|get|create|rename|move|focus|close`, `tab list|get|create|rename|move|focus|close` (stable `wN`/`tN` ids, `--workspace ID|NAME`, `--cwd`, `--env K=V` repeatable, `--command TEXT|--profile NAME`, `--account NAME`, creation defaults to `--no-focus`). `tab move ... --to-workspace` transfers a live tab. See [workspace-move.md](workspace-move.md).
 
-`worktree list|create|open|remove [--dry-run]` (`--repo PATH`, `create --path PATH --branch NAME [--base REF] [--no-open]`). Removal refuses active, dirty, locked and primary checkouts. `workspace close`, `tab close`, `pane close`, `worktree remove` and `server stop` accept `--dry-run`; see [Preview with `--dry-run`](#preview-with---dry-run).
+`worktree list|create|open|remove [--dry-run]` (`--repo PATH`, `create --path PATH --branch NAME [--base REF] [--no-open] [--command TEXT|--profile NAME] [--account NAME]`, `remove --path PATH [--discard-build-output] [--delete-merged-branch]`). Removal refuses active, dirty, ignored-file, locked and primary checkouts and keeps the branch unless the flags say otherwise; see [Opt-in cleanup on remove](automation.md#opt-in-cleanup-on-remove). `workspace close`, `tab close`, `pane close`, `worktree remove` and `server stop` accept `--dry-run`; see [Preview with `--dry-run`](#preview-with---dry-run).
 
 ### 4.5 Messages and tasks
 
@@ -295,7 +295,7 @@ crewdesk-hub pane close p3 --dry-run
 # {"result":{"dry_run":true,"would":{"close":[{"pane_id":"p3","agent":"claude","state":"working",...}],"closes_tab":false,"closes_workspace":false}}}
 ```
 
-- `worktree remove --dry-run` runs every removal check and reports `{"remove":{path,branch}}`; refusals keep their codes (`worktree_dirty`, `worktree_in_use`, ...).
+- `worktree remove --dry-run` runs every removal check and reports `{"remove":{path,branch}}`; refusals keep their codes (`worktree_dirty`, `worktree_in_use`, ...). With `--discard-build-output` the plan adds `discarded` and `discarded_count`; with `--delete-merged-branch` it adds `branch_result.would_delete`.
 - `server stop --dry-run` reports the sessions, panes and agents it would end.
 - Every plan has `"stops_server"`: `true` when the hub would exit afterwards (`server stop`, or a close that ends the last workspace), `false` otherwise.
 - A missing target exits 1 with the usual code. `--dry-run` on any other command, given twice, with a value, or after `--` is a usage error (exit 2).

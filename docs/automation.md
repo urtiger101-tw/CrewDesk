@@ -36,6 +36,63 @@ untracked and ignored files and does not delete the branch. A failed terminal la
 the created worktree and reports its path. Check `git status` and preserve desired files before
 retrying; there is no force removal option.
 
+### Start an agent in a new worktree
+
+```sh
+crewdesk-hub worktree create --path ../review --branch review --profile reviewer
+crewdesk-hub worktree create --path ../fix --branch fix --command "codex" --account work
+```
+
+`--command`, `--profile` and `--account` start the new workspace's pane exactly as
+`workspace create` does (`--command` and `--profile` are mutually exclusive, and none of them
+combines with `--no-open`). The worktree path is the pane's directory, even when the profile
+sets its own `cwd`. An unknown profile or account is refused before anything is created. A
+launch that fails afterwards (`agent_launch_failed`: command guard, pause-all, shell start)
+keeps the worktree; `worktree open --path PATH` opens it. A command that starts and then fails
+is visible only in the pane.
+
+### Opt-in cleanup on remove
+
+```sh
+crewdesk-hub worktree remove --path ../review --discard-build-output --delete-merged-branch --dry-run
+crewdesk-hub worktree remove --path ../review --discard-build-output --delete-merged-branch
+```
+
+`--discard-build-output` lets ignored files go when they are regenerable or have a copy:
+
+- Always build output: `node_modules`, `__pycache__`, `.pytest_cache`, `.mypy_cache`,
+  `.ruff_cache`, `.tox`, `.nox`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache`,
+  `.angular`, `.dart_tool`, `.gradle`; the files `.DS_Store`, `Thumbs.db`, `.eslintcache`,
+  `*.pyc`, `*.pyo`, `*.tsbuildinfo`.
+- Only with evidence: `target` beside `Cargo.toml` or `pom.xml`; `build` beside
+  `package.json`, `pyproject.toml`, `setup.py` or a Gradle build file, or holding
+  `CMakeCache.txt`; `dist` beside `package.json`, `pyproject.toml` or `setup.py`; `out` beside
+  `package.json` or holding `CMakeCache.txt`; `coverage` beside `package.json`; `bin` and `obj`
+  beside a .NET project file; `.venv` and `venv` holding `pyvenv.cfg`; any directory holding
+  a signed `CACHEDIR.TAG`.
+- A file byte-identical to the same path in the main checkout.
+
+Everything else still refuses, including `.env` with its own content, unknown links, a
+repository (`.git`) inside build output, and a directory that holds tracked files. Modified and
+untracked files always refuse. A refusal names up to ten blocking paths. The check is bounded
+(file count, compared bytes, 60 seconds); when it cannot finish, nothing is removed
+(`worktree_unverified`). Symlinks and junctions are never followed: with or without the flag
+they are removed as links, and one that replaces a tracked directory refuses the removal. If
+build output cannot be deleted (for example a running executable), `worktree_discard_failed`
+is returned and the worktree stays registered.
+
+`--delete-merged-branch` deletes the local branch after the worktree is gone, only when it is
+proven merged into the default branch or its `origin` tracking ref: by ancestry
+(`merged_ancestor`), because merging it would change nothing (`merged_tree`), or because a
+squash commit among the newest 200 has the same patch (`merged_patch_id`). The deletion
+requires the object ID that was proven, so a branch that moved stays. Default branches
+(`main`, `master`, `init.defaultBranch`, every remote's HEAD) and branches in use by another
+worktree, rebase or bisect are never deleted. Nothing is fetched, and remote branches are
+never touched. The reply keeps `branch_deleted` and adds
+`branch_result: {deleted, reason, detail, head, into}`; a kept branch is not an error. Other
+`reason` values: `not_merged`, `default_branch`, `default_unknown`, `checked_out`,
+`detached_head`, `no_commit`, `ref_moved`, `check_failed`. A dry run reports `would_delete`.
+
 ## Layout selection and snapshots
 
 ```sh

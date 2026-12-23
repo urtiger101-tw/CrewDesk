@@ -8,12 +8,18 @@ pub fn parse(sub: &str, args: &[String]) -> Result<ApiRequest, String> {
         "list" => &["repo", "cwd"],
         "create" => &[
             "repo", "cwd", "path", "branch", "base", "name", "label", "focus", "no-focus",
-            "no-open",
+            "no-open", "command", "profile", "account",
         ],
         "open" => &[
             "repo", "cwd", "path", "branch", "name", "label", "focus", "no-focus",
         ],
-        "remove" => &["repo", "cwd", "path"],
+        "remove" => &[
+            "repo",
+            "cwd",
+            "path",
+            "discard-build-output",
+            "delete-merged-branch",
+        ],
         _ => return Err(HELP.into()),
     };
     let opts = options(args, allowed)?;
@@ -24,6 +30,16 @@ pub fn parse(sub: &str, args: &[String]) -> Result<ApiRequest, String> {
         return Err("use only one of --focus and --no-focus".into());
     }
     let focus = opts.contains_key("focus");
+    if opts.contains_key("command") && opts.contains_key("profile") {
+        return Err("use only one of --command and --profile".into());
+    }
+    if opts.contains_key("no-open")
+        && ["command", "profile", "account"]
+            .iter()
+            .any(|key| opts.contains_key(*key))
+    {
+        return Err("--command, --profile and --account cannot be used with --no-open".into());
+    }
     let req = match sub {
         "list" => Request::List { repo },
         "create" => Request::Create {
@@ -34,6 +50,9 @@ pub fn parse(sub: &str, args: &[String]) -> Result<ApiRequest, String> {
             name,
             focus,
             open: !opts.contains_key("no-open"),
+            command: opts.get("command").cloned(),
+            profile: opts.get("profile").cloned(),
+            account: opts.get("account").cloned(),
         },
         "open" => {
             let (path, branch) = (opts.get("path"), opts.get("branch").cloned());
@@ -51,6 +70,8 @@ pub fn parse(sub: &str, args: &[String]) -> Result<ApiRequest, String> {
         "remove" => Request::Remove {
             repo,
             path: absolute(required(&opts, "path")?)?,
+            discard_build_output: opts.contains_key("discard-build-output"),
+            delete_merged_branch: opts.contains_key("delete-merged-branch"),
         },
         _ => unreachable!(),
     };
@@ -107,7 +128,10 @@ fn options(args: &[String], allowed: &[&str]) -> Result<BTreeMap<String, String>
             return Err(format!("duplicate option: --{key}"));
         }
         i += 1;
-        let flag = matches!(key, "focus" | "no-focus" | "no-open");
+        let flag = matches!(
+            key,
+            "focus" | "no-focus" | "no-open" | "discard-build-output" | "delete-merged-branch"
+        );
         let value = if flag {
             if inline.is_some() {
                 return Err(format!("--{key} takes no value"));
@@ -175,5 +199,81 @@ mod tests {
             assert!(parse("open", &args(&words)).is_err(), "{words:?}");
         }
         assert!(parse("remove", &args(&["--path", "a", "--force"])).is_err());
+    }
+    #[test]
+    fn opt_in_flags_parse_and_default_off() {
+        let remove = |words: &[&str]| match parse("remove", &args(words)) {
+            Ok(ApiRequest::Worktree(Request::Remove {
+                discard_build_output,
+                delete_merged_branch,
+                ..
+            })) => (discard_build_output, delete_merged_branch),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(remove(&["--path", "a"]), (false, false));
+        assert_eq!(
+            remove(&[
+                "--path",
+                "a",
+                "--discard-build-output",
+                "--delete-merged-branch"
+            ]),
+            (true, true)
+        );
+        let create = parse(
+            "create",
+            &args(&[
+                "--path",
+                "a",
+                "--branch",
+                "b",
+                "--command=codex --yolo",
+                "--account",
+                "work",
+            ]),
+        )
+        .unwrap();
+        let ApiRequest::Worktree(Request::Create {
+            command,
+            profile,
+            account,
+            ..
+        }) = create
+        else {
+            panic!()
+        };
+        assert_eq!(command.as_deref(), Some("codex --yolo"));
+        assert_eq!(profile, None);
+        assert_eq!(account.as_deref(), Some("work"));
+        for words in [
+            vec!["--command", "a", "--profile", "b"],
+            vec!["--command", "a", "--no-open"],
+            vec!["--account", "a", "--no-open"],
+            vec!["--command", ""],
+        ] {
+            let mut full = vec!["--path", "a", "--branch", "b"];
+            full.extend(words);
+            assert!(parse("create", &args(&full)).is_err(), "{full:?}");
+        }
+        assert!(
+            parse(
+                "remove",
+                &args(&["--path", "a", "--discard-build-output=1"])
+            )
+            .is_err()
+        );
+        assert!(parse("open", &args(&["--path", "a", "--command", "x"])).is_err());
+    }
+    #[test]
+    fn default_requests_keep_their_old_wire_shape() {
+        let request = Request::Remove {
+            repo: "r".into(),
+            path: "p".into(),
+            discard_build_output: false,
+            delete_merged_branch: false,
+        };
+        let wire = serde_json::json!({"Remove": {"repo": "r", "path": "p"}});
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Request>(wire).unwrap(), request);
     }
 }
