@@ -391,6 +391,8 @@ pub struct Pane {
     pub(crate) turns: crate::api::agent::Turns,
     /// Until when unfinished subagents keep a finished agent in `working`.
     pub(crate) subagent_hold: Option<Instant>,
+    /// State of CrewDesk's injected Claude hooks; it writes `agent`.
+    pub(crate) claude_hooks: crate::integrations::claude_status::Tracker,
     /// A saved agent command was submitted in this daemon lifetime; repeated resume
     /// actions must not submit it again while waiting for a live agent report.
     pub resume_requested: bool,

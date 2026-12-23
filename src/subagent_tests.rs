@@ -281,6 +281,41 @@ mod daemon {
     }
 
     #[test]
+    fn a_background_hook_cannot_revive_a_stopped_or_finished_child() {
+        let shared = shared();
+        let applied = |at: u64, event: Event| {
+            let mut state = shared.lock().unwrap();
+            let Reply::Json(value) = apply_stamped(&mut state, &key(1, "a"), event, at).unwrap()
+            else {
+                panic!("expected JSON");
+            };
+            value["applied"].as_str().unwrap().to_owned()
+        };
+        let views = || {
+            let state = shared.lock().unwrap();
+            state.subagents.snapshot("e", 1024 * 1024).children
+        };
+        applied(10, start());
+        assert_eq!(applied(5_000_000, Event::StopReported), "changed");
+        // Stamped before the stop, or just after it, and delivered behind it.
+        for (id, at) in [("pre:t1", 4_000_000), ("pre:t2", 5_000_100)] {
+            assert_eq!(applied(at, output(id, "Read")), "duplicate");
+        }
+        assert!(views()[0].stop_reported);
+        // A child that really continued.
+        assert_eq!(applied(7_000_000, output("pre:t3", "Read")), "changed");
+        assert!(!views()[0].stop_reported);
+        // The parent's end stops the child at the hub's own time.
+        shared.lock().unwrap().subagents.parent_ended(1);
+        assert_eq!(applied(8_000_000, output("pre:t4", "Read")), "duplicate");
+        assert!(views()[0].stop_reported);
+        // Completion is final.
+        assert_eq!(applied(9_000_000, complete()), "closed");
+        assert_eq!(applied(9_100_000, output("pre:t5", "Read")), "duplicate");
+        assert!(views().is_empty());
+    }
+
+    #[test]
     fn events_require_a_live_parent_pane() {
         let shared = shared();
         let error = handle(

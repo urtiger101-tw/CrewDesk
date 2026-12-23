@@ -343,3 +343,133 @@ fn deadline_and_sleep_bounds() {
     let near = start + Duration::from_millis(10);
     assert!(next_sleep(start, Some(near)) <= Duration::from_millis(10));
 }
+
+/// A pane with a real shell, so detection has a process tree to scan. Dropped with its child.
+struct HookPane(Shared, usize);
+
+impl HookPane {
+    fn new() -> Self {
+        let shared: Shared =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::server::test_state()));
+        let pane = lock(&shared).spawn_pane(&shared, 10, 80, None).unwrap();
+        Self(shared, pane)
+    }
+
+    fn hook(&self, name: &str, extra: Value) -> bool {
+        let mut input = json!({"session_id": "s-1", "hook_event_name": name});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let request =
+            claude_status::request(&input, Some(self.1), claude_status::now_micros()).unwrap();
+        match crate::api::handle(&self.0, request).unwrap() {
+            Reply::Json(value) => value["applied"].as_bool().unwrap(),
+            _ => panic!("expected JSON"),
+        }
+    }
+
+    fn agent(&self) -> Option<AgentInfo> {
+        lock(&self.0).panes[&self.1].agent.clone()
+    }
+
+    fn set_message(&self, message: &str) {
+        let mut st = lock(&self.0);
+        let agent = st.panes.get_mut(&self.1).unwrap().agent.as_mut().unwrap();
+        agent.message = Some(message.into());
+    }
+}
+
+impl Drop for HookPane {
+    fn drop(&mut self) {
+        let mut st = lock(&self.0);
+        let _ = st.panes.get_mut(&self.1).unwrap().child.kill();
+    }
+}
+
+#[test]
+fn claude_hook_events_own_the_record_and_its_resume_command() {
+    let pane = HookPane::new();
+    assert!(pane.hook("UserPromptSubmit", json!({"prompt": "go"})));
+    let agent = pane.agent().unwrap();
+    assert_eq!(
+        (agent.source.as_str(), agent.agent.as_str(), agent.state),
+        (claude_status::SOURCE, "claude", Status::Working)
+    );
+    assert_eq!(agent.resume, ["claude", "--resume", "s-1"]);
+    // A tool call that changes nothing rewrites nothing: an MCP message survives it.
+    pane.set_message("running tests");
+    let tool = json!({"tool_name": "Read", "tool_use_id": "t", "tool_input": {}});
+    assert!(pane.hook("PreToolUse", tool.clone()));
+    assert!(pane.hook("PostToolUse", tool));
+    assert_eq!(
+        pane.agent().unwrap().message.as_deref(),
+        Some("running tests")
+    );
+    assert!(pane.hook(
+        "PermissionRequest",
+        json!({"tool_name": "Bash", "tool_input": {}})
+    ));
+    assert_eq!(pane.agent().unwrap().state, Status::Blocked);
+    assert!(pane.hook("Stop", json!({})));
+    assert_eq!(pane.agent().unwrap().state, Status::Idle);
+    assert_eq!(pane.agent().unwrap().instance, agent.instance);
+    assert!(pane.hook("SessionEnd", json!({"reason": "other"})));
+    assert_eq!(pane.agent(), None);
+}
+
+#[test]
+fn claude_hooks_leave_another_agents_record_alone() {
+    let pane = HookPane::new();
+    // Claude started by the pane's own Codex agent.
+    lock(&pane.0).panes.get_mut(&pane.1).unwrap().detected_agent =
+        Some(crate::agent_detection::Detection {
+            agent: "codex".into(),
+            process_id: 1,
+            executable: "codex.exe".into(),
+            evidence: "test",
+        });
+    assert!(!pane.hook("UserPromptSubmit", json!({"prompt": "go"})));
+    assert_eq!(pane.agent(), None);
+    lock(&pane.0).panes.get_mut(&pane.1).unwrap().detected_agent = None;
+    pane.hook("UserPromptSubmit", json!({"prompt": "go"}));
+    // The user's own reporter of this Claude keeps its record, instance and state.
+    let set_source = |source: &str| {
+        let mut st = lock(&pane.0);
+        let agent = st.panes.get_mut(&pane.1).unwrap().agent.as_mut().unwrap();
+        agent.source = source.into();
+    };
+    set_source("user-hook");
+    let held = pane.agent().unwrap();
+    assert!(!pane.hook(
+        "PermissionRequest",
+        json!({"tool_name": "Bash", "tool_input": {}})
+    ));
+    assert_eq!(pane.agent().unwrap(), held);
+    assert!(!pane.hook("SessionEnd", json!({"reason": "other"})));
+    assert_eq!(pane.agent().unwrap(), held);
+    // A record CrewDesk's MCP tool made is not the user's: the hooks take it over.
+    set_source("crewdesk-mcp:1");
+    assert!(pane.hook("SessionStart", json!({"source": "resume"})));
+    assert_eq!(pane.agent().unwrap().source, claude_status::SOURCE);
+}
+
+#[cfg(windows)]
+#[test]
+fn process_detection_drops_the_record_of_a_claude_that_died() {
+    let pane = HookPane::new();
+    pane.hook("UserPromptSubmit", json!({"prompt": "go"}));
+    // Detection saw it; the pane's shell has no such process any more.
+    assert!(
+        !lock(&pane.0)
+            .panes
+            .get_mut(&pane.1)
+            .unwrap()
+            .claude_hooks
+            .process_gone(Some("claude"))
+    );
+    crate::agent_detection::refresh(&pane.0);
+    assert!(pane.agent().is_some(), "one scan is not enough");
+    crate::agent_detection::refresh(&pane.0);
+    assert_eq!(pane.agent(), None);
+}

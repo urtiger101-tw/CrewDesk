@@ -11,6 +11,7 @@
 //! completions, so they are never expired by silence.
 //! Child text is display data: nothing here writes to a PTY, runs it, or answers an approval.
 use crate::api::{ApiError, ApiResult, Reply, lock, pane_id_str};
+use crate::integrations::claude_status::{SETTLE_MICROS, now_micros};
 use crate::server::{Shared, State};
 pub use crewdesk_proto::subagent::{
     ChildState, ChildView, MAX_CHILDREN, MAX_CONTENT_BYTES, MAX_LABEL_CHARS, MAX_MESSAGE_CHARS,
@@ -100,8 +101,20 @@ pub enum Event {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    Event { key: ChildKey, event: Event },
-    List { pane: Option<usize> },
+    Event {
+        key: ChildKey,
+        event: Event,
+    },
+    /// An event of a hook that can run in the background, ordered by `at`, the Unix
+    /// microseconds at which its process started.
+    Stamped {
+        at: u64,
+        key: ChildKey,
+        event: Event,
+    },
+    List {
+        pane: Option<usize>,
+    },
 }
 
 /// What an event did. Only `Changed` and `Closed` alter what a viewer sees.
@@ -118,6 +131,8 @@ struct Child {
     /// False while the child exists only because a non-start event arrived first.
     started: bool,
     stop_reported: bool,
+    /// Hook time of the last stop, for reporters that stamp their events.
+    stopped_at: Option<u64>,
     /// Set by `expire_idle`; cleared by any later event.
     stale: bool,
     last_activity: Instant,
@@ -201,6 +216,7 @@ impl Store {
             key: key.clone(),
             started: false,
             stop_reported: false,
+            stopped_at: None,
             stale: false,
             last_activity: Instant::now(),
             agent: None,
@@ -212,6 +228,27 @@ impl Store {
             recent: VecDeque::new(),
         });
         Ok((self.children.len() - 1, true))
+    }
+
+    /// True for output that the child's stop has overtaken: the background hook of an earlier
+    /// tool call, which must not mark the child running again. A child that really continues
+    /// needs another model request first, which takes longer than [`SETTLE_MICROS`].
+    fn overtaken(&self, key: &ChildKey, event: &Event, at: u64) -> bool {
+        matches!(event, Event::Output { .. })
+            && self.position(key).is_some_and(|index| {
+                let child = &self.children[index];
+                child.stop_reported
+                    && child
+                        .stopped_at
+                        .is_some_and(|stop| at < stop.saturating_add(SETTLE_MICROS))
+            })
+    }
+
+    fn stamp_stop(&mut self, key: &ChildKey, at: u64) {
+        if let Some(index) = self.position(key) {
+            let child = &mut self.children[index];
+            child.stopped_at = child.stopped_at.max(Some(at));
+        }
     }
 
     /// Apply one event. Repeats and events for a closed child change nothing.
@@ -355,6 +392,7 @@ impl Store {
             .filter(|child| child.key.pane == pane && !child.stop_reported)
         {
             child.stop_reported = true;
+            child.stopped_at = Some(now_micros());
             child.state = ChildState::Unknown;
             child.message = Some(PARENT_ENDED_MESSAGE.to_owned());
             changed = true;
@@ -531,7 +569,32 @@ pub fn handle(shared: &Shared, request: Request) -> ApiResult {
             }
             apply_event(&mut state, &key, event)
         }
+        Request::Stamped { at, key, event } => {
+            validate(&key, &event)?;
+            if !state.panes.contains_key(&key.pane) {
+                return Err(ApiError::pane_not_found(key.pane));
+            }
+            apply_stamped(&mut state, &key, event, at)
+        }
     }
+}
+
+/// Apply a hook's event unless the child's stop has overtaken it.
+fn apply_stamped(state: &mut State, key: &ChildKey, event: Event, at: u64) -> ApiResult {
+    if state.subagents.overtaken(key, &event, at) {
+        return Ok(Reply::Json(json!({
+            "pane_id": pane_id_str(key.pane),
+            "source": key.source,
+            "child": key.child,
+            "applied": applied_name(Applied::Duplicate),
+        })));
+    }
+    let stop = event == Event::StopReported;
+    let reply = apply_event(state, key, event)?;
+    if stop {
+        state.subagents.stamp_stop(key, at);
+    }
+    Ok(reply)
 }
 
 /// Apply a validated event for a live pane. The journal gets identity and outcome only,

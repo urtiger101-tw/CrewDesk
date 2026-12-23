@@ -1,6 +1,6 @@
 //! The versioned integration bundle: contents, atomic publish and cleanup.
 use super::agy::agy_hooks_json;
-use super::claude::{claude_hooks_json, claude_plugin_json, mcp_json};
+use super::claude::{claude_hooks_json, claude_plugin_json, claude_recent_hooks_json, mcp_json};
 use super::{Options, manifest, pretty};
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -29,6 +29,10 @@ pub(super) fn bundle_files(hub: &Path) -> Vec<(&'static str, String)> {
             claude_plugin_json(),
         ),
         ("claude-plugin/hooks/hooks.json", claude_hooks_json(hub)),
+        (
+            "claude-plugin/hooks/recent.json",
+            claude_recent_hooks_json(hub),
+        ),
         ("claude-plugin/.mcp.json", mcp_claude),
         ("claude-plugin/skills/crewdesk/SKILL.md", SKILL.to_string()),
         ("agy-root/.agents/plugins/crewdesk/plugin.json", agy_plugin),

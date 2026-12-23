@@ -187,6 +187,7 @@ impl State {
             agent: None,
             turns: Default::default(),
             subagent_hold: None,
+            claude_hooks: Default::default(),
             resume_requested: false,
             restored_shell: false,
             profile: None,

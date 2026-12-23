@@ -9,6 +9,7 @@ use super::{
     Request, Status, Target, WaitSpec, clean_text, is_agent_name, lock, pane_id_str, pane_json,
 };
 use crate::config::Config;
+use crate::integrations::claude_status::{self, HookEvent, Update};
 use crate::server::{Pane, Shared, State};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -228,6 +229,7 @@ pub(super) fn handle_for(shared: &Shared, req: Request, gone: &dyn Fn() -> bool)
             agent,
             seq,
         } => release_agent(shared, pane, &source, &agent, seq),
+        Request::PaneClaudeHook { pane, event } => claude_hook(shared, pane, &event),
         Request::AgentList => Ok(agent_list(&lock(shared))),
         Request::AgentGet { target } => {
             let st = lock(shared);
@@ -405,58 +407,108 @@ fn report_agent(shared: &Shared, pid: usize, mut r: Report) -> Result<Value, Api
     validate_report(&r)?;
     r.agent = normalize_label(&r.agent)?;
     let mut st = lock(shared);
-    let p = st
-        .panes
-        .get_mut(&pid)
-        .ok_or_else(|| ApiError::pane_not_found(pid))?;
-    let applied = !is_stale(p.agent.as_ref(), &r.source, r.seq);
-    if applied {
-        let turned_blocked = r.state == Status::Blocked
-            && !p.agent.as_ref().is_some_and(|a| a.state == Status::Blocked);
-        let agent = merge_info(p.agent.as_ref(), r)?;
-        if agent.state == Status::Idle && p.attention {
-            if p.agent.as_ref().is_none_or(|old| old.state != Status::Idle) {
-                p.done_since = Some(Instant::now());
-            }
-        } else {
-            p.done_since = None;
-        }
-        let event = json!({"instance": agent.instance, "source": agent.source, "agent": agent.agent, "state": agent.state.as_str()});
-        p.turns.count(agent.state);
-        p.agent = Some(agent);
-        st.events.record("agent.status", Some(pid), event);
-        st.relayout_pane(pid);
-        st.autofocus_update(Instant::now());
-        if turned_blocked {
-            crate::commands::notify_blocked(&mut st, pid);
-        }
-    }
+    let applied = apply_report(&mut st, pid, r)?;
     Ok(json!({"applied": applied, "pane": pane_obj(&st, pid)?}))
 }
 
-fn release_agent(
-    shared: &Shared,
-    pid: usize,
-    source: &str,
-    agent: &str,
-    seq: Option<u64>,
-) -> Result<Value, ApiError> {
-    let agent = normalize_label(agent)?;
-    let mut guard = lock(shared);
-    let st = &mut *guard;
+/// Store a validated report unless it is stale.
+fn apply_report(st: &mut State, pid: usize, r: Report) -> Result<bool, ApiError> {
     let p = st
         .panes
         .get_mut(&pid)
         .ok_or_else(|| ApiError::pane_not_found(pid))?;
-    if !may_release(p.agent.as_ref(), source, &agent) {
-        return Err(ApiError::new(
-            "agent_not_found",
-            format!("no agent {agent:?} from {source:?} on {}", pane_id_str(pid)),
-        ));
+    if is_stale(p.agent.as_ref(), &r.source, r.seq) {
+        return Ok(false);
     }
-    if is_stale(p.agent.as_ref(), source, seq) {
-        return Ok(json!({"released": false}));
+    let turned_blocked =
+        r.state == Status::Blocked && !p.agent.as_ref().is_some_and(|a| a.state == Status::Blocked);
+    let agent = merge_info(p.agent.as_ref(), r)?;
+    if agent.state == Status::Idle && p.attention {
+        if p.agent.as_ref().is_none_or(|old| old.state != Status::Idle) {
+            p.done_since = Some(Instant::now());
+        }
+    } else {
+        p.done_since = None;
     }
+    let event = json!({"instance": agent.instance, "source": agent.source, "agent": agent.agent, "state": agent.state.as_str()});
+    p.turns.count(agent.state);
+    p.agent = Some(agent);
+    st.events.record("agent.status", Some(pid), event);
+    st.relayout_pane(pid);
+    st.autofocus_update(Instant::now());
+    if turned_blocked {
+        crate::commands::notify_blocked(st, pid);
+    }
+    Ok(true)
+}
+
+/// Fold one injected Claude hook event into the pane's tracker and agent record.
+fn claude_hook(shared: &Shared, pid: usize, event: &HookEvent) -> Result<Value, ApiError> {
+    let mut st = lock(shared);
+    let p = st
+        .panes
+        .get_mut(&pid)
+        .ok_or_else(|| ApiError::pane_not_found(pid))?;
+    // A Claude that another agent started in this pane is not the pane's agent.
+    if p.detected_agent
+        .as_ref()
+        .is_some_and(|d| d.agent != claude_status::AGENT)
+    {
+        return Ok(json!({"applied": false}));
+    }
+    let applied = match p.claude_hooks.apply(event) {
+        None => false,
+        Some(Update::Release) => release_claude_hooks(&mut st, pid),
+        Some(Update::Report { state, session }) => {
+            let resume = vec![claude_status::AGENT.into(), "--resume".into(), session];
+            // Every tool call reports; only a change is an event, a redraw or a notice.
+            let unchanged = p.agent.as_ref().is_some_and(|a| {
+                a.source == claude_status::SOURCE && a.state == state && a.resume == resume
+            });
+            let taken = p
+                .agent
+                .as_ref()
+                .is_some_and(|a| claude_status::yields_to(&a.source, &a.agent));
+            if taken {
+                false
+            } else if unchanged {
+                true
+            } else {
+                apply_report(
+                    &mut st,
+                    pid,
+                    Report {
+                        source: claude_status::SOURCE.into(),
+                        agent: claude_status::AGENT.into(),
+                        state,
+                        message: None,
+                        seq: None,
+                        resume,
+                    },
+                )?
+            }
+        }
+    };
+    Ok(json!({"applied": applied}))
+}
+
+/// Drop the record the Claude hooks own; any other reporter's record stays.
+pub(crate) fn release_claude_hooks(st: &mut State, pid: usize) -> bool {
+    let owned = st.panes.get(&pid).is_some_and(|p| {
+        p.agent
+            .as_ref()
+            .is_some_and(|a| a.source == claude_status::SOURCE)
+    });
+    if owned {
+        remove_record(st, pid);
+    }
+    owned
+}
+
+fn remove_record(st: &mut State, pid: usize) {
+    let Some(p) = st.panes.get_mut(&pid) else {
+        return;
+    };
     let event = p
         .agent
         .as_ref()
@@ -469,12 +521,38 @@ fn release_agent(
     if p.program_status().is_some() {
         record_program_change(p, &st.cfg, &mut st.events, pid, before);
     }
+    st.relayout_pane(pid);
+    st.autofocus_update(Instant::now());
+}
+
+fn release_agent(
+    shared: &Shared,
+    pid: usize,
+    source: &str,
+    agent: &str,
+    seq: Option<u64>,
+) -> Result<Value, ApiError> {
+    let agent = normalize_label(agent)?;
+    let mut st = lock(shared);
+    let p = st
+        .panes
+        .get(&pid)
+        .ok_or_else(|| ApiError::pane_not_found(pid))?;
+    if !may_release(p.agent.as_ref(), source, &agent) {
+        return Err(ApiError::new(
+            "agent_not_found",
+            format!("no agent {agent:?} from {source:?} on {}", pane_id_str(pid)),
+        ));
+    }
+    if is_stale(p.agent.as_ref(), source, seq) {
+        return Ok(json!({"released": false}));
+    }
     if st.subagents.parent_ended(pid) {
         st.desktop.invalidate();
         st.sync_subagent_hold(pid);
     }
-    st.relayout_pane(pid);
-    st.autofocus_update(Instant::now());
+    // Relayouts after the pane's subagent views are gone.
+    remove_record(&mut st, pid);
     Ok(json!({"released": true}))
 }
 
