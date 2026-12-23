@@ -53,6 +53,9 @@ pub fn refresh(shared: &Shared) {
     } else {
         None
     };
+    // One index serves every pane of this tick.
+    #[cfg(windows)]
+    let index = processes.as_deref().and_then(ProcessIndex::new);
     let results: Vec<_> = seeds
         .into_iter()
         .map(|(id, s)| {
@@ -62,9 +65,9 @@ pub fn refresh(shared: &Shared) {
                 #[cfg(target_os = "macos")]
                 let result = macos_detect(s.foreground);
                 #[cfg(windows)]
-                let result = processes
+                let result = index
                     .as_ref()
-                    .and_then(|p| select_descendant(s.child, p));
+                    .and_then(|index| index.select(s.child, &is_crewdesk_shim));
                 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
                 let result: Option<Detection> = None;
                 result
@@ -408,96 +411,134 @@ fn is_crewdesk_shim(process: &Process) -> bool {
     image.parent().is_some_and(crate::shim_core::is_shim_dir)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn select_descendant(root: u32, processes: &[Process]) -> Option<Detection> {
     select_descendant_with(root, processes, &is_crewdesk_shim)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn select_descendant_with(
     root: u32,
     processes: &[Process],
     is_shim: &dyn Fn(&Process) -> bool,
 ) -> Option<Detection> {
-    if processes.len() > 16_384 || !processes.iter().any(|p| p.pid == root) {
-        return None;
-    }
-    let by_id: BTreeMap<_, _> = processes.iter().map(|p| (p.pid, p)).collect();
-    let mut found = Vec::new();
-    for process in processes {
-        let Some(agent) = kind(&process.executable.to_ascii_lowercase()) else {
-            continue;
-        };
-        let mut current = process.pid;
-        let mut visited = BTreeSet::new();
-        for depth in 0..64 {
-            if current == root {
-                found.push((agent, depth, process));
-                break;
-            }
-            if !visited.insert(current) {
-                break;
-            }
-            current = match by_id.get(&current) {
-                Some(p) => p.parent,
-                None => break,
-            };
-        }
-    }
-    let kinds: BTreeSet<_> = found.iter().map(|(kind, _, _)| *kind).collect();
-    found.sort_by_key(|(_, depth, p)| (*depth, p.pid));
-    let (agent, top_depth, mut process) = *found.first()?;
-    if kinds.len() != 1 {
-        // Mixed kinds: the unique shallowest agent owns the pane, but only when every
-        // agent of another kind runs underneath it (e.g. sigma launching codex).
-        if found
-            .iter()
-            .any(|(other, depth, _)| *depth == top_depth && *other != agent)
-        {
+    ProcessIndex::new(processes)?.select(root, is_shim)
+}
+
+/// The parts of one process snapshot that do not depend on the pane: the parent table and
+/// the processes that are agents.
+#[cfg(any(windows, test))]
+struct ProcessIndex<'a> {
+    by_id: BTreeMap<u32, &'a Process>,
+    agents: Vec<(&'static str, &'a Process)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Indexes built on this thread; lets a test hold one tick to one build.
+    static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(windows, test))]
+impl<'a> ProcessIndex<'a> {
+    /// `None` for a snapshot too large to trust.
+    fn new(processes: &'a [Process]) -> Option<Self> {
+        if processes.len() > 16_384 {
             return None;
         }
-        let top_pid = process.pid;
-        let under_top = |start: &Process| {
-            let mut current = start.parent;
+        #[cfg(test)]
+        INDEX_BUILDS.with(|builds| builds.set(builds.get() + 1));
+        Some(Self {
+            by_id: processes.iter().map(|p| (p.pid, p)).collect(),
+            agents: processes
+                .iter()
+                .filter_map(|p| Some((kind(&p.executable.to_ascii_lowercase())?, p)))
+                .collect(),
+        })
+    }
+
+    /// The agent that owns the pane whose root process is `root`.
+    fn select(&self, root: u32, is_shim: &dyn Fn(&Process) -> bool) -> Option<Detection> {
+        let by_id = &self.by_id;
+        if !by_id.contains_key(&root) {
+            return None;
+        }
+        let mut found = Vec::new();
+        for &(agent, process) in &self.agents {
+            let mut current = process.pid;
             let mut visited = BTreeSet::new();
-            for _ in 0..64 {
-                if current == top_pid {
-                    return true;
+            for depth in 0..64 {
+                if current == root {
+                    found.push((agent, depth, process));
+                    break;
                 }
                 if !visited.insert(current) {
-                    return false;
+                    break;
                 }
                 current = match by_id.get(&current) {
                     Some(p) => p.parent,
-                    None => return false,
+                    None => break,
                 };
             }
-            false
-        };
-        if !found
-            .iter()
-            .all(|(other, _, p)| *other == agent || under_top(p))
-        {
-            return None;
         }
-    }
-    // A shim and the real CLI share a name: report the real child, not the wrapper.
-    while is_shim(process) {
-        match found
-            .iter()
-            .find(|(kind, _, p)| *kind == agent && p.parent == process.pid)
-        {
-            Some((_, _, child)) => process = child,
-            None => break,
+        let kinds: BTreeSet<_> = found.iter().map(|(kind, _, _)| *kind).collect();
+        found.sort_by_key(|(_, depth, p)| (*depth, p.pid));
+        let (agent, top_depth, mut process) = *found.first()?;
+        if kinds.len() != 1 {
+            // Mixed kinds: the unique shallowest agent owns the pane, but only when every
+            // agent of another kind runs underneath it (e.g. sigma launching codex).
+            if found
+                .iter()
+                .any(|(other, depth, _)| *depth == top_depth && *other != agent)
+            {
+                return None;
+            }
+            let top_pid = process.pid;
+            let under_top = |start: &Process| {
+                let mut current = start.parent;
+                let mut visited = BTreeSet::new();
+                for _ in 0..64 {
+                    if current == top_pid {
+                        return true;
+                    }
+                    if !visited.insert(current) {
+                        return false;
+                    }
+                    current = match by_id.get(&current) {
+                        Some(p) => p.parent,
+                        None => return false,
+                    };
+                }
+                false
+            };
+            if !found
+                .iter()
+                .all(|(other, _, p)| *other == agent || under_top(p))
+            {
+                return None;
+            }
         }
+        // A shim and the real CLI share a name: report the real child, not the wrapper.
+        while is_shim(process) {
+            match found
+                .iter()
+                .find(|(kind, _, p)| *kind == agent && p.parent == process.pid)
+            {
+                Some((_, _, child)) => process = child,
+                None => break,
+            }
+        }
+        Some(Detection {
+            agent: agent.into(),
+            process_id: process.pid,
+            executable: process.executable.clone(),
+            evidence: "windows-descendant-process",
+        })
     }
-    Some(Detection {
-        agent: agent.into(),
-        process_id: process.pid,
-        executable: process.executable.clone(),
-        evidence: "windows-descendant-process",
-    })
 }
+
+#[cfg(all(test, windows))]
+mod index_tests;
 
 /// Pin candidates before taking the parent snapshot. A reused PID can therefore never
 /// contribute an old PPID edge to a newly captured process object.
