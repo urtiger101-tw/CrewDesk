@@ -173,6 +173,40 @@ fn a_clicked_notice_shows_in_full_scrolls_and_can_be_dismissed() {
 }
 
 #[test]
+fn a_narrow_window_folds_the_sidebar_without_changing_the_saved_choice() {
+    let (mut host, _) = host();
+    let shown = |host: &mut Host, width| {
+        host.size = (width, 700.0); // `frame` normally sets this before painting.
+        host.paint(width, 700.0);
+        (host.chrome_model(false).sidebar_mode, host.sidebar_mode)
+    };
+    use SidebarMode::{Expanded, Rail};
+    assert_eq!(shown(&mut host, 1280.0), (Expanded, Expanded));
+    let wide = host.bodies.first().map(|(_, rect)| rect[0]).unwrap();
+    assert_eq!(
+        shown(&mut host, 800.0),
+        (Rail, Expanded),
+        "folded, not saved"
+    );
+    assert!(
+        host.bodies.first().unwrap().1[0] < wide,
+        "the panes get the room"
+    );
+    assert_eq!(shown(&mut host, 1280.0), (Expanded, Expanded), "comes back");
+    // In a narrow window the toggle opens and folds it for now.
+    assert_eq!(shown(&mut host, 800.0), (Rail, Expanded));
+    host.run_action(UiAction::ToggleSidebar);
+    assert_eq!(shown(&mut host, 800.0), (Expanded, Expanded));
+    host.run_action(UiAction::ToggleSidebar);
+    assert_eq!(shown(&mut host, 800.0), (Rail, Expanded));
+    // A rail the user chose stays a rail.
+    assert_eq!(shown(&mut host, 1280.0), (Expanded, Expanded));
+    host.run_action(UiAction::ToggleSidebar);
+    assert_eq!(shown(&mut host, 800.0), (Rail, Rail));
+    assert_eq!(shown(&mut host, 1280.0), (Rail, Rail));
+}
+
+#[test]
 fn clicking_a_recent_session_opens_that_session_in_a_pane() {
     let (mut host, sent) = host();
     let id = "a".repeat(64);

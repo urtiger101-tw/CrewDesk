@@ -223,7 +223,7 @@ impl Host {
             {
                 rename_key(panel.field_mut(), key, if ctrl { None } else { text });
             }
-            Dialog::Lan(_) | Dialog::Controller(_) | Dialog::Notice(_) => {
+            Dialog::Lan(_) | Dialog::Controller(_) | Dialog::Notice(_) | Dialog::About => {
                 let delta = match key {
                     PlatformKey::ArrowUp => 32.0,
                     PlatformKey::ArrowDown => -32.0,

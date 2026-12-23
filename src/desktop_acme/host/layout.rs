@@ -222,7 +222,7 @@ impl Host {
             });
         ChromeModel {
             zh: self.app.zh,
-            sidebar_mode: self.sidebar_mode,
+            sidebar_mode: self.shown_sidebar(),
             snap: self.app.snap,
             connection: view::connection_name(s.connection),
             connection_lost: self.app.connection_lost(),
@@ -318,9 +318,25 @@ impl Host {
         }
     }
 
+    /// The sidebar this window shows: an open one folds to the rail while it would squeeze
+    /// the panes. The saved choice is not changed, so it comes back with the room.
+    pub(super) fn shown_sidebar(&self) -> SidebarMode {
+        if self.sidebar_mode == SidebarMode::Expanded
+            && !self.sidebar_peek
+            && chrome::too_narrow_for_sidebar(self.size.0)
+        {
+            SidebarMode::Rail
+        } else {
+            self.sidebar_mode
+        }
+    }
+
     pub(super) fn paint(&mut self, width: f32, height: f32) -> Scene {
         let cell = self.sync_cell();
-        let layout = chrome::layout(width, height, self.sidebar_mode);
+        if !chrome::too_narrow_for_sidebar(width) {
+            self.sidebar_peek = false;
+        }
+        let layout = chrome::layout(width, height, self.shown_sidebar());
         self.sync_area(layout.panes);
         // An idle caret stays solid even before the blink timer has started.
         let blink = self.app.blink;

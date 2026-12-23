@@ -143,7 +143,7 @@ pub(super) fn reveal(
     let scroll = match dialog {
         Dialog::Lan(state) => &mut state.scroll,
         Dialog::Controller(panel) => &mut panel.scroll,
-        Dialog::Notice(_) => offset,
+        Dialog::Notice(_) | Dialog::About => offset,
         _ => return,
     };
     // The title and the last row stay put; the rest is what scrolls.
@@ -494,7 +494,7 @@ pub fn dialog(canvas: &mut Canvas<'_>, window: [f32; 4], model: &ChromeModel) ->
         Dialog::Lan(state) => Some(state.scroll),
         Dialog::Controller(panel) => Some(panel.scroll),
         // Dropping lines, as `fit_parts` does, would cut the message.
-        Dialog::Notice(_) => Some(model.dialog_scroll),
+        Dialog::Notice(_) | Dialog::About => Some(model.dialog_scroll),
         _ => None,
     };
     let scrolling = scroll.is_some();
@@ -631,7 +631,7 @@ pub(super) fn scroll_text(
     delta: f32,
     zh: bool,
 ) -> bool {
-    matches!(dialog, Dialog::Notice(_))
+    matches!(dialog, Dialog::Notice(_) | Dialog::About)
         && scroll_by(offset, &dialog_parts(zh, dialog), window_height, delta)
 }
 

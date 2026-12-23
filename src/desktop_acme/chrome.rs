@@ -108,6 +108,15 @@ pub fn layout(width: f32, height: f32, mode: SidebarMode) -> ShellLayout {
     }
 }
 
+/// Narrowest pane area an open sidebar may leave.
+const PANES_MIN_W: f32 = 600.0;
+
+/// True when an open sidebar would squeeze the panes of a window `width` wide. A width of
+/// zero means no frame has been drawn yet, which says nothing.
+pub fn too_narrow_for_sidebar(width: f32) -> bool {
+    width > 0.0 && width - 2.0 * PAD - SIDEBAR_W - SPACING < PANES_MIN_W
+}
+
 /// Pick the label for the active language.
 pub(super) fn pick(zh: bool, en: &'static str, zh_text: &'static str) -> &'static str {
     if zh { zh_text } else { en }

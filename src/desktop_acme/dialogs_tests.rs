@@ -3,7 +3,7 @@ use super::*;
 use crate::desktop_acme::canvas::SMALL_SIZE;
 use crate::desktop_acme::dialogs::{
     DIALOG_MARGIN, DIALOG_MAX_W, DIALOG_PAD, DialogPart, Tone, about_parts, card_height,
-    dialog_parts, fit_parts, last_tab_lines,
+    dialog_parts, fit_parts, last_tab_lines, scroll_text,
 };
 use crate::desktop_acme::model::RenameField;
 use crate::desktop_acme::paint::TextSpec;
@@ -18,6 +18,47 @@ fn close_tab(panes: Option<usize>, is_last: bool) -> Dialog {
 }
 
 /// Text of the danger-toned lines, in order.
+#[test]
+fn about_scrolls_to_every_shortcut_in_a_short_window() {
+    for zh in [false, true] {
+        let drawn = |height: f32, dialog_scroll: f32| {
+            let model = ChromeModel {
+                dialog: Dialog::About,
+                dialog_scroll,
+                ..Default::default()
+            };
+            let (scene, hits) = run(zh, |c| {
+                dialog(c, [0.0, 0.0, 900.0, height], &model);
+            });
+            let texts = scene
+                .commands()
+                .iter()
+                .filter(|cmd| matches!(cmd, DrawCommand::Text(_)))
+                .count();
+            (texts, hits)
+        };
+        let (all, _) = drawn(2_000.0, 0.0);
+        let (short, hits) = drawn(400.0, 0.0);
+        assert_eq!(short, all, "no line is dropped, zh={zh}");
+        let close = hits.last().unwrap();
+        assert_eq!(close.action, UiAction::CloseDialog);
+        assert!(close.rect[1] + close.rect[3] <= 400.0);
+        let mut offset = 0.0;
+        assert!(scroll_text(
+            &Dialog::About,
+            &mut offset,
+            440.0,
+            -10_000.0,
+            zh
+        ));
+        assert!(offset > 0.0);
+        assert!(
+            !scroll_text(&Dialog::About, &mut offset, 440.0, -10.0, zh),
+            "at the end"
+        );
+    }
+}
+
 #[test]
 fn the_focused_button_is_outlined() {
     let outlines = |dialog_focus: Option<UiAction>| {

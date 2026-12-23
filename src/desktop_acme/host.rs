@@ -186,6 +186,8 @@ pub struct Host {
     pane_resize: ResizeState,
     last_tab_click: Option<(u64, Instant)>,
     sidebar_mode: SidebarMode,
+    /// The user opened the sidebar in a window too narrow to keep it open by itself.
+    sidebar_peek: bool,
     dialog: Dialog,
     /// Bumped whenever a different dialog (or none) opens, so a late clipboard read for a
     /// closed dialog never reaches a reopened one of the same kind.
@@ -270,6 +272,7 @@ impl Host {
             pane_resize: ResizeState::default(),
             last_tab_click: None,
             sidebar_mode: SidebarMode::Expanded,
+            sidebar_peek: false,
             dialog: Dialog::None,
             dialog_generation: 0,
             lan_jobs: lan::Jobs::default(),
@@ -779,11 +782,20 @@ impl Host {
     fn run_app_action(&mut self, action: UiAction) {
         match action {
             UiAction::ToggleSidebar => {
-                self.sidebar_mode = self.sidebar_mode.toggled();
-                self.save_prefs();
+                if self.sidebar_mode == SidebarMode::Expanded
+                    && chrome::too_narrow_for_sidebar(self.size.0)
+                {
+                    // Folded by the window: open or fold it without touching the choice.
+                    self.sidebar_peek = !self.sidebar_peek;
+                } else {
+                    self.sidebar_mode = self.sidebar_mode.toggled();
+                    self.sidebar_peek = self.sidebar_mode == SidebarMode::Expanded;
+                    self.save_prefs();
+                }
             }
             UiAction::SetSidebar(mode) => {
                 self.sidebar_mode = mode;
+                self.sidebar_peek = mode == SidebarMode::Expanded;
                 self.save_prefs();
             }
             UiAction::ToggleLanguage => {
