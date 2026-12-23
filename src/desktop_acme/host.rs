@@ -40,7 +40,7 @@ use super::tree;
 use super::view::{self, PaneView};
 use crate::desktop_model::{ConnectionState, GuiAction, HubRestartStatus};
 use crate::desktop_protocol::{GridTarget, PaneState, TerminalKey};
-use acme_core::Scene;
+use acme_core::{PreeditCursor, Scene};
 use acme_platform::{
     Application, Clipboard, CursorIcon, FrameContext, PlatformEvent, PlatformKey,
     RenderBackendPreference, Waker, WindowConfig, WindowId, WindowRequest,
@@ -52,15 +52,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 const CARET_PERIOD: Duration = Duration::from_millis(530);
 /// Event, frame and clipboard work slower than this is logged (see [`log_slow`]).
 const SLOW: Duration = Duration::from_millis(50);
-/// Drag-select repaints are coalesced to about 60 Hz: a full CPU repaint for every mouse
-/// message (up to 1000 Hz with some mice) only keeps the UI thread busy.
+/// Drag-select repaints are coalesced to about 60 Hz: a frame for every mouse message (up
+/// to 1000 Hz with some mice) only keeps the UI thread busy.
 const DRAG_FRAME: Duration = Duration::from_millis(16);
-/// Focus lost at least this long ago may hide frames the renderer skipped for longer than
-/// a glyph upload is repeated (`paint::UPLOAD_REPEAT_MIN_AGE`, 2 s); see `FocusChanged`.
+/// Focus lost at least this long ago restarts the glyph atlas; see `FocusChanged`.
 const ATLAS_STALE_AFTER: Duration = Duration::from_secs(2);
 
 /// Log `what` when it has taken at least [`SLOW`] since `start`. Costs one clock read
@@ -75,6 +75,20 @@ fn log_slow(what: &str, start: Instant) {
 /// Regaining focus after losing it at `unfocused_at` must re-upload every glyph.
 fn atlas_stale(unfocused_at: Option<Instant>) -> bool {
     unfocused_at.is_none_or(|at| at.elapsed() >= ATLAS_STALE_AFTER)
+}
+
+/// The byte range in `text` of an IME cursor given in grapheme clusters. A reversed
+/// selection stays reversed; an index past the end means the end.
+fn preedit_bytes(text: &str, cursor: PreeditCursor) -> Option<(usize, usize)> {
+    let PreeditCursor::Range { start, end } = cursor else {
+        return None;
+    };
+    let byte = |index: usize| {
+        text.grapheme_indices(true)
+            .nth(index)
+            .map_or(text.len(), |(at, _)| at)
+    };
+    Some((byte(start), byte(end)))
 }
 
 /// A short name for the slow-event log.
@@ -492,11 +506,8 @@ impl Application for Host {
         let start = Instant::now();
         self.last_frame = Some(start);
         self.painter.begin_frame(context.scale_factor);
-        let mut scene = self.paint(context.logical_width, context.logical_height);
+        let scene = self.paint(context.logical_width, context.logical_height);
         log_slow("paint", start);
-        let finish = Instant::now();
-        self.painter.finish_frame(&mut scene);
-        log_slow("finish_frame", finish);
         scene
     }
 }
@@ -661,6 +672,7 @@ impl Host {
             // While a menu is open no composition starts and no committed text is typed; the
             // guards fall through to `_ => false`, so there is no redraw either.
             PlatformEvent::ImePreedit { text, cursor, .. } if self.menu.is_none() => {
+                let cursor = preedit_bytes(&text, cursor);
                 match &mut self.dialog {
                     Dialog::Rename(field) | Dialog::RenameWorkspace(field) => field.preedit = text,
                     Dialog::Machines(state) if !state.busy => state.field.preedit = text,
@@ -747,13 +759,12 @@ impl Host {
                 true
             }
             PlatformEvent::FocusChanged { .. } => {
-                // Coming back from a minimized, occluded or locked state: the renderer may
-                // have skipped frames for longer than glyph uploads are repeated, so upload
-                // every glyph afresh rather than risk stale atlas slots (garbled text, black
-                // blocks). Every upload is repeated for at least `ATLAS_STALE_AFTER`, so a
-                // shorter absence (Alt+Tab and back, a popup, a rapid focus toggle) cannot
-                // leave a stale slot, and re-rasterizing every glyph then only stalls the
-                // first frame. The first focus (no loss seen yet) resets as before.
+                // Coming back from a minimized, occluded or locked state: a safety net
+                // against stale atlas slots (garbled text, black blocks). AcmeUI keeps the
+                // uploads of frames it does not present, so this should find nothing to
+                // heal; a shorter absence (Alt+Tab and back, a popup, a rapid focus toggle)
+                // skips it, as re-rasterizing every glyph stalls the first frame. The
+                // first focus (no loss seen yet) resets as before.
                 if atlas_stale(self.unfocused_at.take()) {
                     self.painter.reset_atlas();
                 }

@@ -40,7 +40,7 @@ fn painted_ime(view: &PaneView, preedit: Preedit<'_>) -> (Scene, [f32; 4]) {
     pane(&mut canvas, ORIGIN, view, CELL, Some(preedit));
     let body = body_rect(frame_of(view), view, CELL);
     let rect = ime_rect(&mut canvas, body, view, CELL, Some(preedit));
-    (scene, rect)
+    (painted_only(scene), rect)
 }
 
 fn painted_with(
@@ -66,7 +66,20 @@ fn painted_with(
         pane(&mut canvas, origin, view, CELL, preedit);
         canvas.hits
     };
-    (scene, hits)
+    (painted_only(scene), hits)
+}
+
+/// The scene without the quads `paint::pad` adds, which paint nothing and are not what
+/// these tests count.
+fn painted_only(scene: Scene) -> Scene {
+    let padding = paint::rect([0.0; 4]);
+    let mut painted = Scene::new();
+    for command in scene.commands() {
+        if !matches!(command, DrawCommand::Quad(q) if q.rect == padding) {
+            painted.push(command.clone());
+        }
+    }
+    painted
 }
 
 /// Window-space frame of `view` painted at `ORIGIN`.
@@ -108,7 +121,7 @@ fn render_runs(view: &PaneView, grid: [f32; 4], cell: (f32, f32), scale: f32) ->
         view,
         cell,
     );
-    (scene, painter)
+    (painted_only(scene), painter)
 }
 
 fn run_at(row: u16, col: u16, bg: Option<(u8, u8, u8)>) -> Run {
