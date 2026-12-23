@@ -196,6 +196,39 @@ fn status_dots_are_bounded_and_yield_space_to_a_notice() {
 }
 
 #[test]
+fn the_connection_chip_speaks_the_interface_language() {
+    for (lost, zh_word, en_word) in [
+        (false, "已連線", "connected"),
+        (true, "連線中斷", "connection lost"),
+    ] {
+        for (zh, word) in [(false, en_word), (true, zh_word)] {
+            let model = ChromeModel {
+                connection: "connected",
+                connection_lost: lost,
+                autofocus: "off".into(),
+                font_size: 16.0,
+                ..Default::default()
+            };
+            let area = layout(900.0, 800.0, SidebarMode::Hidden).statusbar;
+            let (scene, _) = run(zh, |c| statusbar(c, area, &model));
+            let chip = scene
+                .commands()
+                .iter()
+                .find_map(|cmd| match cmd {
+                    DrawCommand::Text(text) => Some(text.glyphs.len()),
+                    _ => None,
+                })
+                .unwrap();
+            let shown = word.chars().filter(|c| !c.is_whitespace()).count();
+            assert!(
+                chip == shown || chip == word.chars().count(),
+                "{word}: {chip}"
+            );
+        }
+    }
+}
+
+#[test]
 fn clicking_the_notice_asks_for_it_in_full() {
     for zh in [false, true] {
         let model = ChromeModel {

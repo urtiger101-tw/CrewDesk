@@ -455,6 +455,48 @@ fn agent_tab_chips_keep_their_switch_hit_clear_of_ghost_tools() {
 }
 
 #[test]
+fn an_empty_tab_offers_a_new_one_only_while_connected() {
+    for zh in [false, true] {
+        for (connection, lost, expected) in [
+            ("connected", false, vec![UiAction::NewTab]),
+            ("connecting", false, vec![]),
+            ("connecting", true, vec![]),
+            ("disconnected", false, vec![]),
+        ] {
+            let model = ChromeModel {
+                connection,
+                connection_lost: lost,
+                ..Default::default()
+            };
+            let (scene, hits) = run(zh, |c| empty_panes(c, WINDOW, &model));
+            assert_eq!(actions(&hits), expected, "{connection} lost={lost}");
+            assert!(!scene.commands().is_empty());
+        }
+    }
+}
+
+#[test]
+fn connection_words_are_translated_and_a_lost_one_says_so() {
+    for (connection, zh_word) in [
+        ("connected", "已連線"),
+        ("connecting", "連線中"),
+        ("disconnected", "已中斷"),
+        ("unavailable", "無法使用"),
+    ] {
+        assert_eq!(connection_label(false, connection, false), connection);
+        assert_eq!(connection_label(true, connection, false), zh_word);
+    }
+    assert_eq!(
+        connection_label(false, "connecting", true),
+        "connection lost"
+    );
+    assert_eq!(connection_label(true, "connecting", true), "連線中斷");
+    assert_eq!(autofocus_word(true, "off"), "關");
+    assert_eq!(autofocus_word(true, "on"), "開");
+    assert_eq!(autofocus_word(false, "off"), "off");
+}
+
+#[test]
 fn empty_panes_message_depends_on_connection_and_language() {
     assert_eq!(empty_panes_message(false, true), "No panes in this tab");
     assert_eq!(empty_panes_message(true, true), "此分頁沒有窗格");

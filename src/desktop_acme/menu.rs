@@ -102,7 +102,11 @@ fn overflow_rows(
     can_restart_hub: bool,
     sidebar: SidebarMode,
 ) -> Vec<MenuRow> {
-    let af_label = format!("{}{autofocus}", pick(zh, "AutoFocus: ", "自動焦點："));
+    let af_label = format!(
+        "{}{}",
+        pick(zh, "AutoFocus: ", "自動焦點："),
+        super::chrome::autofocus_word(zh, autofocus)
+    );
     let af = MenuItem {
         checked: autofocus != "off",
         ..plain_item(&af_label, UiAction::ToggleAutofocus)

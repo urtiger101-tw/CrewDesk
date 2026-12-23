@@ -224,6 +224,7 @@ impl Host {
             sidebar_mode: self.sidebar_mode,
             snap: self.app.snap,
             connection: view::connection_name(s.connection),
+            connection_lost: self.app.connection_lost(),
             autofocus: if s.autofocus.is_empty() {
                 "off".into()
             } else {

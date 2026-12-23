@@ -1060,6 +1060,38 @@ fn viewport_refits_window_changes_deferred_during_restart() {
 }
 
 #[test]
+fn a_lost_connection_is_told_apart_from_a_first_one() {
+    let (mut app, _sent) = app();
+    let mut waiting = GuiState {
+        connection: ConnectionState::Connecting,
+        active_hub: "local".into(),
+        ..GuiState::default()
+    };
+    waiting.frame = None;
+    deliver(&mut app, waiting.clone());
+    assert!(!app.connection_lost(), "not connected yet");
+    let mut up = sample_state();
+    up.connection = ConnectionState::Connected;
+    up.active_hub = "local".into();
+    deliver(&mut app, up.clone());
+    assert!(!app.connection_lost());
+    // A resync keeps the frame; a dropped connection starts over without one.
+    let mut resync = up.clone();
+    resync.connection = ConnectionState::Connecting;
+    deliver(&mut app, resync);
+    assert!(!app.connection_lost());
+    deliver(&mut app, waiting.clone());
+    assert!(app.connection_lost());
+    let mut down = up.clone();
+    down.connection = ConnectionState::Disconnected;
+    deliver(&mut app, down);
+    assert!(app.connection_lost());
+    waiting.active_hub = "other".into();
+    deliver(&mut app, waiting);
+    assert!(!app.connection_lost(), "that hub never answered");
+}
+
+#[test]
 fn an_error_stays_until_dismissed_or_replaced() {
     struct RefusesToggle;
     impl DesktopBackend for RefusesToggle {

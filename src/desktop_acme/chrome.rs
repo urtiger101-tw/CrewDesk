@@ -584,11 +584,71 @@ pub fn empty_panes_message(zh: bool, connected: bool) -> &'static str {
     }
 }
 
-/// Centred message for a tab with no panes, or while the daemon is still connecting.
+/// Centred message for a tab with no panes, or while there is no daemon to show one. An
+/// empty tab also gets the button that fills it.
 pub fn empty_panes(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) {
-    let text = empty_panes_message(canvas.zh, model.connection == "connected");
+    let zh = canvas.zh;
+    let connected = model.connection == "connected";
+    let text = match model.connection {
+        _ if model.connection_lost => pick(
+            zh,
+            "Connection to the CrewDesk daemon lost",
+            "與 CrewDesk 常駐程式的連線中斷",
+        ),
+        "disconnected" | "unavailable" => pick(
+            zh,
+            "Cannot connect to the CrewDesk daemon",
+            "無法連線 CrewDesk 常駐程式",
+        ),
+        _ => empty_panes_message(zh, connected),
+    };
     let color = canvas.theme.colors.muted_foreground;
-    canvas.label_centered(rect, text, TextSpec::ui(UI_SIZE), color);
+    if !connected {
+        canvas.label_centered(rect, text, TextSpec::ui(UI_SIZE), color);
+        return;
+    }
+    let middle = rect[1] + rect[3] / 2.0;
+    let line = [rect[0], middle - CONTROL_H, rect[2], CONTROL_H];
+    canvas.label_centered(line, text, TextSpec::ui(UI_SIZE), color);
+    // A new tab needs no pane to split, so it always works here.
+    let button = ChromeButton::new(
+        pick(zh, "+ New tab", "+ 新分頁"),
+        ButtonKind::Accent,
+        UiAction::NewTab,
+    );
+    let w = button.width(canvas).min(rect[2]);
+    button.draw(
+        canvas,
+        [
+            rect[0] + (rect[2] - w) / 2.0,
+            middle + SPACING,
+            w,
+            CONTROL_H,
+        ],
+    );
+}
+
+/// The connection chip's word. A connection that was lost says so while it is retried.
+pub fn connection_label(zh: bool, connection: &'static str, lost: bool) -> &'static str {
+    if lost {
+        return pick(zh, "connection lost", "連線中斷");
+    }
+    match connection {
+        "connected" => pick(zh, "connected", "已連線"),
+        "connecting" => pick(zh, "connecting", "連線中"),
+        "disconnected" => pick(zh, "disconnected", "已中斷"),
+        "unavailable" => pick(zh, "unavailable", "無法使用"),
+        other => other,
+    }
+}
+
+/// The daemon's AutoFocus value as shown; only on and off have words of their own.
+pub(super) fn autofocus_word(zh: bool, value: &str) -> &str {
+    match value {
+        "on" if zh => "開",
+        "off" if zh => "關",
+        other => other,
+    }
 }
 
 /// Bottom strip: connection, AutoFocus, font and agent count on the left; the notice and the
@@ -704,14 +764,20 @@ fn status_chips(canvas: &mut Canvas<'_>, rect: [f32; 4], model: &ChromeModel) ->
     let chip_y = rect[1] + (rect[3] - CHIP_H) / 2.0;
     let mut x = rect[0] + PAD;
     let conn_color = match model.connection {
+        _ if model.connection_lost => c.warning,
         "connected" => c.success,
         "connecting" => c.info,
         _ => c.warning,
     };
-    let conn_w = canvas.chip_width(model.connection);
-    canvas.chip([x, chip_y, conn_w, CHIP_H], conn_color, model.connection);
+    let conn = connection_label(canvas.zh, model.connection, model.connection_lost);
+    let conn_w = canvas.chip_width(conn);
+    canvas.chip([x, chip_y, conn_w, CHIP_H], conn_color, conn);
     x += conn_w + CHIP_GAP;
-    let af_text = format!("{}{}", canvas.t("AutoFocus ", "自動焦點 "), model.autofocus);
+    let af_text = format!(
+        "{}{}",
+        canvas.t("AutoFocus ", "自動焦點 "),
+        autofocus_word(canvas.zh, &model.autofocus)
+    );
     let af_color = if model.autofocus == "off" {
         c.muted_foreground
     } else {

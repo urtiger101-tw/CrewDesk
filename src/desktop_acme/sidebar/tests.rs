@@ -921,9 +921,8 @@ fn rail_model() -> ChromeModel {
     }
 }
 
-/// Glyph count of each drawn text, to find a group header by what it says.
-fn text_origins(scene: &Scene, zh: bool, text: &str) -> Vec<f32> {
-    let spec = TextSpec::ui(HEADER_SIZE).bold();
+/// Heights at which `text` is drawn, found by the shapes of its glyphs.
+fn text_origins(scene: &Scene, spec: TextSpec, zh: bool, text: &str) -> Vec<f32> {
     let (reference, _) = run(zh, |c| {
         c.label(
             [0.0, 0.0, 260.0, 16.0],
@@ -966,7 +965,8 @@ fn blocked_agents_lead_the_sidebar_under_their_own_heading() {
         let (scene, hits) = run(zh, |c| {
             sidebar(c, area, &model);
         });
-        let ys = text_origins(&scene, zh, heading);
+        let header = TextSpec::ui(HEADER_SIZE).bold();
+        let ys = text_origins(&scene, header, zh, heading);
         assert_eq!(ys.len(), 1, "zh={zh}");
         let first = hits
             .iter()
@@ -980,7 +980,29 @@ fn blocked_agents_lead_the_sidebar_under_their_own_heading() {
             sidebar(c, area, &model);
         });
         let empty = if zh { "需要你  0" } else { "Needs you  0" };
-        assert!(text_origins(&scene, zh, empty).is_empty());
+        assert!(text_origins(&scene, header, zh, empty).is_empty());
+    }
+}
+
+#[test]
+fn tree_pane_chips_speak_the_interface_language() {
+    for (state, zh_word, en_word) in [
+        (PaneState::Blocked, "需要你", "blocked"),
+        (PaneState::Working, "進行中", "working"),
+        (PaneState::Idle, "閒置", "idle"),
+    ] {
+        let model = with_tree(vec![workspace(
+            1,
+            vec![tab(10, vec![pane(5, 10, state, false)], true)],
+            true,
+        )]);
+        let chip = TextSpec::ui(TINY_SIZE + 1.0);
+        for (zh, word) in [(false, en_word), (true, zh_word)] {
+            let (scene, _) = run(zh, |c| {
+                sidebar(c, SIDEBAR, &model);
+            });
+            assert_eq!(text_origins(&scene, chip, zh, word).len(), 1, "{word}");
+        }
     }
 }
 

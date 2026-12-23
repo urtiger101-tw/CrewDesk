@@ -322,6 +322,8 @@ pub struct ChromeModel {
     pub sidebar_mode: SidebarMode,
     /// "connecting" | "connected" | "disconnected" | "unavailable"
     pub connection: &'static str,
+    /// This hub was connected before and is not now.
+    pub connection_lost: bool,
     /// AutoFocus mode label; "off" when disabled.
     pub autofocus: String,
     /// Notice text for the status bar (empty = none).

@@ -105,7 +105,7 @@ fn overflow_menu_lists_actions_in_spec_order_with_bilingual_labels() {
     };
     let items = menu_items(MenuKind::Overflow, &off);
     assert_eq!(items[0].label, "新窗格");
-    assert_eq!(items[1].label, "自動焦點：off");
+    assert_eq!(items[1].label, "自動焦點：關");
     assert!(!items[1].checked, "off has no check mark");
     assert_eq!(items[9].label, "重啟 CrewDesk Hub…");
     assert!(!items[9].enabled);

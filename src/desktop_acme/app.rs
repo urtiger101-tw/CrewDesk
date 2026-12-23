@@ -53,6 +53,8 @@ pub struct App {
     notice_info: Option<String>,
     /// The notice the user cleared, so a source that still reports it stays quiet.
     pub dismissed_notice: Option<String>,
+    /// Hubs that have been connected since the window opened.
+    connected_hubs: std::collections::BTreeSet<String>,
     viewport: Option<(u16, u16)>,
     history: HashMap<u64, u32>,
     /// Last grid epoch and history row count seen per pane, so the local offset can follow
@@ -122,6 +124,7 @@ impl App {
             local_notice: None,
             notice_info: None,
             dismissed_notice: None,
+            connected_hubs: Default::default(),
             viewport: None,
             history: HashMap::new(),
             history_seen: HashMap::new(),
@@ -223,6 +226,9 @@ impl App {
             self.dismissed_notice = None;
         }
         self.state = state;
+        if self.state.connection == ConnectionState::Connected {
+            self.connected_hubs.insert(self.state.active_hub.clone());
+        }
         if let (Some(outcome), Some(tab)) = (&self.state.rename_outcome, self.rename_tab)
             && self.rename_sent
             && outcome.attempt.target == RenameTarget::Window
@@ -276,6 +282,17 @@ impl App {
         if self.window_focused && self.pane_on_screen(copy.pane_id) {
             self.copy_request = Some(copy.text.clone());
         }
+    }
+
+    /// The active hub was connected and is not any more, as opposed to not yet.
+    pub fn connection_lost(&self) -> bool {
+        self.connected_hubs.contains(&self.state.active_hub)
+            && match self.state.connection {
+                ConnectionState::Connected => false,
+                // A resync keeps its panes on screen; a reconnect starts from nothing.
+                ConnectionState::Connecting => self.state.frame.is_none(),
+                _ => true,
+            }
     }
 
     fn pane_on_screen(&self, pane_id: u64) -> bool {
