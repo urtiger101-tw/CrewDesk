@@ -232,6 +232,16 @@ agent rename <target> <name>  |  agent rename <target> --clear
         "無法啟動伺服器",
     ),
     (
+        "cli.err.no_reply",
+        "the server closed the connection before replying; the command may not have run",
+        "伺服器未回覆就關閉了連線；指令可能沒有執行",
+    ),
+    (
+        "cli.err.reply_cut_off",
+        "the server's reply was cut off ({err})",
+        "伺服器的回覆中斷（{err}）",
+    ),
+    (
         "cli.err.nested",
         "sessions should be nested with care, unset $CREWDESK to force",
         "工作階段不宜巢狀使用，請先取消設定 $CREWDESK 以強制執行",

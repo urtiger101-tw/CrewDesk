@@ -42,6 +42,7 @@ Argument errors exit 2 in every command group (an unknown top-level command also
 - **Usage errors** of `peer`, `msg`, `collab` and `task` stay single-line JSON on stderr (`{"error":{"code":"invalid_argument","message":...}}`) and exit 2, so hooks can parse stderr as one JSON value.
 - `--machine` keeps its JSON error shape (`{"error":{"code":"remote_error",...}}` on stderr); a usage error there exits 2, a remote or transport failure exits 1.
 - Every other human-readable error line from the CLI is prefixed `crewdesk-hub: ` (for example `crewdesk-hub: usage: crewdesk-hub kill-session -t NAME`). Read the exit code first, then stderr.
+- A one-shot command (`ls`, `kill-session`, `send-keys`, `split-window`, ...) exits 1 when the daemon's reply is missing or cut off.
 - Tables use Unicode glyphs only on a terminal. When stdout is not a terminal, `NO_COLOR` is set to a non-empty value, or `TERM=dumb`, they fall back to ASCII (`doctor` today).
 - Shell completion: `source <(crewdesk-hub completions bash)`; `crewdesk-hub completions powershell | Out-String | Invoke-Expression`. zsh and fish: redirect the script into your completions directory.
 - Machine-readable shapes: `crewdesk-hub schema --list`, then `crewdesk-hub schema doctor`.
