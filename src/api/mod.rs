@@ -235,6 +235,11 @@ pub enum Request {
         agent: String,
         seq: Option<u64>,
     },
+    /// One event of CrewDesk's injected Claude hooks, sent by `integration subagent-hook`.
+    PaneClaudeHook {
+        pane: usize,
+        event: crate::integrations::claude_status::HookEvent,
+    },
     AgentList,
     AgentGet {
         target: Target,
@@ -520,6 +525,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
         ),
         Request::PaneReportAgent { .. }
         | Request::PaneReleaseAgent { .. }
+        | Request::PaneClaudeHook { .. }
         | Request::AgentList
         | Request::AgentGet { .. }
         | Request::AgentRead { .. }

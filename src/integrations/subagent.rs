@@ -1,6 +1,7 @@
 //! `integration subagent` sends explicit lifecycle events. `integration subagent-hook` maps a
 //! provider's documented hook JSON to the same events. Neither installs hooks, starts an
 //! agent, or infers a lifecycle from terminal text or silence.
+use super::claude_status;
 use crate::api::Request as ApiRequest;
 use crate::subagent::{ChildKey, ChildState, Event, Outcome, Request, is_identifier};
 use crate::subagent_launch::{IpcSink, Sink, Spec, child_id};
@@ -12,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Hook JSON can carry whole tool inputs; anything longer is refused, not truncated.
 const MAX_HOOK_INPUT: u64 = 2 * 1024 * 1024;
+/// Bound for Claude's status events, which keep only ids and a digest.
+const MAX_STATUS_INPUT: u64 = 16 * 1024 * 1024;
 const MAX_SUMMARY_CHARS: usize = 200;
 /// Tool-input fields that describe a step without exposing a raw command line.
 const SUMMARY_FIELDS: [&str; 4] = ["description", "file_path", "path", "pattern"];
@@ -438,20 +441,42 @@ pub(super) fn map_hook(
 }
 
 fn deliver(provider: Provider, current: Option<usize>) -> Result<(), String> {
+    // Stamped before any I/O: the hub orders late status events by it.
+    let at = claude_status::now_micros();
+    // A tool result can be large and still end the call the user was asked about, so status
+    // reads further than the subagent view does.
+    let limit = match provider {
+        Provider::Claude => MAX_STATUS_INPUT,
+        _ => MAX_HOOK_INPUT,
+    };
     let mut raw = Vec::new();
     std::io::stdin()
-        .take(MAX_HOOK_INPUT + 1)
+        .take(limit + 1)
         .read_to_end(&mut raw)
         .map_err(|error| format!("could not read hook input: {error}"))?;
-    if raw.len() as u64 > MAX_HOOK_INPUT {
+    let length = raw.len() as u64;
+    if length > limit {
         return Err("hook input is too large".into());
     }
     let input: Value =
         serde_json::from_slice(&raw).map_err(|_| "hook input is not valid JSON".to_string())?;
+    let send = |request| {
+        super::query(request)
+            .map(drop)
+            .map_err(|error| error.message)
+    };
+    let status = match provider {
+        Provider::Claude => claude_status::request(&input, current, at).map_or(Ok(()), send),
+        _ => Ok(()),
+    };
     if let Some(request) = map_hook(provider, &input, current)? {
-        super::query(request).map_err(|error| error.message)?;
+        // Only an event the view would show is refused: most tools' ends are not for it.
+        if length > MAX_HOOK_INPUT {
+            return Err("hook input is too large".into());
+        }
+        send(request)?;
     }
-    Ok(())
+    status
 }
 
 /// Always exits 0 and prints nothing to stdout: hook status and stdout can steer the

@@ -196,6 +196,7 @@ pub(crate) fn mock_pane_state() -> (
                     line: false,
                 }),
                 agent: None,
+                claude_hooks: Default::default(),
                 resume_requested: false,
                 restored_shell: false,
                 profile: None,

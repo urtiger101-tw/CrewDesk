@@ -15,22 +15,48 @@ pub(crate) fn claude_plugin_json() -> String {
         "version": env!("CARGO_PKG_VERSION"),
         "description": "CrewDesk's own per-session hooks, MCP server and skill (injected by the CrewDesk pane shim).",
         "author": {"name": "CrewDesk"},
-        "license": "MIT"
+        "license": "MIT",
+        // Loaded in addition to hooks/hooks.json.
+        "hooks": "./hooks/recent.json"
     }))
 }
 
+fn hook_handler(hub: &Path) -> serde_json::Value {
+    json!([{"type": "command", "command": claude_hook_command(hub), "timeout": HOOK_TIMEOUT}])
+}
+
 /// Claude runs plugin hook commands through Git Bash: forward slashes, quoted, no `cmd /c`.
+/// The handler prints nothing and exits 0, so it never decides or adds anything.
 pub(crate) fn claude_hooks_json(hub: &Path) -> String {
-    let handler =
-        json!([{"type": "command", "command": claude_hook_command(hub), "timeout": HOOK_TIMEOUT}]);
+    let handler = hook_handler(hub);
     pretty(&json!({
-        "description": "CrewDesk subagent floats",
+        "description": "CrewDesk agent status and subagent floats",
         "hooks": {
+            "SessionStart": [{"hooks": handler}],
+            "SessionEnd": [{"hooks": handler}],
+            "UserPromptSubmit": [{"hooks": handler}],
+            "PermissionRequest": [{"hooks": handler}],
+            "Stop": [{"hooks": handler}],
             "SubagentStart": [{"hooks": handler}],
             "SubagentStop": [{"hooks": handler}],
             "PreToolUse": [{"hooks": handler}],
-            // Completion evidence for a foreground child (Agent/Task tool result).
-            "PostToolUse": [{"matcher": "Agent|Task", "hooks": handler}]
+            // Every tool: ends a wait, and is completion evidence for a foreground child.
+            "PostToolUse": [{"hooks": handler}],
+            "PostToolUseFailure": [{"hooks": handler}]
+        }
+    }))
+}
+
+/// Events newer than the rest, in their own file so that a CLI which rejects one of them
+/// still has a chance to load `hooks.json`.
+pub(crate) fn claude_recent_hooks_json(hub: &Path) -> String {
+    let handler = hook_handler(hub);
+    pretty(&json!({
+        "hooks": {
+            "PostToolBatch": [{"hooks": handler}],
+            "StopFailure": [{"hooks": handler}],
+            "Interrupt": [{"hooks": handler}],
+            "PostCompact": [{"matcher": "manual", "hooks": handler}]
         }
     }))
 }

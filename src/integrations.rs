@@ -2,6 +2,7 @@
 //! product's configuration, start an agent, or infer a running agent from a PATH entry.
 //! `report` translates our documented events to the existing pane report/release API.
 mod claude_compact;
+pub(crate) mod claude_status;
 mod codex_progress;
 mod subagent;
 use crate::api::{ApiError, Reply, Request, Status, Target};
@@ -43,6 +44,7 @@ Subagent views close only on complete or when the parent pane closes; silence ne
 one. stop-reported keeps the view as unconfirmed, and later output marks it running again.
 subagent-hook is the command CrewDesk's own per-session hooks call. CrewDesk injects them
 per session through its pane PATH shim and never writes any provider's configuration.
+The claude hooks also report that pane's own Claude state and resume session.
 Child text is displayed only, never sent to a terminal or agent.
 launch runs exactly PROGRAM ARG... without a shell, with input closed, and closes the view
 when that process really exits. Use it for CLIs that have no lifecycle hook, in their

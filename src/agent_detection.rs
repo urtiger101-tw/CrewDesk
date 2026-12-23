@@ -53,6 +53,11 @@ pub fn refresh(shared: &Shared) {
     } else {
         None
     };
+    // A failed process snapshot says nothing about whether an agent is still there.
+    #[cfg(windows)]
+    let scanned = processes.is_some();
+    #[cfg(not(windows))]
+    let scanned = true;
     let results: Vec<_> = seeds
         .into_iter()
         .map(|(id, s)| {
@@ -75,6 +80,7 @@ pub fn refresh(shared: &Shared) {
     let mut st = lock(shared);
     let enabled = st.cfg.agent_detection;
     let mut changed = Vec::new();
+    let mut claude_gone = Vec::new();
     if !enabled {
         for (&id, pane) in &mut st.panes {
             if pane.detected_agent.take().is_some() {
@@ -84,11 +90,16 @@ pub fn refresh(shared: &Shared) {
     } else {
         for (id, observed, result) in results {
             if let Some(pane) = st.panes.get_mut(&id) {
-                let result = if seed(id, pane) == observed {
-                    result
-                } else {
-                    None
-                };
+                let current = seed(id, pane) == observed;
+                let result = if current { result } else { None };
+                if scanned
+                    && current
+                    && pane
+                        .claude_hooks
+                        .process_gone(result.as_ref().map(|d| d.agent.as_str()))
+                {
+                    claude_gone.push(id);
+                }
                 if pane.detected_agent != result {
                     // The detected agent process is gone (not merely replaced).
                     let ended = pane.detected_agent.is_some() && result.is_none();
@@ -100,6 +111,10 @@ pub fn refresh(shared: &Shared) {
                 }
             }
         }
+    }
+    // Claude was killed before `SessionEnd`: its hook record goes with it.
+    for id in claude_gone {
+        crate::api::agent::release_claude_hooks(&mut st, id);
     }
     // Codex sends no completion event: children silent past the TTL are marked stale.
     if st
