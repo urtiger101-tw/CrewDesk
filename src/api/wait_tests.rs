@@ -2,10 +2,11 @@
 //! against a parent whose subagents are still running.
 use super::*;
 use crate::server::input_writer::QueuedWriter;
+use crate::subagent::{ChildKey, Event, Outcome};
 use serde_json::Value;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// On the pane's Enter, reports `states` in one burst shortly after it: the hooks of a turn
 /// that is over before the next poll.
@@ -105,4 +106,91 @@ fn reports_from_before_the_prompt_do_not_count_as_a_start() {
         prompt(&shared, &[]).unwrap_err().code,
         "agent_prompt_stalled"
     );
+}
+
+fn subagent(shared: &Shared, child: &str, event: Event) {
+    let key = ChildKey {
+        pane: 9,
+        source: "test".into(),
+        child: child.into(),
+    };
+    handle(
+        shared,
+        Request::Subagent(crate::subagent::Request::Event { key, event }),
+    )
+    .unwrap();
+}
+
+fn start() -> Event {
+    Event::Start {
+        agent: Some("claude".into()),
+        label: None,
+    }
+}
+
+fn status_of(shared: &Shared) -> Value {
+    let reply = handle(shared, Request::PaneGet { pane: 9 }).unwrap();
+    json_of(reply)["pane"]["status"].clone()
+}
+
+#[test]
+fn a_parent_with_a_running_subagent_is_working_until_the_child_completes() {
+    let shared = hub(Vec::new());
+    subagent(&shared, "a", start());
+    assert_eq!(status_of(&shared), "working");
+    let wait = |timeout_ms| {
+        let request = Request::AgentWait {
+            target: Target::Pane(9),
+            wait: WaitSpec {
+                until: vec![Status::Done, Status::Idle],
+                timeout_ms: Some(timeout_ms),
+            },
+        };
+        handle(&shared, request)
+    };
+    assert_eq!(wait(300).unwrap_err().code, "timeout");
+    let outcome = Outcome::Completed;
+    subagent(&shared, "a", Event::Complete { outcome });
+    assert!(wait(2000).is_ok());
+    assert_eq!(status_of(&shared), "idle");
+}
+
+#[test]
+fn a_running_subagent_does_not_count_as_the_prompt_starting() {
+    let shared = hub(Vec::new());
+    subagent(&shared, "a", start());
+    assert_eq!(
+        prompt(&shared, &[]).unwrap_err().code,
+        "agent_prompt_stalled"
+    );
+}
+
+#[test]
+fn a_subagent_record_that_never_closes_stops_holding_its_parent() {
+    let shared = hub(Vec::new());
+    subagent(&shared, "a", start());
+    let now = Instant::now();
+    let until = lock(&shared).panes[&9].subagent_hold.expect("held");
+    assert!(until > now && until <= now + agent::SUBAGENT_SILENCE_LIMIT);
+    // The child's last event is now older than the limit.
+    lock(&shared).panes.get_mut(&9).unwrap().subagent_hold = Some(now);
+    assert_eq!(status_of(&shared), "idle");
+}
+
+#[test]
+fn a_reported_stop_or_an_ended_parent_releases_the_hold() {
+    let shared = hub(Vec::new());
+    subagent(&shared, "a", start());
+    subagent(&shared, "a", Event::StopReported);
+    assert_eq!(status_of(&shared), "idle");
+    subagent(&shared, "b", start());
+    assert_eq!(status_of(&shared), "working");
+    let release = Request::PaneReleaseAgent {
+        pane: 9,
+        source: "test".into(),
+        agent: "claude".into(),
+        seq: None,
+    };
+    handle(&shared, release).unwrap();
+    assert!(lock(&shared).panes[&9].subagent_hold.is_none());
 }

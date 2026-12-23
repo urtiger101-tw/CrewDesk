@@ -125,6 +125,8 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 
 `agent list`, `agent get <target>`, `agent read <target> [--source visible|recent] [--lines N]`, `agent send-keys <target> <key>...`, `agent focus <target>`, `agent prompt <target> <text> [--wait [--until S]... [--timeout MS]]`, `agent wait <target> [--until S]... [--timeout MS]`, `agent rename <target> <name> | --clear`.
 
+An agent that finished its turn while its subagents still run is `working`, so `--until done` waits for them. A subagent that has sent nothing for 30 minutes is no longer counted.
+
 ### 4.3 Session, server, snapshot
 
 | Command | Purpose |

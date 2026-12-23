@@ -142,6 +142,16 @@ impl Store {
         self.revision
     }
 
+    /// The latest event of a child of `pane` that counts as running, as `running_children`
+    /// counts them.
+    pub(crate) fn running_activity(&self, pane: usize) -> Option<Instant> {
+        self.children
+            .iter()
+            .filter(|c| c.key.pane == pane && c.state == ChildState::Running && !c.stop_reported)
+            .map(|c| c.last_activity)
+            .max()
+    }
+
     fn bump(&mut self) {
         self.revision = self.revision.saturating_add(1);
     }
@@ -534,6 +544,8 @@ fn apply_event(state: &mut State, key: &ChildKey, event: Event) -> ApiResult {
         _ => None,
     };
     let applied = state.subagents.apply(key, event)?;
+    // A repeat also proves the child is alive, so refresh on every event.
+    state.sync_subagent_hold(key.pane);
     if applied != Applied::Duplicate {
         if let Some((kind, outcome)) = journal {
             state.events.record(

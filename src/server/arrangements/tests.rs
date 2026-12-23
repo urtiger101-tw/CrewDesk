@@ -197,6 +197,7 @@ pub(crate) fn mock_pane_state() -> (
                 }),
                 agent: None,
                 turns: Default::default(),
+                subagent_hold: None,
                 resume_requested: false,
                 restored_shell: false,
                 profile: None,

@@ -94,8 +94,25 @@ fn missing_agent(pane: usize) -> ApiError {
     )
 }
 
-/// Effective status of a pane.
+/// A running subagent silent for this long no longer holds its parent in `working`: its
+/// completion report was probably lost, and a wait must not hang on it.
+pub(crate) const SUBAGENT_SILENCE_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// Effective status of a pane. A finished agent whose subagents still run is still working.
 pub fn status(p: &Pane, cfg: &Config) -> Status {
+    match own_status(p, cfg) {
+        Status::Idle | Status::Done
+            if p.subagent_hold.is_some_and(|until| Instant::now() < until)
+                && p.effective_agent_kind().is_some() =>
+        {
+            Status::Working
+        }
+        state => state,
+    }
+}
+
+/// The agent's own state, from its reports or the terminal, without its subagents.
+fn own_status(p: &Pane, cfg: &Config) -> Status {
     if p.agent.is_none()
         && let Some(program) = p.program_status()
     {
@@ -107,6 +124,25 @@ pub fn status(p: &Pane, cfg: &Config) -> Status {
         p.attention,
         p.active_prompt_hint(cfg).is_some(),
     )
+}
+
+impl State {
+    /// Refresh what a pane's subagents mean for its status. Call after they changed.
+    pub(crate) fn sync_subagent_hold(&mut self, pid: usize) {
+        let until = self
+            .subagents
+            .running_activity(pid)
+            .and_then(|at| at.checked_add(SUBAGENT_SILENCE_LIMIT));
+        let Some(p) = self.panes.get_mut(&pid) else {
+            return;
+        };
+        let held = p.subagent_hold.is_some();
+        p.subagent_hold = until;
+        if held != until.is_some() {
+            self.mark_dirty();
+            self.autofocus_update(Instant::now());
+        }
+    }
 }
 
 /// Pure decision table behind [`status`].
@@ -435,6 +471,7 @@ fn release_agent(
     }
     if st.subagents.parent_ended(pid) {
         st.desktop.invalidate();
+        st.sync_subagent_hold(pid);
     }
     st.relayout_pane(pid);
     st.autofocus_update(Instant::now());
@@ -628,8 +665,10 @@ fn await_start(
     let stall = Instant::now() + PROMPT_START_LIMIT;
     let caller_first = caller.is_some_and(|c| c <= stall);
     let deadline = if caller_first { caller } else { Some(stall) };
-    let started = |s, st: &State| {
-        matches!(s, Status::Working | Status::Blocked) || st.panes[&occupant.pane].turns != sent
+    // Only the agent's own work: a running subagent does not mean the prompt started.
+    let started = |_: Status, st: &State| {
+        let pane = &st.panes[&occupant.pane];
+        matches!(own_status(pane, &st.cfg), Status::Working | Status::Blocked) || pane.turns != sent
     };
     match poll_until(shared, occupant, deadline, gone, started)? {
         Outcome::Matched(..) => Ok(()),
@@ -655,11 +694,10 @@ fn agent_prompt(
     gone: &dyn Fn() -> bool,
 ) -> Result<Value, ApiError> {
     let caller = wait.and_then(|wait| deadline(start, wait.timeout_ms));
-    let (occupant, before, turns, pasted) = {
+    let (occupant, was_working, turns, pasted) = {
         let mut st = lock(shared);
         let occupant = Occupant::resolve(&st, target)?;
-        let before = occupant.check(&st)?;
-        if before == Status::Blocked {
+        if occupant.check(&st)? == Status::Blocked {
             return Err(ApiError::new(
                 "agent_blocked",
                 format!(
@@ -679,10 +717,12 @@ fn agent_prompt(
         st.guard.refuse(occupant.pane)?;
         // The identity check and text write share a lock. Do not delegate to pane::submit,
         // which is intentionally identity-agnostic for ordinary shell commands.
-        let turns = st.panes[&occupant.pane].turns;
+        let pane = &st.panes[&occupant.pane];
+        let was_working = own_status(pane, &st.cfg) == Status::Working;
+        let turns = pane.turns;
         let pasted = pane_api::PendingInput::paste(&mut st, occupant.pane, text)?;
         st.mark_dirty();
-        (occupant, before, turns, pasted)
+        (occupant, was_working, turns, pasted)
     };
     // Enter follows only a paste the pane accepted.
     pasted.confirm()?;
@@ -719,7 +759,7 @@ fn agent_prompt(
     let Some(wait) = wait else {
         return Ok(json!({"sent": true, "agent": agent}));
     };
-    if before != Status::Working {
+    if !was_working {
         await_start(shared, occupant, caller, turns, gone)?;
     }
     let until = until_set(&wait.until);

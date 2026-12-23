@@ -96,6 +96,7 @@ pub fn refresh(shared: &Shared) {
                     changed.push(id);
                     if ended && st.subagents.parent_ended(id) {
                         st.desktop.invalidate();
+                        st.sync_subagent_hold(id);
                     }
                 }
             }
@@ -107,6 +108,9 @@ pub fn refresh(shared: &Shared) {
         .expire_idle(std::time::Instant::now(), crate::subagent::CODEX_IDLE_TTL)
     {
         st.desktop.invalidate();
+        for id in st.panes.keys().copied().collect::<Vec<_>>() {
+            st.sync_subagent_hold(id);
+        }
     }
     for pid in changed {
         let detected = st.panes.get(&pid).and_then(|p| p.detected_agent.clone());

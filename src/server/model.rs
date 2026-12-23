@@ -387,6 +387,8 @@ pub struct Pane {
     pub agent: Option<crate::api::AgentInfo>,
     /// Counts of the agent's work reports, for waits that poll.
     pub(crate) turns: crate::api::agent::Turns,
+    /// Until when unfinished subagents keep a finished agent in `working`.
+    pub(crate) subagent_hold: Option<Instant>,
     /// A saved agent command was submitted in this daemon lifetime; repeated resume
     /// actions must not submit it again while waiting for a live agent report.
     pub resume_requested: bool,
