@@ -52,6 +52,7 @@ fn run_enter_delay(shared: &Shared, pid: usize) -> u64 {
 pub fn handle(shared: &Shared, req: Request) -> ApiResult {
     match req {
         Request::PaneResume { pane } => resume(shared, pane),
+        Request::PanePorts { pane } => crate::ports::handle(shared, pane),
         Request::ApiSnapshot
         | Request::SessionList
         | Request::PaneList { .. }

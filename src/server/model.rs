@@ -513,7 +513,7 @@ pub fn contain_vt<CB: vt100::Callbacks + Default, R>(
     scrollback: usize,
     f: impl FnOnce(&mut vt100::Parser<CB>) -> R,
 ) -> Option<R> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(parser))) {
+    match crate::crash::catch_expected(std::panic::AssertUnwindSafe(|| f(parser))) {
         Ok(r) => Some(r),
         Err(_) => {
             crate::log!("vt100 panic contained; terminal reset to {cols}x{rows}");

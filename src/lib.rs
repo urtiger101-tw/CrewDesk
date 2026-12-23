@@ -25,6 +25,7 @@ mod commands;
 mod completions;
 mod config;
 mod copy;
+pub mod crash;
 #[cfg(feature = "desktop")]
 mod desktop_acme;
 #[cfg(feature = "desktop")]
@@ -66,6 +67,7 @@ pub mod net;
 mod pane_utf8;
 mod persist;
 mod plugins;
+mod ports;
 mod process_path;
 mod process_tree;
 pub mod profile;
@@ -355,6 +357,9 @@ pub fn run() {
             }
         }
         "__server" => server::run(),
+        // Lets tests prove that each binary installs the crash hook; not in release builds.
+        #[cfg(debug_assertions)]
+        "__panic" => panic!("requested by __panic"),
         "__remote-api" => remote::transport_serve(),
         "machine" | "federation" | "--machine" => match remote::run(&args) {
             Ok(code) => std::process::exit(code),

@@ -93,7 +93,8 @@ pub(crate) fn schema(name: &str) -> Option<Value> {
                                 "summary": {"type": "string"},
                                 "hint": {"type": "string"},
                                 "fix": {"type": "string"},
-                                "details": {"type": "array", "items": {"type": "string"}}
+                                "details": {"type": "array", "items": {"type": "string"}},
+                                "records": {"type": "array", "items": {"type": "object"}}
                             }
                         }}
                     }

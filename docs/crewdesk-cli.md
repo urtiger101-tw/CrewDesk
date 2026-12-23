@@ -118,6 +118,19 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 | `pane report-agent <id> --source ID --agent LABEL --state idle\|working\|blocked\|unknown [--message TEXT] [--seq N] [-- RESUME_CMD...]` | Hooks report agent state. |
 | `pane release-agent <id> --source ID --agent LABEL [--seq N]` | Release that report. |
 | `pane report-metadata pN --source ID [--token K=V] ...` | Display metadata; see [metadata-display.md](metadata-display.md). |
+| `pane ports [TARGET]` | Listening TCP ports of the processes in each pane; see [Listening ports](#listening-ports). No target = every pane. |
+
+#### Listening ports
+
+```sh
+crewdesk-hub pane ports p3
+# {"result":{"panes":[{"pane_id":"p3","ports":[{"pid":4242,"process":"node.exe","address":"0.0.0.0","addresses":["0.0.0.0","::"],"port":3000}]}]}}
+```
+
+- One entry per process and port. Its IPv4 and IPv6 sockets are merged: `addresses` has them all, `address` is the first (IPv4 before IPv6, the wildcard before specific addresses). `process` is the executable name (on Linux, the kernel's name of at most 15 characters).
+- It reads the system when you run it; nothing polls or caches. Windows and Linux only; other platforms answer `not_supported`. A pane whose process tree cannot be established has an `error` field.
+- Attribution follows parent process links from the pane's shell. A server whose parent process has exited (for example one started through a launcher that returned) may not be attributed to its pane. Ports opened on a pane's behalf by processes outside its tree are not listed either: Windows HTTP.sys (`HttpListener`, IIS; owned by PID 4), WSL and Docker relays, services. On Linux, sockets of other users' processes (`sudo`) are not visible.
+- For a saved machine use `crewdesk-hub --machine ID pane ports`; the remote hub answers for its own panes and needs a version that has this command.
 
 ### 4.2 Agent (`agent`)
 
@@ -158,12 +171,22 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 | `mcp_registered` | Claude Code or Codex config registers CrewDesk's MCP server (read-only; see [mcp.md](mcp.md)) | Never fails; `pass` when registered, otherwise `skip` (with the fix command as a hint; panes get the server injected automatically) |
 | `mcp` | `<this exe> mcp serve` answers `initialize` and `tools/list` over stdio within 5 s | It does not answer |
 | `environment` | Color or terminal hazards (`NO_COLOR`, `TERM=dumb`, `CLICOLOR=0`, `FORCE_COLOR=0`) | Never fails; warns |
+| `crashes` | Panic records of this CrewDesk home (see [Crash records](#crash-records)); paths are listed | Never fails; warns when a crash was recorded in the last 7 days |
 
 Exit code: `0` when no check failed (warnings are fine), `1` when any failed, `2` for a usage error (`doctor --bogus`). `doctor help`, `doctor --help` and `doctor -h` print help and exit 0.
 
 Text output is an aligned table with `✓`, `!`, `✗` and `-` (skipped) markers; when stdout is not a terminal, `NO_COLOR` is set and non-empty, or `TERM=dumb`, it uses `[ok]`, `[!!]`, `[xx]` and `[--]`. `--verbose` adds per-check details. When the daemon is reachable, the older daemon lines (`Client X / daemon Y (PID N)`, `Daemon executable:`, `Pane colors:`, ...) follow the table.
 
 `--json` prints `{"result":{"ok":bool,"checks":[{"id","status","summary","hint","fix","details"}],...}}` on stdout, with the same exit code. `result` also keeps the daemon fields (`version`, `pid`, `socket`, `executable`, `started_at_unix_ms`, `environment_hazards`, ...) when the daemon answered, plus `client_version`, `client_executable` and `client_socket`. Not covered: `crewdesk-hub integration doctor` (per-agent detection) stays a separate command.
+
+#### Crash records
+
+A panic in the hub, the desktop or a CLI process writes one JSON file to `<CrewDesk home>/crashes/` (`%APPDATA%\crewdesk\crashes` by default on Windows): `time`, `time_unix_ms`, `version`, `role` (`hub`, `desktop`, `cli`, `mcp`, `remote-api`), `pid`, `thread`, `location`, `message`, `backtrace` and `handled`. Release builds are stripped, so there the `backtrace` has few names and `location` is the useful field.
+
+- Nothing is sent anywhere. No environment variables, arguments or terminal contents are collected, but a panic message can quote data the program was processing: read a record before you share it.
+- A record is at most 48 KiB. The newest 20 crashes (`crash-*.json`) and, apart from them, 10 handled panics (`handled-*.json`) are kept.
+- `handled` panics are bugs the program survived (for example a failed API request); doctor lists them and does not warn. Known parser failures on untrusted input (terminal output, JPEG data) are not recorded, and neither is the panic from writing to a pipe whose reader has left.
+- `doctor` shows the newest five (`--json`: all, under the check's `records`). Delete the files to clear the warning.
 
 ### 4.3a `status` and event filters
 
@@ -319,6 +342,7 @@ For other risky actions use the read-only forms: `orchestrator plan FILE`, `work
 
 - `CREWDESK_LOG=/path/to/file` makes the daemon and CLI append timestamped lines (`[epoch ms] message`). The file rotates once to `<file>.1` above 8 MiB. Unset means no logging; a failing write is dropped silently.
 - `crewdesk-hub events list|wait` (with `--kind`/`--pane`) is the structured, resumable stream of state changes.
+- Panics leave local [crash records](#crash-records), which `doctor` reports.
 - `crewdesk-hub doctor --json` returns `ok`, a `checks` list (see 4.3b), `version`, `pid`, `executable`, `socket`, `client_executable`, `client_socket` and `environment_hazards`. Compare `client_socket` with the daemon `socket` when a command seems to reach the wrong hub. It is diagnostic only; do not restart a running daemon because of it.
 - Isolation variables: `CREWDESK_HOME`, `CREWDESK_SOCKET`, `CREWDESK_CONFIG`, `CREWDESK_STATE`, `CREWDESK_PLUGIN_HOME`, `CREWDESK_INBOX_STORE`, `CREWDESK_MACHINES`. See [crewdesk-hub.md](crewdesk-hub.md).
 

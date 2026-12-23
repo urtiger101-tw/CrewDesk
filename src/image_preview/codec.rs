@@ -89,7 +89,7 @@ fn decode_jpeg_to_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     use zune_jpeg::zune_core::options::DecoderOptions;
 
     // The decoder is fed untrusted data: turn any internal panic into an error.
-    std::panic::catch_unwind(|| {
+    crate::crash::catch_expected(|| {
         let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
         let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
         decoder

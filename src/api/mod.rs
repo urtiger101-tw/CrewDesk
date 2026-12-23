@@ -229,6 +229,10 @@ pub enum Request {
         seq: Option<u64>,
         resume: Vec<String>,
     },
+    /// Listening TCP ports of the processes in each pane; `None` = every pane.
+    PanePorts {
+        pane: Option<usize>,
+    },
     PaneReleaseAgent {
         pane: usize,
         source: String,

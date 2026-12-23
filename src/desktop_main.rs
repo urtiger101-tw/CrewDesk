@@ -1,6 +1,12 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    // Before anything else can panic. With arguments this binary is the CLI.
+    if std::env::args_os().len() > 1 {
+        crew::crash::install_cli();
+    } else {
+        crew::crash::install("desktop");
+    }
     // Both entry points use the same CLI, daemon and endpoint selection. A command
     // passed to the desktop executable must not silently open an unrelated GUI.
     if std::env::args_os().len() > 1 {
