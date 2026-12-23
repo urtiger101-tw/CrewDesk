@@ -219,7 +219,7 @@ impl GridFrame {
             validate_pane(pane, limits)?;
         }
         let memory = frame_memory(&header)?;
-        let encoded = encoded_size(self, limits.staging_bytes as usize)?;
+        let encoded = size::frame_len(self, &header, limits.staging_bytes as usize)?;
         memory
             .checked_add(encoded)
             .filter(|size| *size <= limits.staging_bytes as usize)

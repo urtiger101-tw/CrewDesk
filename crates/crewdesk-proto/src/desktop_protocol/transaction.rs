@@ -773,9 +773,8 @@ impl TransactionAssembler {
                         coverage
                             .rows
                             .iter()
-                            .map(|row| row.as_ref().map(|row| encoded_size(row, usize::MAX)))
-                            .map(Option::transpose)
-                            .collect::<Result<Vec<_>, _>>()?,
+                            .map(|row| row.as_ref().map(size::row_len))
+                            .collect::<Vec<_>>(),
                     );
                 }
                 // Infallible from here: move untouched rows out of the applied frame.

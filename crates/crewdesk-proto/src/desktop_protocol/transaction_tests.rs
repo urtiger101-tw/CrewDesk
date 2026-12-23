@@ -454,10 +454,11 @@ fn full_transaction_encoder_work_is_linear_in_frame_size() {
         "old encoder: {old_measured}"
     );
     assert_eq!(old.messages, tx.messages);
-    // The prevalidated entry point skips the whole-frame validation serialization.
+    // Validation counts the frame instead of serializing it, so it now adds only the header.
     let prevalidated = full_transaction_prevalidated(&frame, 9, 1, &limits).unwrap();
     let prevalidated_measured = ENCODED_BYTES.with(|bytes| bytes.replace(0));
-    assert!(prevalidated_measured + frame_json <= measured);
+    assert!(prevalidated_measured <= measured);
+    assert!(measured - prevalidated_measured < frame_json / 10);
     assert_eq!(prevalidated.messages, tx.messages);
     assert_eq!(prevalidated.wire_bytes, tx.wire_bytes);
 }
