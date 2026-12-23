@@ -468,7 +468,33 @@ impl TransactionAssembler {
         &mut self,
         message: GridServerMessage,
     ) -> Result<Option<AppliedTransaction>, GridError> {
-        let result = self.push_inner(message);
+        let encoded = encoded_size(&message, self.message_budget());
+        self.accept(message, encoded)
+    }
+
+    /// [`Self::push`] for a message whose compact JSON length the caller read off the wire,
+    /// so it is not serialized again to learn it.
+    pub fn push_received(
+        &mut self,
+        message: GridServerMessage,
+        encoded_bytes: usize,
+    ) -> Result<Option<AppliedTransaction>, GridError> {
+        let encoded = (encoded_bytes <= self.message_budget())
+            .then_some(encoded_bytes)
+            .ok_or(GridError::LimitExceeded);
+        self.accept(message, encoded)
+    }
+
+    fn message_budget(&self) -> usize {
+        self.limits.frame_bytes as usize - ENVELOPE_RESERVE
+    }
+
+    fn accept(
+        &mut self,
+        message: GridServerMessage,
+        encoded: Result<usize, GridError>,
+    ) -> Result<Option<AppliedTransaction>, GridError> {
+        let result = encoded.and_then(|bytes| self.push_inner(message, bytes));
         if result.is_err() {
             self.staged = None;
             self.stale = true;
@@ -479,11 +505,8 @@ impl TransactionAssembler {
     fn push_inner(
         &mut self,
         message: GridServerMessage,
+        incoming_bytes: usize,
     ) -> Result<Option<AppliedTransaction>, GridError> {
-        let incoming_bytes = encoded_size(
-            &message,
-            self.limits.frame_bytes as usize - ENVELOPE_RESERVE,
-        )?;
         match message {
             GridServerMessage::SnapshotBegin(begin) => {
                 if self.staged.is_some() {

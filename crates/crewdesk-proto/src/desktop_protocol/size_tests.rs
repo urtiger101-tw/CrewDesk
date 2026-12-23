@@ -182,3 +182,32 @@ fn validating_a_frame_serializes_only_its_header() {
     assert_eq!(size, serde_json::to_vec(&frame).unwrap().len());
     assert!(size > 500_000 && encoded < 2_000, "{encoded} of {size}");
 }
+
+#[test]
+fn a_sized_message_is_applied_without_serializing_it_again() {
+    let mut assembler =
+        TransactionAssembler::new("epoch".into(), GridLimits::default()).unwrap();
+    let limits = GridLimits::default();
+    let mut frame = frame(&mut Rng(3));
+    frame.daemon_epoch = "epoch".into();
+    frame.panes.clear();
+    frame.active_workspace = Some(1);
+    let messages = full_transaction(&frame, 1, 1, &limits).unwrap().messages;
+    let mut received = 0;
+    for message in messages {
+        let bytes = serde_json::to_vec(&message).unwrap().len();
+        let before = ENCODED_BYTES.with(|count| count.get());
+        assembler.push_received(message, bytes).unwrap();
+        received += ENCODED_BYTES.with(|count| count.get()) - before;
+    }
+    assert_eq!(assembler.current().unwrap().frame, frame);
+    // Only the committed frame's skeleton is measured, once.
+    assert_eq!(received, serde_json::to_vec(&frame).unwrap().len());
+    // The stated length is held to the same frame limit as a measured one.
+    let begin = full_transaction(&frame, 2, 1, &limits).unwrap().messages[0].clone();
+    assert_eq!(
+        assembler.push_received(begin, limits.frame_bytes as usize),
+        Err(GridError::LimitExceeded)
+    );
+    assert!(assembler.is_stale());
+}

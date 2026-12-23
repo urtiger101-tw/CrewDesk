@@ -61,6 +61,14 @@ pub fn fits_frame<T: Serialize>(value: &T, frame_bytes: u32) -> bool {
 
 /// Length is checked before any allocation based on the untrusted header.
 pub fn read_frame<T: DeserializeOwned>(reader: &mut dyn Read, frame_bytes: u32) -> io::Result<T> {
+    read_frame_sized(reader, frame_bytes).map(|(value, _)| value)
+}
+
+/// [`read_frame`] that also returns the payload length the header declared.
+pub fn read_frame_sized<T: DeserializeOwned>(
+    reader: &mut dyn Read,
+    frame_bytes: u32,
+) -> io::Result<(T, usize)> {
     let cap = frame_bytes.min(MAX_FRAME_BYTES);
     let mut header = [0; 4];
     reader.read_exact(&mut header)?;
@@ -73,7 +81,8 @@ pub fn read_frame<T: DeserializeOwned>(reader: &mut dyn Read, frame_bytes: u32) 
     }
     let mut bytes = vec![0; size as usize];
     reader.read_exact(&mut bytes)?;
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
+    let value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    Ok((value, bytes.len()))
 }
 
 pub fn write_frame<T: Serialize>(
