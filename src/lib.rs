@@ -67,6 +67,7 @@ pub mod net;
 mod pane_utf8;
 mod persist;
 mod plugins;
+mod ports;
 mod process_path;
 mod process_tree;
 pub mod profile;

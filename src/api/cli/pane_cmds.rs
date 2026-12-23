@@ -31,6 +31,7 @@ pub(super) const PANE_SUBS: &[&str] = &[
     "wait-output",
     "report-agent",
     "release-agent",
+    "ports",
 ];
 
 pub(super) fn dispatch(
@@ -102,6 +103,7 @@ pub(super) fn dispatch(
         "wait-output" => pane_wait_output(rest),
         "report-agent" => pane_report_agent(rest),
         "release-agent" => pane_release_agent(rest),
+        "ports" => pane_ports(rest, current),
         _ => Err(unknown_sub("pane", sub, PANE_SUBS)),
     }
 }
@@ -250,6 +252,16 @@ fn pane_zoom(rest: &[String], current: Option<usize>) -> Result<Request, String>
         _ => ZoomMode::Toggle,
     };
     Ok(Request::PaneZoom { pane, mode })
+}
+
+fn pane_ports(rest: &[String], current: Option<usize>) -> Result<Request, String> {
+    const USAGE: &str = "pane ports [TARGET]";
+    let a = scan(rest, &[val("pane"), flag("current")])?;
+    let words = a.words();
+    check_count(&words, 0, 1, USAGE)?;
+    // No target lists every pane, so there is no fallback to the caller's pane.
+    let pane = target_of(&a, words.first().map(String::as_str), current)?;
+    Ok(Request::PanePorts { pane })
 }
 
 fn pane_rename(rest: &[String]) -> Result<Request, String> {

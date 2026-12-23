@@ -306,6 +306,43 @@ pub(crate) fn live_tree_with(
     }
 }
 
+/// The trees of several pane roots from one process snapshot, for read-only listings.
+/// `read` runs while every process of the snapshot is still pinned by an open handle, so a
+/// pid it finds in another system table cannot have changed hands. None = no snapshot.
+#[cfg(windows)]
+pub(crate) fn with_listing_trees<R>(
+    roots: &[(crate::process_tree::Identity, Vec<Survivor>)],
+    read: impl FnOnce(Vec<Option<Vec<Survivor>>>) -> R,
+) -> Option<R> {
+    let (processes, _pinned) = windows_owned_processes()?;
+    Some(read(listing_trees(roots, &processes)))
+}
+
+/// Unlike `live_tree_with`, which decides what may be terminated, a process whose identity
+/// cannot be read is left out instead of making the whole tree unknown. An unreadable holder
+/// of a root or known pid stays: it shows that the pid changed hands.
+#[cfg(any(windows, test))]
+fn listing_trees(
+    roots: &[(crate::process_tree::Identity, Vec<Survivor>)],
+    processes: &[Process],
+) -> Vec<Option<Vec<Survivor>>> {
+    roots
+        .iter()
+        .map(|(root, known)| {
+            let readable: Vec<_> = processes
+                .iter()
+                .filter(|p| {
+                    p.identity.is_some()
+                        || p.pid == root.pid
+                        || known.iter().any(|k| k.identity.pid == p.pid)
+                })
+                .cloned()
+                .collect();
+            tree_from(root, known, &readable)
+        })
+        .collect()
+}
+
 /// A live root and candidate share a real Windows parent chain.
 #[cfg(windows)]
 pub(crate) fn process_descends_from(root: u32, candidate: u32) -> Option<bool> {
@@ -576,6 +613,29 @@ mod tests {
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).into()).collect()
     }
+    #[test]
+    fn listing_trees_leave_out_unreadable_processes_instead_of_failing() {
+        let root = crate::process_tree::fixture(10, 100, "C:/owned/root.exe");
+        let process = |pid: u32, parent: u32, born: Option<u64>| Process {
+            pid,
+            parent,
+            executable: format!("{pid}.exe"),
+            identity: born.map(|born| crate::process_tree::fixture(pid, born, "C:/owned/root.exe")),
+        };
+        let processes = [
+            process(10, 1, Some(100)),
+            process(20, 10, Some(120)),
+            process(30, 10, None),
+        ];
+        assert_eq!(tree_from(&root, &[], &processes), None);
+        let trees = listing_trees(&[(root.clone(), Vec::new())], &processes);
+        let pids: Vec<_> = trees[0].iter().flatten().map(|p| p.identity.pid).collect();
+        assert_eq!(pids, [10, 20]);
+        // An unreadable holder of the root pid still voids the tree.
+        let taken = [process(10, 1, None)];
+        assert_eq!(listing_trees(&[(root, Vec::new())], &taken), [None]);
+    }
+
     #[test]
     fn process_matching_does_not_use_printed_text_or_arbitrary_arguments() {
         assert_eq!(classify("/opt/codex", &[]), Some("codex"));

@@ -118,6 +118,19 @@ Authoritative sources: `API_COMMANDS` and the pane/agent parsers in [src/api/cli
 | `pane report-agent <id> --source ID --agent LABEL --state idle\|working\|blocked\|unknown [--message TEXT] [--seq N] [-- RESUME_CMD...]` | Hooks report agent state. |
 | `pane release-agent <id> --source ID --agent LABEL [--seq N]` | Release that report. |
 | `pane report-metadata pN --source ID [--token K=V] ...` | Display metadata; see [metadata-display.md](metadata-display.md). |
+| `pane ports [TARGET]` | Listening TCP ports of the processes in each pane; see [Listening ports](#listening-ports). No target = every pane. |
+
+#### Listening ports
+
+```sh
+crewdesk-hub pane ports p3
+# {"result":{"panes":[{"pane_id":"p3","ports":[{"pid":4242,"process":"node.exe","address":"0.0.0.0","addresses":["0.0.0.0","::"],"port":3000}]}]}}
+```
+
+- One entry per process and port. Its IPv4 and IPv6 sockets are merged: `addresses` has them all, `address` is the first (IPv4 before IPv6, the wildcard before specific addresses). `process` is the executable name (on Linux, the kernel's name of at most 15 characters).
+- It reads the system when you run it; nothing polls or caches. Windows and Linux only; other platforms answer `not_supported`. A pane whose process tree cannot be established has an `error` field.
+- Attribution follows parent process links from the pane's shell. A server whose parent process has exited (for example one started through a launcher that returned) may not be attributed to its pane. Ports opened on a pane's behalf by processes outside its tree are not listed either: Windows HTTP.sys (`HttpListener`, IIS; owned by PID 4), WSL and Docker relays, services. On Linux, sockets of other users' processes (`sudo`) are not visible.
+- For a saved machine use `crewdesk-hub --machine ID pane ports`; the remote hub answers for its own panes and needs a version that has this command.
 
 ### 4.2 Agent (`agent`)
 

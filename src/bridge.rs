@@ -59,6 +59,7 @@ const METHODS: &[&str] = &[
     "pane.report-agent",
     "pane.report-metadata",
     "pane.release-agent",
+    "pane.ports",
     "agent.list",
     "agent.get",
     "agent.read",
