@@ -19,7 +19,7 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 proptest.workspace = true
 # The frame benchmark and the partial-repaint check drive the CPU renderer offscreen.
 # It is already in the graph through acme-platform and is not linked into any binary.
-acme-render-cpu = { package = "acmeui-render-cpu", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "3bb98c1c717003426e97a913b8f31e049901085d" }
+acme-render-cpu = { package = "acmeui-render-cpu", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "1fc19f767d2d8f31e2bc5165f384db44856f3b95" }
 
 [patch.crates-io]
 vt100 = { path = "vendor/vt100" }
@@ -87,10 +87,10 @@ ureq = { version = "~3.4", default-features = false, features = ["rustls"] }
 
 # Desktop shell: AcmeUI-Native (wgpu with a CPU fallback; system fonts only).
 # Sibling checkout during development; pin a git rev before CI.
-acme-core = { package = "acmeui-core", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "3bb98c1c717003426e97a913b8f31e049901085d", optional = true }
-acme-text = { package = "acmeui-text", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "3bb98c1c717003426e97a913b8f31e049901085d", optional = true }
-acme-theme = { package = "acmeui-theme", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "3bb98c1c717003426e97a913b8f31e049901085d", optional = true }
-acme-platform = { package = "acmeui-platform", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "3bb98c1c717003426e97a913b8f31e049901085d", optional = true }
+acme-core = { package = "acmeui-core", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "1fc19f767d2d8f31e2bc5165f384db44856f3b95", optional = true }
+acme-text = { package = "acmeui-text", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "1fc19f767d2d8f31e2bc5165f384db44856f3b95", optional = true }
+acme-theme = { package = "acmeui-theme", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "1fc19f767d2d8f31e2bc5165f384db44856f3b95", optional = true }
+acme-platform = { package = "acmeui-platform", git = "https://github.com/stevenke1981/AcmeUI-Native.git", rev = "1fc19f767d2d8f31e2bc5165f384db44856f3b95", optional = true }
 
 
 [target.'cfg(unix)'.dependencies]

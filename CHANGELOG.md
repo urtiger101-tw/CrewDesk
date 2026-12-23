@@ -16,6 +16,8 @@
   read and open in full; dialogs work from the keyboard and a held Enter cannot confirm one;
   Ctrl+Shift+P opens the menu; a workspace is renamed from its sidebar row; the sidebar folds in
   narrow windows; the IME composition stays on the grid.
+- Updated AcmeUI-Native to `1fc19f7`: the IME candidate window follows the caret after each repaint
+  instead of lagging one step behind or opening at the mouse.
 - `pane ports` lists the TCP ports a pane's processes listen on. Crashes are recorded locally and
   shown by `doctor`; nothing is sent anywhere.
 - Scripts can trust the CLI more: a failed pane write is reported as `pane_input_failed`, a
