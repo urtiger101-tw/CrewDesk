@@ -823,7 +823,10 @@ fn a_held_frame_still_takes_events_as_they_arrive() {
         other.send(7u8).unwrap();
     });
     let start = Instant::now();
-    assert_eq!(receive_within(&receiver, Duration::from_secs(5)), Ok(Some(7)));
+    assert_eq!(
+        receive_within(&receiver, Duration::from_secs(5)),
+        Ok(Some(7))
+    );
     assert!(start.elapsed() < Duration::from_secs(1));
     writer.join().unwrap();
     drop(sender);

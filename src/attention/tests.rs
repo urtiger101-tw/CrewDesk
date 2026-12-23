@@ -492,7 +492,11 @@ fn attention_event_fires_once_per_edge() {
 
 #[test]
 fn a_quiet_screen_is_read_once_until_something_changes_it() {
-    let shared = setup_pane_with_text("Run? [y/n]", Duration::from_secs(5), Some(detected("claude")));
+    let shared = setup_pane_with_text(
+        "Run? [y/n]",
+        Duration::from_secs(5),
+        Some(detected("claude")),
+    );
     let reads = || SCREEN_READS.with(std::cell::Cell::get);
     let before = reads();
     for _ in 0..4 {
@@ -505,7 +509,12 @@ fn a_quiet_screen_is_read_once_until_something_changes_it() {
     // A resize reaches the hub as a new revision, without new output.
     {
         let mut st = lock(&shared);
-        st.panes.get_mut(&9).unwrap().parser.screen_mut().set_size(12, 60);
+        st.panes
+            .get_mut(&9)
+            .unwrap()
+            .parser
+            .screen_mut()
+            .set_size(12, 60);
         st.desktop.pane_changed(9, (12, 60), false, false);
     }
     refresh(&shared);
@@ -517,7 +526,8 @@ fn a_quiet_screen_is_read_once_until_something_changes_it() {
     {
         let mut st = lock(&shared);
         let pane = st.panes.get_mut(&9).unwrap();
-        pane.parser.process(b"\r\nbuilding\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6");
+        pane.parser
+            .process(b"\r\nbuilding\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6");
         pane.last_output = Instant::now() - Duration::from_secs(5);
         st.desktop.pane_changed(9, (12, 60), false, false);
     }

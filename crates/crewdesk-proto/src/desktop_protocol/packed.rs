@@ -66,11 +66,11 @@ fn pack_cells(cells: &[GridCell]) -> Vec<CellRun> {
     let mut index = 0;
     while index < cells.len() {
         let cell = &cells[index];
-        let attrs = u8::from(cell.attrs.bold) * BOLD
-            | u8::from(cell.attrs.dim) * DIM
-            | u8::from(cell.attrs.italic) * ITALIC
-            | u8::from(cell.attrs.underline) * UNDERLINE
-            | u8::from(cell.attrs.inverse) * INVERSE;
+        let attrs = (u8::from(cell.attrs.bold) * BOLD)
+            | (u8::from(cell.attrs.dim) * DIM)
+            | (u8::from(cell.attrs.italic) * ITALIC)
+            | (u8::from(cell.attrs.underline) * UNDERLINE)
+            | (u8::from(cell.attrs.inverse) * INVERSE);
         let paired = cell.width == 2 && cells.get(index + 1) == Some(&continuation());
         let character = single(&cell.text);
         index += if paired && character.is_some() { 2 } else { 1 };

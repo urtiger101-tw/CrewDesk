@@ -324,7 +324,9 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
         // A frame too close behind the previous one is held back, and the client is still
         // served while it waits.
         let due = pending.is_none() && dirty.load(Ordering::Acquire);
-        let hold = due.then(|| frame_wait(last_frame, Instant::now())).flatten();
+        let hold = due
+            .then(|| frame_wait(last_frame, Instant::now()))
+            .flatten();
         if due && hold.is_none() {
             // Cleared before the capture: a later change asks for another frame.
             dirty.swap(false, Ordering::AcqRel);
@@ -798,14 +800,7 @@ pub(super) fn next_transaction_with(
     if encoding.patches
         && let Some(base) = baseline
         && let Some(seq) = base.seq.checked_add(1)
-        && let Ok(transaction) = patch_of(
-            &base.frame,
-            frame,
-            base.stream,
-            seq,
-            base.seq,
-            limits,
-        )
+        && let Ok(transaction) = patch_of(&base.frame, frame, base.stream, seq, base.seq, limits)
         && fits(&transaction, base.encoded_bytes)
     {
         return Some(transaction);
