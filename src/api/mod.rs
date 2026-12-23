@@ -476,8 +476,27 @@ pub fn pane_json(st: &State, pid: usize) -> Option<Value> {
     Some(pane)
 }
 
-/// Server entry point for every API request. Long waits must not hold the lock.
+/// Server entry point for every API request. Long waits must not hold the lock. The hub itself
+/// calls [`handle_for`]; this is for callers with no connection to watch.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn handle(shared: &Shared, req: Request) -> ApiResult {
+    handle_for(shared, req, &|| false)
+}
+
+/// Stop a wait whose caller disconnected: nobody is left to read its reply.
+pub(crate) fn still_connected(gone: &dyn Fn() -> bool) -> Result<(), ApiError> {
+    if gone() {
+        Err(ApiError::new(
+            "client_disconnected",
+            "the caller closed the connection",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// [`handle`] for a connected caller: waits end once `gone` reports that it left.
+pub(crate) fn handle_for(shared: &Shared, req: Request, gone: &dyn Fn() -> bool) -> ApiResult {
     crate::guard::admit(shared, &req)?;
     match req {
         Request::ProfileList => crate::profile::summaries(&lock(shared)).map(Reply::Json),
@@ -527,10 +546,10 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
         | Request::AgentPrompt { .. }
         | Request::AgentWait { .. }
         | Request::AgentRename { .. }
-        | Request::AgentFocus { .. } => agent::handle(shared, req),
+        | Request::AgentFocus { .. } => agent::handle_for(shared, req, gone),
         Request::Guard(req) => crate::guard::handle(shared, req),
         Request::DryRun(inner) => dry_run::plan(shared, *inner),
-        other => pane::handle(shared, other),
+        other => pane::handle_for(shared, other, gone),
     }
 }
 

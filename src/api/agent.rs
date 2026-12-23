@@ -156,8 +156,14 @@ struct Report {
     resume: Vec<String>,
 }
 
-/// Dispatch for agent requests. Other requests are routed by `api::handle`.
+/// [`handle_for`] for a caller that cannot disconnect.
+#[cfg(test)]
 pub fn handle(shared: &Shared, req: Request) -> ApiResult {
+    handle_for(shared, req, &|| false)
+}
+
+/// Dispatch for agent requests. Other requests are routed by `api::handle`.
+pub(super) fn handle_for(shared: &Shared, req: Request, gone: &dyn Fn() -> bool) -> ApiResult {
     let start = Instant::now();
     let value = match req {
         Request::PaneReportAgent {
@@ -199,9 +205,9 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
         } => return read_agent(shared, &target, source, lines),
         Request::AgentSendKeys { target, keys } => send_keys_to(shared, &target, &keys),
         Request::AgentPrompt { target, text, wait } => {
-            agent_prompt(shared, &target, &text, wait.as_ref(), start)
+            agent_prompt(shared, &target, &text, wait.as_ref(), start, gone)
         }
-        Request::AgentWait { target, wait } => agent_wait(shared, &target, &wait, start),
+        Request::AgentWait { target, wait } => agent_wait(shared, &target, &wait, start, gone),
         Request::AgentRename { target, name } => rename_agent(shared, &target, name),
         Request::AgentFocus { target } => focus_agent(shared, &target),
         other => {
@@ -551,9 +557,11 @@ fn poll_until(
     shared: &Shared,
     occupant: Occupant,
     deadline: Option<Instant>,
+    gone: &dyn Fn() -> bool,
     hit: impl Fn(Status, &State) -> bool,
 ) -> Result<Outcome, ApiError> {
     loop {
+        super::still_connected(gone)?;
         {
             let st = lock(shared);
             let status = occupant.check(&st)?;
@@ -579,11 +587,12 @@ fn wait_for(
     shared: &Shared,
     occupant: Occupant,
     deadline: Option<Instant>,
+    gone: &dyn Fn() -> bool,
     until: &[Status],
     passed: impl Fn(&State) -> bool,
 ) -> Result<(Status, Value), ApiError> {
     let hit = |s, st: &State| matches_until(until, s) || passed(st);
-    match poll_until(shared, occupant, deadline, hit)? {
+    match poll_until(shared, occupant, deadline, gone, hit)? {
         Outcome::Matched(s, agent) => Ok((s, agent)),
         Outcome::Expired => Err(timeout_error(
             occupant.pane,
@@ -597,11 +606,12 @@ fn agent_wait(
     target: &Target,
     wait: &WaitSpec,
     start: Instant,
+    gone: &dyn Fn() -> bool,
 ) -> Result<Value, ApiError> {
     let occupant = Occupant::resolve(&lock(shared), target)?;
     let until = until_set(&wait.until);
     let end = deadline(start, wait.timeout_ms);
-    let (status, agent) = wait_for(shared, occupant, end, &until, |_| false)?;
+    let (status, agent) = wait_for(shared, occupant, end, gone, &until, |_| false)?;
     Ok(json!({"agent": agent, "status": status.as_str()}))
 }
 
@@ -613,6 +623,7 @@ fn await_start(
     occupant: Occupant,
     caller: Option<Instant>,
     sent: Turns,
+    gone: &dyn Fn() -> bool,
 ) -> Result<(), ApiError> {
     let stall = Instant::now() + PROMPT_START_LIMIT;
     let caller_first = caller.is_some_and(|c| c <= stall);
@@ -620,7 +631,7 @@ fn await_start(
     let started = |s, st: &State| {
         matches!(s, Status::Working | Status::Blocked) || st.panes[&occupant.pane].turns != sent
     };
-    match poll_until(shared, occupant, deadline, started)? {
+    match poll_until(shared, occupant, deadline, gone, started)? {
         Outcome::Matched(..) => Ok(()),
         Outcome::Expired if caller_first => {
             Err(timeout_error(occupant.pane, "prompt not started in time"))
@@ -641,6 +652,7 @@ fn agent_prompt(
     text: &str,
     wait: Option<&WaitSpec>,
     start: Instant,
+    gone: &dyn Fn() -> bool,
 ) -> Result<Value, ApiError> {
     let caller = wait.and_then(|wait| deadline(start, wait.timeout_ms));
     let (occupant, before, turns, pasted) = {
@@ -708,14 +720,14 @@ fn agent_prompt(
         return Ok(json!({"sent": true, "agent": agent}));
     };
     if before != Status::Working {
-        await_start(shared, occupant, caller, turns)?;
+        await_start(shared, occupant, caller, turns, gone)?;
     }
     let until = until_set(&wait.until);
     // `working` can be over before the first poll: the report is the evidence.
     let worked = |st: &State| {
         until.contains(&Status::Working) && st.panes[&occupant.pane].turns.working > turns.working
     };
-    let (status, agent) = wait_for(shared, occupant, caller, &until, worked)?;
+    let (status, agent) = wait_for(shared, occupant, caller, gone, &until, worked)?;
     Ok(json!({"sent": true, "agent": agent, "status": status.as_str()}))
 }
 

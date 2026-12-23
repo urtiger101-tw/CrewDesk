@@ -6,7 +6,7 @@
 //! close), `keys` (key specs to bytes, send, submit), `read` (pane text and the wait matcher).
 use super::{
     ApiError, ApiResult, POLL_INTERVAL, Pattern, ReadSource, Reply, Request, lock, pane_id_str,
-    pane_json,
+    pane_json, still_connected,
 };
 use crate::server::{Shared, State};
 use serde_json::json;
@@ -49,7 +49,13 @@ fn run_enter_delay(shared: &Shared, pid: usize) -> u64 {
     }
 }
 
+/// [`handle_for`] for a caller that cannot disconnect.
+#[cfg(test)]
 pub fn handle(shared: &Shared, req: Request) -> ApiResult {
+    handle_for(shared, req, &|| false)
+}
+
+pub(super) fn handle_for(shared: &Shared, req: Request, gone: &dyn Fn() -> bool) -> ApiResult {
     match req {
         Request::PaneResume { pane } => resume(shared, pane),
         Request::ApiSnapshot
@@ -71,7 +77,7 @@ pub fn handle(shared: &Shared, req: Request) -> ApiResult {
         | Request::PaneSendKeys { .. }
         | Request::PaneRun { .. }
         | Request::PaneSubmit { .. }
-        | Request::PaneWaitOutput { .. } => io_op(shared, req),
+        | Request::PaneWaitOutput { .. } => io_op(shared, req, gone),
         other => Err(unexpected(&other)),
     }
 }
@@ -117,7 +123,7 @@ fn pane_reply(st: &State, pid: usize) -> ApiResult {
 // terminal I/O: read, send text/keys, run, wait
 // ---------------------------------------------------------------------------
 
-fn io_op(shared: &Shared, req: Request) -> ApiResult {
+fn io_op(shared: &Shared, req: Request, gone: &dyn Fn() -> bool) -> ApiResult {
     match req {
         Request::PaneRead {
             pane,
@@ -142,7 +148,7 @@ fn io_op(shared: &Shared, req: Request) -> ApiResult {
             source,
             lines,
             timeout_ms,
-        } => wait_output(shared, pane, &pattern, source, lines, timeout_ms),
+        } => wait_output(shared, pane, &pattern, source, lines, timeout_ms, gone),
         other => Err(unexpected(&other)),
     }
 }
@@ -192,10 +198,12 @@ fn wait_output(
     source: ReadSource,
     lines: Option<usize>,
     timeout_ms: Option<u64>,
+    gone: &dyn Fn() -> bool,
 ) -> ApiResult {
     let matcher = Matcher::new(pattern)?;
     let deadline = timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     loop {
+        still_connected(gone)?;
         if let Some(line) = find_line(shared, pane, &matcher, source, lines)? {
             return Ok(Reply::Json(json!({"matched": true, "line": line})));
         }
