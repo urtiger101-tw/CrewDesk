@@ -361,12 +361,7 @@ fn peer_closed(stream: &interprocess::local_socket::Stream) -> bool {
     ready > 0 && poll.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
-fn conn_api(
-    shared: &Shared,
-    mut w: impl Write,
-    req: crate::api::Request,
-    gone: &dyn Fn() -> bool,
-) {
+fn conn_api(shared: &Shared, mut w: impl Write, req: crate::api::Request, gone: &dyn Fn() -> bool) {
     let expected_epoch = match &req {
         crate::api::Request::ServerStop => Some(None),
         crate::api::Request::ServerStopForRestart { expected_epoch } => {

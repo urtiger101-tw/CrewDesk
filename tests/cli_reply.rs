@@ -1,9 +1,7 @@
 //! A one-shot command must not exit 0 when the hub's reply is missing or cut off. The hub here
 //! is a fixture on a private socket; no daemon is started or contacted.
 mod common;
-use interprocess::local_socket::{
-    GenericFilePath, GenericNamespaced, ListenerOptions, prelude::*,
-};
+use interprocess::local_socket::{GenericFilePath, GenericNamespaced, ListenerOptions, prelude::*};
 use std::io::{Read, Write};
 use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};

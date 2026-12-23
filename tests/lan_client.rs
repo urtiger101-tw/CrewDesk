@@ -607,7 +607,10 @@ fn first_use_pairing_is_pinned_to_the_fingerprint_that_was_confirmed() {
     )
     .unwrap_err();
     assert_eq!(shown.as_deref(), Some(hub.pin.as_str()));
-    assert!(format!("{error:#}").contains("fingerprint changed"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("fingerprint changed"),
+        "{error:#}"
+    );
 }
 
 #[test]

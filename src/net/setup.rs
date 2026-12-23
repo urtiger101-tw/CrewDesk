@@ -288,8 +288,7 @@ pub fn join(
     if let Some(label) = label {
         crate::remote::store::validate_label(label)?;
     }
-    let fingerprint =
-        client::probe_fingerprint(&endpoint, pin, proto::HANDSHAKE_TIMEOUT, control)?;
+    let fingerprint = client::probe_fingerprint(&endpoint, pin, proto::HANDSHAKE_TIMEOUT, control)?;
     let code = authorize(&fingerprint)?;
     ensure!(
         code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
