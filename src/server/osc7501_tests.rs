@@ -434,6 +434,43 @@ fn root_exit_with_survivors_announces_the_cleared_program_status() {
 }
 
 #[test]
+fn program_app_names_the_pane_title_and_sidebar() {
+    let (mut st, _, _) = mock_pane_state();
+    st.panes.get_mut(&9).unwrap().label = Some("build".into());
+    let display =
+        |st: &State| crate::metadata::display::pane(st, 9, crate::i18n::Lang::En).unwrap();
+    assert_eq!(display(&st).title, "build");
+    let mut stream = ProgramOsc::default();
+    process_pane_output(
+        &mut st,
+        9,
+        &mut stream,
+        b"\x1b]7501;state=working:app=codex\x07",
+    );
+    let shown = display(&st);
+    assert_eq!(
+        (shown.title.as_str(), shown.sidebar.as_str()),
+        ("codex", "codex")
+    );
+    assert_eq!(shown.agent.as_deref(), Some("codex"));
+    assert_eq!(shown.kind_source, "program-status");
+    // Process detection is the weaker source.
+    st.panes.get_mut(&9).unwrap().detected_agent = Some(crate::agent_detection::Detection {
+        agent: "gemini".into(),
+        executable: "gemini".into(),
+        process_id: 101,
+        evidence: "test",
+    });
+    assert_eq!(display(&st).title, "codex");
+    process_pane_output(&mut st, 9, &mut stream, b"\x1b]7501;state=clear\x07");
+    let shown = display(&st);
+    assert_eq!(
+        (shown.title.as_str(), shown.kind_source),
+        ("gemini", "process-detection")
+    );
+}
+
+#[test]
 fn program_status_does_not_change_saved_layout() {
     // RuntimePaths is initialized once. Scope the production save to a fresh path in
     // a child test process, without changing the environment of parallel tests.

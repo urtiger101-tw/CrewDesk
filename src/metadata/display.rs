@@ -282,10 +282,9 @@ pub fn pane(st: &State, pid: usize, lang: Lang) -> Option<PaneDisplay> {
     let s = &st.sessions[si];
     let w = &s.windows[wi];
     let explicit = p.agent.as_ref();
-    let detected = p.detected_agent.as_ref();
-    let kind = explicit
-        .map(|a| a.agent.as_str())
-        .or_else(|| detected.map(|d| d.agent.as_str()));
+    // Explicit report, then the program's own OSC 7501 label, then process detection.
+    let effective = p.effective_agent_kind();
+    let kind = effective.map(|(kind, _)| kind);
     let now = Instant::now();
     let presentation = st.metadata.presentation(
         Key::Pane(pid),
@@ -300,7 +299,7 @@ pub fn pane(st: &State, pid: usize, lang: Lang) -> Option<PaneDisplay> {
         .or(kind);
     let terminal_title = informative_terminal_title(
         p.parser.callbacks().terminal_title.as_deref(),
-        explicit.is_some() || detected.is_some(),
+        kind.is_some(),
         &w.name,
     );
     let title = pane_title(
@@ -391,13 +390,7 @@ pub fn pane(st: &State, pid: usize, lang: Lang) -> Option<PaneDisplay> {
         identity_accent,
         sidebar,
         sidebar_spans,
-        kind_source: if explicit.is_some() {
-            "explicit-report"
-        } else if detected.is_some() {
-            "process-detection"
-        } else {
-            "none"
-        },
+        kind_source: effective.map_or("none", |(_, source)| source),
         presentation,
     })
 }
