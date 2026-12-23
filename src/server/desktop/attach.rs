@@ -4,6 +4,7 @@ use crate::server::desktop::agent_sessions::{
     Throttle, agent_sessions_update, withhold_unfit_agent_sessions,
 };
 use crate::server::desktop::capture::{PaneView, capture, same_view_metadata};
+use crate::server::desktop::controls::CachedControls;
 use crate::server::desktop::target::request_id;
 use crate::server::desktop::*;
 
@@ -342,6 +343,7 @@ pub(crate) fn attach(hello: GridHello, stream: Arc<Stream>, shared: Shared, loca
             {
                 let revision = model.revision;
                 connection.arm(Some(Instant::now() + ACK_TIMEOUT));
+                let model = GridControls::clone(&model);
                 if connection
                     .write(GridServerMessage::Controls(model), limits.frame_bytes)
                     .is_err()
@@ -673,7 +675,7 @@ struct PreparedGrid {
 
 struct PreparedFrame {
     grid: Option<PreparedGrid>,
-    controls: Option<GridControls>,
+    controls: Option<Arc<CachedControls>>,
 }
 
 /// Whether two frames show the same thing. The view revision is ignored: every
@@ -738,13 +740,13 @@ fn prepare_frame(
     let acknowledged = baseline.map(|base| (&base.frame, base.pane_views.as_slice()));
     let capture = capture(shared, id, acknowledged)?;
     let controls = capture.controls;
-    if let Some(model) = &controls {
-        grid::write_frame(
-            &mut io::sink(),
-            &ServerMsg::Grid(Box::new(GridServerMessage::Controls(model.clone()))),
-            limits.frame_bytes,
-        )
-        .map_err(|_| GridError::LimitExceeded)?;
+    // The limit `write_frame` applies.
+    let frame_bytes = limits.frame_bytes.min(MAX_FRAME_BYTES) as usize;
+    if controls
+        .as_ref()
+        .is_some_and(|model| model.wire_bytes > frame_bytes)
+    {
+        return Err(GridError::LimitExceeded);
     }
     let grid = capture
         .grid

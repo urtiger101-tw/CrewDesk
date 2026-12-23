@@ -206,6 +206,8 @@ pub(crate) struct Hub {
     /// May go stale (closed, or every follower moved itself); `State::followed_workspace_id`
     /// checks it is live and still followed.
     followed: Option<usize>,
+    /// The controls model last built; see `controls::cached_controls`.
+    controls: Option<Arc<controls::CachedControls>>,
 }
 
 impl Hub {
