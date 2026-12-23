@@ -72,18 +72,8 @@ impl State {
                 literal,
                 keys,
             } => {
-                let si = self.target_session(target.as_deref())?;
-                let pid = self.active_pane(si);
-                if guarded {
-                    self.guard
-                        .refuse_text(pid)
-                        .map_err(|e| format!("{e}; send-keys was not delivered"))?;
-                }
-                let bytes: Vec<u8> = keys
-                    .iter()
-                    .flat_map(|k| commands::send_key_bytes(k, literal))
-                    .collect();
-                self.write_pane(pid, &bytes);
+                // Under the lock only a refused write is visible; `conn_run` also waits.
+                self.queue_send_keys(target.as_deref(), literal, &keys, guarded)?;
             }
             Cmd::CapturePane { target, .. } => {
                 let text = self.capture(target.as_deref())?;

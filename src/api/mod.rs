@@ -659,3 +659,6 @@ mod tests {
         assert_eq!(clean_text("中文字", 2).as_deref(), Some("中文"));
     }
 }
+
+#[cfg(test)]
+mod input_tests;

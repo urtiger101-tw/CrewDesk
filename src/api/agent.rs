@@ -448,9 +448,12 @@ fn read_agent(
 }
 
 fn send_keys_to(shared: &Shared, target: &Target, keys: &[String]) -> Result<Value, ApiError> {
-    let mut st = lock(shared);
-    let pid = resolve_target(&st, target)?;
-    pane_api::send_keys(&mut st, pid, keys)?;
+    let pending = {
+        let mut st = lock(shared);
+        let pid = resolve_target(&st, target)?;
+        pane_api::send_keys(&mut st, pid, keys)?
+    };
+    pending.confirm()?;
     Ok(json!({"sent": true}))
 }
 
@@ -613,7 +616,7 @@ fn agent_prompt(
     start: Instant,
 ) -> Result<Value, ApiError> {
     let caller = wait.and_then(|wait| deadline(start, wait.timeout_ms));
-    let (occupant, before) = {
+    let (occupant, before, pasted) = {
         let mut st = lock(shared);
         let occupant = Occupant::resolve(&st, target)?;
         let before = occupant.check(&st)?;
@@ -637,15 +640,17 @@ fn agent_prompt(
         st.guard.refuse(occupant.pane)?;
         // The identity check and text write share a lock. Do not delegate to pane::submit,
         // which is intentionally identity-agnostic for ordinary shell commands.
-        st.paste(occupant.pane, text);
+        let pasted = pane_api::PendingInput::paste(&mut st, occupant.pane, text)?;
         st.mark_dirty();
-        (occupant, before)
+        (occupant, before, pasted)
     };
+    // Enter follows only a paste the pane accepted.
+    pasted.confirm()?;
     let delay = Duration::from_millis(SUBMIT_ENTER_DELAY_MS);
     std::thread::sleep(caller.map_or(delay, |end| {
         delay.min(end.saturating_duration_since(Instant::now()))
     }));
-    {
+    let (entered, agent) = {
         let mut st = lock(shared);
         if occupant.check(&st)? == Status::Blocked {
             return Err(ApiError::new(
@@ -666,14 +671,13 @@ fn agent_prompt(
         // the pasted text stays in the composer, unsent.
         st.guard.refuse(occupant.pane)?;
         // A replacement after paste must never receive the delayed Enter.
-        st.write_pane(occupant.pane, b"\r");
+        let entered = pane_api::PendingInput::write(&mut st, occupant.pane, b"\r")?;
         st.mark_dirty();
-        if wait.is_none() {
-            return Ok(json!({"sent": true, "agent": pane_obj(&st, occupant.pane)?}));
-        }
-    }
+        (entered, pane_obj(&st, occupant.pane)?)
+    };
+    entered.confirm()?;
     let Some(wait) = wait else {
-        unreachable!("non-waiting prompt returned after Enter")
+        return Ok(json!({"sent": true, "agent": agent}));
     };
     if before != Status::Working {
         await_start(shared, occupant, caller)?;

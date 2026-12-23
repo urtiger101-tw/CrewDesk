@@ -22,7 +22,7 @@ pub(crate) mod submit;
 // Kept public path for `super::pane::key_bytes`; no caller outside this module uses it yet.
 #[allow(unused_imports)]
 pub use keys::key_bytes;
-pub use keys::{send_keys, submit, submit_human};
+pub use keys::{PendingInput, send_keys, submit, submit_human};
 pub use read::read_text;
 pub use resume::{resume, resume_pane};
 
@@ -159,19 +159,27 @@ fn read_pane(shared: &Shared, pane: usize, source: ReadSource, lines: Option<usi
 /// the lock on its own: a hold or pause-all that lands in between must still stop this write, so
 /// the guard is re-checked here, under the same lock as the write.
 fn send_text(shared: &Shared, pane: usize, text: &str) -> ApiResult {
-    let mut st = lock(shared);
-    let pid = resolve_pane(&st, Some(pane))?;
-    st.guard.refuse(pid)?;
-    st.write_pane(pid, text.as_bytes());
-    st.mark_dirty();
+    let pending = {
+        let mut st = lock(shared);
+        let pid = resolve_pane(&st, Some(pane))?;
+        st.guard.refuse(pid)?;
+        let pending = PendingInput::write(&mut st, pid, text.as_bytes())?;
+        st.mark_dirty();
+        pending
+    };
+    pending.confirm()?;
     Ok(sent())
 }
 
 fn send_keys_op(shared: &Shared, pane: usize, keys: &[String]) -> ApiResult {
-    let mut st = lock(shared);
-    let pid = resolve_pane(&st, Some(pane))?;
-    send_keys(&mut st, pid, keys)?;
-    st.mark_dirty();
+    let pending = {
+        let mut st = lock(shared);
+        let pid = resolve_pane(&st, Some(pane))?;
+        let pending = send_keys(&mut st, pid, keys)?;
+        st.mark_dirty();
+        pending
+    };
+    pending.confirm()?;
     Ok(sent())
 }
 

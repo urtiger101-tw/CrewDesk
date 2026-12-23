@@ -360,19 +360,39 @@ fn conn_run(shared: &Shared, mut w: impl Write, line: String) {
         _ => None,
     };
     let mut st = crate::api::lock(shared);
+    let mut typed = None;
     let res = match (parsed, source) {
         (Ok(Cmd::SourceFile(_)), Some(source)) => source
             .and_then(|source| st.apply_config_source(source))
             .map(|_| String::new()),
+        (
+            Ok(Cmd::SendKeys {
+                target,
+                literal,
+                keys,
+            }),
+            _,
+        ) => st
+            .queue_send_keys(target.as_deref(), literal, &keys, true)
+            .map(|receipt| {
+                typed = Some(receipt);
+                String::new()
+            }),
         (parsed, _) => parsed.and_then(|c| run_cli_command(&mut st, shared, c)),
     };
-    let msg = match res {
+    let mut msg = match res {
         Ok(t) => ServerMsg::Text(t),
         Err(e) => ServerMsg::Error(e),
     };
     // Keep the lock through the reply when no sessions are left (see conn_kill).
     if !st.sessions.is_empty() {
         drop(st);
+    }
+    // send-keys never empties the sessions, so the lock is already released here.
+    if let Some(receipt) = typed
+        && let Err(error) = receipt.wait_timeout(Duration::from_secs(2))
+    {
+        msg = ServerMsg::Error(format!("send-keys was not confirmed: {error}"));
     }
     let _ = write_msg(&mut w, &msg);
 }
@@ -559,6 +579,29 @@ mod tests {
         assert!(crate::api::lock(&shared).sessions.is_empty());
         assert!(!w.held.is_empty(), "the reply was written");
         assert!(w.held.iter().all(|&held| held));
+    }
+
+    #[test]
+    fn legacy_send_keys_reports_a_failed_pane_write() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut state, _, _) = crate::server::mock_pane_state();
+        state.panes.get_mut(&9).unwrap().writer =
+            crate::server::input_writer::QueuedWriter::new(Box::new(Broken)).unwrap();
+        let shared = Arc::new(Mutex::new(state));
+        let mut bytes = Vec::new();
+        conn_run(&shared, &mut bytes, "send-keys x".to_string());
+        match crate::proto::read_msg(&mut bytes.as_slice()).unwrap() {
+            ServerMsg::Error(error) => assert!(error.contains("send-keys"), "{error}"),
+            other => panic!("expected an error reply, got {other:?}"),
+        }
     }
 
     /// The legacy CLI `split-window --command` / `new-window --command` type the command into a

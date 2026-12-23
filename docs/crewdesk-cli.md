@@ -72,6 +72,7 @@ Non-interactive alternatives: `crewdesk-hub new -d -s NAME` (create in backgroun
 | `agent_blocked` | The agent is waiting for approval or a question. Send no input; read the screen and ask the human. |
 | `agent_prompt_stalled` | The prompt was sent but the agent did not start. `read` before resending. |
 | `invalid_argument` | Fix the arguments and retry. Nothing was sent. |
+| `pane_input_failed` | The pane did not accept the input within 2 s, or its input is gone. The input may be missing or partial, and a later Enter was not sent. `read` before resending. |
 | `session_not_found` | There is no such session. Report it; do not create one implicitly. |
 | `server_not_running` | No daemon is running. API commands print this JSON and exit 1; start one with `new -d -s NAME` only if that is your job. |
 | `message_conflict` | `msg send` reused a `--key` with different content. |
