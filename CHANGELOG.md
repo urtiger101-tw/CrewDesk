@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Worktrees can be finished as well as started. All of it is opt-in:
+  `worktree remove --discard-build-output` lets regenerable build output (and files identical to
+  the main checkout's) go with the worktree, `--delete-merged-branch` deletes the local branch
+  once it is proven merged, including squash merges, and
+  `worktree create --command|--profile|--account` starts an agent in the new worktree. A refused
+  removal now names the blocking paths. Symlinks and junctions are removed as links, never
+  followed. See `docs/automation.md`.
 - Agent sessions can answer an agent's questions, one answer per question (as t3code does).
   Codex `requestUserInput` and Claude `AskUserQuestion` requests now list their questions in
   `agent-session read` and on the desktop card. Answer with
