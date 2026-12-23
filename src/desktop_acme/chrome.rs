@@ -358,7 +358,7 @@ pub(super) fn tooltip_text(zh: bool, action: &UiAction, model: &ChromeModel) -> 
             UiAction::WindowClose => ("Close", "關閉", "Alt+F4"),
             UiAction::CloseTab(_) => ("Close tab", "關閉分頁", ""),
             UiAction::ToggleNewTabMenu => ("New tab menu", "新分頁選單", "Ctrl+Shift+Space"),
-            UiAction::ToggleOverflowMenu => ("More", "更多", ""),
+            UiAction::ToggleOverflowMenu => ("More", "更多", "Ctrl+Shift+P"),
             UiAction::SwitchTab(id) => {
                 return model.tabs.iter().find(|tab| tab.tab_id == *id).map(|tab| {
                     match &tab.host {

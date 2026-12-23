@@ -173,6 +173,8 @@ pub struct Host {
     shift: bool,
     /// Enter went to a menu or dialog and has not been released, so its repeats are dead.
     enter_held: bool,
+    /// The dialog button that Enter and Space press; `None` in a text field.
+    dialog_focus: Option<UiAction>,
     /// How far a dialog that is only text (the full notice, About) is scrolled.
     dialog_scroll: f32,
     hits: Vec<Hit>,
@@ -259,6 +261,7 @@ impl Host {
             cursor: CursorIcon::Default,
             shift: false,
             enter_held: false,
+            dialog_focus: None,
             dialog_scroll: 0.0,
             hits: Vec::new(),
             bodies: Vec::new(),

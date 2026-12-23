@@ -120,6 +120,7 @@ impl Host {
             self.dialog_generation += 1;
             self.dialog_scroll = 0.0;
         }
+        self.dialog_focus = super::super::dialogs::default_focus(&dialog);
         self.dialog = dialog;
         self.app.modal = self.modal();
         self.app.sync_caret();
@@ -271,6 +272,7 @@ impl Host {
             no_panes,
             dialog,
             dialog_scroll: self.dialog_scroll,
+            dialog_focus: self.dialog_focus.clone(),
         }
     }
 

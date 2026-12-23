@@ -187,14 +187,6 @@ impl Panel {
         }
     }
 
-    pub(super) fn next_field(&mut self) {
-        self.active = match self.active {
-            FieldId::Objective => FieldId::Cwd,
-            FieldId::Cwd => FieldId::Scopes,
-            FieldId::Scopes => FieldId::Objective,
-        };
-    }
-
     /// Resuming needs a settled state with work left and nothing of unknown outcome.
     pub(super) fn can_resume(&self) -> bool {
         matches!(self.phase, Phase::Paused | Phase::Failed | Phase::Recovered)

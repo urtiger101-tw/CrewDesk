@@ -19,6 +19,37 @@ fn close_tab(panes: Option<usize>, is_last: bool) -> Dialog {
 
 /// Text of the danger-toned lines, in order.
 #[test]
+fn the_focused_button_is_outlined() {
+    let outlines = |dialog_focus: Option<UiAction>| {
+        let model = ChromeModel {
+            dialog: Dialog::Quit,
+            dialog_focus,
+            ..Default::default()
+        };
+        let (scene, hits) = run(false, |c| {
+            dialog(c, [0.0, 0.0, 900.0, 700.0], &model);
+        });
+        let quit = hits
+            .iter()
+            .find(|hit| hit.action == UiAction::QuitAll)
+            .unwrap()
+            .rect;
+        scene
+            .commands()
+            .iter()
+            .filter(|cmd| {
+                matches!(cmd, DrawCommand::Quad(q)
+                    if q.rect.origin.x.get() == quit[0] - 2.0
+                        && q.rect.size.width.get() == quit[2] + 4.0)
+            })
+            .count()
+    };
+    assert_eq!(outlines(None), 0);
+    assert_eq!(outlines(Some(UiAction::CloseDialog)), 0);
+    assert_eq!(outlines(Some(UiAction::QuitAll)), 1);
+}
+
+#[test]
 fn dialog_errors_wrap_instead_of_being_cut() {
     for error in [
         "the daemon refused the new name because another tab already uses it, try a different one",

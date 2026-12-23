@@ -66,6 +66,8 @@ fn ctrl_shift(key: PlatformKey, ch: Option<char>) -> Option<UiAction> {
         return Some(UiAction::ToggleNewTabMenu);
     }
     match ch? {
+        // Windows Terminal's command palette chord: here it opens the `⋯` menu.
+        'p' => Some(UiAction::ToggleOverflowMenu),
         't' => Some(UiAction::NewTab),
         'w' => Some(UiAction::CloseFocusedPane),
         'b' => Some(UiAction::ToggleSidebar),
@@ -169,6 +171,7 @@ fn centre([x, y, w, h]: [f32; 4]) -> (f32, f32) {
 /// newcomer meets the most useful chords first.
 pub const HELP: &[(&str, &str, &str)] = &[
     ("Alt+Shift+D", "New pane", "新窗格"),
+    ("Ctrl+Shift+P", "Open the ⋯ menu", "開啟 ⋯ 選單"),
     ("Ctrl+Shift+T", "New tab", "新分頁"),
     (
         "Ctrl+Shift+Space",

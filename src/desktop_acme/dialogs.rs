@@ -93,6 +93,83 @@ pub(super) fn dialog_parts(zh: bool, dialog: &Dialog) -> Vec<DialogPart> {
     wrapped
 }
 
+/// The button focused when `dialog` opens: never one that ends or removes anything. A
+/// dialog with a text field starts in the field.
+pub(super) fn default_focus(dialog: &Dialog) -> Option<UiAction> {
+    matches!(
+        dialog,
+        Dialog::Quit
+            | Dialog::RestartHub { .. }
+            | Dialog::ClosePane { .. }
+            | Dialog::CloseTab { .. }
+            | Dialog::About
+            | Dialog::Settings
+            | Dialog::Notice(_)
+    )
+    .then_some(UiAction::CloseDialog)
+}
+
+/// The buttons keys can reach, in reading order. Disabled ones are left out, and so are a
+/// controller's "Edit" buttons while its fields are stops of their own.
+pub(super) fn focusable(zh: bool, dialog: &Dialog) -> Vec<UiAction> {
+    let editing = matches!(dialog, Dialog::Controller(panel) if panel.editing());
+    let mut actions = Vec::new();
+    for part in dialog_parts(zh, dialog) {
+        match part {
+            DialogPart::Buttons(buttons) => {
+                actions.extend(buttons.into_iter().map(|button| button.action));
+            }
+            DialogPart::Device(_, button) => actions.push(button.action),
+            _ => {}
+        }
+    }
+    actions.retain(|action| match action {
+        UiAction::Swallow => false,
+        UiAction::Controller(super::controller::Action::Field(_)) => !editing,
+        _ => true,
+    });
+    actions
+}
+
+/// Scroll a dialog that can scroll until the button `focus` names is in view.
+pub(super) fn reveal(
+    dialog: &mut Dialog,
+    offset: &mut f32,
+    window_height: f32,
+    focus: &UiAction,
+    zh: bool,
+) {
+    let parts = dialog_parts(zh, dialog);
+    let scroll = match dialog {
+        Dialog::Lan(state) => &mut state.scroll,
+        Dialog::Controller(panel) => &mut panel.scroll,
+        Dialog::Notice(_) => offset,
+        _ => return,
+    };
+    // The title and the last row stay put; the rest is what scrolls.
+    let Some(body) = parts.get(1..parts.len().saturating_sub(1)) else {
+        return;
+    };
+    let body_height = (window_height - super::chrome::TITLEBAR_H).max(0.0);
+    let available = (body_height - 2.0 * DIALOG_MARGIN).max(0.0);
+    let card = card_height(&parts).min(available);
+    let view = (card - 2.0 * DIALOG_PAD - TITLE_H - CONTROL_H - 2.0 * DIALOG_GAP).max(0.0);
+    let mut top = 0.0;
+    for part in body {
+        let height = part_height(part);
+        let holds = match part {
+            DialogPart::Buttons(buttons) => buttons.iter().any(|b| b.action == *focus),
+            DialogPart::Device(_, button) => button.action == *focus,
+            _ => false,
+        };
+        if holds {
+            *scroll = scroll.min(top).max(top + height - view).max(0.0);
+            return;
+        }
+        top += height + DIALOG_GAP;
+    }
+}
+
 /// The full status-bar message, with a way to clear it.
 fn notice_parts(zh: bool, text: &str) -> Vec<DialogPart> {
     let mut parts = vec![DialogPart::Line(
@@ -437,9 +514,34 @@ pub fn dialog(canvas: &mut Canvas<'_>, window: [f32; 4], model: &ChromeModel) ->
     let radius = canvas.theme.radii.lg;
     canvas.panel(card, c.surface_overlay, c.border, radius);
     canvas.hit(card, UiAction::Swallow);
-    match scroll {
+    let start = canvas.hits.len();
+    let caret = match scroll {
         Some(scroll) => draw_scrollable(canvas, card, &parts, scroll),
         None => draw_parts(canvas, card, &parts),
+    };
+    if let Some(focus) = &model.dialog_focus {
+        draw_focus(canvas, start, focus);
+    }
+    caret
+}
+
+/// Outline the focused button, found among the card's own hits.
+fn draw_focus(canvas: &mut Canvas<'_>, start: usize, focus: &UiAction) {
+    let shown = canvas.hits[start..]
+        .iter()
+        .rev()
+        .find(|hit| hit.action == *focus && hit.rect[2] > 0.0 && hit.rect[3] > 0.0)
+        .map(|hit| hit.rect);
+    if let Some([x, y, w, h]) = shown {
+        let ink = canvas.theme.colors.foreground;
+        let radius = canvas.theme.radii.md;
+        paint::framed(
+            canvas.scene,
+            [x - 2.0, y - 2.0, w + 4.0, h + 4.0],
+            to_color(ink.with_alpha(0.0)),
+            radius,
+            (2.0, to_color(ink)),
+        );
     }
 }
 

@@ -339,7 +339,11 @@ fn tooltip_text_covers_caption_tab_and_menu_controls() {
             "New tab menu  Ctrl+Shift+Space",
             "新分頁選單  Ctrl+Shift+Space",
         ),
-        (UiAction::ToggleOverflowMenu, "More", "更多"),
+        (
+            UiAction::ToggleOverflowMenu,
+            "More  Ctrl+Shift+P",
+            "更多  Ctrl+Shift+P",
+        ),
     ];
     for (action, en, zh) in cases {
         assert_eq!(tooltip_text(false, &action, &model).as_deref(), Some(en));

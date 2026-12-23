@@ -1,5 +1,6 @@
 //! Plain data the chrome draws, built once per frame from the controller. Chrome painting
 //! depends only on this, so it is unit tested without a daemon or a window.
+use super::canvas::UiAction;
 use crate::desktop_model::{ConnectionState, HubInfo};
 use crate::desktop_protocol::PaneState;
 
@@ -365,6 +366,8 @@ pub struct ChromeModel {
     /// Snap (magnetic) pane mode is on.
     pub snap: bool,
     pub dialog: Dialog,
+    /// The dialog button keys act on, which gets a focus outline.
+    pub dialog_focus: Option<UiAction>,
     /// Scroll offset of a dialog that is only text.
     pub dialog_scroll: f32,
 }
