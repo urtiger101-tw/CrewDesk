@@ -103,7 +103,10 @@ pub fn pane(
     paint::push_clip(canvas.scene, grid);
     draw_runs(canvas, grid, view, cell);
     draw_selection(canvas, grid, view, cell);
+    // Apps hide and show the cursor as they print: keep its one command either way.
+    let caret = canvas.scene.commands().len();
     draw_caret(canvas, grid, view, cell);
+    paint::pad(canvas.scene, caret, 1);
     if let Some(p) = preedit.filter(|p| view.focused && !p.text.is_empty()) {
         draw_preedit(canvas, grid, view, cell, p);
     }
@@ -391,9 +394,21 @@ fn draw_body_background(canvas: &mut Canvas<'_>, frame: [f32; 4]) {
 }
 
 /// Cell runs, each with an optional background, its glyphs and an optional underline.
+/// Every row takes a whole number of `cols` commands (see [`paint::pad`]; a row rarely
+/// needs a second), so output in one place does not move the commands of everything after
+/// it and repaint all that lies between it and the next change.
 fn draw_runs(canvas: &mut Canvas<'_>, grid: [f32; 4], view: &PaneView, cell: (f32, f32)) {
     let mut baseline_offset = None;
-    for run in &view.runs {
+    let mut runs = view.runs.iter().peekable();
+    for row in 0..view.rows {
+        let start = canvas.scene.commands().len();
+        while let Some(run) = runs.next_if(|run| run.row <= row) {
+            draw_run(canvas, grid, run, cell, &mut baseline_offset);
+        }
+        paint::pad(canvas.scene, start, usize::from(view.cols).max(1));
+    }
+    // A grid may carry rows beyond its stated height.
+    for run in runs {
         draw_run(canvas, grid, run, cell, &mut baseline_offset);
     }
 }

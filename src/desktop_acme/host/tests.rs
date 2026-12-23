@@ -4,6 +4,7 @@ mod chrome_menu;
 mod clipboard_worker;
 mod keys_rename;
 mod pointer_buttons;
+mod render_bench;
 mod resize_gestures;
 mod scrollbar;
 mod subagent_gestures;
