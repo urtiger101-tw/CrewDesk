@@ -378,3 +378,59 @@ fn alternate_screen_height_shrink_still_clips() {
     parser.screen_mut().set_size(2, 10);
     assert_eq!(parser.screen().contents(), "a\nb");
 }
+
+/// Every retained history row followed by the live screen, without reflowing.
+fn retained(parser: &mut vt100::Parser) -> (usize, String) {
+    parser.screen_mut().set_scrollback(usize::MAX);
+    let rows = parser.screen().scrollback();
+    let oldest = parser.screen().contents();
+    parser.screen_mut().set_scrollback(0);
+    (rows, oldest)
+}
+
+#[test]
+fn wide_wrap_in_a_one_row_pane_keeps_history_and_its_soft_wrap() {
+    for (cols, live) in [(2, "c"), (3, "界c")] {
+        let mut parser = vt100::Parser::new(1, cols, 16);
+        parser.process("ab界c".as_bytes());
+        assert_eq!(parser.screen().contents(), live, "cols {cols}");
+        assert!(retained(&mut parser).0 > 0, "cols {cols}");
+        // The rows that left the screen stay soft wrapped, so widening rejoins them.
+        parser.screen_mut().set_size(3, 10);
+        assert_eq!(parser.screen().contents(), "ab界c", "cols {cols}");
+    }
+}
+
+#[test]
+fn wide_wrap_in_a_one_row_alternate_screen_leaves_primary_history_alone() {
+    let mut parser = vt100::Parser::new(1, 2, 16);
+    parser.process(b"hi\r\n");
+    parser.process("\x1b[?1049hab界c".as_bytes());
+    assert_eq!(parser.screen().contents(), "c");
+    parser.process(b"\x1b[?1049l");
+    assert_eq!(retained(&mut parser), (1, "hi".to_owned()));
+}
+
+#[test]
+fn wide_characters_in_a_one_column_pane_are_skipped_without_losing_history() {
+    let mut parser = vt100::Parser::new(2, 1, 16);
+    parser.process("a\r\nb\r\n界c界d".as_bytes());
+    assert_eq!(parser.screen().contents(), "cd");
+    assert_eq!(retained(&mut parser), (2, "a\nb".to_owned()));
+
+    let mut parser = vt100::Parser::new(1, 1, 16);
+    parser.process("a界b".as_bytes());
+    assert_eq!(parser.screen().contents(), "b");
+    parser.screen_mut().set_size(3, 10);
+    assert_eq!(parser.screen().contents(), "ab");
+
+    // History recorded before a pane was squeezed to one column survives it.
+    let mut parser = vt100::Parser::new(2, 6, 16);
+    parser.process("中文\r\nkeep\r\n\r\n".as_bytes());
+    parser.screen_mut().set_size(2, 1);
+    parser.process("界x界y".as_bytes());
+    parser.screen_mut().set_size(2, 6);
+    let (rows, oldest) = retained(&mut parser);
+    assert!(rows >= 2);
+    assert!(oldest.starts_with("中文\nkeep"), "{oldest:?}");
+}
