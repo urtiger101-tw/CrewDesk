@@ -169,7 +169,8 @@ pub struct Host {
     pointer: Pointer,
     cursor: CursorIcon,
     shift: bool,
-    restart_enter_held: bool,
+    /// Enter went to a menu or dialog and has not been released, so its repeats are dead.
+    enter_held: bool,
     hits: Vec<Hit>,
     /// Grid rects of the panes painted last frame, for pointer -> cell mapping.
     bodies: Vec<(u64, [f32; 4])>,
@@ -251,7 +252,7 @@ impl Host {
             pointer: Pointer::default(),
             cursor: CursorIcon::Default,
             shift: false,
-            restart_enter_held: false,
+            enter_held: false,
             hits: Vec::new(),
             bodies: Vec::new(),
             sidebar: None,
@@ -590,15 +591,17 @@ impl Host {
                 self.shift = shift;
                 let mut key_redraw = true;
                 if key == PlatformKey::Enter && !repeat {
-                    self.restart_enter_held = false;
+                    self.enter_held = false;
                 }
                 if key == PlatformKey::Enter
                     && repeat
-                    && (self.restart_enter_held || matches!(self.dialog, Dialog::RestartHub { .. }))
+                    && (self.enter_held || self.menu.is_some() || self.modal())
                 {
-                    // A held Enter must neither confirm restart nor reach the terminal.
+                    // A held Enter must neither confirm a dialog (quit, restart, ...) nor
+                    // reach the terminal once the dialog or menu it went to is gone.
                 } else if self.menu.is_some() {
                     // An open menu takes every key, so none reaches the terminal or the dialog.
+                    self.enter_held |= key == PlatformKey::Enter;
                     self.menu_key(key);
                 } else if key == PlatformKey::Escape && self.cancel_drag() {
                     // Escape only cancels the drag; it does not reach the terminal.
@@ -611,10 +614,7 @@ impl Host {
                 {
                     // Handled by the shell.
                 } else if self.modal() {
-                    if key == PlatformKey::Enter && matches!(self.dialog, Dialog::RestartHub { .. })
-                    {
-                        self.restart_enter_held = true;
-                    }
+                    self.enter_held |= key == PlatformKey::Enter;
                     self.dialog_key(key, text.as_deref(), character.as_deref(), ctrl);
                 } else if self.agent_cards.typing() {
                     // The prompt field of an agent-session card has the keyboard. Enter
@@ -637,7 +637,7 @@ impl Host {
             }
             PlatformEvent::Key { key, shift, .. } => {
                 if key == PlatformKey::Enter {
-                    self.restart_enter_held = false;
+                    self.enter_held = false;
                 }
                 self.shift = shift;
                 false

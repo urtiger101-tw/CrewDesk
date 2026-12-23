@@ -909,6 +909,68 @@ fn held_enter_opening_restart_from_menu_does_not_confirm_it() {
     ));
 }
 
+fn repeat_of(key: PlatformKey) -> PlatformEvent {
+    let mut event = key_event(key);
+    if let PlatformEvent::Key { repeat, .. } = &mut event {
+        *repeat = true;
+    }
+    event
+}
+
+#[test]
+fn held_enter_never_confirms_quit() {
+    // Opened from the menu by the same press, and opened any other way while Enter is down.
+    for from_menu in [true, false] {
+        let (mut host, sent) = host();
+        if from_menu {
+            host.run_action(UiAction::ToggleOverflowMenu);
+            let quit = host
+                .current_menu_items()
+                .iter()
+                .position(|item| item.action == UiAction::OpenQuit)
+                .unwrap();
+            host.set_menu_selection(quit);
+            host.event(key_event(PlatformKey::Enter));
+        } else {
+            host.run_action(UiAction::OpenQuit);
+        }
+        assert_eq!(host.dialog, Dialog::Quit, "from_menu={from_menu}");
+        sent.lock().unwrap().clear();
+        for _ in 0..3 {
+            host.event(repeat_of(PlatformKey::Enter));
+        }
+        assert_eq!(host.dialog, Dialog::Quit, "from_menu={from_menu}");
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(!host.requests.contains(&WindowRequest::Close));
+    }
+}
+
+#[test]
+fn held_enter_that_closed_a_dialog_never_reaches_the_terminal() {
+    for dialog in [
+        Dialog::About,
+        Dialog::Settings,
+        Dialog::ClosePane {
+            pane_id: 1,
+            title: "p".into(),
+        },
+        Dialog::CloseTab {
+            tab_id: 1,
+            title: "t".into(),
+            panes: None,
+            is_last: false,
+        },
+    ] {
+        let (mut host, sent) = host();
+        host.set_dialog(dialog.clone());
+        host.event(key_event(PlatformKey::Enter));
+        assert_eq!(host.dialog, Dialog::None, "{dialog:?}");
+        sent.lock().unwrap().clear();
+        host.event(repeat_of(PlatformKey::Enter));
+        assert!(sent.lock().unwrap().is_empty(), "{dialog:?}");
+    }
+}
+
 fn click_hit(host: &mut Host, action: &UiAction) {
     let rect = host
         .hits
