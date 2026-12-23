@@ -185,7 +185,7 @@ A panic in the hub, the desktop or a CLI process writes one JSON file to `<CrewD
 
 - Nothing is sent anywhere. No environment variables, arguments or terminal contents are collected, but a panic message can quote data the program was processing: read a record before you share it.
 - A record is at most 48 KiB. The newest 20 crashes (`crash-*.json`) and, apart from them, 10 handled panics (`handled-*.json`) are kept.
-- `handled` panics are bugs the program survived (for example a failed API request); doctor lists them and does not warn. Known parser failures on untrusted input (terminal output, JPEG data) are not recorded, and neither is the panic from writing to a pipe whose reader has left.
+- `handled` panics are bugs the program survived (for example a failed API request, or a terminal parser failure that reset a pane); doctor lists them and does not warn. Known decoder failures on untrusted JPEG data are not recorded, and neither is the panic from writing to a pipe whose reader has left.
 - `doctor` shows the newest five (`--json`: all, under the check's `records`). Delete the files to clear the warning.
 
 ### 4.3a `status` and event filters

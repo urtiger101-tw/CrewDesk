@@ -450,11 +450,11 @@ mod tests {
         .unwrap();
         assert_eq!(seen, (Caught::Expected, Caught::Handled));
         assert_eq!(caught(), Caught::No);
-        // The vt100 parser is a known source of panics on untrusted bytes.
+        // A contained vt100 panic costs the pane its history, so it leaves a record.
         let mut parser = vt100::Parser::new(5, 3, 0);
         assert_eq!(
             crate::server::contain_vt(&mut parser, 5, 3, 0, |_| caught()),
-            Some(Caught::Expected)
+            Some(Caught::Handled)
         );
     }
 
