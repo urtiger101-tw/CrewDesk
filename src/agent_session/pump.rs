@@ -10,7 +10,7 @@ use crewdesk_agent_protocol::{Codec, CodecError, Decision, Event};
 use crewdesk_proto::agent_session::{EntryKind, SessionState};
 use serde_json::{Value, json};
 use std::io;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
@@ -138,7 +138,7 @@ pub(super) fn run(pump: Pump) {
         launch,
         first_prompt,
     } = pump;
-    let end = catch_unwind(AssertUnwindSafe(|| {
+    let end = crate::crash::catch_handled(AssertUnwindSafe(|| {
         body(&shared, id, &commands, &stop, launch, first_prompt)
     }))
     .unwrap_or_else(|panic| {

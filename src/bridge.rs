@@ -250,7 +250,7 @@ pub fn serve() -> anyhow::Result<()> {
         let pending = pending.clone();
         workers.push(std::thread::spawn(move || {
             let id = request.id.clone();
-            let result = std::panic::catch_unwind(|| execute(request))
+            let result = crate::crash::catch_handled(|| execute(request))
                 .unwrap_or_else(|_| Err(ApiError::new("internal", "request handler failed")));
             let _ = send(&output, &response(id, result));
             pending.fetch_sub(1, Ordering::SeqCst);

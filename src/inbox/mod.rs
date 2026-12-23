@@ -1,6 +1,7 @@
 //! Durable peer messages. The daemon stores manifests; frontends read sender files.
 pub(crate) mod cli;
 mod store;
+pub(crate) use store::rfc3339_utc;
 
 use crate::api::{ApiError, ApiResult, Reply, lock};
 use crate::server::Shared;
