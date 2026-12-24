@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.20.0
 
 - Fixed a hang of the whole hub that could follow closing a pane, tab or workspace while a
   program in it was still printing.
